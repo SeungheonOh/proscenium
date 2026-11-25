@@ -10,7 +10,7 @@ import type { ReactNode } from "react";
 import { Connection } from "./connection.js";
 import { Container, createRoot, reconciler } from "./host.js";
 import type { StageInputEvent, StageKeyEvent } from "./events.js";
-import type { InjectedPointer, ServerMessage } from "./protocol.js";
+import type { InjectedPointer, ServerMessage, TextQuery, TextQueryResult, WireProps } from "./protocol.js";
 import { type Motion, wireMotion } from "./motion.js";
 import { Store, type Rectangle } from "./store.js";
 
@@ -48,6 +48,12 @@ export function currentSession(): Session {
   return current;
 }
 
+/** Query Pango text geometry on the active session, or null when no session is connected (e.g. unit tests). */
+export function queryText(props: WireProps, query: TextQuery): Promise<TextQueryResult> | null {
+  if (!current) return null;
+  return current.queryText(props, query);
+}
+
 export class Session {
   readonly store = new Store();
   private readonly container: Container;
@@ -57,7 +63,10 @@ export class Session {
   private readonly onRejected: (reason: string) => void;
   private readonly screenshots = new Map<number, {
     resolve: (shot: Screenshot) => void; reject: (error: Error) => void }>();
+  private readonly textQueries = new Map<number, {
+    resolve: (result: TextQueryResult) => void; reject: (error: Error) => void }>();
   private nextScreenshot = 1;
+  private nextTextQuery = 1;
   private nextClipboardFile = 1;
   /** Whoever holds the keyboard, latest last: only the latest hears keys. */
   private readonly grabs: ((event: StageKeyEvent) => void)[] = [];
@@ -81,6 +90,8 @@ export class Session {
         this.container.requestResync();
         for (const { reject } of this.screenshots.values()) reject(new Error("The compositor went away."));
         this.screenshots.clear();
+        for (const { reject } of this.textQueries.values()) reject(new Error("The compositor went away."));
+        this.textQueries.clear();
       },
       orphaned: () => this.onRejected("The compositor exited."),
       drained: () => this.container.resume(),
@@ -128,6 +139,16 @@ export class Session {
     return new Promise((resolve, reject) => {
       this.screenshots.set(id, { resolve, reject });
       this.connection.send({ type: "capture", id, ...source });
+    });
+  }
+
+  /** Query Pango hit-testing, caret position, selection rects, and visual lines for PROPS. */
+  queryText(props: WireProps, query: TextQuery): Promise<TextQueryResult> {
+    if (!this.connection.connected) return Promise.reject(new Error("Not connected to the compositor."));
+    const id = this.nextTextQuery++;
+    return new Promise((resolve, reject) => {
+      this.textQueries.set(id, { resolve, reject });
+      this.connection.send({ type: "text-query", id, props, ...query });
     });
   }
 
@@ -246,9 +267,20 @@ export class Session {
         case "measured":
           this.container.receiveMeasurements(message.results);
           break;
+        case "text-queried": {
+          const pending = this.textQueries.get(message.id);
+          this.textQueries.delete(message.id);
+          if (pending) {
+            const { type: _, id: __, ...result } = message;
+            pending.resolve(result);
+          }
+          break;
+        }
         case "key": {
           const { type: _, ...event } = message;
-          this.grabs[this.grabs.length - 1]?.(event);
+          reconciler.flushSyncFromReconciler(() => {
+            this.grabs[this.grabs.length - 1]?.(event);
+          });
           break;
         }
         case "input": {

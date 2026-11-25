@@ -39,6 +39,8 @@ export interface StagePointerEvent extends StageBubblingEvent {
   modifiers: Modifier[];
   /** Linux input button code (272 left, 273 right, 274 middle). */
   button?: number;
+  /** Multi-click sequence on pointerdown: 1 for single, 2 for double, 3 for triple. */
+  clickCount?: number;
   /** For bindings: the window under the pointer, if any. */
   window?: number | null;
   /** For pointerenter and pointerleave: the node the pointer came from or went to. */

@@ -62,6 +62,9 @@ struct item {
     struct box bounds;
     bool clipped;
     struct box clip;
+    bool round_clipped;
+    struct box round_clip;
+    double round_radius;
     /* Backdrop readers and non-local effects read every pixel of this area. */
     bool reads;
     struct box read_area;
@@ -239,6 +242,9 @@ struct display_frame {
 struct clip_state {
     bool clipped, logical_clipped;
     struct box box, logical;
+    bool round_clipped, logical_round_clipped;
+    struct box round_clip, logical_round_clip;
+    double round_radius, logical_round_radius;
 };
 
 struct emit {
@@ -294,6 +300,10 @@ static uint64_t key_of(uint64_t tag, int64_t id, int part, int index) {
 static uint64_t signature_of(const struct emit *e, const void *params, size_t size) {
     uint64_t hash = hash_bytes(HASH_SEED, params, size);
     if (e->clip.clipped) hash = hash_bytes(hash, &e->clip.box, sizeof e->clip.box);
+    if (e->clip.round_clipped) {
+        hash = hash_bytes(hash, &e->clip.round_clip, sizeof e->clip.round_clip);
+        hash = hash_bytes(hash, &e->clip.round_radius, sizeof e->clip.round_radius);
+    }
     return hash;
 }
 
@@ -313,6 +323,9 @@ static struct item *emit_item(struct emit *e, int64_t id, int part, int index, s
     item->bounds = visible;
     item->clipped = e->clip.clipped;
     item->clip = e->clip.box;
+    item->round_clipped = e->clip.round_clipped;
+    item->round_clip = e->clip.round_clip;
+    item->round_radius = e->clip.round_radius;
     item->owner = e->owner;
     if (e->moving) e->animating = true;
     return item;
@@ -340,6 +353,9 @@ static void add_hit(struct emit *e, struct node *node, const struct mat3 *invers
     hit->height = height;
     hit->clipped = e->clip.logical_clipped;
     hit->clip = e->clip.logical;
+    hit->round_clipped = e->clip.logical_round_clipped;
+    hit->round_clip = e->clip.logical_round_clip;
+    hit->round_radius = e->clip.logical_round_radius;
 }
 
 /* BOX less SIDES (left, top, right, bottom). */
@@ -361,7 +377,12 @@ static bool opaque_rectangle(const struct emit *e, struct mat3 t, struct box inn
     if (!mat3_is_upright(t)) return false;
     if (!(inner.width > 2 && inner.height > 2)) return false;
     struct box rect = box_inflate(mat3_box_bounds(t, inner, 0), -1);
-    if (e->clip.clipped) return box_intersect(rect, e->clip.box, out);
+    if (e->clip.clipped && !box_intersect(rect, e->clip.box, &rect)) return false;
+    if (e->clip.round_clipped && e->clip.round_radius > 0) {
+        double r = ceil(e->clip.round_radius) + 1;
+        struct box safe = inset_box(e->clip.round_clip, (double[]){r, r, r, r});
+        if (!box_intersect(rect, safe, &rect)) return false;
+    }
     *out = rect;
     return true;
 }
@@ -969,8 +990,26 @@ static void emit_subtree(struct emit *e, struct node *node, struct mat3 t, doubl
                          double opacity) {
     struct clip_state clip = e->clip;
     bool pointer_parent = e->pointer_parent;
-    if (node_bool(node, PROP_CLIP))
-        clip_to(e, mat3_box_bounds(t, (struct box){0, 0, width, height}, 0));
+    if (node_bool(node, PROP_CLIP)) {
+        struct box bounds = mat3_box_bounds(t, (struct box){0, 0, width, height}, 0);
+        clip_to(e, bounds);
+        double radius = fmax(0, node_number(node, PROP_RADIUS, 0));
+        if (radius > 0 && mat3_is_upright(t) && width > 0 && height > 0) {
+            double scale = mat3_scale_factor(t, width / 2, height / 2);
+            double rrad = radius * scale;
+            e->clip.round_clipped = true;
+            e->clip.round_clip = bounds;
+            e->clip.round_radius = rrad;
+            if (e->has_to_logical) {
+                struct box logical = mat3_box_bounds(e->to_logical, bounds, 0);
+                double lscale = mat3_scale_factor(e->to_logical, bounds.x + bounds.width / 2,
+                                                  bounds.y + bounds.height / 2);
+                e->clip.logical_round_clipped = true;
+                e->clip.logical_round_clip = logical;
+                e->clip.logical_round_radius = rrad * lscale;
+            }
+        }
+    }
     e->pointer_parent = pointer_parent || claims_pointer(node);
     emit_children(e, node, chain, local_inverse, opacity);
     e->clip = clip;
@@ -1993,12 +2032,16 @@ static void draw_items_range(struct display_frame *frame, int set, int first, in
         if (!rects_overlap(bounds, pass)) continue;
         struct rect box = rect_intersect(bounds, pass);
         if (item->kind == ITEM_EFFECT) {
+            render_set_clip_round(server->renderer, item->round_clipped, item->round_clip,
+                                  item->round_radius);
             set_scissor(server, box);
             draw_effect(frame, set, i, box);
             set_scissor(server, pass);
             if (owner < 0) render_submit(server->renderer);
             continue;
         }
+        render_set_clip_round(server->renderer, item->round_clipped, item->round_clip,
+                              item->round_radius);
         struct rect parts[9];
         int part_count = 1;
         parts[0] = box;
@@ -2031,6 +2074,7 @@ static void draw_items_range(struct display_frame *frame, int set, int first, in
         if (scissored) set_scissor(server, pass);
         if (owner < 0) render_submit(server->renderer);
     }
+    render_set_clip_round(server->renderer, false, (struct box){0}, 0);
     vec_finish(&holes);
     vec_finish(&readers);
 }
@@ -2293,6 +2337,11 @@ static struct render_target *fitted_target(struct render_target **slot, int widt
  * main thread waits.
  */
 static void check_frame(struct display_frame *frame, GLuint framebuffer) {
+    /* A shader compiling in the background may finish before the full redraw below,
+     * making the frame drawn while it was still building non-comparable. */
+    VEC_FOR(&frame->reports, struct frame_report, rep) {
+        if (rep->report.building) return;
+    }
     struct output *output = frame->output;
     struct server *server = output->server;
     struct display *display = output->display;

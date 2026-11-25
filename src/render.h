@@ -73,6 +73,8 @@ void render_destroy(struct renderer *renderer);
 void render_begin_frame(struct renderer *renderer, int width, int height);
 /* Limit drawing to buffer pixels (X, Y, WIDTH, HEIGHT) of the bound target. */
 void render_set_scissor(struct renderer *renderer, int x, int y, int width, int height);
+/* Limit drawing to a rounded buffer-space BOX with corner RADIUS; inactive disables it. */
+void render_set_clip_round(struct renderer *renderer, bool active, struct box box, double radius);
 /* Fill the scissor rectangle with a premultiplied color. */
 void render_clear(struct renderer *renderer, double red, double green, double blue, double alpha);
 /*
@@ -271,6 +273,9 @@ struct render_effect_scope {
     struct gl_binding binding;
     int depth, origin_x, origin_y;
     int scissor[4];
+    bool clip_round;
+    struct box clip_box;
+    double clip_radius;
 };
 
 /*

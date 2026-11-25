@@ -507,6 +507,8 @@ static void commit_frame(struct output *output, struct output_frame *pending) {
     display_frame_done(frame, committed);
     double build_ms, draw_ms;
     display_frame_times(frame, &build_ms, &draw_ms);
+    wlr_log(WLR_DEBUG, "frame %s: build=%.3fms draw=%.3fms", output_name(output), build_ms,
+            draw_ms);
     if (committed) {
         share_output_presented(server, output, &damage);
         remote_output_presented(server, output, &damage);

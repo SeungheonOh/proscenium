@@ -3,7 +3,7 @@ export { Background, Box, Camera, GestureBinding, Group, Image, Mirror, PointerB
 export { useCamera, useClipboard, useCompositorInstance, useFocusedWindow, useInput, useKeyboardGrab,
   useModifiers, useOutputs,
   usePersistentReducer, usePersistentState, useShares, useWindow, useWindowIds, useWindows } from "./hooks.js";
-export { ease, instant, spring, tween } from "./motion.js";
+export { decay, ease, instant, spring, tween } from "./motion.js";
 export { matrix3d, perspective, rotate, rotate3d, rotateX, rotateY, rotateZ, scale, skew, translate,
   translateZ } from "./transform.js";
 export type { Transform, TransformFunction } from "./transform.js";
@@ -15,8 +15,9 @@ export { backdropBlur, boxPaint, boxShadow, dimFilter, effectShader, filterShade
 export type { Bound, BoundForm, EffectDefinition, FilterDefinition, PaintDefinition,
   Region, Shader, ShaderStage, Shading, Sides, UniformComponent, UniformValue } from "./shader.js";
 export { Web } from "./web.js";
+export { webBaseCss } from "./html.js";
 export type { WebProps } from "./web.js";
-export type { CubicBezier, Easing, EasingFunction, Motion, SpringOptions,
+export type { CubicBezier, DecayOptions, Easing, EasingFunction, Motion, SpringOptions,
   TweenOptions } from "./motion.js";
 export type { Color } from "./color.js";
 export type { AnimatedValues, BackgroundProps, BindingAction, Border, BoxProps, CameraProps, Cursor,

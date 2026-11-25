@@ -16,6 +16,10 @@ void content_init(struct server *server);
 /* The size of the text that PROPS, a JSON object of Text props or NULL, declares. */
 bool content_measure_text(struct server *server, const struct json_value *props, double *width,
                           double *height, struct protocol_error *error);
+/* Query hit-testing, caret geometry, selection rects, and visual lines for PROPS. */
+bool content_query_text(struct server *server, const struct json_value *props,
+                        const struct media_text_query *query,
+                        struct media_text_query_result *out, struct protocol_error *error);
 void content_finish(struct server *server);
 
 /* NODE's text layout, measured again only after its style changed; NULL for none. */

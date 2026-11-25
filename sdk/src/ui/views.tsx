@@ -16,7 +16,7 @@ const layout = StyleSheet.create({
   horizontal: { height: 1, marginY: 4, alignSelf: "stretch" },
   vertical: { width: 1, marginX: 4, alignSelf: "stretch" },
   centered: { alignSelf: "center" },
-  pill: { flexDirection: "row", alignItems: "center" },
+  pill: { flexDirection: "row", alignItems: "center", flexShrink: 0 },
 });
 
 /** Children side by side, centred up and down: `<Row gap={8}>`. */
@@ -57,8 +57,14 @@ const useSurface = makeStyles((theme) => variants({
   base: { radius: theme.radii.lg },
   variants: {
     variant: {
-      /** Frosted glass, for over still content. */
-      glass: { fill: theme.colors.glass, blur: 22, border: theme.glassBorder, shadow: theme.shadows.float },
+      /** Frosted glass or theme panel surface; clips cleanly to its rounded squircle silhouette. */
+      glass: {
+        fill: theme.colors.glass,
+        blur: theme.surfaceBlur,
+        border: theme.glassBorder,
+        shadow: theme.shadows.float,
+        clip: true,
+      },
       /** A plain card, for over moving content, which glass would blur again every frame. */
       card: { fill: theme.colors.card, border: { width: 1, color: theme.colors.cardLine }, shadow: theme.shadows.card },
       /** In ink, for a label that must stand out from anything. */
@@ -145,7 +151,7 @@ export type BadgeTone = "accent" | "ink" | "danger" | "muted";
 
 const useBadge = makeStyles(({ colors, type }) => ({
   box: variants({
-    base: { alignItems: "center", justifyContent: "center" },
+    base: { alignItems: "center", justifyContent: "center", flexShrink: 0 },
     variants: {
       tone: {
         accent: { fill: colors.accent },

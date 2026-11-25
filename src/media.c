@@ -484,6 +484,164 @@ void media_text_measure(struct media *media, const struct media_text_style *styl
     *metrics = lay_out(media, style)->metrics;
 }
 
+/* Convert a UTF-16 code unit index in TEXT to a valid UTF-8 byte offset. */
+static int utf16_to_utf8_byte(const char *text, int utf16_index) {
+    if (!text || utf16_index <= 0) return 0;
+    const char *p = text;
+    int u16 = 0;
+    while (*p && u16 < utf16_index) {
+        gunichar ch = g_utf8_get_char(p);
+        int units = ch >= 0x10000 ? 2 : 1;
+        if (u16 + units > utf16_index) break;
+        u16 += units;
+        p = g_utf8_next_char(p);
+    }
+    return (int)(p - text);
+}
+
+/* Convert a UTF-8 byte offset in TEXT to a UTF-16 code unit index. */
+static int utf8_byte_to_utf16(const char *text, int byte_index) {
+    if (!text || byte_index <= 0) return 0;
+    const char *p = text;
+    const char *target = text + byte_index;
+    int u16 = 0;
+    while (*p && p < target) {
+        gunichar ch = g_utf8_get_char(p);
+        u16 += ch >= 0x10000 ? 2 : 1;
+        p = g_utf8_next_char(p);
+    }
+    return u16;
+}
+
+struct layout_line_info {
+    PangoLayoutLine *line;
+    double lx, ly, lh;
+    int b_start, b_end;
+};
+
+void media_text_query_result_finish(struct media_text_query_result *result) {
+    vec_finish(&result->rects);
+    vec_finish(&result->lines);
+    *result = (struct media_text_query_result){0};
+}
+
+void media_text_query(struct media *media, const struct media_text_style *style,
+                      const struct media_text_query *query,
+                      struct media_text_query_result *out) {
+    *out = (struct media_text_query_result){0};
+    vec_init(&out->rects, sizeof(struct media_text_rect));
+    vec_init(&out->lines, sizeof(struct media_text_line));
+    struct media_laid_out *laid = lay_out(media, style);
+    out->width = laid->metrics.width;
+    out->height = laid->metrics.height;
+
+    const char *text = pango_layout_get_text(laid->layout);
+    int text_len = (int)strlen(text);
+
+    struct vec info;
+    vec_init(&info, sizeof(struct layout_line_info));
+    PangoLayoutIter *iter = pango_layout_get_iter(laid->layout);
+    int index = 0;
+    do {
+        PangoLayoutLine *pl = pango_layout_iter_get_line_readonly(iter);
+        PangoRectangle logical;
+        pango_layout_iter_get_line_extents(iter, NULL, &logical);
+        struct layout_line_info *entry = vec_push(&info);
+        entry->line = pl;
+        entry->lx = logical.x / (double)PANGO_SCALE;
+        entry->ly = (logical.y + index * laid->spacing) / (double)PANGO_SCALE;
+        entry->lh = logical.height / (double)PANGO_SCALE;
+        entry->b_start = pl->start_index;
+        entry->b_end = pl->start_index + pl->length;
+        if (query->want_lines) {
+            struct media_text_line *line_out = vec_push(&out->lines);
+            line_out->start = utf8_byte_to_utf16(text, entry->b_start);
+            line_out->end = utf8_byte_to_utf16(text, entry->b_end);
+            line_out->y = entry->ly;
+            line_out->height = entry->lh;
+        }
+        index++;
+    } while (pango_layout_iter_next_line(iter));
+    pango_layout_iter_free(iter);
+
+    int line_count = (int)info.length;
+    if (query->has_point && line_count > 0) {
+        int picked = line_count - 1;
+        for (int i = 0; i < line_count; i++) {
+            const struct layout_line_info *cur = vec_at(&info, (size_t)i);
+            if (i == 0 && query->point_y < cur->ly) {
+                picked = 0;
+                break;
+            }
+            double bottom = cur->ly + cur->lh;
+            if (i + 1 < line_count) {
+                const struct layout_line_info *next = vec_at(&info, (size_t)(i + 1));
+                bottom += (next->ly - bottom) * 0.5;
+            }
+            if (query->point_y < bottom) {
+                picked = i;
+                break;
+            }
+        }
+        double unspaced_y = query->point_y - picked * (laid->spacing / (double)PANGO_SCALE);
+        int byte_index = 0, trailing = 0;
+        pango_layout_xy_to_index(laid->layout, (int)nearbyint(query->point_x * PANGO_SCALE),
+                                 (int)nearbyint(unspaced_y * PANGO_SCALE), &byte_index, &trailing);
+        const char *pos = text + CLAMP(byte_index, 0, text_len);
+        for (int t = 0; t < trailing && *pos; t++) pos = g_utf8_next_char(pos);
+        out->has_hit = true;
+        out->hit_index = utf8_byte_to_utf16(text, (int)(pos - text));
+    }
+
+    if (query->has_caret && line_count > 0) {
+        int byte_idx = utf16_to_utf8_byte(text, query->caret_index);
+        int line_idx = 0, x_pos = 0;
+        pango_layout_index_to_line_x(laid->layout, byte_idx, FALSE, &line_idx, &x_pos);
+        line_idx = CLAMP(line_idx, 0, line_count - 1);
+        const struct layout_line_info *cur = vec_at(&info, (size_t)line_idx);
+        out->has_caret = true;
+        out->caret = (struct media_text_caret){
+            .x = cur->lx + x_pos / (double)PANGO_SCALE,
+            .y = cur->ly,
+            .height = cur->lh,
+            .line = line_idx,
+        };
+    }
+
+    if (query->has_selection && line_count > 0) {
+        int from = MIN(query->select_from, query->select_to);
+        int to = MAX(query->select_from, query->select_to);
+        if (from < to) {
+            int b0 = utf16_to_utf8_byte(text, from);
+            int b1 = utf16_to_utf8_byte(text, to);
+            for (int i = 0; i < line_count; i++) {
+                const struct layout_line_info *cur = vec_at(&info, (size_t)i);
+                int s0 = MAX(b0, cur->b_start);
+                int s1 = MIN(b1, cur->b_end);
+                if (s0 < s1) {
+                    int *ranges = NULL, n_ranges = 0;
+                    pango_layout_line_get_x_ranges(cur->line, s0, s1, &ranges, &n_ranges);
+                    for (int r = 0; r < n_ranges; r++) {
+                        double rx = cur->lx + ranges[2 * r] / (double)PANGO_SCALE;
+                        double rw = (ranges[2 * r + 1] - ranges[2 * r]) / (double)PANGO_SCALE;
+                        if (rw > 0) {
+                            *(struct media_text_rect *)vec_push(&out->rects) =
+                                (struct media_text_rect){rx, cur->ly, rw, cur->lh};
+                        }
+                    }
+                    g_free(ranges);
+                } else if (b0 <= cur->b_start && b1 > cur->b_end && cur->b_start == cur->b_end) {
+                    /* Empty line inside a multi-line selection still shows a slim highlight. */
+                    *(struct media_text_rect *)vec_push(&out->rects) = (struct media_text_rect){
+                        cur->lx, cur->ly, fmax(4.0, laid->style.size * 0.35), cur->lh};
+                }
+            }
+        }
+    }
+
+    vec_finish(&info);
+}
+
 bool media_text_layout_update(struct media *media, struct media_text_layout *layout,
                               const struct media_text_style *style, uint64_t prop_revision) {
     /* The width alone animates without a new prop revision. */

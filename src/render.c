@@ -31,6 +31,30 @@ static const char vertex_shader[] =
     "}\n";
 
 /*
+ * Rounded clip mask evaluated in GL window pixels (buffer pixels offset by origin).
+ * Matches boxPaint's continuous squircle corner blend so clipped children conform
+ * smoothly to rounded parent containers.
+ */
+#define ROUND_CLIP_GLSL                                                                            \
+    "uniform vec4 u_clip_rect;\n"                                                                  \
+    "uniform float u_clip_radius;\n"                                                               \
+    "float stage_round_clip() {\n"                                                                 \
+    "  if (u_clip_radius <= 0.0) return 1.0;\n"                                                    \
+    "  vec2 half_size = u_clip_rect.zw * 0.5;\n"                                                   \
+    "  vec2 p = gl_FragCoord.xy - (u_clip_rect.xy + half_size);\n"                                 \
+    "  float r = min(u_clip_radius, min(half_size.x, half_size.y));\n"                             \
+    "  float roundness = clamp(r / max(min(half_size.x, half_size.y), 1e-4), 0.0, 1.0);\n"         \
+    "  float exp_p = mix(2.8, 2.0, smoothstep(0.65, 1.0, roundness));\n"                           \
+    "  vec2 q = abs(p) - half_size + r;\n"                                                         \
+    "  vec2 pos = max(q, vec2(0.0));\n"                                                            \
+    "  float corner_d = (pos.x <= 0.0 && pos.y <= 0.0)\n"                                          \
+    "    ? 0.0\n"                                                                                  \
+    "    : pow(pow(max(pos.x, 1e-6), exp_p) + pow(max(pos.y, 1e-6), exp_p), 1.0 / exp_p);\n"       \
+    "  float d = min(max(q.x, q.y), 0.0) + corner_d - r;\n"                                        \
+    "  return clamp(0.5 - d, 0.0, 1.0);\n"                                                         \
+    "}\n"
+
+/*
  * Textures. Drawn small, a texture is box filtered over one output pixel's
  * footprint. Only the mask box's own corners are rounded; popups outside it are
  * untouched. A filter recolors each texel before the mask applies.
@@ -48,9 +72,17 @@ static const char texture_prelude[] =
     "uniform vec2 u_filter_y;\n"
     "uniform vec2 u_taps;\n"
     "uniform vec4 u_uv_bounds;\n"
+    ROUND_CLIP_GLSL
     "float stage_box_distance(vec2 point, vec2 half_size, float radius) {\n"
-    "  vec2 q = abs(point) - half_size + radius;\n"
-    "  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;\n"
+    "  float r = min(radius, min(half_size.x, half_size.y));\n"
+    "  float roundness = clamp(r / max(min(half_size.x, half_size.y), 1e-4), 0.0, 1.0);\n"
+    "  float exp_p = mix(2.8, 2.0, smoothstep(0.65, 1.0, roundness));\n"
+    "  vec2 q = abs(point) - half_size + r;\n"
+    "  vec2 pos = max(q, vec2(0.0));\n"
+    "  float corner_d = (pos.x <= 0.0 && pos.y <= 0.0)\n"
+    "    ? 0.0\n"
+    "    : pow(pow(max(pos.x, 1e-6), exp_p) + pow(max(pos.y, 1e-6), exp_p), 1.0 / exp_p);\n"
+    "  return min(max(q.x, q.y), 0.0) + corner_d - r;\n"
     "}\n"
     "vec4 stage_sample(vec2 uv) {\n"
     "  if (u_taps.x <= 1.0 && u_taps.y <= 1.0) return texture2D(u_texture, uv);\n"
@@ -79,12 +111,13 @@ static const char texture_main[] =
     "    float corner = min(u_mask_radius, min(half_size.x, half_size.y));\n"
     "    coverage = clamp(0.5 - stage_box_distance(point, half_size, corner) / pixel, 0.0, 1.0);\n"
     "  }\n"
-    "  gl_FragColor = color * (u_opacity * coverage);\n"
+    "  gl_FragColor = color * (u_opacity * coverage * stage_round_clip());\n"
     "}\n";
 
 /*
- * Glyphs from the atlas: a white glyph tinted by the text's premultiplied color, or a
- * colored one (emoji) faded by its alpha.
+ * Glyphs from the atlas: a white glyph tinted by the text's premultiplied color with
+ * perceptual gamma stem contrast (dark ink gets slightly crisper weight, light ink
+ * avoids sRGB bloom), or a colored one (emoji) faded by its alpha.
  */
 static const char glyph_vertex_shader[] =
     "attribute vec3 a_position;\n"
@@ -108,9 +141,20 @@ static const char glyph_fragment[] =
     "varying vec4 v_color;\n"
     "varying float v_tint;\n"
     "uniform sampler2D u_texture;\n"
+    ROUND_CLIP_GLSL
     "void main() {\n"
     "  vec4 texel = texture2D(u_texture, v_uv);\n"
-    "  gl_FragColor = mix(texel * v_color.a, v_color * texel.a, v_tint);\n"
+    "  float clip = stage_round_clip();\n"
+    "  if (v_tint > 0.5) {\n"
+    "    float alpha = max(v_color.a, 1e-4);\n"
+    "    vec3 rgb = v_color.rgb / alpha;\n"
+    "    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
+    "    float gamma = mix(0.85, 1.03, luma);\n"
+    "    float cov = pow(clamp(texel.a, 0.0, 1.0), gamma);\n"
+    "    gl_FragColor = v_color * (cov * clip);\n"
+    "  } else {\n"
+    "    gl_FragColor = texel * (v_color.a * clip);\n"
+    "  }\n"
     "}\n";
 
 /*
@@ -159,7 +203,8 @@ static const char blur_up_fragment[] =
 static const char director_prelude[] = "precision highp float;\n"
                                        "varying vec2 v_local;\n"
                                        "%s float u_opacity;\n"
-                                       "%s float pixel;\n";
+                                       "%s float pixel;\n"
+                                       ROUND_CLIP_GLSL;
 
 static const char read_prelude[] =
     "uniform vec4 u_row_x;\n"
@@ -242,6 +287,8 @@ enum uniform {
     U_FROM_OUTPUT_Y,
     U_FROM_OUTPUT_W,
     U_OUTPUT_SIZE,
+    U_CLIP_RECT,
+    U_CLIP_RADIUS,
     UNIFORM_COUNT,
 };
 
@@ -276,6 +323,8 @@ static const char *const uniform_names[UNIFORM_COUNT] = {
     [U_FROM_OUTPUT_Y] = "stage_from_output_y",
     [U_FROM_OUTPUT_W] = "stage_from_output_w",
     [U_OUTPUT_SIZE] = "output_size",
+    [U_CLIP_RECT] = "u_clip_rect",
+    [U_CLIP_RADIUS] = "u_clip_radius",
 };
 
 /*
@@ -286,7 +335,7 @@ static const char *const uniform_names[UNIFORM_COUNT] = {
 struct program {
     GLuint handle;
     GLint at[UNIFORM_COUNT];
-    uint32_t set;
+    uint64_t set;
     float held[UNIFORM_COUNT][4];
 };
 
@@ -397,6 +446,9 @@ struct renderer {
     int origin_x, origin_y;
     /* Buffer-space scissor of the damage rectangle being repainted. */
     int scissor[4];
+    bool clip_round;
+    struct box clip_box;
+    double clip_radius;
     int effect_depth;
     struct vec rasters, mipmaps; /* struct slot_entry */
     struct vec blur_chains;      /* struct blur_chain */
@@ -538,7 +590,7 @@ static bool build_ready(const struct renderer *renderer, const struct build *bui
 static void set_uniform(struct program *p, enum uniform u, int n, const float *values) {
     GLint at = p->at[u];
     if (at < 0) return;
-    uint32_t bit = 1u << u;
+    uint64_t bit = 1ull << u;
     if ((p->set & bit) && !memcmp(p->held[u], values, n * sizeof *values)) return;
     p->set |= bit;
     memcpy(p->held[u], values, n * sizeof *values);
@@ -581,6 +633,15 @@ static void use(struct renderer *renderer, struct program *p) {
         renderer->current = p->handle;
     }
     set_2f(p, U_VIEWPORT, renderer->viewport_width, renderer->viewport_height);
+    if (renderer->clip_round) {
+        set_4f(p, U_CLIP_RECT, renderer->clip_box.x - renderer->origin_x,
+               renderer->clip_box.y - renderer->origin_y, renderer->clip_box.width,
+               renderer->clip_box.height);
+        set_1f(p, U_CLIP_RADIUS, renderer->clip_radius);
+    } else {
+        set_4f(p, U_CLIP_RECT, 0, 0, 0, 0);
+        set_1f(p, U_CLIP_RADIUS, 0);
+    }
 }
 
 /* Slots. */
@@ -687,7 +748,9 @@ static void shader_source(struct strbuf *text, const struct shader *shader, bool
                           "  return texture2D(u_backdrop, stage_uv(position));\n"
                           "}\n");
     declare_inputs(text, shader, qualifier);
-    strbuf_printf(text, "void main() { gl_FragColor = %s(v_local) * u_opacity; }\n",
+    strbuf_printf(text,
+                  "void main() { gl_FragColor = %s(v_local) * (u_opacity * stage_round_clip()); "
+                  "}\n",
                   effect ? "effect" : "paint");
 }
 
@@ -1310,6 +1373,9 @@ void render_begin_frame(struct renderer *renderer, int width, int height) {
     renderer->viewport_height = height;
     renderer->origin_x = renderer->origin_y = 0;
     renderer->effect_depth = 0;
+    renderer->clip_round = false;
+    renderer->clip_box = (struct box){0};
+    renderer->clip_radius = 0;
     /* Without the render thread, wlroots draws with programs, and sets scissors, of its own
      * between frames in this context. */
     renderer->current = 0;
@@ -1346,6 +1412,18 @@ void render_set_scissor(struct renderer *renderer, int x, int y, int width, int 
     memcpy(renderer->gl_scissor, box, sizeof box);
     renderer->scissor_set = true;
     glScissor(box[0], box[1], box[2], box[3]);
+}
+
+void render_set_clip_round(struct renderer *renderer, bool active, struct box box, double radius) {
+    active = active && radius > 0.0 && box.width > 0.0 && box.height > 0.0;
+    if (active == renderer->clip_round &&
+        (!active || (renderer->clip_radius == radius &&
+                     !memcmp(&renderer->clip_box, &box, sizeof box))))
+        return;
+    flush_batch(renderer);
+    renderer->clip_round = active;
+    renderer->clip_box = active ? box : (struct box){0};
+    renderer->clip_radius = active ? radius : 0.0;
 }
 
 void render_clear(struct renderer *renderer, double red, double green, double blue, double alpha) {
@@ -1610,6 +1688,8 @@ static void copy_into_mipmap(struct renderer *renderer, const struct render_surf
                              const struct render_target *target) {
     int viewport_width = renderer->viewport_width;
     int viewport_height = renderer->viewport_height;
+    bool clip_round = renderer->clip_round;
+    renderer->clip_round = false;
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     struct gl_binding saved;
@@ -1624,6 +1704,7 @@ static void copy_into_mipmap(struct renderer *renderer, const struct render_surf
     gl_restore_binding(&saved);
     renderer->viewport_width = viewport_width;
     renderer->viewport_height = viewport_height;
+    renderer->clip_round = clip_round;
     glEnable(GL_BLEND);
     glEnable(GL_SCISSOR_TEST);
     render_target_generate_mipmaps(target);
@@ -1949,9 +2030,15 @@ void render_begin_effect(struct renderer *renderer, const struct render_target *
     scope->origin_x = renderer->origin_x;
     scope->origin_y = renderer->origin_y;
     memcpy(scope->scissor, renderer->scissor, sizeof(scope->scissor));
+    scope->clip_round = renderer->clip_round;
+    scope->clip_box = renderer->clip_box;
+    scope->clip_radius = renderer->clip_radius;
     renderer->effect_depth++;
     renderer->origin_x = origin_x;
     renderer->origin_y = origin_y;
+    renderer->clip_round = false;
+    renderer->clip_box = (struct box){0};
+    renderer->clip_radius = 0;
     render_target_bind_offset(content, origin_x, origin_y, renderer->viewport_width,
                               renderer->viewport_height, &scope->binding);
     render_set_scissor(renderer, area.x, area.y, area.width, area.height);
@@ -1964,6 +2051,9 @@ void render_end_effect(struct renderer *renderer, const struct render_effect_sco
     renderer->effect_depth = scope->depth;
     renderer->origin_x = scope->origin_x;
     renderer->origin_y = scope->origin_y;
+    renderer->clip_round = scope->clip_round;
+    renderer->clip_box = scope->clip_box;
+    renderer->clip_radius = scope->clip_radius;
     const int *s = scope->scissor;
     render_set_scissor(renderer, s[0], s[1], s[2], s[3]);
 }

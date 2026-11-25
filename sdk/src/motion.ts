@@ -16,6 +16,7 @@ export type Motion =
       repeat?: number | "forever" }
   | { type: "curve"; duration: number; points: number[]; delay?: number;
       repeat?: number | "forever" }
+  | { type: "decay"; duration: number; delay?: number; rest?: number }
   | { type: "instant" };
 
 export interface SpringOptions {
@@ -42,6 +43,12 @@ export interface TweenOptions {
   repeat?: number;
 }
 
+export interface DecayOptions {
+  delay?: number;
+  /** Distance threshold in units at which the decay settles. */
+  rest?: number;
+}
+
 const easings: Record<Extract<Easing, string>, CubicBezier | null> = {
   linear: null,
   ease: [0.25, 0.1, 0.25, 1],
@@ -51,6 +58,16 @@ const easings: Record<Extract<Easing, string>, CubicBezier | null> = {
 };
 
 export const instant: Motion = { type: "instant" };
+
+/** Exponential momentum decay toward a target over TIMECONSTANT seconds. */
+export function decay(timeConstant = 0.325, options: DecayOptions = {}): Motion {
+  return {
+    type: "decay",
+    duration: Math.max(timeConstant, 0.01),
+    delay: options.delay,
+    rest: options.rest,
+  };
+}
 
 export function spring(options: SpringOptions = {}): Motion {
   const mass = options.mass ?? 1;

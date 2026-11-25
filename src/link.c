@@ -132,10 +132,26 @@ static void flush_idle(void *data) {
     flush_due(data);
 }
 
+/* Half an output's refresh period (clamped 2..16 ms) so pointer/drag coalescing
+ * paces smoothly with 60/120/240 Hz displays instead of capping at 60 Hz. */
+static double coalesce_interval(struct server *server) {
+    double best = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->refresh > 0) {
+            double period = output->refresh * 1e-9;
+            if (best <= 0 || period < best) best = period;
+        }
+    }
+    if (best <= 0) return 0.008;
+    return CLAMP(best * 0.5, 0.002, COALESCE_INTERVAL);
+}
+
 static void schedule_coalesced(struct director *director) {
     if (director->flush_armed) return;
     director->flush_armed = true;
-    double wait = director->flushed_at + COALESCE_INTERVAL - now_seconds();
+    double interval = coalesce_interval(director->link->server);
+    double wait = director->flushed_at + interval - now_seconds();
     struct wl_event_loop *loop = director->link->server->loop;
     if (wait > 0) {
         if (!director->flush_timer)
@@ -464,6 +480,115 @@ static bool message_id(const struct json_value *message, const char *type, int64
     return protocol_fail(error, "%s requires a numeric id.", type);
 }
 
+static bool query_text(struct director *director, const struct json_value *message,
+                       struct protocol_error *error) {
+    int64_t id;
+    if (!message_id(message, "text-query", &id, error)) return false;
+    const struct json_value *props = json_given(message, "props");
+    if (props && props->type != JSON_OBJECT)
+        return protocol_fail(error, "props must be an object.");
+    struct media_text_query query = {0};
+    const struct json_value *point = json_given(message, "point");
+    if (point) {
+        if (point->type != JSON_ARRAY || point->array.count != 2 ||
+            point->array.items[0].type != JSON_NUMBER ||
+            point->array.items[1].type != JSON_NUMBER)
+            return protocol_fail(error, "point must be [x, y].");
+        query.has_point = true;
+        query.point_x = point->array.items[0].number;
+        query.point_y = point->array.items[1].number;
+    }
+    const struct json_value *caret = json_given(message, "caret");
+    if (caret) {
+        int64_t index;
+        if (!json_integer(caret, 0, INT32_MAX, &index))
+            return protocol_fail(error, "caret must be a non-negative integer.");
+        query.has_caret = true;
+        query.caret_index = (int)index;
+    }
+    const struct json_value *selection = json_given(message, "selection");
+    if (selection) {
+        int64_t from, to;
+        if (selection->type != JSON_ARRAY || selection->array.count != 2 ||
+            !json_integer(&selection->array.items[0], 0, INT32_MAX, &from) ||
+            !json_integer(&selection->array.items[1], 0, INT32_MAX, &to))
+            return protocol_fail(error, "selection must be [from, to].");
+        query.has_selection = true;
+        query.select_from = (int)from;
+        query.select_to = (int)to;
+    }
+    const struct json_value *lines = json_given(message, "lines");
+    if (lines) query.want_lines = lines->type == JSON_TRUE;
+
+    struct media_text_query_result result;
+    if (!content_query_text(director->link->server, props, &query, &result, error)) return false;
+
+    struct message reply;
+    message_begin(&reply, "text-queried");
+    struct json_writer *w = &reply.writer;
+    json_key(w, "id");
+    json_int(w, id);
+    json_key(w, "width");
+    json_number(w, result.width);
+    json_key(w, "height");
+    json_number(w, result.height);
+    if (result.has_hit) {
+        json_key(w, "hit");
+        json_int(w, result.hit_index);
+    }
+    if (result.has_caret) {
+        json_key(w, "caret");
+        json_object_begin(w);
+        json_key(w, "x");
+        json_number(w, result.caret.x);
+        json_key(w, "y");
+        json_number(w, result.caret.y);
+        json_key(w, "height");
+        json_number(w, result.caret.height);
+        json_key(w, "line");
+        json_int(w, result.caret.line);
+        json_object_end(w);
+    }
+    if (query.has_selection) {
+        json_key(w, "rects");
+        json_array_begin(w);
+        VEC_FOR(&result.rects, struct media_text_rect, rect) {
+            json_object_begin(w);
+            json_key(w, "x");
+            json_number(w, rect->x);
+            json_key(w, "y");
+            json_number(w, rect->y);
+            json_key(w, "width");
+            json_number(w, rect->width);
+            json_key(w, "height");
+            json_number(w, rect->height);
+            json_object_end(w);
+        }
+        json_array_end(w);
+    }
+    if (query.want_lines) {
+        json_key(w, "lines");
+        json_array_begin(w);
+        VEC_FOR(&result.lines, struct media_text_line, line) {
+            json_object_begin(w);
+            json_key(w, "start");
+            json_int(w, line->start);
+            json_key(w, "end");
+            json_int(w, line->end);
+            json_key(w, "y");
+            json_number(w, line->y);
+            json_key(w, "height");
+            json_number(w, line->height);
+            json_object_end(w);
+        }
+        json_array_end(w);
+    }
+    media_text_query_result_finish(&result);
+    queue_message(director, &reply);
+    flush_director(director);
+    return true;
+}
+
 /* Most events an inject message carries. */
 #define INJECT_MOST 512
 
@@ -531,6 +656,7 @@ static bool dispatch(struct director *director, const struct json_value *message
     }
     if (json_is_string(type, "camera")) return move_cameras(server, message, error);
     if (json_is_string(type, "measure")) return measure_texts(director, message, error);
+    if (json_is_string(type, "text-query")) return query_text(director, message, error);
     if (json_is_string(type, "set-clipboard")) {
         const struct json_value *text = json_get(message, "text");
         if (text && text->type == JSON_STRING) {

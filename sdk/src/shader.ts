@@ -262,8 +262,15 @@ export function wireShading(shading: Shading, motion?: Motion): WireProps {
 
 const BOX_DISTANCE = `
 float box_distance(vec2 point, vec2 half_size, float corner) {
-  vec2 q = abs(point) - half_size + corner;
-  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - corner;
+  float r = min(corner, min(half_size.x, half_size.y));
+  float roundness = clamp(r / max(min(half_size.x, half_size.y), 1e-4), 0.0, 1.0);
+  float exp_p = mix(2.8, 2.0, smoothstep(0.65, 1.0, roundness));
+  vec2 q = abs(point) - half_size + r;
+  vec2 pos = max(q, vec2(0.0));
+  float corner_d = (pos.x <= 0.0 && pos.y <= 0.0)
+    ? 0.0
+    : pow(pow(max(pos.x, 1e-6), exp_p) + pow(max(pos.y, 1e-6), exp_p), 1.0 / exp_p);
+  return min(max(q.x, q.y), 0.0) + corner_d - r;
 }
 `;
 
@@ -353,14 +360,8 @@ float shadow_row(float x, float y, float sigma, float corner, vec2 half_size) {
   vec2 integral = 0.5 + 0.5 * shadow_erf((x + vec2(-curved, curved)) * (0.70710678 / sigma));
   return integral.y - integral.x;
 }
-vec4 paint(vec2 position) {
-  vec4 tint = vec4(color.rgb * color.a, color.a);
-  vec2 half_size = size * 0.5 + spread;
-  if (half_size.x <= 0.0 || half_size.y <= 0.0) return vec4(0.0);
-  vec2 point = position - size * 0.5 - vec2(x, y);
-  float sigma = max(blur * 0.5, 0.5 * pixel);
-  float corner = min(max(radius + spread, 0.0), min(half_size.x, half_size.y));
-  if (all(lessThan(abs(point), half_size - corner - 3.0 * sigma))) return tint;
+float shadow_eval(vec2 point, vec2 half_size, float sigma, float corner) {
+  if (all(lessThan(abs(point), half_size - corner - 3.0 * sigma))) return 1.0;
   float start = clamp(-3.0 * sigma, point.y - half_size.y, point.y + half_size.y);
   float end = clamp(3.0 * sigma, point.y - half_size.y, point.y + half_size.y);
   float stride = (end - start) / 4.0;
@@ -370,12 +371,28 @@ vec4 paint(vec2 position) {
     value += shadow_row(point.x, point.y - row, sigma, corner, half_size) * shadow_gaussian(row, sigma) * stride;
     row += stride;
   }
-  return tint * value;
+  return value;
+}
+vec4 paint(vec2 position) {
+  vec4 tint = vec4(color.rgb * color.a, color.a);
+  vec2 half_size = size * 0.5 + spread;
+  if (half_size.x <= 0.0 || half_size.y <= 0.0) return vec4(0.0);
+  float corner = min(max(radius + spread, 0.0), min(half_size.x, half_size.y));
+  vec2 main_pt = position - size * 0.5 - vec2(x, y);
+  float sigma = max(blur * 0.5, 0.5 * pixel);
+  float main_val = shadow_eval(main_pt, half_size, sigma, corner);
+  if (blur >= 6.0) {
+    vec2 contact_pt = position - size * 0.5 - vec2(x * 0.25, y * 0.28);
+    float contact_sigma = max(blur * 0.16, 1.0 * pixel);
+    float contact_val = shadow_eval(contact_pt, half_size, contact_sigma, corner);
+    return tint * (main_val * 0.65 + contact_val * 0.35);
+  }
+  return tint * main_val;
 }
 `,
 });
 
-/** Frosted glass: what is drawn behind the rounded box, blurred by `blur` local units. */
+/** Frosted glass: what is drawn behind the rounded box, blurred by `blur` local units with vibrancy and dither. */
 export const backdropBlur = paintShader({
   uniforms: { blur: 1 },
   reads: { backdrop: { blur: "blur" } },
@@ -385,7 +402,11 @@ vec4 paint(vec2 position) {
   vec2 half_size = size * 0.5;
   float corner = min(radius, min(half_size.x, half_size.y));
   float coverage = clamp(0.5 - box_distance(position - half_size, half_size, corner) / pixel, 0.0, 1.0);
-  return vec4(backdrop(position).rgb, 1.0) * coverage;
+  vec3 col = backdrop(position).rgb;
+  float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  vec3 vibrant = clamp(mix(vec3(luma), col, 1.45), 0.0, 1.0);
+  float dither = (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+  return vec4(clamp(vibrant + dither, 0.0, 1.0), 1.0) * coverage;
 }
 `,
 });

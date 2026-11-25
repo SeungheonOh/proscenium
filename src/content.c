@@ -342,16 +342,18 @@ static const struct atlas_glyph *atlas_glyph(struct server *server, const struct
 static bool place_glyph(struct server *server, const struct media_glyph *glyph, double scale,
                         bool rasterize, struct vec *uploads, bool *possible,
                         struct content_glyph *out) {
-    /* Where cairo draws a glyph: its origin rounded to the nearest quarter device pixel,
-     * which picks one of four phases each way; a colored one at the nearest whole pixel. */
+    /* Vertical stems are Cairo-hinted to integer rows, so snap Y to whole pixels (phase_y = 0);
+     * horizontally use quarter-pixel phases at HiDPI (scale >= 1.5) and whole pixels at 1x DPI. */
     double device_x = glyph->x * scale, device_y = glyph->y * scale;
-    long quarter_x = lround(device_x * 4), quarter_y = lround(device_y * 4);
-    int phase_x = (int)(quarter_x & 3), phase_y = (int)(quarter_y & 3);
+    bool subpixel_x = scale >= 1.5;
+    long quarter_x = subpixel_x ? lround(device_x * 4) : 0;
+    int phase_x = subpixel_x ? (int)(quarter_x & 3) : 0;
+    int phase_y = 0;
     const struct atlas_glyph *entry =
         atlas_glyph(server, glyph, scale, phase_x, phase_y, rasterize, uploads, possible);
     if (!entry) return false;
-    long x = entry->colored ? lround(device_x) : (quarter_x - phase_x) / 4;
-    long y = entry->colored ? lround(device_y) : (quarter_y - phase_y) / 4;
+    long x = (entry->colored || !subpixel_x) ? lround(device_x) : (quarter_x - phase_x) / 4;
+    long y = lround(device_y);
     *out = (struct content_glyph){
         .page = entry->page,
         .x = entry->x,
@@ -740,38 +742,68 @@ void content_release_stale(struct server *server) {
     }
 }
 
-bool content_measure_text(struct server *server, const struct json_value *props, double *width,
-                          double *height, struct protocol_error *error) {
+static bool decode_text_style_props(const struct json_value *props,
+                                    struct prop_value values[10],
+                                    struct media_text_style *style,
+                                    struct protocol_error *error) {
     enum { TEXT, MARKUP, FONT, SIZE, WEIGHT, ITALIC, ALIGN, WIDTH, LINE_HEIGHT, MAX_LINES, COUNT };
     static const enum prop_key keys[COUNT] = {
         [TEXT] = PROP_TEXT,          [MARKUP] = PROP_MARKUP,      [FONT] = PROP_FONT,
         [SIZE] = PROP_FONT_SIZE,     [WEIGHT] = PROP_FONT_WEIGHT, [ITALIC] = PROP_ITALIC,
         [ALIGN] = PROP_ALIGN,        [WIDTH] = PROP_WIDTH,        [LINE_HEIGHT] = PROP_LINE_HEIGHT,
         [MAX_LINES] = PROP_MAX_LINES};
-    struct prop_value v[COUNT] = {0};
-    bool ok = true;
-    for (int k = 0; ok && k < COUNT; k++)
-        ok = prop_decode(keys[k], props ? json_get(props, PROP_SPECS[keys[k]].name) : NULL, &v[k],
-                         error);
-    if (ok) {
-        struct media_text_style style = MEDIA_TEXT_STYLE_DEFAULT;
-        style.text = v[TEXT].given ? v[TEXT].string : NULL;
-        style.markup = v[MARKUP].given && v[MARKUP].boolean;
-        style.font = v[FONT].given ? v[FONT].string : NULL;
-        if (v[SIZE].given) style.size = v[SIZE].number;
-        if (v[WEIGHT].given) style.weight = v[WEIGHT].number;
-        style.italic = v[ITALIC].given && v[ITALIC].boolean;
-        style.align = v[ALIGN].given ? (enum media_align)v[ALIGN].choice : MEDIA_ALIGN_START;
-        style.width = v[WIDTH].given ? v[WIDTH].number : 0;
-        style.line_height = v[LINE_HEIGHT].given ? v[LINE_HEIGHT].number : 0;
-        style.max_lines = v[MAX_LINES].given ? (int)MIN(v[MAX_LINES].id, 10000) : 0;
-        struct media_text_metrics metrics;
-        media_text_measure(server->media, &style, &metrics);
-        *width = metrics.width;
-        *height = metrics.height;
+    memset(values, 0, COUNT * sizeof *values);
+    for (int k = 0; k < COUNT; k++) {
+        if (!prop_decode(keys[k], props ? json_get(props, PROP_SPECS[keys[k]].name) : NULL,
+                         &values[k], error)) {
+            for (int j = 0; j < k; j++) prop_value_finish(keys[j], &values[j]);
+            return false;
+        }
     }
-    for (int k = 0; k < COUNT; k++) prop_value_finish(keys[k], &v[k]);
-    return ok;
+    *style = MEDIA_TEXT_STYLE_DEFAULT;
+    style->text = values[TEXT].given ? values[TEXT].string : NULL;
+    style->markup = values[MARKUP].given && values[MARKUP].boolean;
+    style->font = values[FONT].given ? values[FONT].string : NULL;
+    if (values[SIZE].given) style->size = values[SIZE].number;
+    if (values[WEIGHT].given) style->weight = values[WEIGHT].number;
+    style->italic = values[ITALIC].given && values[ITALIC].boolean;
+    style->align = values[ALIGN].given ? (enum media_align)values[ALIGN].choice : MEDIA_ALIGN_START;
+    style->width = values[WIDTH].given ? values[WIDTH].number : 0;
+    style->line_height = values[LINE_HEIGHT].given ? values[LINE_HEIGHT].number : 0;
+    style->max_lines =
+        values[MAX_LINES].given ? (int)MIN(values[MAX_LINES].id, 10000) : 0;
+    return true;
+}
+
+static void finish_text_style_props(struct prop_value values[10]) {
+    static const enum prop_key keys[10] = {
+        PROP_TEXT,   PROP_MARKUP, PROP_FONT,        PROP_FONT_SIZE,  PROP_FONT_WEIGHT,
+        PROP_ITALIC, PROP_ALIGN,  PROP_WIDTH,       PROP_LINE_HEIGHT, PROP_MAX_LINES};
+    for (int k = 0; k < 10; k++) prop_value_finish(keys[k], &values[k]);
+}
+
+bool content_measure_text(struct server *server, const struct json_value *props, double *width,
+                          double *height, struct protocol_error *error) {
+    struct prop_value values[10];
+    struct media_text_style style;
+    if (!decode_text_style_props(props, values, &style, error)) return false;
+    struct media_text_metrics metrics;
+    media_text_measure(server->media, &style, &metrics);
+    *width = metrics.width;
+    *height = metrics.height;
+    finish_text_style_props(values);
+    return true;
+}
+
+bool content_query_text(struct server *server, const struct json_value *props,
+                        const struct media_text_query *query,
+                        struct media_text_query_result *out, struct protocol_error *error) {
+    struct prop_value values[10];
+    struct media_text_style style;
+    if (!decode_text_style_props(props, values, &style, error)) return false;
+    media_text_query(server->media, &style, query, out);
+    finish_text_style_props(values);
+    return true;
 }
 
 static int media_ready(int fd, uint32_t mask, void *data) {

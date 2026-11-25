@@ -600,6 +600,11 @@ struct motion *decode_motion(const struct json_value *raw, struct protocol_error
             for (int i = 0; ok && i < motion->point_count; i++)
                 ok = finite_number(&points->array.items[i], "points", &motion->points[i], error);
         }
+    } else if (json_is_string(type, "decay")) {
+        motion = motion_create(MOTION_DECAY);
+        ok = decode_field(raw, "duration", 0.325, true, &motion->duration, error) &&
+             decode_field(raw, "delay", 0, false, &motion->delay, error) &&
+             decode_field(raw, "rest", 0.5, false, &motion->rest, error);
     } else if (json_is_string(type, "instant")) {
         motion = motion_create(MOTION_INSTANT);
     } else {

@@ -41,6 +41,14 @@ export interface ThemeColors {
   accentLine: Color;
   /** The accent with no alpha: what accent lines fade out to without darkening on the way. */
   accentClear: Color;
+  /** Keyboard focus ring around focused controls. */
+  focusRing: Color;
+  /** Selection highlight behind selected text. */
+  selection: Color;
+  /** Backdrop scrim behind modal dialogs. */
+  scrim: Color;
+  /** Specular rim highlight on elevated surfaces and filled controls. */
+  specular: Color;
   danger: Color;
   /** Under a plain control the pointer is over, and one held down. */
   hover: Color;
@@ -80,6 +88,8 @@ export interface Theme {
   radii: { sm: number; md: number; lg: number };
   /** Shadows by how far a surface floats: a pill on content, a card, a floating panel, a knob. */
   shadows: { pill: Shadow; card: Shadow; float: Shadow; knob: Shadow };
+  /** Backdrop blur radius in local pixels for `glass` surfaces (`0` for crisp opaque panels). */
+  surfaceBlur: number;
   /** The edge of frosted glass. */
   glassBorder: Border;
   /**
@@ -87,7 +97,18 @@ export interface Theme {
    * moves things a change of content pushes about, and the frames around them, together and
    * without overshoot; `scroll` follows a wheel's notches.
    */
-  motion: { glide: Motion; pop: Motion; roll: Motion; arrive: Motion; slide: Motion; layout: Motion; scroll: Motion };
+  motion: {
+    glide: Motion;
+    pop: Motion;
+    press: Motion;
+    rubber: Motion;
+    menu: Motion;
+    roll: Motion;
+    arrive: Motion;
+    slide: Motion;
+    layout: Motion;
+    scroll: Motion;
+  };
   /** The one loop for something under way: typing dots, an active step, work of unknown length. */
   breathe: Animation;
 }
@@ -113,6 +134,10 @@ export const lightTheme: Theme = {
     accentTint: "#2f6fed26",
     accentLine: "#2f6fed59",
     accentClear: "#2f6fed00",
+    focusRing: "#2f6fed99",
+    selection: "#2f6fed38",
+    scrim: "#00000040",
+    specular: "#ffffff59",
     danger: "#e0443e",
     hover: "#0000000f",
     press: "#0000001c",
@@ -129,23 +154,27 @@ export const lightTheme: Theme = {
   },
   font,
   type: {
-    body: { font, size: 13, weight: 500, lineHeight: 18 / 13 },
-    strong: { font, size: 13, weight: 650, lineHeight: 18 / 13 },
-    caption: { font, size: 12, weight: 650, lineHeight: 16 / 12 },
-    title: { font, size: 15, weight: 650, lineHeight: 20 / 15 },
+    body: { font, size: 13, weight: 400, lineHeight: 18 / 13 },
+    strong: { font, size: 13, weight: 600, lineHeight: 18 / 13 },
+    caption: { font, size: 12, weight: 500, lineHeight: 16 / 12 },
+    title: { font, size: 15, weight: 600, lineHeight: 20 / 15 },
   },
   space: { xs: 2, sm: 4, label: 6, md: 8, lg: 14, xl: 20 },
-  radii: { sm: 6, md: 9, lg: 14 },
+  radii: { sm: 7, md: 10, lg: 16 },
+  surfaceBlur: 24,
   shadows: {
-    pill: { color: "#00000040", blur: 8, y: 2 },
+    pill: { color: "#00000038", blur: 10, y: 2 },
     card: { color: "#0000001f", blur: 18, y: 6 },
-    float: { color: "#00000029", blur: 28, y: 10 },
-    knob: { color: "#00000040", blur: 3, y: 1 },
+    float: { color: "#0000002e", blur: 32, y: 12 },
+    knob: { color: "#0000003d", blur: 4, y: 1 },
   },
-  glassBorder: { width: 1, color: { from: "#ffffffee", to: "#00000017", angle: 90 } },
+  glassBorder: { width: 1, color: { from: "#ffffffff", to: "#0000001a", angle: 90 } },
   motion: {
     glide: spring({ duration: 0.34, bounce: 0.14 }),
     pop: spring({ duration: 0.26, bounce: 0.08 }),
+    press: spring({ duration: 0.16, bounce: 0 }),
+    rubber: spring({ duration: 0.42, bounce: 0.08 }),
+    menu: spring({ duration: 0.22, bounce: 0.06 }),
     roll: spring({ duration: 0.42, bounce: 0.06 }),
     arrive: spring({ duration: 0.7, bounce: 0.16 }),
     slide: spring({ duration: 0.42, bounce: 0.04 }),
@@ -155,25 +184,30 @@ export const lightTheme: Theme = {
   breathe: { opacity: [0.3, 1], duration: 0.7, direction: "alternate", ease: "ease-in-out", iterations: Infinity },
 };
 
-/** Light text on dark glass and cards; the accent stays. */
+/** Light text on deep obsidian frosted glass and cards. */
 export const darkTheme: Theme = createTheme({
+  surfaceBlur: 26,
   colors: {
     ink: "#f2f2f5",
     soft: "#f2f2f5cc",
     muted: "#f2f2f599",
     faint: "#f2f2f547",
     inverse: "#17171a",
-    paper: "#1c1c20",
-    accent: "#4a82ff",
-    accentLight: "#7da5ff",
-    accentHover: "#5b8eff",
-    accentPress: "#3f74ea",
-    accentSoft: "#4a82ff2e",
-    accentSoftHover: "#4a82ff40",
-    accentSoftPress: "#4a82ff52",
-    accentTint: "#4a82ff33",
-    accentLine: "#4a82ff80",
-    accentClear: "#4a82ff00",
+    paper: "#16171d",
+    accent: "#4c8bf5",
+    accentLight: "#7daeff",
+    accentHover: "#5e98fa",
+    accentPress: "#3c7be6",
+    accentSoft: "#4c8bf52e",
+    accentSoftHover: "#4c8bf540",
+    accentSoftPress: "#4c8bf552",
+    accentTint: "#4c8bf533",
+    accentLine: "#4c8bf580",
+    accentClear: "#4c8bf500",
+    focusRing: "#66a3ffbf",
+    selection: "#4c8bf54d",
+    scrim: "#00000066",
+    specular: "#ffffff26",
     danger: "#ff5a54",
     hover: "#ffffff14",
     press: "#ffffff24",
@@ -182,10 +216,10 @@ export const darkTheme: Theme = createTheme({
     control: "#ffffff2e",
     controlHover: "#ffffff42",
     knob: "#f2f2f5",
-    raised: "#4a4a52",
-    glass: "#26262bd9",
-    card: "#26262bf2",
-    cardLine: "#ffffff1a",
+    raised: "#3c3e48",
+    glass: "#202229d4",
+    card: "#24262ef2",
+    cardLine: "#ffffff1c",
     clear: "#ffffff00",
   },
   shadows: {
@@ -195,6 +229,116 @@ export const darkTheme: Theme = createTheme({
     knob: { color: "#00000066", blur: 3, y: 1 },
   },
   glassBorder: { width: 1, color: { from: "#ffffff38", to: "#ffffff0d", angle: 90 } },
+});
+
+/** GPUI-inspired developer slate theme: crisp opaque surfaces, sharp precision radii, cyan accents, fast zero-bounce springs. */
+export const slateTheme: Theme = createTheme({
+  surfaceBlur: 0,
+  radii: { sm: 4, md: 6, lg: 8 },
+  colors: {
+    ink: "#e6edf5",
+    soft: "#b9c4d4",
+    muted: "#7e8ca3",
+    faint: "#515d73",
+    inverse: "#0b121c",
+    onAccent: "#0b121c",
+    paper: "#12151c",
+    accent: "#38bdf8",
+    accentLight: "#7dd3fc",
+    accentHover: "#5cc9fa",
+    accentPress: "#1ea6e8",
+    accentSoft: "#38bdf824",
+    accentSoftHover: "#38bdf836",
+    accentSoftPress: "#38bdf847",
+    accentTint: "#38bdf82e",
+    accentLine: "#38bdf873",
+    accentClear: "#38bdf800",
+    focusRing: "#38bdf8cc",
+    selection: "#38bdf840",
+    scrim: "#090b0f80",
+    specular: "#ffffff29",
+    danger: "#f87171",
+    hover: "#ffffff12",
+    press: "#ffffff1f",
+    line: "#2d3442",
+    track: "#2b3240",
+    control: "#3a4354",
+    controlHover: "#4d586e",
+    knob: "#f1f5f9",
+    raised: "#2c3340",
+    glass: "#1b1f27fa",
+    card: "#222731",
+    cardLine: "#363e4f",
+    clear: "#00000000",
+  },
+  shadows: {
+    pill: { color: "#00000066", blur: 6, y: 2 },
+    card: { color: "#00000055", blur: 12, y: 4 },
+    float: { color: "#00000080", blur: 20, y: 8 },
+    knob: { color: "#0000004d", blur: 2, y: 1 },
+  },
+  glassBorder: { width: 1, color: "#363e4f" },
+  motion: {
+    glide: spring({ duration: 0.2, bounce: 0 }),
+    pop: spring({ duration: 0.16, bounce: 0 }),
+    press: spring({ duration: 0.12, bounce: 0 }),
+    rubber: spring({ duration: 0.28, bounce: 0 }),
+    menu: spring({ duration: 0.14, bounce: 0 }),
+    roll: spring({ duration: 0.28, bounce: 0 }),
+    arrive: spring({ duration: 0.36, bounce: 0 }),
+    slide: spring({ duration: 0.24, bounce: 0 }),
+    layout: spring({ duration: 0.18, bounce: 0 }),
+    scroll: spring({ duration: 0.18, bounce: 0 }),
+  },
+});
+
+/** Warm Paper editorial theme: warm ivory surfaces, soft organic radii, terracotta accents, sepia hairlines. */
+export const paperTheme: Theme = createTheme({
+  surfaceBlur: 12,
+  radii: { sm: 8, md: 12, lg: 18 },
+  colors: {
+    ink: "#241e18",
+    soft: "#241e18d4",
+    muted: "#241e1899",
+    faint: "#241e184d",
+    inverse: "#fbf7ef",
+    onAccent: "#fbf7ef",
+    paper: "#efe8d8",
+    accent: "#c84b31",
+    accentLight: "#e06d52",
+    accentHover: "#b5422a",
+    accentPress: "#9e3823",
+    accentSoft: "#c84b311f",
+    accentSoftHover: "#c84b312e",
+    accentSoftPress: "#c84b3140",
+    accentTint: "#c84b3126",
+    accentLine: "#c84b3159",
+    accentClear: "#c84b3100",
+    focusRing: "#c84b3199",
+    selection: "#c84b3133",
+    scrim: "#241e1840",
+    specular: "#ffffff59",
+    danger: "#c93b2b",
+    hover: "#241e180d",
+    press: "#241e181a",
+    line: "#241e1817",
+    track: "#241e181a",
+    control: "#241e182e",
+    controlHover: "#241e1845",
+    knob: "#fffdf8",
+    raised: "#fffdf8",
+    glass: "#fbf7efeb",
+    card: "#f6f0e3f5",
+    cardLine: "#241e181c",
+    clear: "#00000000",
+  },
+  shadows: {
+    pill: { color: "#241e182e", blur: 10, y: 2 },
+    card: { color: "#241e181a", blur: 18, y: 6 },
+    float: { color: "#241e1826", blur: 30, y: 10 },
+    knob: { color: "#241e182e", blur: 4, y: 1 },
+  },
+  glassBorder: { width: 1, color: { from: "#fffdf8ff", to: "#241e181a", angle: 90 } },
 });
 
 /** Changes to a theme: any group, and within it any entry. */

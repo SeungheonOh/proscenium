@@ -94,6 +94,37 @@ export interface WireEvent {
   [field: string]: WireValue;
 }
 
+/** Text geometry query: hit-testing, caret box, selection highlight boxes and visual lines. */
+export interface TextQuery {
+  point?: readonly [number, number];
+  caret?: number;
+  selection?: readonly [number, number];
+  lines?: boolean;
+}
+
+export interface TextCaret {
+  x: number;
+  y: number;
+  height: number;
+  line: number;
+}
+
+export interface TextLineInfo {
+  start: number;
+  end: number;
+  y: number;
+  height: number;
+}
+
+export interface TextQueryResult {
+  width: number;
+  height: number;
+  hit?: number;
+  caret?: TextCaret;
+  rects?: WireRect[];
+  lines?: TextLineInfo[];
+}
+
 export type ServerMessage =
   | {
       type: "welcome";
@@ -121,6 +152,8 @@ export type ServerMessage =
   | { type: "captured"; id: number; path?: string; width?: number; height?: number; error?: string }
   /** Text sizes for a `measure` request, by its keys. */
   | { type: "measured"; results: { key: number; width: number; height: number }[] }
+  /** Geometry result for a `text-query` request. */
+  | ({ type: "text-queried"; id: number } & TextQueryResult)
   /** A key the director's keyboard grab took. */
   | { type: "key"; key: string; text: string; code: number; pressed: boolean; repeat: boolean;
       modifiers: Modifier[] }
@@ -168,5 +201,15 @@ export type ClientMessage =
   | { type: "capture"; id: number; window?: number; output?: string; region?: WireRect }
   /** Ask how Pango sizes each text, as a text node with these props would show it. */
   | { type: "measure"; requests: { key: number; props: WireProps }[] }
+  /** Query Pango layout geometry (hit index, caret box, selection rects, visual lines). */
+  | {
+      type: "text-query";
+      id: number;
+      props: WireProps;
+      point?: readonly [number, number];
+      caret?: number;
+      selection?: readonly [number, number];
+      lines?: boolean;
+    }
   | { type: "camera"; output: string | null; x?: number; y?: number; zoom?: number;
       rotation?: number; transition?: WireValue };

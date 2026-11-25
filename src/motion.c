@@ -165,11 +165,11 @@ static bool motion_state(const struct channel *channel, double elapsed, double *
     case MOTION_TWEEN:
     case MOTION_CURVE: return tween_state(motion, start, target, elapsed, value, velocity);
     case MOTION_DECAY: {
-        /* x(t) = x0 + v0·τ·(1 - e^(-t/τ)); the target is the asymptote. */
-        *velocity = channel->start_velocity * exp(-elapsed / motion->duration);
-        double distance = *velocity * motion->duration;
+        /* x(t) = target + (x0 - target)·e^(-t/τ). */
+        double distance = (start - target) * exp(-elapsed / motion->duration);
+        *velocity = -distance / motion->duration;
         if (fabs(distance) < fmax(tolerance, motion->rest)) return false;
-        *value = target - distance;
+        *value = target + distance;
         return true;
     }
     case MOTION_INSTANT: break;

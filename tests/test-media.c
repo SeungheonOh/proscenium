@@ -380,6 +380,51 @@ static void test_text(struct media *media) {
     printf("  measure: %.1f us a text\n", (now_seconds() - start) / 200 * 1e6);
 }
 
+static void test_text_query(struct media *media) {
+    printf("text_query\n");
+    /* Empty text still gives a valid line & caret height. */
+    struct media_text_style empty = style_of("");
+    struct media_text_query q = {.has_caret = true, .caret_index = 0, .want_lines = true};
+    struct media_text_query_result res;
+    media_text_query(media, &empty, &q, &res);
+    CHECK(res.has_caret && res.caret.height > 10 && res.lines.length == 1,
+          "empty caret height %g, lines %zu", res.caret.height, res.lines.length);
+    media_text_query_result_finish(&res);
+
+    /* Multiline + lineHeight spacing + UTF-16 surrogate pair mapping (emoji = 2 UTF-16 units). */
+    const char *utf8 = "ab\xF0\x9F\x98\x80" "cd\nsecond";
+    struct media_text_style style = style_of(utf8);
+    style.line_height = 2;
+    struct media_text_query q2 = {
+        .has_caret = true,
+        .caret_index = 5, /* a(1) b(1) emoji(2) c(1) -> index 5 before 'd' */
+        .has_selection = true,
+        .select_from = 1,
+        .select_to = 10, /* across newline into "second" */
+        .want_lines = true,
+    };
+    media_text_query(media, &style, &q2, &res);
+    CHECK(res.lines.length == 2, "two lines: %zu", res.lines.length);
+    CHECK(res.has_caret && res.caret.line == 0 && res.caret.x > 0, "caret on line 0 at %g",
+          res.caret.x);
+    CHECK(res.rects.length >= 2, "selection spans two lines: %zu", res.rects.length);
+    if (res.lines.length == 2) {
+        const struct media_text_line *l0 = vec_at(&res.lines, 0);
+        const struct media_text_line *l1 = vec_at(&res.lines, 1);
+        CHECK(l0->start == 0 && l0->end == 6, "line 0 UTF-16 span %d..%d", l0->start, l0->end);
+        CHECK(l1->start == 7 && l1->end == 13, "line 1 UTF-16 span %d..%d", l1->start, l1->end);
+        CHECK(l1->y >= 26, "line 1 Y accounts for lineHeight 2: %g", l1->y);
+        /* Hit testing the second line's midpoint returns an index on line 1. */
+        struct media_text_query hit_q = {.has_point = true, .point_x = 12, .point_y = l1->y + l1->height * 0.5};
+        struct media_text_query_result hit_res;
+        media_text_query(media, &style, &hit_q, &hit_res);
+        CHECK(hit_res.has_hit && hit_res.hit_index >= l1->start && hit_res.hit_index <= l1->end,
+              "hit on line 1: %d (expected %d..%d)", hit_res.hit_index, l1->start, l1->end);
+        media_text_query_result_finish(&hit_res);
+    }
+    media_text_query_result_finish(&res);
+}
+
 static const char *find_file(const char *const *patterns) {
     static char found[4096];
     for (const char *const *pattern = patterns; *pattern; pattern++) {
@@ -663,6 +708,7 @@ int main(void) {
 
     struct media *media = media_create(NULL, NULL);
     test_text(media);
+    test_text_query(media);
     media_destroy(media);
     test_shared_layouts();
     if (png && svg) {

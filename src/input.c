@@ -46,6 +46,9 @@
 /* Held shortcut keys repeat as GNOME's keyboard does: after half a second, 33 a second. */
 #define REPEAT_DELAY 500
 #define REPEAT_INTERVAL 30
+/* Multi-click detection window (seconds) and pointer jitter tolerance (logical pixels). */
+#define MULTI_CLICK_TIME 0.4
+#define MULTI_CLICK_DISTANCE 6.0
 
 enum button_kind {
     BUTTON_MANIPULATION,
@@ -98,6 +101,10 @@ struct input {
     struct node *capture; /* referenced */
     struct button buttons[16];
     int button_count;
+    double last_press_time;
+    uint32_t last_press_button;
+    double last_press_x, last_press_y;
+    int click_count;
     struct node *gesture; /* referenced binding receiving gesture events */
     /* The output the drag icon was last drawn on. */
     struct output *drag_output;
@@ -191,9 +198,29 @@ static void hit_content(const struct hit *hit, double x, double y, double *cx, d
     mat3_apply(hit->content, lx, ly, cx, cy);
 }
 
+static double box_squircle_distance(struct box box, double radius, double x, double y) {
+    double hw = box.width * 0.5, hh = box.height * 0.5;
+    double px = fabs(x - (box.x + hw)), py = fabs(y - (box.y + hh));
+    double min_h = fmin(hw, hh);
+    double r = fmin(radius, min_h);
+    double roundness = CLAMP(r / fmax(min_h, 1e-4), 0.0, 1.0);
+    double t = CLAMP((roundness - 0.65) / 0.35, 0.0, 1.0);
+    double s = t * t * (3.0 - 2.0 * t);
+    double exp_p = 2.8 + (2.0 - 2.8) * s;
+    double qx = px - hw + r, qy = py - hh + r;
+    double posx = fmax(qx, 0.0), posy = fmax(qy, 0.0);
+    double corner_d = (posx <= 0.0 && posy <= 0.0)
+                          ? 0.0
+                          : pow(pow(posx, exp_p) + pow(posy, exp_p), 1.0 / exp_p);
+    return fmin(fmax(qx, qy), 0.0) + corner_d - r;
+}
+
 static bool hit_accepts(const struct hit *hit, double x, double y) {
     if (hit->clipped && !(x >= hit->clip.x && x <= box_right(hit->clip) && y >= hit->clip.y &&
                           y <= box_bottom(hit->clip)))
+        return false;
+    if (hit->round_clipped && hit->round_radius > 0 &&
+        box_squircle_distance(hit->round_clip, hit->round_radius, x, y) > 0.0)
         return false;
     double lx, ly;
     hit_local(hit, x, y, &lx, &ly);
@@ -284,6 +311,10 @@ static void emit_pointer(struct server *server, struct node *node, enum event_na
     if (button >= 0) {
         json_key(&event.writer, "button");
         json_int(&event.writer, button);
+    }
+    if (name == EVENT_POINTERDOWN) {
+        json_key(&event.writer, "click-count");
+        json_int(&event.writer, input_of(server)->click_count);
     }
     pointer_payload(server, &event.writer, hit);
     event_end(server, &event);
@@ -760,6 +791,18 @@ static void press(struct server *server, uint32_t code) {
             clear_hit(&copy);
         }
     } else {
+        double now = now_seconds();
+        double px = server->cursor->x, py = server->cursor->y;
+        if (in->last_press_button == code && now - in->last_press_time <= MULTI_CLICK_TIME &&
+            hypot(px - in->last_press_x, py - in->last_press_y) <= MULTI_CLICK_DISTANCE) {
+            in->click_count++;
+        } else {
+            in->click_count = 1;
+        }
+        in->last_press_time = now;
+        in->last_press_button = code;
+        in->last_press_x = px;
+        in->last_press_y = py;
         struct node *binding = find_binding(server, KIND_POINTER_BINDING, button_matches, &code);
         if (binding) press_binding(server, binding, code);
         else press_scene(server, code);

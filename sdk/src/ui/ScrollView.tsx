@@ -1,101 +1,362 @@
 import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
-import { Box, Rect } from "../components.js";
-import type { StageWheelEvent } from "../events.js";
+import { Box, Group, Rect } from "../components.js";
+import type { StagePointerEvent, StageWheelEvent } from "../events.js";
 import type { LayoutBox } from "../layout.js";
+import { decay, instant, spring, type Motion } from "../motion.js";
 import type { BoxProps, Style } from "../props.js";
-import { instant } from "../motion.js";
+import { useFocusable } from "./focus.js";
 import { StyleSheet } from "./styles.js";
 import { makeStyles } from "./theme.js";
 
-// Content taller than its box, moved by the wheel or two fingers. The content
-// is one Box under a clipping viewport; scrolling changes only its y, which
-// the compositor animates, so a notch costs one small commit and no layout.
+// Content larger than its viewport, scrolled with notched wheel acceleration,
+// 1:1 touchpad tracking, inertial decay momentum, rubber-band overscroll,
+// interactive draggable scrollbar, and optional keyboard navigation.
 
 /** Ways to scroll from outside: `ref.current?.scrollToEnd()`. */
 export interface ScrollViewHandle {
-  scrollTo(offset: number): void;
-  scrollToEnd(): void;
+  scrollTo(offset: number, options?: { animated?: boolean }): void;
+  scrollToEnd(options?: { animated?: boolean }): void;
 }
 
 export interface ScrollViewProps extends Omit<BoxProps, "children" | "onWheel" | "ref"> {
   children?: ReactNode;
+  /** Scroll horizontally instead of vertically. */
+  horizontal?: boolean;
+  /** Show the overlay scrollbar thumb while scrolling or hovered. Defaults to true. */
+  showsIndicator?: boolean;
+  /** UIKit-style rubber-band overscroll past edges for touchpad/finger scrolls. Defaults to true. */
+  bounces?: boolean;
+  /** Allow keyboard focus for PageUp/PageDown/Home/End/Arrow scrolling. */
+  focusable?: boolean;
   /** While the end is in view, keep it in view as the content grows: a chat or a log. */
   stickToEnd?: boolean;
+  /** Called when the target scroll offset changes. */
+  onScroll?: (offset: number) => void;
   /** The Box holding the content. */
   contentStyle?: Style<BoxProps>;
   ref?: Ref<ScrollViewHandle>;
 }
 
-/** Pixels per wheel notch; finger and continuous scrolling move one to one. */
+/** Base pixels per mouse wheel notch; rapid ticks accelerate up to 2.4x. */
 const notch = 56;
+/** Momentum time constant (seconds), matching the compositor's fling physics. */
+const decayTau = 0.325;
+const velocityWindowSec = 0.1;
+const releaseSilenceMs = 55;
+const flingMinVelocity = 120;
+const flingMaxVelocity = 4800;
+
+/** UIKit rubber-band curve: pulls back smoothly with diminishing returns past edges. */
+function rubberBand(overscroll: number, dimension: number): number {
+  if (overscroll === 0) return 0;
+  const dim = Math.max(dimension, 120);
+  return (overscroll * 0.55 * dim) / (dim + 0.55 * Math.abs(overscroll));
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
 
 const useStyles = makeStyles(({ colors, motion }) => ({
   ...StyleSheet.create({
     viewport: { clip: true, flexDirection: "column" },
-    content: { position: "absolute", x: 0, width: "100%", flexDirection: "column" },
-    thumb: { position: "absolute", width: 4, radius: 2, fill: colors.faint, transition: motion.scroll },
+    verticalContent: { position: "absolute", x: 0, width: "100%", flexDirection: "column" },
+    horizontalContent: { position: "absolute", y: 0, height: "100%", flexDirection: "row" },
+    thumb: { position: "absolute", fill: colors.faint, transition: motion.pop },
+    thumbActive: { fill: colors.muted },
+    trackHit: { position: "absolute" },
+    focusRing: { position: "absolute", x: 0, y: 0, width: "100%", height: "100%", border: { width: 2, color: colors.focusRing }, transition: motion.pop },
   }),
-  // A wheel's notches glide; fingers move the content with them, at once; the content's own
-  // growth moves with everything else a change of content moves.
-  notched: { default: motion.layout, y: motion.scroll },
-  followed: { default: motion.layout, y: instant },
+  motion,
 }));
 
-/** A Box whose content scrolls: `<ScrollView flexGrow={1} stickToEnd>{messages}</ScrollView>`. */
-export function ScrollView({ children, stickToEnd = false, contentStyle, style, ref, ...box }: ScrollViewProps) {
+/** A Box whose content scrolls with native inertia, overscroll, and an interactive scrollbar. */
+export function ScrollView({
+  children,
+  horizontal = false,
+  showsIndicator = true,
+  bounces = true,
+  focusable = false,
+  stickToEnd = false,
+  onScroll,
+  contentStyle,
+  style,
+  ref,
+  onLayout,
+  ...box
+}: ScrollViewProps) {
   const styles = useStyles();
   const [viewport, setViewport] = useState<LayoutBox | null>(null);
-  const [contentHeight, setContentHeight] = useState(0);
+  const [contentSize, setContentSize] = useState({ width: 0, height: 0 });
   const [offset, setOffset] = useState(0);
-  // Whether the end was in view before the content last changed.
-  const atEnd = useRef(true);
+  const [axisMotion, setAxisMotion] = useState<Motion>(styles.motion.scroll);
   const [moving, setMoving] = useState(false);
-  // The last scroll came from fingers or a continuous source, which the content follows at once.
-  const [followed, setFollowed] = useState(false);
-  const idle = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const height = viewport?.height ?? 0;
-  const max = Math.max(0, Math.round(contentHeight - height));
-  const clamped = Math.min(Math.max(offset, 0), max);
+  const [barHovered, setBarHovered] = useState(false);
+  const [draggingBar, setDraggingBar] = useState(false);
+
+  const atEnd = useRef(true);
+  const rawOverscroll = useRef(0);
+  const samples = useRef<{ time: number; delta: number }[]>([]);
+  const lastWheelAt = useRef(0);
+  const wheelAccel = useRef(1);
+  const idleTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const releaseTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const barDrag = useRef<{ startPointer: number; startOffset: number } | null>(null);
+
+  const viewExtent = horizontal ? (viewport?.width ?? 0) : (viewport?.height ?? 0);
+  const viewCross = horizontal ? (viewport?.height ?? 0) : (viewport?.width ?? 0);
+  const contentExtent = horizontal ? contentSize.width : contentSize.height;
+  const max = Math.max(0, Math.round(contentExtent - viewExtent));
+  const clamped = clamp(offset, 0, max);
+
+  const latest = useRef({ offset, clamped, max, viewExtent, bounces, onScroll });
+  latest.current = { offset, clamped, max, viewExtent, bounces, onScroll };
+
+  const wakeIndicator = () => {
+    setMoving(true);
+    clearTimeout(idleTimer.current);
+    idleTimer.current = setTimeout(() => setMoving(false), 900);
+  };
+
+  const commitOffset = (next: number, motion: Motion) => {
+    atEnd.current = next >= latest.current.max - 2;
+    setAxisMotion(motion);
+    setOffset(next);
+    latest.current.onScroll?.(next);
+  };
 
   useEffect(() => {
-    if (stickToEnd && atEnd.current && clamped !== max) setOffset(max);
-  }, [contentHeight, height]);
+    if (stickToEnd && atEnd.current && clamped !== max) {
+      rawOverscroll.current = 0;
+      commitOffset(max, styles.motion.layout);
+    }
+  }, [contentExtent, viewExtent]);
 
-  useEffect(() => () => clearTimeout(idle.current), []);
+  useEffect(() => () => {
+    clearTimeout(idleTimer.current);
+    clearTimeout(releaseTimer.current);
+  }, []);
 
-  const scrollTo = (next: number) => {
-    // Whole pixels: content resting between pixels draws its text blurred.
-    const to = Math.round(Math.min(Math.max(next, 0), max));
-    atEnd.current = to >= max - 2;
-    setOffset(to);
+  const scrollTo = (next: number, options?: { animated?: boolean }) => {
+    rawOverscroll.current = 0;
+    const to = Math.round(clamp(next, 0, latest.current.max));
+    commitOffset(to, options?.animated === false ? instant : styles.motion.scroll);
   };
-  useImperativeHandle(ref, () => ({ scrollTo, scrollToEnd: () => scrollTo(Number.MAX_SAFE_INTEGER) }), [max]);
+
+  useImperativeHandle(ref, () => ({
+    scrollTo,
+    scrollToEnd: (options) => scrollTo(Number.MAX_SAFE_INTEGER, options),
+  }), [max]);
+
+  const focus = useFocusable({
+    disabled: !focusable,
+    onKeyDown: (event) => {
+      if (!event.pressed) return false;
+      const page = Math.max(80, latest.current.viewExtent * 0.85);
+      const step = 48;
+      let target: number | null = null;
+      if (event.key === "Page_Up") target = latest.current.clamped - page;
+      else if (event.key === "Page_Down") target = latest.current.clamped + page;
+      else if (event.key === "Home") target = 0;
+      else if (event.key === "End") target = latest.current.max;
+      else if (!horizontal && event.key === "Up") target = latest.current.clamped - step;
+      else if (!horizontal && event.key === "Down") target = latest.current.clamped + step;
+      else if (horizontal && event.key === "Left") target = latest.current.clamped - step;
+      else if (horizontal && event.key === "Right") target = latest.current.clamped + step;
+      if (target === null) return false;
+      scrollTo(target, { animated: true });
+      wakeIndicator();
+      return true;
+    },
+  });
+
+  const finishContinuous = () => {
+    clearTimeout(releaseTimer.current);
+    const { offset: cur, max: curMax, bounces: canBounce } = latest.current;
+    const now = performance.now() / 1000;
+    const recent = samples.current.filter((s) => now - s.time <= velocityWindowSec);
+    samples.current = [];
+    rawOverscroll.current = 0;
+
+    let velocity = 0;
+    if (recent.length >= 2) {
+      const span = now - recent[0]!.time;
+      if (span >= 0.008 && now - recent[recent.length - 1]!.time <= 0.06) {
+        const sum = recent.reduce((acc, item) => acc + item.delta, 0);
+        velocity = clamp(sum / span, -flingMaxVelocity, flingMaxVelocity);
+      }
+    }
+
+    // Snap back from rubber-band overscroll with elastic spring.
+    if (cur < 0 || cur > curMax) {
+      const target = clamp(cur, 0, curMax);
+      commitOffset(target, spring({ duration: 0.42, bounce: canBounce ? 0.08 : 0, velocity: -velocity }));
+      return;
+    }
+
+    if (Math.abs(velocity) < flingMinVelocity || curMax === 0) return;
+
+    const projected = cur + velocity * decayTau;
+    if (projected >= 0 && projected <= curMax) {
+      commitOffset(Math.round(projected), decay(decayTau, { rest: 0.5 }));
+    } else {
+      const edge = projected < 0 ? 0 : curMax;
+      commitOffset(edge, spring({ duration: 0.36, bounce: canBounce ? 0.06 : 0, velocity: -velocity }));
+    }
+  };
 
   const wheel = (event: StageWheelEvent) => {
-    if (event.orientation !== "vertical" || max === 0) return;
+    const wanted = horizontal ? "horizontal" : "vertical";
+    if (event.orientation !== wanted) return;
+    if (max === 0 && !bounces) return;
     event.stopPropagation();
+    wakeIndicator();
+
     const notched = event.source === "wheel" || event.source === "wheel-tilt";
-    const step = notched ? (event.discrete || Math.sign(event.delta)) * notch : event.delta;
-    if (followed === notched) setFollowed(!notched);
-    scrollTo(clamped + step);
-    // The thumb shows while scrolling and a moment after.
-    setMoving(true);
-    clearTimeout(idle.current);
-    idle.current = setTimeout(() => setMoving(false), 900);
+    if (notched) {
+      clearTimeout(releaseTimer.current);
+      const now = performance.now();
+      if (lastWheelAt.current > 0 && now - lastWheelAt.current < 130) {
+        wheelAccel.current = Math.min(2.4, wheelAccel.current + 0.3);
+      } else {
+        wheelAccel.current = 1;
+      }
+      lastWheelAt.current = now;
+      const rawStep = (event.discrete || Math.sign(event.delta)) * notch * wheelAccel.current;
+      const to = Math.round(clamp(clamped + rawStep, 0, max));
+      rawOverscroll.current = 0;
+      commitOffset(to, styles.motion.scroll);
+      return;
+    }
+
+    // Touchpad / continuous scrolling: delta === 0 signals Wayland axis_stop.
+    if (event.delta === 0) {
+      finishContinuous();
+      return;
+    }
+
+    const now = performance.now() / 1000;
+    samples.current.push({ time: now, delta: event.delta });
+    while (samples.current.length > 16 || (samples.current.length > 0 && now - samples.current[0]!.time > velocityWindowSec)) {
+      samples.current.shift();
+    }
+    clearTimeout(releaseTimer.current);
+    releaseTimer.current = setTimeout(finishContinuous, releaseSilenceMs);
+
+    const cur = rawOverscroll.current !== 0 ? rawOverscroll.current : offset;
+    const rawNext = cur + event.delta;
+    if (rawNext < 0) {
+      rawOverscroll.current = rawNext;
+      commitOffset(bounces ? rubberBand(rawNext, viewExtent) : 0, instant);
+    } else if (rawNext > max) {
+      rawOverscroll.current = rawNext;
+      commitOffset(bounces ? max + rubberBand(rawNext - max, viewExtent) : max, instant);
+    } else {
+      rawOverscroll.current = 0;
+      commitOffset(Math.round(rawNext), instant);
+    }
   };
 
-  const thumbHeight = max > 0 && height > 0 ? Math.max(24, height * height / contentHeight) : 0;
-  const thumbY = max > 0 ? (height - thumbHeight) * clamped / max : 0;
+  const displayedOffset = bounces ? offset : clamped;
+  const thumbSpan = max > 0 && viewExtent > 0
+    ? Math.max(24, viewExtent * viewExtent / Math.max(contentExtent, 1))
+    : 0;
+  const thumbProgress = max > 0 ? clamp(displayedOffset / max, 0, 1) : 0;
+  const thumbPos = max > 0 ? (viewExtent - thumbSpan) * thumbProgress : 0;
+  const barVisible = showsIndicator && thumbSpan > 0 && (moving || barHovered || draggingBar);
+  const thick = barHovered || draggingBar ? 7 : 4;
+
+  const startBarDrag = (event: StagePointerEvent) => {
+    event.stopPropagation();
+    focus.markPressed();
+    const coord = horizontal ? event.localX : event.localY;
+    // Clicking the track outside the thumb jumps toward that spot, then drags.
+    if (coord < thumbPos || coord > thumbPos + thumbSpan) {
+      const ratio = viewExtent > thumbSpan ? clamp((coord - thumbSpan / 2) / (viewExtent - thumbSpan), 0, 1) : 0;
+      const target = Math.round(ratio * max);
+      commitOffset(target, styles.motion.scroll);
+      barDrag.current = { startPointer: horizontal ? event.screenX : event.screenY, startOffset: target };
+    } else {
+      barDrag.current = { startPointer: horizontal ? event.screenX : event.screenY, startOffset: clamped };
+    }
+    setDraggingBar(true);
+    wakeIndicator();
+  };
+
+  const moveBarDrag = (event: StagePointerEvent) => {
+    if (!barDrag.current || viewExtent <= thumbSpan) return;
+    const pointer = horizontal ? event.screenX : event.screenY;
+    const deltaPointer = pointer - barDrag.current.startPointer;
+    const deltaOffset = (deltaPointer / (viewExtent - thumbSpan)) * max;
+    const next = Math.round(clamp(barDrag.current.startOffset + deltaOffset, 0, max));
+    commitOffset(next, instant);
+    wakeIndicator();
+  };
+
+  const endBarDrag = () => {
+    barDrag.current = null;
+    setDraggingBar(false);
+    wakeIndicator();
+  };
+
+  const contentTransition = {
+    default: styles.motion.layout,
+    ...(horizontal ? { x: axisMotion } : { y: axisMotion }),
+  };
+
   return (
-    <Box {...box} style={[styles.viewport, style]} onLayout={setViewport} onWheel={wheel}>
-      <Box style={[styles.content, contentStyle]} y={-clamped} transition={followed ? styles.followed : styles.notched}
-           onLayout={(layout) => setContentHeight(layout.height)}>
+    <Box
+      {...box}
+      style={[styles.viewport, style]}
+      onLayout={(boxLayout) => {
+        setViewport(boxLayout);
+        onLayout?.(boxLayout);
+      }}
+      onPointerDown={focusable
+        ? () => {
+            focus.markPressed();
+            focus.focus("pointer");
+          }
+        : undefined}
+      onWheel={wheel}
+    >
+      <Box
+        style={[horizontal ? styles.horizontalContent : styles.verticalContent, contentStyle]}
+        x={horizontal ? -displayedOffset : undefined}
+        y={horizontal ? undefined : -displayedOffset}
+        transition={contentTransition}
+        onLayout={(layout) => setContentSize({ width: layout.width, height: layout.height })}
+      >
         {children}
       </Box>
-      {thumbHeight > 0 && (
-        <Rect style={styles.thumb} x={(viewport?.width ?? 0) - 6} y={thumbY} height={thumbHeight}
-              opacity={moving ? 1 : 0} />
+      {showsIndicator && thumbSpan > 0 && (
+        <>
+          <Rect
+            style={[styles.thumb, (barHovered || draggingBar) && styles.thumbActive]}
+            x={horizontal ? thumbPos : Math.max(0, viewCross - thick - 2)}
+            y={horizontal ? Math.max(0, viewCross - thick - 2) : thumbPos}
+            width={horizontal ? thumbSpan : thick}
+            height={horizontal ? thick : thumbSpan}
+            radius={thick / 2}
+            opacity={barVisible ? 1 : 0}
+            interactive={false}
+          />
+          <Group
+            style={styles.trackHit}
+            x={horizontal ? 0 : Math.max(0, viewCross - 14)}
+            y={horizontal ? Math.max(0, viewCross - 14) : 0}
+            width={horizontal ? viewExtent : 14}
+            height={horizontal ? 14 : viewExtent}
+            cursor="pointer"
+            onPointerEnter={() => setBarHovered(true)}
+            onPointerLeave={() => setBarHovered(false)}
+            onPointerDown={startBarDrag}
+            onPointerMove={draggingBar ? moveBarDrag : undefined}
+            onPointerUp={draggingBar ? endBarDrag : undefined}
+          />
+        </>
       )}
+      <Rect style={styles.focusRing} opacity={focus.focusVisible ? 1 : 0} interactive={false} />
     </Box>
   );
 }

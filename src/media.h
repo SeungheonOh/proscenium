@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "util.h"
+
 /* Longest edge of any text or image texture, in pixels. */
 #define MEDIA_MAX_RASTER_PIXELS 4096
 /* Seconds decoded image pixels wait to be drawn before they are released. */
@@ -146,6 +148,49 @@ struct media_text_layout {
  */
 void media_text_measure(struct media *media, const struct media_text_style *style,
                         struct media_text_metrics *metrics);
+
+/* Caret box in logical pixels relative to the text layout's origin. */
+struct media_text_caret {
+    double x, y, height;
+    int line;
+};
+
+/* A selection highlight box in logical pixels relative to the text layout's origin. */
+struct media_text_rect {
+    double x, y, width, height;
+};
+
+/* One visual line in UTF-16 code unit offsets and logical Y/height. */
+struct media_text_line {
+    int start, end;
+    double y, height;
+};
+
+struct media_text_query {
+    bool has_point;
+    double point_x, point_y;
+    bool has_caret;
+    int caret_index;
+    bool has_selection;
+    int select_from, select_to;
+    bool want_lines;
+};
+
+struct media_text_query_result {
+    double width, height;
+    bool has_hit;
+    int hit_index;
+    bool has_caret;
+    struct media_text_caret caret;
+    struct vec rects; /* struct media_text_rect */
+    struct vec lines; /* struct media_text_line */
+};
+
+/* Query hit-testing, caret geometry, selection rects, and visual lines of STYLE. */
+void media_text_query(struct media *media, const struct media_text_style *style,
+                      const struct media_text_query *query,
+                      struct media_text_query_result *out);
+void media_text_query_result_finish(struct media_text_query_result *result);
 /*
  * Bring LAYOUT up to date with STYLE for a node at PROP_REVISION; return whether
  * it was measured anew (a new serial). An unchanged revision and width skip the

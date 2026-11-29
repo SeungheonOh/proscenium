@@ -242,3 +242,74 @@ export const Icon = memo(function Icon({ size = 20, tone = "ink", tint, shaders,
   const own = color === null ? shaders : shaders ? [...tinted(color), ...shaders] : tinted(color);
   return <Image width={size} height={size} shaders={own} {...props} />;
 });
+
+const KBD_SYMBOLS: Record<string, string> = {
+  Super: "⌘",
+  Cmd: "⌘",
+  Meta: "⌘",
+  Shift: "⇧",
+  Alt: "⌥",
+  Ctrl: "⌃",
+  Control: "⌃",
+  Return: "↵",
+  Enter: "↵",
+  KP_Enter: "↵",
+  Escape: "Esc",
+  Space: "␣",
+  space: "␣",
+};
+
+function parseKeyTokens(keys: string | readonly string[]): string[] {
+  const parts = Array.isArray(keys)
+    ? [...keys]
+    : keys === "+"
+      ? ["+"]
+      : String(keys)
+          .split("+")
+          .map((s) => s.trim())
+          .filter(Boolean);
+  return parts.map((tok) => KBD_SYMBOLS[tok] ?? (tok.length === 1 ? tok.toUpperCase() : tok));
+}
+
+const useKbd = makeStyles(({ colors, radii }) =>
+  StyleSheet.create({
+    row: { flexDirection: "row", alignItems: "center", gap: 3, flexShrink: 0 },
+    cap: {
+      height: 18,
+      minWidth: 18,
+      paddingX: 5,
+      radius: Math.min(4, radii.sm),
+      fill: colors.hover,
+      border: { width: 1, color: colors.line },
+      alignItems: "center",
+      justifyContent: "center",
+      flexShrink: 0,
+    },
+    text: { size: 10.5, weight: 600, color: colors.muted, lineHeight: 13 / 10.5 },
+  }),
+);
+
+export interface KbdProps extends Omit<BoxProps, "children" | "style"> {
+  /** Key combo string like `"Super+Shift+P"` or explicit tokens like `["↑", "↓"]`. */
+  keys: string | readonly string[];
+  style?: Style<BoxProps>;
+  keyStyle?: Style<BoxProps>;
+  textStyle?: Style<TextProps>;
+}
+
+/** Crisp keyboard shortcut keycaps styled from the active theme. */
+export const Kbd = memo(function Kbd({ keys, style, keyStyle, textStyle, ...props }: KbdProps) {
+  const styles = useKbd();
+  const tokens = parseKeyTokens(keys);
+  return (
+    <Box style={[styles.row, style]} {...props}>
+      {tokens.map((tok, idx) => (
+        <Box key={`${idx}-${tok}`} style={[styles.cap, keyStyle]}>
+          <Text style={[styles.text, textStyle]} maxLines={1}>
+            {tok}
+          </Text>
+        </Box>
+      ))}
+    </Box>
+  );
+});

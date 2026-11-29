@@ -34,6 +34,7 @@ export interface FinderProps {
   title?: string;
   recent?: string[];
   projects?: FinderProject[];
+  dark?: boolean;
   reply?: Reply | null;
 }
 
@@ -114,7 +115,7 @@ function Marked({ text, marks, offset = 0 }: { text: string; marks: readonly num
 }
 
 export default function Finder({
-  shown = false, mode: openedMode = "files", opened = 0, root = "", title = "", recent = [], projects = [], reply = null,
+  shown = false, mode: openedMode = "files", opened = 0, root = "", title = "", recent = [], projects = [], dark = false, reply = null,
 }: FinderProps) {
   const request = useWorldChannel(reply);
   const [mode, setMode] = useState<FinderMode>(openedMode);
@@ -307,7 +308,7 @@ export default function Finder({
   let lastPath = "";
 
   return (
-    <div className="finder">
+    <div className={cx("finder", dark && "dark")}>
       <div className="bar">
         <div className="modes">
           {modes.map((entry) => (

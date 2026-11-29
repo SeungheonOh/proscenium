@@ -116,8 +116,9 @@ static const char texture_main[] =
 
 /*
  * Glyphs from the atlas: a white glyph tinted by the text's premultiplied color with
- * perceptual gamma stem contrast (dark ink gets slightly crisper weight, light ink
- * avoids sRGB bloom), or a colored one (emoji) faded by its alpha.
+ * perceptual sRGB gamma stem contrast (dark ink gets slightly thinned to prevent sRGB
+ * over-darkening, light ink gets slightly boosted to prevent sRGB thinning), or a colored
+ * glyph (emoji) faded by its alpha.
  */
 static const char glyph_vertex_shader[] =
     "attribute vec3 a_position;\n"
@@ -149,7 +150,7 @@ static const char glyph_fragment[] =
     "    float alpha = max(v_color.a, 1e-4);\n"
     "    vec3 rgb = v_color.rgb / alpha;\n"
     "    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
-    "    float gamma = mix(0.85, 1.03, luma);\n"
+    "    float gamma = mix(1.20, 0.82, luma);\n"
     "    float cov = pow(clamp(texel.a, 0.0, 1.0), gamma);\n"
     "    gl_FragColor = v_color * (cov * clip);\n"
     "  } else {\n"

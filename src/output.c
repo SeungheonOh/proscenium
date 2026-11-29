@@ -649,6 +649,7 @@ static void output_changed(struct output *output) {
     invalidate_displays(server);
     outputs_report(server);
     cameras_report(server);
+    remote_output_changed(server, output);
     output_request_frame(output);
 }
 

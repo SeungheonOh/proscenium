@@ -19,16 +19,21 @@
  * gestures on the scene and clients all see it as they see local input.
  */
 #include <GLES3/gl3.h>
+#include <linux/input-event-codes.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wlr/backend/headless.h>
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
+#include <wlr/interfaces/wlr_touch.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/util/log.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "display.h"
 #include "gl.h"
@@ -45,6 +50,7 @@
 #define BUTTON_BASE 0x110
 #define BUTTON_COUNT 8
 #define KEY_COUNT 0x300
+#define TOUCH_COUNT 16
 /* Readbacks in flight at once. */
 #define SLOTS 3
 /* How often to look whether a readback finished. */
@@ -90,6 +96,7 @@ struct remote {
     struct stream *stream;
     struct wl_event_source *readable, *timer, *collector;
     int viewers;
+    int base_fps, max_width, max_height;
     double interval;
     /* PROSCENIUM_REMOTE_OUTPUT, or the first output. */
     char wanted[64];
@@ -107,19 +114,44 @@ struct remote {
     struct tap tap;
     struct wlr_pointer pointer;
     struct wlr_keyboard keyboard;
+    struct wlr_touch touch;
     bool buttons[BUTTON_COUNT];
     bool keys[KEY_COUNT];
+    bool touches[TOUCH_COUNT];
+    uint32_t scroll_time_msec;
+    uint32_t touch_time_msec;
+    struct {
+        bool valid;
+        uint32_t code;
+        bool shift;
+    } ascii_map[128];
+    bool ascii_ready;
     /* The swipe or pinch a viewer is making, so one that leaves can be cancelled. */
     enum stream_event_type gesture;
     bool gesturing;
+    bool scrolling_v, scrolling_h;
     char cursor[32];
 };
 
 static const struct wlr_pointer_impl pointer_impl = {.name = "proscenium-remote-pointer"};
 static const struct wlr_keyboard_impl keyboard_impl = {.name = "proscenium-remote-keyboard"};
+static const struct wlr_touch_impl touch_impl = {.name = "proscenium-remote-touch"};
 
 static uint32_t time_msec(void) {
     return (uint32_t)(int64_t)(now_seconds() * 1000);
+}
+
+/* Reconstruct browser hardware event intervals so TCP bursts never collapse timestamps to dt=0. */
+static uint32_t step_event_time(uint32_t *clock, uint32_t dt_ms) {
+    uint32_t now = time_msec();
+    if (*clock == 0 || dt_ms == 0 || dt_ms >= 250) {
+        *clock = now;
+        return now;
+    }
+    uint32_t next = *clock + dt_ms;
+    if ((int32_t)(next - now) > 120 || (int32_t)(now - next) > 120) next = now;
+    *clock = next;
+    return next;
 }
 
 /* The tap, on the thread that draws. */
@@ -395,21 +427,24 @@ static bool tapping(struct remote *remote) {
            remote->output->wlr_output->transform == WL_OUTPUT_TRANSFORM_NORMAL;
 }
 
-/* The stream's size for the output: its pixels, fit to the largest stream, even. */
+/* The stream's size for the output: its pixels, fit to the active stream limit, even. */
 static void measure(struct remote *remote) {
     int width = 0, height = 0;
     if (remote->output) {
         struct wlr_output *wlr_output = remote->output->wlr_output;
-        fit_size(wlr_output->width, wlr_output->height, REMOTE_WIDTH, REMOTE_HEIGHT, &width, &height);
+        int cap_w = CLAMP(remote->max_width > 0 ? remote->max_width : REMOTE_WIDTH, 320, REMOTE_WIDTH);
+        int cap_h =
+            CLAMP(remote->max_height > 0 ? remote->max_height : REMOTE_HEIGHT, 320, REMOTE_HEIGHT);
+        fit_size(wlr_output->width, wlr_output->height, cap_w, cap_h, &width, &height);
         if (wlr_output->transform & WL_OUTPUT_TRANSFORM_90) {
             int swap = width;
             width = height;
             height = swap;
         }
     }
-    /* I420 planes pack four bytes a texel and two chroma rows a texel row. */
-    remote->width = MAX(8, width & ~7);
-    remote->height = MAX(4, height & ~3);
+    /* Align to 16x16 H.264 macroblocks so mobile hardware decoders never choke on odd sizes. */
+    remote->width = MAX(16, width & ~15);
+    remote->height = MAX(16, height & ~15);
 }
 
 static void release_targets(struct remote *remote) {
@@ -427,6 +462,24 @@ static void redraw(struct remote *remote) {
     output_request_frame(remote->output);
 }
 
+static void publish_outputs(struct remote *remote) {
+    struct stream_output_info infos[STREAM_MAX_OUTPUTS];
+    int count = 0;
+    struct output *output;
+    wl_list_for_each(output, &remote->server->outputs, link) {
+        if (count >= STREAM_MAX_OUTPUTS) break;
+        struct wlr_output *wlr_output = output->wlr_output;
+        struct stream_output_info *info = &infos[count++];
+        snprintf(info->name, sizeof info->name, "%s", output_name(output));
+        info->width = output->width;
+        info->height = output->height;
+        info->scale = wlr_output->scale;
+        info->resizable = wlr_output_is_headless(wlr_output);
+    }
+    stream_set_outputs(remote->stream, infos, count,
+                       remote->output ? output_name(remote->output) : "");
+}
+
 /* Tap the streamed output while someone watches; nothing otherwise. */
 static void update_tap(struct remote *remote) {
     struct output *want = remote->viewers > 0 ? remote->output : NULL;
@@ -440,6 +493,7 @@ static void update_tap(struct remote *remote) {
     remote->tap.enabled = want != NULL;
     remote->tap.width = remote->width;
     remote->tap.height = remote->height;
+    remote->tap.interval = remote->interval;
     pthread_mutex_unlock(&remote->tap.lock);
 }
 
@@ -453,6 +507,7 @@ static void retarget(struct remote *remote) {
     wlr_cursor_map_input_to_output(remote->server->cursor, &remote->pointer.base,
                                    output ? output->wlr_output : NULL);
     update_tap(remote);
+    publish_outputs(remote);
     redraw(remote);
     if (output) wlr_log(WLR_INFO, "remote: streaming output %s", output_name(output));
 }
@@ -593,7 +648,10 @@ void remote_output_removed(struct server *server, struct output *output) {
         display_set_tap(output, NULL, NULL);
         remote->tapped = NULL;
     }
-    if (remote->output != output) return;
+    if (remote->output != output) {
+        publish_outputs(remote);
+        return;
+    }
     release_targets(remote);
     /* Another output, if any is left once this one is gone. */
     struct output *next, *other = NULL;
@@ -603,6 +661,21 @@ void remote_output_removed(struct server *server, struct output *output) {
     remote->output = other;
     wlr_cursor_map_input_to_output(server->cursor, &remote->pointer.base,
                                    other ? other->wlr_output : NULL);
+    wlr_cursor_map_input_to_output(server->cursor, &remote->touch.base,
+                                   other ? other->wlr_output : NULL);
+    remote->dirty = true;
+    update_tap(remote);
+    publish_outputs(remote);
+    redraw(remote);
+    schedule(remote);
+}
+
+void remote_output_changed(struct server *server, struct output *output) {
+    struct remote *remote = server->remote;
+    if (!remote) return;
+    publish_outputs(remote);
+    if (output != remote->output) return;
+    release_targets(remote);
     remote->dirty = true;
     update_tap(remote);
     redraw(remote);
@@ -614,6 +687,15 @@ void remote_cursor(struct server *server, const char *name) {
     if (!remote || !strcmp(remote->cursor, name)) return;
     snprintf(remote->cursor, sizeof remote->cursor, "%s", name);
     stream_set_cursor(remote->stream, name);
+}
+
+void remote_clipboard(struct server *server, const char *text, size_t length) {
+    struct remote *remote = server->remote;
+    if (remote && remote->viewers > 0) stream_set_clipboard(remote->stream, text, length);
+}
+
+bool remote_has_viewers(struct server *server) {
+    return server->remote && server->remote->viewers > 0;
 }
 
 /* Input. */
@@ -649,11 +731,15 @@ static void key(struct remote *remote, uint32_t code, bool pressed) {
 }
 
 static void scroll_axis(struct remote *remote, enum wl_pointer_axis orientation, double amount,
-                        bool discrete) {
+                        bool discrete, uint32_t ts) {
     if (amount == 0) return;
+    if (!discrete) {
+        if (orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) remote->scrolling_v = true;
+        else remote->scrolling_h = true;
+    }
     struct wlr_pointer_axis_event event = {
         .pointer = &remote->pointer,
-        .time_msec = time_msec(),
+        .time_msec = ts,
         .source = discrete ? WL_POINTER_AXIS_SOURCE_WHEEL : WL_POINTER_AXIS_SOURCE_FINGER,
         .orientation = orientation,
         .relative_direction = WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL,
@@ -662,6 +748,81 @@ static void scroll_axis(struct remote *remote, enum wl_pointer_axis orientation,
         .delta_discrete = discrete ? (int32_t)lround(amount * 120) : 0,
     };
     wl_signal_emit_mutable(&remote->pointer.events.axis, &event);
+}
+
+static void scroll_axis_stop(struct remote *remote, enum wl_pointer_axis orientation,
+                             uint32_t ts) {
+    struct wlr_pointer_axis_event event = {
+        .pointer = &remote->pointer,
+        .time_msec = ts,
+        .source = WL_POINTER_AXIS_SOURCE_FINGER,
+        .orientation = orientation,
+        .relative_direction = WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL,
+        .delta = 0,
+        .delta_discrete = 0,
+    };
+    wl_signal_emit_mutable(&remote->pointer.events.axis, &event);
+}
+
+static void finish_scroll(struct remote *remote, uint32_t ts) {
+    remote->scroll_time_msec = 0;
+    if (!remote->scrolling_v && !remote->scrolling_h) return;
+    if (remote->scrolling_v) {
+        remote->scrolling_v = false;
+        scroll_axis_stop(remote, WL_POINTER_AXIS_VERTICAL_SCROLL, ts);
+    }
+    if (remote->scrolling_h) {
+        remote->scrolling_h = false;
+        scroll_axis_stop(remote, WL_POINTER_AXIS_HORIZONTAL_SCROLL, ts);
+    }
+    pointer_frame(remote);
+}
+
+static void touch_frame(struct remote *remote) {
+    wl_signal_emit_mutable(&remote->touch.events.frame, &remote->touch);
+}
+
+static bool any_touch_active(const struct remote *remote) {
+    for (int i = 0; i < TOUCH_COUNT; i++) {
+        if (remote->touches[i]) return true;
+    }
+    return false;
+}
+
+static void touch_event(struct remote *remote, const struct stream_event *event) {
+    if (!remote->output || event->touch_id < 0 || event->touch_id >= TOUCH_COUNT) return;
+    int32_t id = event->touch_id;
+    uint32_t ts = step_event_time(&remote->touch_time_msec, event->dt_ms);
+    if (event->phase == STREAM_BEGIN) {
+        if (remote->touches[id]) {
+            struct wlr_touch_cancel_event cancel = {&remote->touch, ts, id};
+            wl_signal_emit_mutable(&remote->touch.events.cancel, &cancel);
+            touch_frame(remote);
+        }
+        remote->touches[id] = true;
+        struct wlr_touch_down_event down = {&remote->touch, ts, id, event->x, event->y};
+        wl_signal_emit_mutable(&remote->touch.events.down, &down);
+        touch_frame(remote);
+    } else if (event->phase == STREAM_UPDATE) {
+        if (!remote->touches[id]) return;
+        struct wlr_touch_motion_event motion = {&remote->touch, ts, id, event->x, event->y};
+        wl_signal_emit_mutable(&remote->touch.events.motion, &motion);
+        touch_frame(remote);
+    } else if (event->phase == STREAM_END) {
+        if (!remote->touches[id]) return;
+        remote->touches[id] = false;
+        struct wlr_touch_up_event up = {&remote->touch, ts, id};
+        wl_signal_emit_mutable(&remote->touch.events.up, &up);
+        touch_frame(remote);
+        if (!any_touch_active(remote)) remote->touch_time_msec = 0;
+    } else if (event->phase == STREAM_CANCEL) {
+        if (!remote->touches[id]) return;
+        remote->touches[id] = false;
+        struct wlr_touch_cancel_event cancel = {&remote->touch, ts, id};
+        wl_signal_emit_mutable(&remote->touch.events.cancel, &cancel);
+        touch_frame(remote);
+        if (!any_touch_active(remote)) remote->touch_time_msec = 0;
+    }
 }
 
 /* A swipe or pinch from a viewer's touchpad or touchscreen, played as a touchpad's. */
@@ -711,12 +872,153 @@ static void gesture(struct remote *remote, const struct stream_event *event) {
 }
 
 static void release_all(struct remote *remote) {
+    uint32_t ts = time_msec();
+    bool cancelled_touch = false;
+    for (int32_t i = 0; i < TOUCH_COUNT; i++) {
+        if (!remote->touches[i]) continue;
+        remote->touches[i] = false;
+        struct wlr_touch_cancel_event cancel = {&remote->touch, ts, i};
+        wl_signal_emit_mutable(&remote->touch.events.cancel, &cancel);
+        cancelled_touch = true;
+    }
+    if (cancelled_touch) touch_frame(remote);
+    remote->touch_time_msec = 0;
+    finish_scroll(remote, ts);
     if (remote->gesturing) {
         struct stream_event cancel = {.type = remote->gesture, .phase = STREAM_CANCEL};
         gesture(remote, &cancel);
     }
     for (uint32_t i = 0; i < BUTTON_COUNT; i++) button(remote, BUTTON_BASE + i, false);
     for (uint32_t i = 0; i < KEY_COUNT; i++) key(remote, i, false);
+}
+
+static bool lookup_keysym(struct xkb_keymap *keymap, xkb_keysym_t target, uint32_t *evdev_out,
+                          bool *shift_out) {
+    if (!keymap || target == XKB_KEY_NoSymbol) return false;
+    xkb_keycode_t min_kc = xkb_keymap_min_keycode(keymap);
+    xkb_keycode_t max_kc = xkb_keymap_max_keycode(keymap);
+    for (xkb_level_index_t level = 0; level <= 1; level++) {
+        for (xkb_keycode_t kc = min_kc; kc <= max_kc; kc++) {
+            const xkb_keysym_t *syms = NULL;
+            int n = xkb_keymap_key_get_syms_by_level(keymap, kc, 0, level, &syms);
+            if (n == 1 && syms[0] == target && kc >= 8 && kc - 8 < KEY_COUNT) {
+                *evdev_out = kc - 8;
+                *shift_out = level == 1;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void press_mapped_key(struct remote *remote, uint32_t code, bool need_shift) {
+    bool had_left = remote->keys[KEY_LEFTSHIFT];
+    bool had_right = remote->keys[KEY_RIGHTSHIFT];
+    bool had_any = had_left || had_right;
+    if (need_shift && !had_any) key(remote, KEY_LEFTSHIFT, true);
+    else if (!need_shift && had_any) {
+        if (had_left) key(remote, KEY_LEFTSHIFT, false);
+        if (had_right) key(remote, KEY_RIGHTSHIFT, false);
+    }
+    if (remote->keys[code]) key(remote, code, false);
+    key(remote, code, true);
+    key(remote, code, false);
+    if (need_shift && !had_any) {
+        key(remote, KEY_LEFTSHIFT, false);
+    } else if (!need_shift && had_any) {
+        if (had_left) key(remote, KEY_LEFTSHIFT, true);
+        if (had_right) key(remote, KEY_RIGHTSHIFT, true);
+    }
+}
+
+static size_t decode_utf8(const char *s, size_t remaining, uint32_t *cp) {
+    const uint8_t *p = (const uint8_t *)s;
+    if (p[0] < 0x80) {
+        *cp = p[0];
+        return 1;
+    }
+    if ((p[0] & 0xe0) == 0xc0 && remaining >= 2 && (p[1] & 0xc0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x1f) << 6) | (p[1] & 0x3f);
+        return 2;
+    }
+    if ((p[0] & 0xf0) == 0xe0 && remaining >= 3 && (p[1] & 0xc0) == 0x80 &&
+        (p[2] & 0xc0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x0f) << 12) | ((uint32_t)(p[1] & 0x3f) << 6) | (p[2] & 0x3f);
+        return 3;
+    }
+    if ((p[0] & 0xf8) == 0xf0 && remaining >= 4 && (p[1] & 0xc0) == 0x80 &&
+        (p[2] & 0xc0) == 0x80 && (p[3] & 0xc0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3f) << 12) |
+              ((uint32_t)(p[2] & 0x3f) << 6) | (p[3] & 0x3f);
+        return 4;
+    }
+    *cp = 0xfffd;
+    return 1;
+}
+
+static void inject_text(struct remote *remote, const char *text, size_t length) {
+    if (!text || !length) return;
+    struct xkb_keymap *keymap = remote->keyboard.keymap;
+    if (!remote->ascii_ready && keymap) {
+        for (int c = 32; c < 127; c++) {
+            uint32_t code = 0;
+            bool shift = false;
+            if (lookup_keysym(keymap, xkb_utf32_to_keysym((uint32_t)c), &code, &shift)) {
+                remote->ascii_map[c].valid = true;
+                remote->ascii_map[c].code = code;
+                remote->ascii_map[c].shift = shift;
+            }
+        }
+        remote->ascii_ready = true;
+    }
+    size_t i = 0;
+    while (i < length) {
+        uint32_t cp = 0;
+        size_t adv = decode_utf8(text + i, length - i, &cp);
+        if (cp == '\r' || cp == '\n') {
+            if (cp == '\r' && i + 1 < length && text[i + 1] == '\n') adv++;
+            press_mapped_key(remote, KEY_ENTER, false);
+        } else if (cp == '\t') {
+            press_mapped_key(remote, KEY_TAB, false);
+        } else if (cp == '\b') {
+            press_mapped_key(remote, KEY_BACKSPACE, false);
+        } else if (cp >= 32 && cp < 127 && remote->ascii_map[cp].valid) {
+            press_mapped_key(remote, remote->ascii_map[cp].code, remote->ascii_map[cp].shift);
+        } else {
+            uint32_t code = 0;
+            bool shift = false;
+            if (lookup_keysym(keymap, xkb_utf32_to_keysym(cp), &code, &shift))
+                press_mapped_key(remote, code, shift);
+            else
+                input_inject_text(remote->server, text + i, adv);
+        }
+        i += adv;
+    }
+}
+
+static void resize_output(struct remote *remote, int width, int height, double scale) {
+    if (!remote->output || !wlr_output_is_headless(remote->output->wlr_output)) return;
+    struct wlr_output *wlr_output = remote->output->wlr_output;
+    double qscale = CLAMP(round(scale * 4.0) / 4.0, 1.0, 3.0);
+    int logical_w = CLAMP(width, 320, 3840);
+    int logical_h = CLAMP(height, 320, 2160);
+    int phys_w = CLAMP((int)lround(logical_w * qscale), 320, 3840) & ~15;
+    int phys_h = CLAMP((int)lround(logical_h * qscale), 320, 2160) & ~15;
+    if (wlr_output->width == phys_w && wlr_output->height == phys_h &&
+        fabsf(wlr_output->scale - (float)qscale) < 0.01f)
+        return;
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    int refresh = wlr_output->refresh > 0 ? wlr_output->refresh : 60000;
+    wlr_output_state_set_custom_mode(&state, phys_w, phys_h, refresh);
+    wlr_output_state_set_scale(&state, (float)qscale);
+    bool ok = wlr_output_commit_state(wlr_output, &state);
+    wlr_output_state_finish(&state);
+    if (ok) {
+        wlr_xcursor_manager_load(remote->server->xcursor_manager, (float)qscale);
+        wlr_log(WLR_INFO, "remote: resized headless output %s to %dx%d (logical %dx%d @ %.2fx)",
+                output_name(remote->output), phys_w, phys_h, logical_w, logical_h, qscale);
+    }
 }
 
 static void play(struct remote *remote, const struct stream_event *event) {
@@ -747,22 +1049,49 @@ static void play(struct remote *remote, const struct stream_event *event) {
         break;
     }
     case STREAM_EVENT_BUTTON: button(remote, event->code, event->pressed); break;
-    case STREAM_EVENT_SCROLL:
-        scroll_axis(remote, WL_POINTER_AXIS_VERTICAL_SCROLL, event->dy, event->discrete);
-        scroll_axis(remote, WL_POINTER_AXIS_HORIZONTAL_SCROLL, event->dx, event->discrete);
-        pointer_frame(remote);
+    case STREAM_EVENT_SCROLL: {
+        uint32_t ts = step_event_time(&remote->scroll_time_msec, event->dt_ms);
+        if (!event->discrete && event->dx == 0 && event->dy == 0) {
+            finish_scroll(remote, ts);
+        } else {
+            scroll_axis(remote, WL_POINTER_AXIS_VERTICAL_SCROLL, event->dy, event->discrete, ts);
+            scroll_axis(remote, WL_POINTER_AXIS_HORIZONTAL_SCROLL, event->dx, event->discrete, ts);
+            pointer_frame(remote);
+        }
         break;
+    }
+    case STREAM_EVENT_TOUCH: touch_event(remote, event); break;
     case STREAM_EVENT_KEY: key(remote, event->code, event->pressed); break;
     case STREAM_EVENT_RELEASE: release_all(remote); break;
     case STREAM_EVENT_SWIPE:
     case STREAM_EVENT_PINCH: gesture(remote, event); break;
+    case STREAM_EVENT_TEXT: inject_text(remote, event->text, event->text_length); break;
+    case STREAM_EVENT_RESIZE: resize_output(remote, event->width, event->height, event->scale); break;
+    case STREAM_EVENT_QUALITY:
+        remote->max_width = event->max_width > 0 ? event->max_width : REMOTE_WIDTH;
+        remote->max_height = event->max_height > 0 ? event->max_height : REMOTE_HEIGHT;
+        remote->interval = 1.0 / CLAMP(event->fps > 0 ? event->fps : remote->base_fps, 1, 240);
+        update_tap(remote);
+        redraw(remote);
+        break;
+    case STREAM_EVENT_OUTPUT:
+        snprintf(remote->wanted, sizeof remote->wanted, "%s", event->name);
+        retarget(remote);
+        publish_outputs(remote);
+        break;
+    case STREAM_EVENT_CLIPBOARD:
+        clipboard_set_text(remote->server, event->text, event->text_length);
+        break;
     }
 }
 
 static int handle_events(int fd, uint32_t mask, void *data) {
     struct remote *remote = data;
     struct stream_event event;
-    while (stream_next_event(remote->stream, &event)) play(remote, &event);
+    while (stream_next_event(remote->stream, &event)) {
+        play(remote, &event);
+        stream_event_finish(&event);
+    }
     schedule(remote);
     return 0;
 }
@@ -772,7 +1101,7 @@ static int env_int(const char *name, int fallback) {
     return value && *value ? atoi(value) : fallback;
 }
 
-void remote_init(struct server *server, const char *listen) {
+void remote_init(struct server *server, const char *listen, const char *token) {
     /* PORT, or ADDRESS:PORT; an IPv6 address goes in brackets. */
     char address[256] = "";
     const char *colon = strrchr(listen, ':');
@@ -796,6 +1125,10 @@ void remote_init(struct server *server, const char *listen) {
         .port = port,
         .bitrate = env_int("PROSCENIUM_REMOTE_BITRATE", 0),
         .fps = fps,
+        .token = token,
+        .origins = getenv("PROSCENIUM_REMOTE_ORIGINS"),
+        .cert_path = getenv("PROSCENIUM_REMOTE_CERT"),
+        .key_path = getenv("PROSCENIUM_REMOTE_KEY"),
     };
     struct stream *stream = stream_create(&options);
     if (!stream) {
@@ -805,6 +1138,9 @@ void remote_init(struct server *server, const char *listen) {
     struct remote *remote = xcalloc(1, sizeof *remote);
     remote->server = server;
     remote->stream = stream;
+    remote->base_fps = fps;
+    remote->max_width = REMOTE_WIDTH;
+    remote->max_height = REMOTE_HEIGHT;
     remote->interval = 1.0 / fps;
     pthread_mutex_init(&remote->tap.lock, NULL);
     remote->tap.interval = remote->interval;
@@ -817,9 +1153,11 @@ void remote_init(struct server *server, const char *listen) {
     remote->collector = wl_event_loop_add_timer(server->loop, collect_tick, remote);
     wlr_pointer_init(&remote->pointer, &pointer_impl, pointer_impl.name);
     wlr_keyboard_init(&remote->keyboard, &keyboard_impl, keyboard_impl.name);
+    wlr_touch_init(&remote->touch, &touch_impl, touch_impl.name);
     server->remote = remote;
     input_add_device(server, &remote->pointer.base);
     input_add_device(server, &remote->keyboard.base);
+    input_add_device(server, &remote->touch.base);
     retarget(remote);
     wlr_log(WLR_INFO, "remote: viewers on this machine open %s", stream_local_url(stream));
 }
@@ -832,6 +1170,7 @@ void remote_finish(struct server *server) {
     wl_event_source_remove(remote->timer);
     wl_event_source_remove(remote->collector);
     /* Their destroy signals detach them from the cursor and the seat. */
+    wlr_touch_finish(&remote->touch);
     wlr_keyboard_finish(&remote->keyboard);
     wlr_pointer_finish(&remote->pointer);
     stream_destroy(remote->stream);

@@ -24,6 +24,10 @@
     "./runtime": {
       "types": "./dist/runtime.d.ts",
       "import": "./dist/runtime.js"
+    },
+    "./remote": {
+      "types": "./dist/remote/index.d.ts",
+      "import": "./dist/remote/index.js"
     }
   },
   "bin": {
@@ -33,8 +37,9 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p .",
-    "test": "rm -rf dist && tsc -p . && node --test test/*.test.mjs"
+    "build:remote": "esbuild src/remote/index.ts --bundle --format=esm --target=es2022 --minify --outfile=../data/remote-client.js",
+    "build": "rm -rf dist && tsc -p . && npm run build:remote",
+    "test": "rm -rf dist && tsc -p . && npm run build:remote && node --test test/*.test.mjs"
   },
   "dependencies": {
     "@json-render/core": "0.22.0",

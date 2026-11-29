@@ -65,3 +65,5 @@ export function mount(Page: ComponentType<Record<string, unknown>>): void {
   }
   createRoot(document.getElementById("root")!).render(createElement(Host));
 }
+
+export { webBaseCss } from "./html.js";

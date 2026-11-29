@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Proscenium Remote — Website Embed & Fold 8 Viewport Demo</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #0f1219;
+    color: #e6ebf5;
+    font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  body {
+    display: grid;
+    grid-template-rows: auto 1fr;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    background: #141923;
+  }
+  header strong { font-size: 14px; margin-right: 6px; }
+  input, select, button {
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: #0b0e14;
+    color: #e6ebf5;
+    font: inherit;
+  }
+  button { cursor: pointer; background: #1d2536; }
+  button:hover { background: #28334b; }
+  button.primary { background: #7aa2ff; color: #090b10; font-weight: 600; border-color: transparent; }
+  main {
+    display: grid;
+    place-items: center;
+    padding: 16px;
+    overflow: auto;
+  }
+  #frame {
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    resize: both;
+    overflow: hidden;
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  }
+</style>
+</head>
+<body>
+<header>
+  <strong>Proscenium Embed</strong>
+  <input id="src" placeholder="https://host:8443" size="26" value="http://127.0.0.1:8443">
+  <input id="token" placeholder="Token (optional)" size="16" type="password">
+  <button id="connect" class="primary">Connect</button>
+  <button data-size="100%x100%">Fill</button>
+  <button data-size="412pxx915px">Fold 8 Cover (412×915)</button>
+  <button data-size="884pxx744px">Fold 8 Unfolded (884×744)</button>
+  <button data-size="1280pxx720px">Desktop (1280×720)</button>
+</header>
+<main>
+  <div id="frame">
+    <proscenium-remote id="viewer" autoconnect="false" toolbar="always"></proscenium-remote>
+  </div>
+</main>
+<script type="module">
+  const viewer = document.getElementById("viewer");
+  const frame = document.getElementById("frame");
+  const srcInput = document.getElementById("src");
+  const tokenInput = document.getElementById("token");
+
+  let loadedFrom = "";
+  async function loadClient(base) {
+    const clean = base.replace(/\/+$/, "");
+    if (loadedFrom === clean) return;
+    await import(`${clean}/remote.js`);
+    loadedFrom = clean;
+  }
+
+  document.getElementById("connect").addEventListener("click", async () => {
+    const base = srcInput.value.trim();
+    if (!base) return;
+    await loadClient(base);
+    viewer.setAttribute("src", base);
+    if (tokenInput.value.trim()) viewer.setAttribute("token", tokenInput.value.trim());
+    else viewer.removeAttribute("token");
+    viewer.remote.connect();
+  });
+
+  document.querySelectorAll("button[data-size]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [w, h] = btn.dataset.size.split("x");
+      frame.style.width = w;
+      frame.style.height = h;
+    });
+  });
+</script>
+</body>
+</html>

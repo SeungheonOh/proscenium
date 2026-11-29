@@ -107,6 +107,12 @@ export default function World() {
 
   const preset = themes[themeKey];
   const bounds = output ? { x: 0, y: 0, width: output.width, height: output.height } : { x: 0, y: 0, width: 1280, height: 800 };
+  const compact = (output?.width ?? 1280) < 680;
+  const pad = compact ? 10 : 24;
+  const cardWidth = output ? Math.max(280, Math.min(780, output.width - pad * 2)) : 780;
+  const innerWidth = cardWidth - (compact ? 28 : 40);
+  const meterWidth = compact ? Math.max(120, innerWidth - 130) : Math.max(160, Math.min(250, Math.floor((innerWidth - 150) / 2)));
+  const scrollHeight = output ? Math.max(140, Math.min(240, output.height - (compact ? 250 : 240))) : 240;
 
   const selectTheme = (next: ThemeKey) => {
     setThemeKey(next);
@@ -186,90 +192,175 @@ export default function World() {
             height={output.height}
             alignItems="center"
             justifyContent="center"
-            padding={24}
+            padding={pad}
           >
-            <Surface variant="glass" width={Math.min(780, output.width - 48)} flexDirection="column">
-              <Row paddingX={20} paddingY={14} gap={12}>
-                <Column gap={2} flexGrow={1} flexShrink={1} minWidth={0}>
+            <Surface variant="glass" width={cardWidth} flexDirection="column">
+              {compact ? (
+                <Column paddingX={14} paddingY={12} gap={10}>
                   <Row gap={8}>
-                    <Label variant="title">Proscenium Native UI</Label>
+                    <Label variant="title" flexShrink={1}>Proscenium UI</Label>
                     <Badge count={preset.tag} tone="accent" />
                   </Row>
-                  <Label variant="caption" tone="muted">
-                    Squircle clipping · Pango metrics · Zero-jitter hover · Right-click for menu
-                  </Label>
+                  <Row gap={8}>
+                    <Button label="Theme ↻" variant="secondary" size="small" onPress={cycleTheme} />
+                    <Button
+                      label="Menu ▾"
+                      variant="tinted"
+                      size="small"
+                      onPress={() => setMenuAt({ x: Math.min(output.width - 210, pad + 60), y: 90 })}
+                    />
+                    <Button label="Dialog" variant="filled" size="small" onPress={() => setDialogOpen(true)} />
+                  </Row>
                 </Column>
-                <Tooltip label="Cycle color & geometry theme">
-                  <Button
-                    label="Theme ↻"
-                    variant="secondary"
-                    size="small"
-                    onPress={cycleTheme}
-                  />
-                </Tooltip>
-                <Tooltip label="Open context menu">
-                  <Button
-                    label="Menu ▾"
-                    variant="tinted"
-                    size="small"
-                    onPress={() => setMenuAt({ x: output.width * 0.65, y: 120 })}
-                  />
-                </Tooltip>
-                <Button label="Dialog" variant="filled" size="small" onPress={() => setDialogOpen(true)} />
-              </Row>
+              ) : (
+                <Row paddingX={20} paddingY={14} gap={12}>
+                  <Column gap={2} flexGrow={1} flexShrink={1} minWidth={0}>
+                    <Row gap={8}>
+                      <Label variant="title">Proscenium Native UI</Label>
+                      <Badge count={preset.tag} tone="accent" />
+                    </Row>
+                    <Label variant="caption" tone="muted">
+                      Squircle clipping · Pango metrics · Zero-jitter hover · Right-click for menu
+                    </Label>
+                  </Column>
+                  <Tooltip label="Cycle color & geometry theme">
+                    <Button
+                      label="Theme ↻"
+                      variant="secondary"
+                      size="small"
+                      onPress={cycleTheme}
+                    />
+                  </Tooltip>
+                  <Tooltip label="Open context menu">
+                    <Button
+                      label="Menu ▾"
+                      variant="tinted"
+                      size="small"
+                      onPress={() => setMenuAt({ x: output.width * 0.65, y: 120 })}
+                    />
+                  </Tooltip>
+                  <Button label="Dialog" variant="filled" size="small" onPress={() => setDialogOpen(true)} />
+                </Row>
+              )}
 
               <Divider />
 
-              <Row paddingX={20} paddingY={12} gap={12}>
-                <SegmentedControl
-                  value={themeKey}
-                  onChange={selectTheme}
-                  options={themeOrder.map((key) => ({ value: key, label: themes[key].label }))}
-                />
-                <Spacer />
-                <SegmentedControl
-                  value={segment}
-                  onChange={setSegment}
-                  options={[
-                    { value: "controls", label: "Controls" },
-                    { value: "editor", label: "Text Editing" },
-                    { value: "scroll", label: "Scroll Physics" },
-                  ]}
-                />
-              </Row>
+              {compact ? (
+                <Column paddingX={14} paddingY={10} gap={8}>
+                  <SegmentedControl
+                    value={themeKey}
+                    onChange={selectTheme}
+                    options={themeOrder.map((key) => ({ value: key, label: themes[key].label }))}
+                  />
+                  <SegmentedControl
+                    value={segment}
+                    onChange={setSegment}
+                    options={[
+                      { value: "controls", label: "Controls" },
+                      { value: "editor", label: "Editor" },
+                      { value: "scroll", label: "Scroll" },
+                    ]}
+                  />
+                </Column>
+              ) : (
+                <Row paddingX={20} paddingY={12} gap={12}>
+                  <SegmentedControl
+                    value={themeKey}
+                    onChange={selectTheme}
+                    options={themeOrder.map((key) => ({ value: key, label: themes[key].label }))}
+                  />
+                  <Spacer />
+                  <SegmentedControl
+                    value={segment}
+                    onChange={setSegment}
+                    options={[
+                      { value: "controls", label: "Controls" },
+                      { value: "editor", label: "Text Editing" },
+                      { value: "scroll", label: "Scroll Physics" },
+                    ]}
+                  />
+                </Row>
+              )}
 
               <Divider />
 
-              <Box padding={20} gap={18} flexDirection="column">
+              <Box padding={compact ? 14 : 20} gap={compact ? 12 : 18} flexDirection="column">
                 {segment === "controls" && (
-                  <Column gap={16}>
-                    <Row gap={14}>
-                      <Switch
-                        value={toggle}
-                        onValueChange={(v) => {
-                          setToggle(v);
-                          say({ label: "Switch", detail: v ? "On" : "Off", dot: v ? "on" : "off" });
-                        }}
-                      />
-                      <Checkbox value={checked} onValueChange={setChecked} label="Squircle clip & focus rings" />
-                      <Spacer />
-                      <Checkbox value={indeterminate} onValueChange={setIndeterminate} label="Indeterminate bar" />
-                    </Row>
-                    <Row gap={14}>
-                      <Label variant="strong" width={68}>Progress</Label>
-                      <Slider value={progress} onValueChange={(v) => { setProgress(v); setIndeterminate(false); }} width={260} />
-                      <Label tone="muted" width={40} align="end">{`${Math.round(progress * 100)}%`}</Label>
-                      <Spacer />
-                      <ProgressBar value={indeterminate ? null : progress} width={230} />
-                    </Row>
-                    <Row gap={10}>
-                      <Button label="Secondary" variant="secondary" onPress={() => say({ label: "Secondary", dot: "on" })} />
-                      <Button label="Tinted" variant="tinted" onPress={() => say({ label: "Tinted", dot: "on" })} />
-                      <Button label="Filled" variant="filled" onPress={() => say({ label: "Filled", dot: "on" })} />
-                      <Button label="Selected" selected onPress={() => say({ label: "Selected", dot: "on" })} />
-                      <Button label="Plain" variant="plain" onPress={() => say({ label: "Plain", dot: "on" })} />
-                      <Button label="Disabled" variant="secondary" disabled />
-                    </Row>
+                  <Column gap={compact ? 12 : 16}>
+                    {compact ? (
+                      <Column gap={10}>
+                        <Row gap={12}>
+                          <Switch
+                            value={toggle}
+                            onValueChange={(v) => {
+                              setToggle(v);
+                              say({ label: "Switch", detail: v ? "On" : "Off", dot: v ? "on" : "off" });
+                            }}
+                          />
+                          <Checkbox value={checked} onValueChange={setChecked} label="Squircle clip & focus rings" />
+                        </Row>
+                        <Checkbox value={indeterminate} onValueChange={setIndeterminate} label="Indeterminate bar" />
+                      </Column>
+                    ) : (
+                      <Row gap={14}>
+                        <Switch
+                          value={toggle}
+                          onValueChange={(v) => {
+                            setToggle(v);
+                            say({ label: "Switch", detail: v ? "On" : "Off", dot: v ? "on" : "off" });
+                          }}
+                        />
+                        <Checkbox value={checked} onValueChange={setChecked} label="Squircle clip & focus rings" />
+                        <Spacer />
+                        <Checkbox value={indeterminate} onValueChange={setIndeterminate} label="Indeterminate bar" />
+                      </Row>
+                    )}
+
+                    {compact ? (
+                      <Column gap={10}>
+                        <Row gap={10}>
+                          <Label variant="strong" width={64}>Slider</Label>
+                          <Slider value={progress} onValueChange={(v) => { setProgress(v); setIndeterminate(false); }} width={meterWidth} />
+                          <Label tone="muted" width={38} align="end">{`${Math.round(progress * 100)}%`}</Label>
+                        </Row>
+                        <Row gap={10}>
+                          <Label variant="strong" width={64}>Progress</Label>
+                          <ProgressBar value={indeterminate ? null : progress} width={meterWidth} />
+                        </Row>
+                      </Column>
+                    ) : (
+                      <Row gap={14}>
+                        <Label variant="strong" width={68}>Progress</Label>
+                        <Slider value={progress} onValueChange={(v) => { setProgress(v); setIndeterminate(false); }} width={meterWidth} />
+                        <Label tone="muted" width={40} align="end">{`${Math.round(progress * 100)}%`}</Label>
+                        <Spacer />
+                        <ProgressBar value={indeterminate ? null : progress} width={meterWidth} />
+                      </Row>
+                    )}
+
+                    {compact ? (
+                      <Column gap={8}>
+                        <Row gap={8}>
+                          <Button label="Secondary" variant="secondary" onPress={() => say({ label: "Secondary", dot: "on" })} />
+                          <Button label="Tinted" variant="tinted" onPress={() => say({ label: "Tinted", dot: "on" })} />
+                          <Button label="Filled" variant="filled" onPress={() => say({ label: "Filled", dot: "on" })} />
+                        </Row>
+                        <Row gap={8}>
+                          <Button label="Selected" selected onPress={() => say({ label: "Selected", dot: "on" })} />
+                          <Button label="Plain" variant="plain" onPress={() => say({ label: "Plain", dot: "on" })} />
+                          <Button label="Disabled" variant="secondary" disabled />
+                        </Row>
+                      </Column>
+                    ) : (
+                      <Row gap={10}>
+                        <Button label="Secondary" variant="secondary" onPress={() => say({ label: "Secondary", dot: "on" })} />
+                        <Button label="Tinted" variant="tinted" onPress={() => say({ label: "Tinted", dot: "on" })} />
+                        <Button label="Filled" variant="filled" onPress={() => say({ label: "Filled", dot: "on" })} />
+                        <Button label="Selected" selected onPress={() => say({ label: "Selected", dot: "on" })} />
+                        <Button label="Plain" variant="plain" onPress={() => say({ label: "Plain", dot: "on" })} />
+                        <Button label="Disabled" variant="secondary" disabled />
+                      </Row>
+                    )}
                   </Column>
                 )}
 
@@ -288,7 +379,7 @@ export default function World() {
                       value={notes}
                       onChangeText={setNotes}
                       multiline
-                      maxLines={5}
+                      maxLines={compact ? 4 : 5}
                       placeholder="Write notes..."
                       width="100%"
                     />
@@ -296,7 +387,7 @@ export default function World() {
                 )}
 
                 {segment === "scroll" && (
-                  <Surface variant="card" height={240} clip width="100%">
+                  <Surface variant="card" height={scrollHeight} clip width="100%">
                     <ScrollView focusable flexGrow={1} contentStyle={{ padding: 10, gap: 6 }}>
                       {items.map((item) => (
                         <Row key={item.id} paddingX={12} paddingY={8} radius={preset.theme.radii.sm} fill={preset.theme.colors.hover} gap={10}>

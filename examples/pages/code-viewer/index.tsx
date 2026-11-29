@@ -8,7 +8,7 @@
  * and the world passes it back as `treeOpen`.
  */
 
-import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { cx, sendMessage } from "../shared.js";
 import { useWorldChannel, type Reply } from "./channel.js";
 import { Editor } from "./Editor.js";
@@ -22,6 +22,8 @@ export interface CodeViewerProps {
   seq?: number;
   path?: string | null;
   treeOpen?: boolean;
+  dark?: boolean;
+  themePreset?: "obsidian" | "slate" | "light" | "paper";
   /** A place in a file the finder jumped to. */
   jump?: { path: string; line?: number; column?: number; length?: number; seq: number } | null;
 }
@@ -98,7 +100,29 @@ function useWidth() {
   return width;
 }
 
-export default function CodeViewer({ reply = null, root = "", title = "", seq = 0, path = null, treeOpen: wantTree = true, jump = null }: CodeViewerProps) {
+function IconSvg({ d }: { d: string }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d={d} />
+    </svg>
+  );
+}
+
+/** Pick a meaningful source file to open by default instead of generated bundles or lockfiles. */
+function pickInitialChangedFile(changed: readonly string[], changes: Record<string, string>): string | null {
+  const skip = /(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|remote-client\.js)$|\.min\.(?:js|css)$|\.map$/i;
+  const readable = changed.filter((p) => !skip.test(p));
+  const modified = readable.find((p) => changes[p] === "M");
+  return modified ?? readable[0] ?? changed[0] ?? null;
+}
+
+interface FileGitState {
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+}
+
+export default function CodeViewer({ reply = null, root = "", title = "", seq = 0, path = null, treeOpen: wantTree = true, dark = false, themePreset, jump = null }: CodeViewerProps) {
   const width = useWidth();
   const narrow = width < roomForTree;
   // Narrow, the tree opens over the code as a drawer, and closes once a file is chosen.
@@ -117,6 +141,27 @@ export default function CodeViewer({ reply = null, root = "", title = "", seq = 
   const [changedOnly, setChangedOnly] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const [source, setSource] = useState(false);
+  const [wrap, setWrap] = useState(() => width < 640);
+  const [wrapTouched, setWrapTouched] = useState(false);
+  const [hunkInfo, setHunkInfo] = useState<{ count: number; current: number }>({ count: 0, current: 0 });
+  const [hunkAction, setHunkAction] = useState<{ dir: "next" | "prev"; seq: number } | null>(null);
+  const [gitState, setGitState] = useState<FileGitState | null>(null);
+  const [revertArmed, setRevertArmed] = useState(false);
+  const [gitBusy, setGitBusy] = useState(false);
+
+  useEffect(() => {
+    if (!wrapTouched) setWrap(width < 640);
+  }, [width, wrapTouched]);
+
+  useEffect(() => {
+    if (!revertArmed) return;
+    const t = setTimeout(() => setRevertArmed(false), 3500);
+    return () => clearTimeout(t);
+  }, [revertArmed]);
+
+  useEffect(() => {
+    setRevertArmed(false);
+  }, [path, root]);
   // The tree's right-click menu: what it is for and where it opened.
   const [menu, setMenu] = useState<{ path: string; directory: boolean; x: number; y: number } | null>(null);
   const [filter, setFilter] = useState("");
@@ -147,17 +192,22 @@ export default function CodeViewer({ reply = null, root = "", title = "", seq = 
     if (!root || !path) {
       setFile(null);
       setOriginal(null);
+      setGitState(null);
+      setHunkInfo({ count: 0, current: 0 });
       return;
     }
     let current = true;
     Promise.all([
       request<OpenFile>("file", { root, path }),
       diffing ? request<string>("original", { root, path }) : null,
+      path in changes ? request<FileGitState>("fileStatus", { root, path }) : null,
     ]).then(
-      ([next, head]) => {
+      ([next, head, st]) => {
         if (!current) return;
         setFile(next);
         setOriginal(head);
+        setGitState(st);
+        if (!diffing) setHunkInfo({ count: 0, current: 0 });
         setFailure(null);
       },
       (error: Error) => current && setFailure(error.message),
@@ -167,11 +217,24 @@ export default function CodeViewer({ reply = null, root = "", title = "", seq = 
     };
   }, [root, path, seq, diffing]);
 
+  const autoOpened = useRef<string | null>(null);
+
   // A new worktree starts with the directories of its changes open, once its tree arrives.
+  // If no file is selected yet and there are git changes, automatically open the first changed file's diff.
   useEffect(() => {
     setOpen(new Set([...changed, ...(path ? [path] : [])].flatMap(ancestors)));
     setFilter("");
-    setShowDiff(false);
+    if (listing?.root === root && !path && changed.length > 0 && autoOpened.current !== root) {
+      const initial = pickInitialChangedFile(changed, changes);
+      autoOpened.current = root;
+      setChangedOnly(true);
+      if (initial) {
+        setShowDiff(true);
+        sendMessage({ name: "open", value: initial });
+      }
+    } else {
+      setShowDiff(false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listing?.root]);
 
@@ -190,7 +253,8 @@ export default function CodeViewer({ reply = null, root = "", title = "", seq = 
 
   function choose(next: string) {
     setDrawer(false);
-    if (!(next in changes)) setShowDiff(false);
+    if (next in changes && changedOnly) setShowDiff(true);
+    else if (!(next in changes)) setShowDiff(false);
     sendMessage({ name: "open", value: next });
   }
 
@@ -252,10 +316,52 @@ export default function CodeViewer({ reply = null, root = "", title = "", seq = 
   const previewing = markdown && !source && !diffing;
   const image = (target: string) => request<string>("image", { root, path: target });
 
+  const stepHunk = (dir: "next" | "prev") => {
+    setHunkAction({ dir, seq: Date.now() + Math.random() });
+  };
+
+  const runGitAction = async (action: "stage" | "unstage" | "revert") => {
+    if (!root || !file || gitBusy) return;
+    if (action === "revert" && !revertArmed) {
+      setRevertArmed(true);
+      return;
+    }
+    setRevertArmed(false);
+    setGitBusy(true);
+    try {
+      await request(action, { root, path: file.path });
+      const [nextListing, st] = await Promise.all([
+        request<Listing>("list", { root }),
+        request<FileGitState>("fileStatus", { root, path: file.path }),
+      ]);
+      setListing({ ...nextListing, root });
+      setGitState(st);
+    } catch (error) {
+      setFailure((error as Error).message);
+    } finally {
+      setGitBusy(false);
+    }
+  };
+
   // Projectile's keys, wherever the page has the keyboard: the finder is the world's, over everything.
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") setMenu(null);
+      if (event.key === "Escape") {
+        setMenu(null);
+        setRevertArmed(false);
+      }
+      if (event.altKey && !event.ctrlKey && diffing) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          stepHunk("next");
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          stepHunk("prev");
+          return;
+        }
+      }
       if (!event.ctrlKey || event.altKey) return;
       const key = event.key.toLowerCase();
       if (key === "p" && !event.shiftKey) sendMessage({ name: "finder", value: "files" });
@@ -266,19 +372,21 @@ export default function CodeViewer({ reply = null, root = "", title = "", seq = 
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, []);
+  }, [diffing]);
 
   const setTree = (next: boolean) => (narrow ? setDrawer(next) : sendMessage({ name: "tree", value: next }));
 
   return (
-    <div className="viewer" onClick={() => menu && setMenu(null)}>
+    <div className={cx("viewer", dark && "dark", themePreset && `theme-${themePreset}`)} onClick={() => menu && setMenu(null)}>
       <aside className={cx("tree", !treeOpen && "folded", narrow && "drawer")}>
         <header>
           <div className="title-row">
             <div className="project" title={root} onContextMenu={(event) => openMenu(event, "", true)}>
               {title || root.split("/").pop()}
             </div>
-            <button className="icon" title="Hide the file tree" onClick={() => setTree(false)}>«</button>
+            <button className="icon" title="Hide the file tree" onClick={() => setTree(false)}>
+              <IconSvg d="M15 6l-6 6 6 6" />
+            </button>
           </div>
           <input
             className="filter"
@@ -304,24 +412,79 @@ export default function CodeViewer({ reply = null, root = "", title = "", seq = 
       <section className="code">
         <header>
           {!treeOpen && (
-            <button className="icon" title="Show the file tree" onClick={() => setTree(true)}>»</button>
+            <button className="icon" title="Show the file tree" onClick={() => setTree(true)}>
+              <IconSvg d="M9 6l6 6-6 6" />
+            </button>
           )}
           <span className="path">{failure ? failure : file ? file.path : loading ? "Loading…" : "Choose a file"}</span>
           {file?.truncated && <span className="note">first 512 KB</span>}
           {file && (
-            <button className="icon" title="Open with the default app (xdg-open)" onClick={() => external(file.path)}>↗</button>
+            <button className="icon" title="Open with default app (xdg-open)" onClick={() => external(file.path)}>
+              <IconSvg d="M7 17L17 7M9 7h8v8" />
+            </button>
           )}
-          <button className="icon" title="Find a file (Ctrl+P); search the project (Ctrl+Shift+F)"
-                  onClick={() => sendMessage({ name: "finder", value: "files" })}>⌕</button>
+          <button
+            className="icon"
+            title="Find a file (Ctrl+P); search the project (Ctrl+Shift+F)"
+            onClick={() => sendMessage({ name: "finder", value: "files" })}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="11" cy="11" r="6.5" />
+              <path d="M16 16l4.5 4.5" />
+            </svg>
+          </button>
+          {file && !file.binary && !previewing && (
+            <button
+              className={cx("diff-toggle", wrap && "on")}
+              title="Toggle line wrapping"
+              onClick={() => {
+                setWrapTouched(true);
+                setWrap((w) => !w);
+              }}
+            >
+              Wrap
+            </button>
+          )}
           {markdown && !diffing && (
             <button className={cx("diff-toggle", !source && "on")} onClick={() => setSource(!source)}>
               {source ? "Source" : "Preview"}
             </button>
           )}
+          {diffing && hunkInfo.count > 0 && (
+            <div className="hunk-nav">
+              <button className="icon" title="Previous Hunk (Alt+Up)" onClick={() => stepHunk("prev")}>
+                <IconSvg d="M18 15l-6-6-6 6" />
+              </button>
+              <span className="hunk-count">{`${hunkInfo.current || 1}/${hunkInfo.count}`}</span>
+              <button className="icon" title="Next Hunk (Alt+Down)" onClick={() => stepHunk("next")}>
+                <IconSvg d="M6 9l6 6 6-6" />
+              </button>
+            </div>
+          )}
           {file && file.path in changes && (
-            <button className={cx("diff-toggle", showDiff && "on")} onClick={() => setShowDiff(!showDiff)}>
-              Diff
-            </button>
+            <>
+              <button
+                className={cx("diff-toggle git-btn", gitState?.staged && "staged")}
+                disabled={gitBusy}
+                title={gitState?.staged ? "Unstage file" : "Stage file"}
+                onClick={() => void runGitAction(gitState?.staged ? "unstage" : "stage")}
+              >
+                {gitState?.staged ? "Staged" : "Stage"}
+              </button>
+              {!gitState?.untracked && (
+                <button
+                  className={cx("diff-toggle git-btn danger", revertArmed && "armed")}
+                  disabled={gitBusy}
+                  title="Discard unstaged changes to HEAD"
+                  onClick={() => void runGitAction("revert")}
+                >
+                  {revertArmed ? "Confirm?" : "Revert"}
+                </button>
+              )}
+              <button className={cx("diff-toggle", showDiff && "on")} onClick={() => setShowDiff(!showDiff)}>
+                Diff
+              </button>
+            </>
           )}
         </header>
         <div className="scroll">
@@ -331,7 +494,11 @@ export default function CodeViewer({ reply = null, root = "", title = "", seq = 
           ) : file && !file.binary ? (
             <Editor path={file.path} content={file.content}
                     original={diffing && original !== null ? original : null}
-                    jump={jump && jump.path === file.path ? jump : null} />
+                    dark={dark}
+                    wrap={wrap}
+                    jump={jump && jump.path === file.path ? jump : null}
+                    hunkAction={diffing ? hunkAction : null}
+                    onHunkInfo={setHunkInfo} />
           ) : file ? (
             <div className="empty">
               <div className="binary">
@@ -341,7 +508,23 @@ export default function CodeViewer({ reply = null, root = "", title = "", seq = 
             </div>
           ) : (
             <div className="empty">
-              {changed.length ? `${changed.length} changed file${changed.length === 1 ? "" : "s"} in this session` : "No changes yet"}
+              {changed.length ? (
+                <div className="binary">
+                  <span>{`${changed.length} changed file${changed.length === 1 ? "" : "s"} in this session`}</span>
+                  <button
+                    className="diff-toggle on"
+                    onClick={() => {
+                      setChangedOnly(true);
+                      if (narrow) setDrawer(true);
+                      else sendMessage({ name: "tree", value: true });
+                    }}
+                  >
+                    Browse Changed Files
+                  </button>
+                </div>
+              ) : (
+                "No changes yet"
+              )}
             </div>
           )}
           </Contained>

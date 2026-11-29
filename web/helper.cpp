@@ -157,6 +157,7 @@ class App final : public CefApp, public CefRenderProcessHandler {
         // portal does not provide font settings. GTK3 supplies that API, including
         // in a compositor's first session and isolated portal tests.
         line->AppendSwitchWithValue("gtk-version", "3");
+        line->AppendSwitch("disable-lcd-text");
         line->AppendSwitch("disable-background-networking");
         line->AppendSwitch("disable-component-update");
         line->AppendSwitch("disable-sync");

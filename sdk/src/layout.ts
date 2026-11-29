@@ -140,6 +140,10 @@ export function applyLayoutStyle(node: Node, style: Style, container: boolean): 
   node.setPositionType(absolute ? PositionType.Absolute : PositionType.Relative);
   node.setPosition(Edge.Left, typeof style.x === "number" ? style.x : undefined);
   node.setPosition(Edge.Top, typeof style.y === "number" ? style.y : undefined);
+  node.setPosition(Edge.Right, typeof style.right === "number" ? style.right : undefined);
+  node.setPosition(Edge.Bottom, typeof style.bottom === "number" ? style.bottom : undefined);
+  // A border takes room inside the box, as with CSS `box-sizing: border-box`.
+  node.setBorder(Edge.All, typeof style.borderWidth === "number" ? style.borderWidth : undefined);
   node.setDisplay(style.display === "none" ? Display.None : Display.Flex);
 
   node.setWidth(length(style.width) ?? "auto");
@@ -274,14 +278,34 @@ function estimate(props: WireProps): Size {
   return { width: wrapped, height: lines.length * size * 1.3 };
 }
 
-/** A Yoga measure function sizing a text node from METRICS. */
-export function textMeasure(metrics: TextMetrics, wire: () => WireProps) {
-  return (width: number, widthMode: MeasureMode): Size => {
+/**
+ * What CSS adds to the height of text with a `lineHeight`: Pango puts the extra
+ * between lines, CSS half above and half below each, so the first and last
+ * lines' halves are missing. Zero without a line height.
+ */
+export function leading(metrics: TextMetrics, wire: WireProps): number {
+  if (typeof wire.lineHeight !== "number") return 0;
+  const line: WireProps = { text: "x" };
+  for (const key of ["font", "fontSize", "fontWeight", "italic"] as const) {
+    if (wire[key] !== undefined) line[key] = wire[key] as WireValue;
+  }
+  const size = typeof wire.fontSize === "number" ? wire.fontSize : 14;
+  return wire.lineHeight * size - metrics.measure(line).height;
+}
+
+/** A Yoga measure function sizing a text node from METRICS; with CSS, as CSS sizes its lines. */
+export function textMeasure(metrics: TextMetrics, wire: () => WireProps, css = false) {
+  const measure = (width: number, widthMode: MeasureMode): Size => {
     const props = wire();
     const natural = metrics.measure(props);
     if (widthMode === MeasureMode.Undefined || natural.width <= width) return natural;
     // A single line ellipsizes instead of wrapping.
     if (props.maxLines === 1) return { width, height: natural.height };
     return metrics.measure(props, width);
+  };
+  if (!css) return measure;
+  return (width: number, widthMode: MeasureMode): Size => {
+    const size = measure(width, widthMode);
+    return { width: size.width, height: size.height + leading(metrics, wire()) };
   };
 }

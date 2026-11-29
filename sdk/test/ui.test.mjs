@@ -10,28 +10,55 @@ import { Container, createRoot, reconciler } from "../dist/host.js";
 import { decay, spring } from "../dist/motion.js";
 import { backdropBlur, boxPaint, boxShadow } from "../dist/shader.js";
 import {
+  addDockTab,
   blurAll,
   Button,
   Checkbox,
+  CommandPalette,
+  computeDockDropZone,
+  computeSplitRects,
+  createPane,
+  crispLightTheme,
   darkTheme,
   Dialog,
+  DockLayout,
+  DragOverlay,
+  DragProvider,
+  dropDockTab,
+  findDockPane,
+  findTabPane,
   focusNext,
   focusPrevious,
   FocusScope,
+  fuzzyMatchCommand,
+  Kbd,
+  layoutDockTree,
   lightTheme,
+  listDockPanes,
   Menu,
+  obsidianTheme,
   paperTheme,
   Pressable,
   ProgressBar,
+  removeDockTab,
+  reorderDockTab,
   ScrollView,
   SegmentedControl,
+  setDockActiveTab,
   slateTheme,
   Slider,
+  SplitPane,
+  StatusBar,
+  StatusBarItem,
   Surface,
   Switch,
+  TabBar,
   TextField,
   ThemeProvider,
+  useDraggable,
+  useDropZone,
   useFocusable,
+  withDensity,
 } from "../dist/ui/index.js";
 import { dispatchFocusInput, dispatchFocusKey, getFocusedId, resetFocusForTest } from "../dist/ui/focus.js";
 
@@ -466,6 +493,227 @@ test("Controls keep identical layout width/height on hover, press, and focusVisi
     }
     act(() => blurAll());
   }
+
+  unmount();
+  resetFocusForTest();
+});
+
+test("GPUI/Rune themes, withDensity cache, Pressable clearHoverOnPress, Kbd, StatusBar, and CommandPalette", () => {
+  resetFocusForTest();
+  const { container, render, act, unmount } = mount();
+
+  assert.equal(obsidianTheme.density, "compact");
+  assert.equal(obsidianTheme.surfaceBlur, 0);
+  assert.equal(crispLightTheme.density, "compact");
+  assert.equal(crispLightTheme.surfaceBlur, 0);
+  assert.equal(withDensity(obsidianTheme, "compact"), obsidianTheme);
+  const comfyObsidian = withDensity(obsidianTheme, "comfortable");
+  assert.equal(comfyObsidian.density, "comfortable");
+  assert.equal(withDensity(obsidianTheme, "comfortable"), comfyObsidian);
+
+  // fuzzyMatchCommand scoring
+  const sampleCmd = { id: "a", title: "Toggle Theme Preset", category: "Appearance", keywords: ["dark", "slate"], onSelect: () => {} };
+  assert.equal(fuzzyMatchCommand("", sampleCmd), 0);
+  assert.ok(fuzzyMatchCommand("toggle", sampleCmd) > fuzzyMatchCommand("ttp", sampleCmd));
+  assert.ok(fuzzyMatchCommand("slate", sampleCmd) > 0);
+  assert.equal(fuzzyMatchCommand("zzzz", sampleCmd), -1);
+
+  // Pressable clearHoverOnPress clears hover state when pressed
+  const hoverHistory = [];
+  let fired = 0;
+  render(h(Pressable, {
+    clearHoverOnPress: true,
+    onHoverChange: (v) => hoverHistory.push(v),
+    onPress: () => fired++,
+    style: { width: 80, height: 24 },
+  }));
+  const hitNode = findNodes(container.children[0], (n) => n.handlers.has("pointerdown")).at(-1);
+  act(() => container.dispatch({ type: "event", node: hitNode.id, name: "pointerenter", from: 0, "local-x": 5, "local-y": 5 }));
+  act(() => container.dispatch({ type: "event", node: hitNode.id, name: "pointerdown", button: 272, "click-count": 1, "local-x": 5, "local-y": 5 }));
+  act(() => container.dispatch({ type: "event", node: hitNode.id, name: "pointerup", button: 272, "local-x": 5, "local-y": 5 }));
+  assert.equal(fired, 1);
+  assert.deepEqual(hoverHistory, [true, false]);
+
+  // Kbd + StatusBar + StatusBarItem
+  let barClicked = false;
+  render(h(ThemeProvider, { theme: obsidianTheme },
+    h(StatusBar, {
+      left: h(StatusBarItem, { dot: "#10b981", label: "main", detail: "+4 -1", onPress: () => { barClicked = true; } }),
+      right: h(Kbd, { keys: "Super+Shift+P" }),
+    })));
+  const barTexts = findNodes(container.children[0], (n) => n.type === "text").map((n) => n.wire.text);
+  assert.ok(barTexts.includes("main"));
+  assert.ok(barTexts.includes("⌘"));
+  assert.ok(barTexts.includes("⇧"));
+  assert.ok(barTexts.includes("P"));
+  const barHit = findNodes(container.children[0], (n) => n.handlers.has("pointerup")).at(0);
+  act(() => container.dispatch({ type: "event", node: barHit.id, name: "pointerdown", button: 272, "click-count": 1, "local-x": 5, "local-y": 5 }));
+  act(() => container.dispatch({ type: "event", node: barHit.id, name: "pointerup", button: 272, "local-x": 5, "local-y": 5 }));
+  assert.equal(barClicked, true);
+
+  // CommandPalette keyboard navigation and execution
+  let ran = null;
+  let closed = false;
+  render(h(ThemeProvider, { theme: obsidianTheme },
+    h(CommandPalette, {
+      open: true,
+      bounds: { x: 0, y: 0, width: 900, height: 600 },
+      onClose: () => { closed = true; },
+      commands: [
+        { id: "first", title: "First Command", shortcut: "Super+1", onSelect: () => { ran = "first"; } },
+        { id: "second", title: "Second Command", subtitle: "Workspace action", onSelect: () => { ran = "second"; } },
+      ],
+    })));
+  act(() => dispatchFocusKey(keyEvent("Down")));
+  act(() => dispatchFocusKey(keyEvent("Return")));
+  assert.equal(ran, "second");
+  assert.equal(closed, true);
+
+  // computeSplitRects & SplitPane
+  const hLayout = computeSplitRects({ x: 10, y: 20, width: 1001, height: 500 }, "horizontal", 0.5, { minFirst: 200, minSecond: 200 });
+  assert.equal(hLayout.first.width, 500);
+  assert.equal(hLayout.divider.x, 510);
+  assert.equal(hLayout.second.x, 511);
+  assert.equal(hLayout.second.width, 500);
+
+  const clampedV = computeSplitRects({ x: 0, y: 0, width: 400, height: 301 }, "vertical", 0.01, { minFirst: 100, minSecond: 120 });
+  assert.equal(clampedV.first.height, 100);
+  assert.equal(clampedV.second.height, 200);
+
+  let updatedRatio = null;
+  render(h(ThemeProvider, { theme: obsidianTheme },
+    h(SplitPane, {
+      bounds: { x: 0, y: 0, width: 801, height: 400 },
+      ratio: 0.5,
+      onRatioChange: (r) => { updatedRatio = r; },
+      renderFirst: (rect) => h("box", { ...rect }),
+      renderSecond: (rect) => h("box", { ...rect }),
+    })));
+  assert.equal(updatedRatio, null);
+  assert.equal(container.children[0].wire.width, 400);
+  assert.equal(container.children[1].wire.x, 401);
+
+  unmount();
+  resetFocusForTest();
+});
+
+test("Dock tree operations (layout, drop zones, split, merge, reorder, prune) & DragProvider/TabBar", () => {
+  resetFocusForTest();
+  const { container, render, act, unmount } = mount();
+
+  // 1. Pure Dock tree operations
+  let tree = createPane("p1", ["code", "a", "b"], "code");
+  tree = reorderDockTab(tree, "p1", "code", 3);
+  assert.deepEqual(findDockPane(tree, "p1").tabs, ["a", "b", "code"]);
+
+  // Split right with "code" -> p1 keeps ["a", "b"], new pane holds ["code"]
+  tree = dropDockTab(tree, "code", "p1", "right");
+  const panesAfterRight = listDockPanes(tree);
+  assert.equal(panesAfterRight.length, 2);
+  assert.equal(tree.type, "split");
+  assert.equal(tree.orientation, "horizontal");
+  assert.deepEqual(panesAfterRight[0].tabs, ["a", "b"]);
+  assert.deepEqual(panesAfterRight[1].tabs, ["code"]);
+
+  // Split bottom on second pane using "b" from first pane -> 3 panes
+  const secondPaneId = panesAfterRight[1].id;
+  tree = dropDockTab(tree, "b", secondPaneId, "bottom");
+  assert.equal(listDockPanes(tree).length, 3);
+  assert.equal(findTabPane(tree, "b").activeTab, "b");
+
+  // Drop last remaining tab "a" into center of "code" pane -> p1 becomes empty and is pruned back to 2 panes
+  tree = dropDockTab(tree, "a", secondPaneId, "center", 0);
+  assert.equal(listDockPanes(tree).length, 2);
+  assert.deepEqual(findDockPane(tree, secondPaneId).tabs, ["a", "code"]);
+
+  // Drop-zone geometry check (outer 26% edge vs center)
+  const zoneBox = { x: 100, y: 50, width: 400, height: 200 };
+  assert.equal(computeDockDropZone(zoneBox, 110, 150).zone, "left");
+  assert.equal(computeDockDropZone(zoneBox, 490, 150).zone, "right");
+  assert.equal(computeDockDropZone(zoneBox, 300, 60).zone, "top");
+  assert.equal(computeDockDropZone(zoneBox, 300, 240).zone, "bottom");
+  assert.equal(computeDockDropZone(zoneBox, 300, 150).zone, "center");
+
+  // Narrow mobile width skips left/right edge zones and still permits top/bottom/center
+  const narrowMobileBox = { x: 0, y: 44, width: 412, height: 600 };
+  assert.equal(
+    computeDockDropZone(narrowMobileBox, 10, 344, { minSplitWidth: 420, minSplitHeight: 260 }).zone,
+    "center",
+  );
+  assert.equal(
+    computeDockDropZone(narrowMobileBox, 206, 590, { minSplitWidth: 420, minSplitHeight: 260 }).zone,
+    "bottom",
+  );
+
+  // Layout produces rects and dividers cleanly
+  const layoutRes = layoutDockTree(tree, { x: 0, y: 0, width: 1001, height: 600 });
+  assert.equal(layoutRes.panes.length, 2);
+  assert.equal(layoutRes.dividers.length, 1);
+
+  // Removing tabs prunes until root pane remains
+  tree = removeDockTab(tree, "b");
+  assert.equal(listDockPanes(tree).length, 1);
+  tree = addDockTab(tree, "x", undefined, undefined, true);
+  tree = setDockActiveTab(tree, listDockPanes(tree)[0].id, "a");
+  assert.equal(findTabPane(tree, "a").activeTab, "a");
+
+  // 2. DragProvider threshold gating: <6px fires onPress; >=6px drags and drops cleanly onto DropZone
+  let clicked = 0;
+  let dropped = null;
+
+  function DragScene() {
+    const { dragging, handlers } = useDraggable({
+      kind: "dock-tab",
+      id: "drag-1",
+      label: "Dragged Item",
+      payload: { tabId: "tab-x", paneId: "left" },
+      onPress: () => { clicked++; },
+    });
+    useDropZone({
+      id: "drop-target",
+      rect: { x: 200, y: 0, width: 200, height: 100 },
+      accepts: (d) => d.kind === "dock-tab",
+      onDrop: (d, m) => { dropped = { id: d.id, relX: m.relX, relY: m.relY }; },
+    });
+    return h("box", { width: 400, height: 100 },
+      h("box", { width: 100, height: 30, opacity: dragging ? 0.5 : 1, ...handlers }),
+      h(DragOverlay, { bounds: { x: 0, y: 0, width: 400, height: 100 } }));
+  }
+
+  render(h(ThemeProvider, { theme: obsidianTheme }, h(DragProvider, null, h(DragScene))));
+  const srcNode = findNodes(container.children[0], (n) => n.handlers.has("pointerdown")).at(0);
+
+  // Short click (<6px) -> fires onPress, does not drop
+  act(() => container.dispatch({ type: "event", node: srcNode.id, name: "pointerdown", button: 272, "screen-x": 20, "screen-y": 15, "local-x": 20, "local-y": 15 }));
+  act(() => container.dispatch({ type: "event", node: srcNode.id, name: "pointermove", "screen-x": 22, "screen-y": 15, "local-x": 22, "local-y": 15 }));
+  act(() => container.dispatch({ type: "event", node: srcNode.id, name: "pointerup", button: 272, "screen-x": 22, "screen-y": 15, "local-x": 22, "local-y": 15 }));
+  assert.equal(clicked, 1);
+  assert.equal(dropped, null);
+
+  // Real drag (>=6px into drop-target bounds) -> triggers onDrop, does NOT fire onPress
+  act(() => container.dispatch({ type: "event", node: srcNode.id, name: "pointerdown", button: 272, "screen-x": 20, "screen-y": 15, "local-x": 20, "local-y": 15 }));
+  act(() => container.dispatch({ type: "event", node: srcNode.id, name: "pointermove", "screen-x": 250, "screen-y": 40, "local-x": 250, "local-y": 40 }));
+  act(() => container.dispatch({ type: "event", node: srcNode.id, name: "pointerup", button: 272, "screen-x": 250, "screen-y": 40, "local-x": 250, "local-y": 40 }));
+  assert.equal(clicked, 1);
+  assert.deepEqual(dropped, { id: "drag-1", relX: 50, relY: 40 });
+
+  // 3. TabBar & DockLayout render cleanly
+  render(h(ThemeProvider, { theme: obsidianTheme },
+    h(DragProvider, null,
+      h(TabBar, {
+        paneId: "main",
+        bounds: { x: 0, y: 0, width: 400, height: 30 },
+        tabs: [{ id: "t1", label: "Code", closable: false }, { id: "t2", label: "Shell", closable: true }],
+        activeId: "t1",
+        onSelect: () => {},
+      }),
+      h(DockLayout, {
+        root: createPane("main", ["t1", "t2"], "t1"),
+        bounds: { x: 0, y: 30, width: 400, height: 300 },
+        getTabItem: (id) => ({ id, label: id }),
+        renderPaneContent: () => null,
+        onChange: () => {},
+      }))));
 
   unmount();
   resetFocusForTest();

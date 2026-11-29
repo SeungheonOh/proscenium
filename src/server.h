@@ -272,10 +272,11 @@ struct server {
 
     struct wl_listener new_output, new_input, new_xdg_toplevel, new_xdg_popup, new_decoration,
         activation_request, cursor_motion, cursor_motion_absolute, cursor_button, cursor_axis,
-        cursor_frame, swipe_begin, swipe_update, swipe_end, pinch_begin, pinch_update, pinch_end,
-        hold_begin, hold_end, request_cursor, request_set_selection, request_set_primary_selection,
-        request_start_drag, start_drag, new_constraint, xwayland_ready, xwayland_new_surface,
-        cursor_shape_request, new_surface;
+        cursor_frame, cursor_touch_down, cursor_touch_up, cursor_touch_motion,
+        cursor_touch_cancel, cursor_touch_frame, swipe_begin, swipe_update, swipe_end,
+        pinch_begin, pinch_update, pinch_end, hold_begin, hold_end, request_cursor,
+        request_set_selection, request_set_primary_selection, request_start_drag, start_drag,
+        new_constraint, xwayland_ready, xwayland_new_surface, cursor_shape_request, new_surface;
 };
 
 /* Windows. */

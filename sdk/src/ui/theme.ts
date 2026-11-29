@@ -73,10 +73,12 @@ export interface ThemeColors {
 }
 
 export type TextRole = "body" | "strong" | "caption" | "title";
+export type Density = "compact" | "comfortable";
 
 export interface Theme {
   colors: ThemeColors;
   font: string;
+  density: Density;
   /**
    * Text styles by role, in pixels; a Label's `variant`. Each role's `lineHeight` puts
    * its lines a whole number of pixels apart, so no line of wrapped text sits between pixels.
@@ -113,7 +115,7 @@ export interface Theme {
   breathe: Animation;
 }
 
-const font = "Noto Sans, sans-serif";
+const font = "Ubuntu Sans, Noto Sans, sans-serif";
 
 export const lightTheme: Theme = {
   colors: {
@@ -153,6 +155,7 @@ export const lightTheme: Theme = {
     clear: "#00000000",
   },
   font,
+  density: "comfortable",
   type: {
     body: { font, size: 13, weight: 400, lineHeight: 18 / 13 },
     strong: { font, size: 13, weight: 600, lineHeight: 18 / 13 },
@@ -186,6 +189,7 @@ export const lightTheme: Theme = {
 
 /** Light text on deep obsidian frosted glass and cards. */
 export const darkTheme: Theme = createTheme({
+  density: "comfortable",
   surfaceBlur: 26,
   colors: {
     ink: "#f2f2f5",
@@ -233,6 +237,7 @@ export const darkTheme: Theme = createTheme({
 
 /** GPUI-inspired developer slate theme: crisp opaque surfaces, sharp precision radii, cyan accents, fast zero-bounce springs. */
 export const slateTheme: Theme = createTheme({
+  density: "compact",
   surfaceBlur: 0,
   radii: { sm: 4, md: 6, lg: 8 },
   colors: {
@@ -294,6 +299,7 @@ export const slateTheme: Theme = createTheme({
 
 /** Warm Paper editorial theme: warm ivory surfaces, soft organic radii, terracotta accents, sepia hairlines. */
 export const paperTheme: Theme = createTheme({
+  density: "comfortable",
   surfaceBlur: 12,
   radii: { sm: 8, md: 12, lg: 18 },
   colors: {
@@ -340,6 +346,123 @@ export const paperTheme: Theme = createTheme({
   },
   glassBorder: { width: 1, color: { from: "#fffdf8ff", to: "#241e181a", angle: 90 } },
 });
+
+/** GPUI/Rune-grade Obsidian developer theme: opaque zinc surfaces, razor hairlines, indigo-violet accent, fast zero-bounce springs. */
+export const obsidianTheme: Theme = createTheme({
+  density: "compact",
+  surfaceBlur: 0,
+  radii: { sm: 4, md: 6, lg: 8 },
+  colors: {
+    ink: "#eceff4",
+    soft: "#c2cbd9",
+    muted: "#7e889b",
+    faint: "#525c70",
+    inverse: "#0c0e13",
+    onAccent: "#ffffff",
+    paper: "#0c0e13",
+    accent: "#7c8aff",
+    accentLight: "#9aa5ff",
+    accentHover: "#8c98ff",
+    accentPress: "#6674ee",
+    accentSoft: "#7c8aff24",
+    accentSoftHover: "#7c8aff38",
+    accentSoftPress: "#7c8aff4d",
+    accentTint: "#7c8aff22",
+    accentLine: "#7c8aff66",
+    accentClear: "#7c8aff00",
+    focusRing: "#7c8affb3",
+    selection: "#7c8aff3d",
+    scrim: "#05070bcc",
+    specular: "#ffffff26",
+    danger: "#f87171",
+    hover: "#ffffff0e",
+    press: "#ffffff1a",
+    line: "#ffffff14",
+    track: "#262b38",
+    control: "#353c4d",
+    controlHover: "#485168",
+    knob: "#eceff4",
+    raised: "#181c26",
+    glass: "#11141bf5",
+    card: "#151922",
+    cardLine: "#ffffff16",
+    clear: "#00000000",
+  },
+  shadows: {
+    pill: { color: "#00000073", blur: 6, y: 2 },
+    card: { color: "#0000005c", blur: 12, y: 4 },
+    float: { color: "#00000088", blur: 20, y: 8 },
+    knob: { color: "#00000055", blur: 2, y: 1 },
+  },
+  glassBorder: { width: 1, color: "#ffffff1c" },
+  motion: slateTheme.motion,
+}, darkTheme);
+
+/** Crisp Light developer theme: opaque white/slate surfaces, sharp precision radii, fast zero-bounce springs. */
+export const crispLightTheme: Theme = createTheme({
+  density: "compact",
+  surfaceBlur: 0,
+  radii: { sm: 4, md: 6, lg: 8 },
+  colors: {
+    ink: "#141821",
+    soft: "#334155",
+    muted: "#596375",
+    faint: "#8b95a6",
+    inverse: "#ffffff",
+    onAccent: "#ffffff",
+    paper: "#ffffff",
+    line: "#0f172a16",
+    hover: "#0f172a0a",
+    press: "#0f172a16",
+    raised: "#ffffff",
+    glass: "#f5f7fafa",
+    card: "#f5f7fa",
+    cardLine: "#0f172a18",
+  },
+  glassBorder: { width: 1, color: "#0f172a1e" },
+  motion: slateTheme.motion,
+}, lightTheme);
+
+const densityCache = new WeakMap<Theme, Partial<Record<Density, Theme>>>();
+const compactSpace: Theme["space"] = { xs: 2, sm: 3, label: 5, md: 6, lg: 10, xl: 16 };
+const comfortableSpace: Theme["space"] = { xs: 2, sm: 4, label: 6, md: 8, lg: 14, xl: 20 };
+const compactType: Theme["type"] = {
+  body: { font, size: 12.5, weight: 400, lineHeight: 17 / 12.5 },
+  strong: { font, size: 12.5, weight: 600, lineHeight: 17 / 12.5 },
+  caption: { font, size: 11.5, weight: 500, lineHeight: 15 / 11.5 },
+  title: { font, size: 14, weight: 600, lineHeight: 19 / 14 },
+};
+const comfortableType: Theme["type"] = {
+  body: { font, size: 13, weight: 400, lineHeight: 18 / 13 },
+  strong: { font, size: 13, weight: 600, lineHeight: 18 / 13 },
+  caption: { font, size: 12, weight: 500, lineHeight: 16 / 12 },
+  title: { font, size: 15, weight: 600, lineHeight: 20 / 15 },
+};
+
+/**
+ * Returns a stable Theme instance adjusted for `density` ("compact" | "comfortable"),
+ * cached per (theme, density) so `makeStyles` WeakMap caching stays intact.
+ */
+export function withDensity(theme: Theme, density: Density): Theme {
+  if (theme.density === density) return theme;
+  let byDensity = densityCache.get(theme);
+  if (!byDensity) {
+    byDensity = {};
+    densityCache.set(theme, byDensity);
+  }
+  const cached = byDensity[density];
+  if (cached) return cached;
+  const next = createTheme(
+    {
+      density,
+      space: density === "compact" ? compactSpace : comfortableSpace,
+      type: density === "compact" ? compactType : comfortableType,
+    },
+    theme,
+  );
+  byDensity[density] = next;
+  return next;
+}
 
 /** Changes to a theme: any group, and within it any entry. */
 export type ThemeOverrides = { [K in keyof Theme]?: Theme[K] extends string ? Theme[K] : Partial<Theme[K]> };

@@ -236,3 +236,101 @@ export async function listDirectories(path: string): Promise<{ base: string | nu
   });
   return { base: null, directories: (known ?? "").split("\n").filter(Boolean).slice(0, maxDirectories) };
 }
+
+export interface GitDiffStat {
+  files: number;
+  insertions: number;
+  deletions: number;
+}
+
+/** Summarizes modified/untracked files and HEAD line insertions/deletions for the workbench status bar. */
+export async function gitDiffStat(root: string): Promise<GitDiffStat> {
+  if (!root) return { files: 0, insertions: 0, deletions: 0 };
+  try {
+    const [status, numstat] = await Promise.all([
+      git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+      git(root, ["diff", "--numstat", "HEAD"]),
+    ]);
+    let files = 0;
+    if (status) {
+      const entries = status.split("\0");
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
+        if (entry.length < 4) continue;
+        files++;
+        if (entry.slice(0, 2).includes("R")) i++;
+      }
+    }
+    let insertions = 0;
+    let deletions = 0;
+    if (numstat) {
+      for (const line of numstat.split("\n")) {
+        if (!line) continue;
+        const [insRaw, delRaw] = line.split("\t");
+        const ins = Number(insRaw);
+        const del = Number(delRaw);
+        if (Number.isFinite(ins)) insertions += ins;
+        if (Number.isFinite(del)) deletions += del;
+      }
+    }
+    return { files, insertions, deletions };
+  } catch {
+    return { files: 0, insertions: 0, deletions: 0 };
+  }
+}
+
+export interface FileGitState {
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+}
+
+function insideRepo(root: string, relPath: string): string {
+  const full = resolve(root, relPath);
+  if (full !== root && !full.startsWith(root.endsWith(sep) ? root : root + sep)) {
+    throw new Error("outside worktree");
+  }
+  return full;
+}
+
+/** Reports whether RELPATH has staged, unstaged, or untracked changes in ROOT. */
+export async function fileGitState(root: string, relPath: string): Promise<FileGitState> {
+  if (!root || !relPath) return { staged: false, unstaged: false, untracked: false };
+  insideRepo(root, relPath);
+  const out = await git(root, ["status", "--porcelain=v1", "--", relPath]);
+  if (!out) return { staged: false, unstaged: false, untracked: false };
+  const line = out.split("\n").find((l) => l.length >= 3);
+  if (!line) return { staged: false, unstaged: false, untracked: false };
+  const x = line[0] ?? " ";
+  const y = line[1] ?? " ";
+  if (x === "?" && y === "?") return { staged: false, unstaged: true, untracked: true };
+  return { staged: x !== " " && x !== "?", unstaged: y !== " ", untracked: false };
+}
+
+function runGitChecked(root: string, args: string[]): Promise<void> {
+  return new Promise((done, fail) => {
+    execFile("git", ["-C", root, ...args], { timeout: 10_000 }, (error, _out, err) => {
+      if (error) fail(new Error(String(err).trim() || error.message));
+      else done();
+    });
+  });
+}
+
+export async function stageFile(root: string, relPath: string): Promise<void> {
+  insideRepo(root, relPath);
+  await runGitChecked(root, ["add", "--", relPath]);
+}
+
+export async function unstageFile(root: string, relPath: string): Promise<void> {
+  insideRepo(root, relPath);
+  await runGitChecked(root, ["reset", "HEAD", "--", relPath]);
+}
+
+export async function revertFile(root: string, relPath: string): Promise<void> {
+  insideRepo(root, relPath);
+  const tracked = await git(root, ["cat-file", "-e", `HEAD:./${relPath}`]);
+  if (tracked === null) {
+    throw new Error("Cannot revert untracked file");
+  }
+  await runGitChecked(root, ["checkout", "HEAD", "--", relPath]);
+}

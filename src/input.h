@@ -60,6 +60,8 @@ void input_install_shortcuts(struct server *server);
 void input_release_director(struct server *server);
 /* While GRAB, keys no shortcut takes go to the director instead of clients and pages. */
 void input_grab_keyboard(struct server *server, bool grab);
+/* Forward UTF-8 text (e.g. mobile keyboard/IME) directly to a keyboard-grabbed director. */
+void input_inject_text(struct server *server, const char *utf8, size_t length);
 void input_forget_window(struct server *server, struct window *window);
 void input_forget_page(struct server *server, struct web_page *page);
 void input_node_dead(struct server *server, struct node *node);

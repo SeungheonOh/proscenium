@@ -72,11 +72,14 @@ struct text_transfer {
 static void finish_read(struct selection_read *read, bool complete) {
     struct clipboard *clipboard = read->clipboard;
     if (complete && read->bytes.length) {
-        struct message message;
-        message_begin(&message, "clipboard");
-        json_key(&message.writer, "text");
-        json_string_n(&message.writer, read->bytes.data, read->bytes.length);
-        message_send(clipboard->server, &message, NULL);
+        if (link_connected(clipboard->server)) {
+            struct message message;
+            message_begin(&message, "clipboard");
+            json_key(&message.writer, "text");
+            json_string_n(&message.writer, read->bytes.data, read->bytes.length);
+            message_send(clipboard->server, &message, NULL);
+        }
+        remote_clipboard(clipboard->server, read->bytes.data, read->bytes.length);
     }
     wl_event_source_remove(read->readable);
     wl_event_source_remove(read->timer);
@@ -131,7 +134,9 @@ static void handle_set_selection(struct wl_listener *listener, void *data) {
     struct selection_read *read, *next;
     wl_list_for_each_safe(read, next, &clipboard->reads, link) finish_read(read, false);
     /* Text the director set itself is already in its history. */
-    if (!source || source->impl == &text_impl || !link_connected(server)) return;
+    if (!source || source->impl == &text_impl ||
+        (!link_connected(server) && !remote_has_viewers(server)))
+        return;
     const char *mime = NULL;
     for (size_t i = 0; i < ARRAY_LENGTH(TEXT_TYPES) && !mime; i++) {
         if (has_type(source, TEXT_TYPES[i])) mime = TEXT_TYPES[i];

@@ -80,13 +80,31 @@ compositor_deps = [
   glib, gio, gio_unix, pipewire, threads, math,
 ] + media_deps + remote_deps
 
-# The remote viewer's page, built into the binary.
+# The remote viewer's page and client bundle, built into the binary.
 python = find_program('python3')
 remote_page = custom_target(
   'remote-page.h',
   input: 'data/remote.html',
   output: 'remote-page.h',
   command: [python, files('scripts/embed-file'), 'remote_page', '@INPUT@', '@OUTPUT@'],
+)
+remote_client_js = custom_target(
+  'remote-client.h',
+  input: 'data/remote-client.js',
+  output: 'remote-client.h',
+  command: [python, files('scripts/embed-file'), 'remote_client_js', '@INPUT@', '@OUTPUT@'],
+)
+remote_icon_192 = custom_target(
+  'remote-icon-192.h',
+  input: 'data/remote-icon-192.png',
+  output: 'remote-icon-192.h',
+  command: [python, files('scripts/embed-file'), 'remote_icon_192_png', '@INPUT@', '@OUTPUT@'],
+)
+remote_icon_512 = custom_target(
+  'remote-icon-512.h',
+  input: 'data/remote-icon-512.png',
+  output: 'remote-icon-512.h',
+  command: [python, files('scripts/embed-file'), 'remote_icon_512_png', '@INPUT@', '@OUTPUT@'],
 )
 
 sources = files(
@@ -125,7 +143,7 @@ sources = files(
 
 executable(
   'proscenium',
-  sources, remote_page,
+  sources, remote_page, remote_client_js, remote_icon_192, remote_icon_512,
   include_directories: include_directories('web'),
   dependencies: compositor_deps,
   install: true,

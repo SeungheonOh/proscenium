@@ -42,15 +42,15 @@ const notch = 56;
 /** Momentum time constant (seconds), matching the compositor's fling physics. */
 const decayTau = 0.325;
 const velocityWindowSec = 0.1;
-const releaseSilenceMs = 55;
+const releaseSilenceMs = 35;
 const flingMinVelocity = 120;
 const flingMaxVelocity = 4800;
 
-/** UIKit rubber-band curve: pulls back smoothly with diminishing returns past edges. */
+/** UIKit rubber-band curve: pulls back firmly with diminishing stretch past edges. */
 function rubberBand(overscroll: number, dimension: number): number {
   if (overscroll === 0) return 0;
-  const dim = Math.max(dimension, 120);
-  return (overscroll * 0.55 * dim) / (dim + 0.55 * Math.abs(overscroll));
+  const dim = Math.min(Math.max(dimension, 100), 260);
+  return (overscroll * 0.36 * dim) / (dim + 0.36 * Math.abs(overscroll));
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -187,10 +187,10 @@ export function ScrollView({
       }
     }
 
-    // Snap back from rubber-band overscroll with elastic spring.
+    // Snap back from rubber-band overscroll crisply with a critically damped spring.
     if (cur < 0 || cur > curMax) {
       const target = clamp(cur, 0, curMax);
-      commitOffset(target, spring({ duration: 0.42, bounce: canBounce ? 0.08 : 0, velocity: -velocity }));
+      commitOffset(target, spring({ duration: 0.16, bounce: 0 }));
       return;
     }
 
@@ -201,7 +201,7 @@ export function ScrollView({
       commitOffset(Math.round(projected), decay(decayTau, { rest: 0.5 }));
     } else {
       const edge = projected < 0 ? 0 : curMax;
-      commitOffset(edge, spring({ duration: 0.36, bounce: canBounce ? 0.06 : 0, velocity: -velocity }));
+      commitOffset(edge, spring({ duration: 0.22, bounce: canBounce ? 0.04 : 0, velocity: clamp(-velocity, -1200, 1200) }));
     }
   };
 
@@ -245,12 +245,15 @@ export function ScrollView({
 
     const cur = rawOverscroll.current !== 0 ? rawOverscroll.current : offset;
     const rawNext = cur + event.delta;
+    const maxRaw = Math.max(viewExtent, 200);
     if (rawNext < 0) {
-      rawOverscroll.current = rawNext;
-      commitOffset(bounces ? rubberBand(rawNext, viewExtent) : 0, instant);
+      const clampedRaw = Math.max(rawNext, -maxRaw);
+      rawOverscroll.current = clampedRaw;
+      commitOffset(bounces ? rubberBand(clampedRaw, viewExtent) : 0, instant);
     } else if (rawNext > max) {
-      rawOverscroll.current = rawNext;
-      commitOffset(bounces ? max + rubberBand(rawNext - max, viewExtent) : max, instant);
+      const clampedRaw = Math.min(rawNext, max + maxRaw);
+      rawOverscroll.current = clampedRaw;
+      commitOffset(bounces ? max + rubberBand(clampedRaw - max, viewExtent) : max, instant);
     } else {
       rawOverscroll.current = 0;
       commitOffset(Math.round(rawNext), instant);

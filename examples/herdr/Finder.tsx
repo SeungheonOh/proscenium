@@ -25,11 +25,12 @@ interface FinderOverlayProps {
   root: string | null;
   recent: string[];
   projects: FinderProject[];
+  dark?: boolean;
   onGo: (target: FinderTarget) => void;
   onClose: () => void;
 }
 
-export function FinderOverlay({ output, open, root, recent, projects, onGo, onClose }: FinderOverlayProps) {
+export function FinderOverlay({ output, open, root, recent, projects, dark = false, onGo, onClose }: FinderOverlayProps) {
   const channel = usePageChannel(async (action, args) => {
     // Directories are anyone's, so asked without a project.
     if (action === "dirs") return listDirectories(String(args.path ?? ""));
@@ -38,8 +39,8 @@ export function FinderOverlay({ output, open, root, recent, projects, onGo, onCl
     if (action === "grep") return grepProject(root, String(args.pattern ?? ""));
     throw new Error(`unknown request ${action}`);
   });
-  const width = Math.min(760, output.width - 40);
-  const height = Math.min(480, output.height - 80);
+  const width = Math.min(760, output.width - 32);
+  const height = Math.min(480, output.height - 72);
   const props: FinderProps = {
     shown: open !== null,
     mode: open?.mode ?? "files",
@@ -48,14 +49,37 @@ export function FinderOverlay({ output, open, root, recent, projects, onGo, onCl
     title: root?.split("/").pop() ?? "",
     recent,
     projects,
+    dark,
     reply: channel.reply,
   };
   return (
     <UiScreen output={output.name}>
+      {/* Dimmed scrim behind Finder so clicking outside closes cleanly. */}
+      <Rect
+        x={0}
+        y={0}
+        width={output.width}
+        height={output.height}
+        fill={dark ? "#05070b99" : "#0f172a2e"}
+        opacity={open ? 1 : 0}
+        interactive={open !== null}
+        transition={appear}
+        onPointerDown={onClose}
+      />
       {/* Solid behind the page, so nothing under the finder shows through while it fades. */}
-      <Rect x={(output.width - width) / 2} y={Math.max(20, output.height * 0.1)} width={width} height={height}
-            fill="#ffffff" interactive={false} opacity={open ? 1 : 0} transform={scale(open ? 1 : 0.97)}
-            transition={appear} />
+      <Rect
+        x={(output.width - width) / 2}
+        y={Math.max(20, output.height * 0.1)}
+        width={width}
+        height={height}
+        radius={12}
+        fill={dark ? "#11141b" : "#ffffff"}
+        shadow={{ color: dark ? "#00000073" : "#0f172a24", blur: 28, y: 10 }}
+        interactive={false}
+        opacity={open ? 1 : 0}
+        transform={scale(open ? 1 : 0.97)}
+        transition={appear}
+      />
       <Web
         src={finderPage}
         props={props}
@@ -65,7 +89,8 @@ export function FinderOverlay({ output, open, root, recent, projects, onGo, onCl
         y={Math.max(20, output.height * 0.1)}
         width={width}
         height={height}
-        border={{ width: 1, color: "#0969da66" }}
+        radius={12}
+        border={{ width: 1, color: dark ? "#ffffff1c" : "#0f172a1c" }}
         opacity={open ? 1 : 0}
         transform={scale(open ? 1 : 0.97)}
         transition={appear}

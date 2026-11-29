@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <libinput.h>
 #include <wlr/backend/libinput.h>
+#include <wlr/interfaces/wlr_pointer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
@@ -32,6 +33,7 @@
 #include <wlr/types/wlr_pointer_gestures_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
 #include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
@@ -49,6 +51,9 @@
 /* Multi-click detection window (seconds) and pointer jitter tolerance (logical pixels). */
 #define MULTI_CLICK_TIME 0.4
 #define MULTI_CLICK_DISTANCE 6.0
+#define TOUCH_HOLD_MS 220
+#define TOUCH_SCROLL_SLOP 8.0
+#define TOUCH_SLOT_COUNT 16
 
 enum button_kind {
     BUTTON_MANIPULATION,
@@ -153,10 +158,45 @@ struct input {
     } wakes[8];
     int wake_count;
     struct wl_event_source *wake_timer;
+
+    struct wl_list touch_devices; /* struct touch_device */
+    struct touch_slot {
+        bool active;
+        int32_t id;
+        bool is_client;
+        struct hit hit;
+    } touch_slots[TOUCH_SLOT_COUNT];
+    struct {
+        bool active;
+        int32_t id;
+        double start_x, start_y, last_x, last_y;
+        bool scrolling, dragging;
+        int axis_lock; /* 0=none, 1=vertical, 2=horizontal, 3=free */
+        bool sent_v, sent_h;
+        double last_tap_at, last_tap_x, last_tap_y;
+        double vel_x, vel_y, last_move_at;
+        bool flinging;
+        double fling_vx, fling_vy, fling_last_at;
+        struct wl_event_source *hold_timer, *fling_timer;
+    } touch_emu;
+};
+
+struct touch_device {
+    struct wl_list link;
+    struct server *server;
+    struct wlr_input_device *device;
+    struct wl_listener destroy;
 };
 
 static struct input *input_of(struct server *server) {
     return server->input;
+}
+
+static void stop_touch_fling(struct input *in) {
+    in->touch_emu.flinging = false;
+    in->touch_emu.fling_vx = 0;
+    in->touch_emu.fling_vy = 0;
+    if (in->touch_emu.fling_timer) wl_event_source_timer_update(in->touch_emu.fling_timer, 0);
 }
 
 static void sync_constraint(struct server *server);
@@ -242,11 +282,13 @@ static bool no_node(const struct node *node) {
     return false;
 }
 
-/* The topmost hit under the pointer that is a client or satisfies WANTS. */
-static struct hit *pick(struct server *server, bool (*wants)(const struct node *)) {
-    double x, y;
-    struct output *output = input_pointer_output(server, &x, &y);
+/* The topmost hit under layout coordinates (lx, ly) that is a client or satisfies WANTS. */
+static struct hit *pick_at(struct server *server, double lx, double ly,
+                           bool (*wants)(const struct node *)) {
+    struct output *output = output_at(server, lx, ly);
     if (!output) return NULL;
+    double x = lx - output->offset;
+    double y = ly;
     size_t count;
     struct hit *hits = display_hits(output, &count);
     for (size_t i = 0; i < count; i++) {
@@ -257,6 +299,11 @@ static struct hit *pick(struct server *server, bool (*wants)(const struct node *
         if (hit_accepts(hit, x, y)) return hit;
     }
     return NULL;
+}
+
+/* The topmost hit under the pointer that is a client or satisfies WANTS. */
+static struct hit *pick(struct server *server, bool (*wants)(const struct node *)) {
+    return pick_at(server, server->cursor->x, server->cursor->y, wants);
 }
 
 /* Director events. */
@@ -584,9 +631,16 @@ static bool forget_client(struct input *in, struct window *window, struct web_pa
 
 void input_forget_window(struct server *server, struct window *window) {
     struct input *in = input_of(server);
+    stop_touch_fling(in);
     for (int i = 0; i < in->wake_count;) {
         if (in->wakes[i].window == window) in->wakes[i] = in->wakes[--in->wake_count];
         else i++;
+    }
+    for (int i = 0; i < TOUCH_SLOT_COUNT; i++) {
+        if (in->touch_slots[i].active && in->touch_slots[i].hit.window == window) {
+            clear_hit(&in->touch_slots[i].hit);
+            in->touch_slots[i].active = false;
+        }
     }
     /* An unmapped surface keeps the seat's focus until it is destroyed. */
     if (forget_client(in, window, NULL) && !drag_active(server))
@@ -595,6 +649,7 @@ void input_forget_window(struct server *server, struct window *window) {
 
 void input_forget_page(struct server *server, struct web_page *page) {
     struct input *in = input_of(server);
+    stop_touch_fling(in);
     forget_client(in, NULL, page);
     if (in->keyboard_page == page) in->keyboard_page = NULL;
 }
@@ -1036,6 +1091,17 @@ void input_grab_keyboard(struct server *server, bool grab) {
     keyboard_sync_focus(server);
 }
 
+void input_inject_text(struct server *server, const char *utf8, size_t length) {
+    if (!utf8 || !length || !server->seat_state.keyboard_grabbed || !link_connected(server)) return;
+    struct key_names names = {0};
+    snprintf(names.name, sizeof names.name, "Unicode");
+    size_t copy = MIN(length, sizeof names.text - 1);
+    memcpy(names.text, utf8, copy);
+    names.text[copy] = '\0';
+    send_key(server, 0, &names, true, false);
+    send_key(server, 0, &names, false, false);
+}
+
 /* Keyboards. */
 
 static uint32_t stage_modifiers(uint32_t wlr) {
@@ -1214,9 +1280,31 @@ static void configure_pointer(struct wlr_input_device *device) {
 }
 
 static void update_capabilities(struct server *server) {
+    struct input *in = input_of(server);
     uint32_t caps = WL_SEAT_CAPABILITY_POINTER;
     if (!wl_list_empty(&server->keyboards)) caps |= WL_SEAT_CAPABILITY_KEYBOARD;
+    if (in && !wl_list_empty(&in->touch_devices)) caps |= WL_SEAT_CAPABILITY_TOUCH;
     wlr_seat_set_capabilities(server->seat, caps);
+}
+
+static void handle_touch_device_destroy(struct wl_listener *listener, void *data) {
+    struct touch_device *td = wl_container_of(listener, td, destroy);
+    struct server *server = td->server;
+    wl_list_remove(&td->destroy.link);
+    wl_list_remove(&td->link);
+    free(td);
+    if (server->input) update_capabilities(server);
+}
+
+static void add_touch_device(struct server *server, struct wlr_input_device *device) {
+    struct input *in = input_of(server);
+    struct touch_device *td = xcalloc(1, sizeof *td);
+    td->server = server;
+    td->device = device;
+    td->destroy.notify = handle_touch_device_destroy;
+    wl_signal_add(&device->events.destroy, &td->destroy);
+    wl_list_insert(&in->touch_devices, &td->link);
+    wlr_cursor_attach_input_device(server->cursor, device);
 }
 
 void input_add_device(struct server *server, struct wlr_input_device *device) {
@@ -1226,6 +1314,7 @@ void input_add_device(struct server *server, struct wlr_input_device *device) {
         configure_pointer(device);
         wlr_cursor_attach_input_device(server->cursor, device);
         break;
+    case WLR_INPUT_DEVICE_TOUCH: add_touch_device(server, device); break;
     default: break;
     }
     update_capabilities(server);
@@ -1505,6 +1594,7 @@ static void handle_motion_absolute(struct wl_listener *listener, void *data) {
 static void handle_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_button);
     struct wlr_pointer_button_event *event = data;
+    stop_touch_fling(input_of(server));
     bool pressed = event->state == WL_POINTER_BUTTON_STATE_PRESSED;
     if (pressed) notify_watcher(server, "button", NULL, event->button);
     if (drag_active(server)) {
@@ -1561,10 +1651,37 @@ static bool wheel_target(const struct node *node) {
            (node->kind == KIND_BACKGROUND && node_bool(node, PROP_PAN));
 }
 
-static void handle_axis(struct wl_listener *listener, void *data) {
-    struct server *server = wl_container_of(listener, server, cursor_axis);
+/* Ensure HIT's client surface has pointer focus without emitting spurious motion. */
+static void ensure_pointer_enter(struct server *server, const struct hit *hit, bool grab) {
     struct input *in = input_of(server);
-    struct wlr_pointer_axis_event *event = data;
+    double x, y, cx, cy;
+    if (!input_pointer_output(server, &x, &y)) return;
+    if (hit->page) return;
+    hit_content(hit, x, y, &cx, &cy);
+    if (!hit->window || !window_presentable(hit->window)) return;
+    double sx, sy;
+    struct wlr_surface *surface;
+    int ox, oy;
+    if (grab && in->grab_surface &&
+        window_surface_offset(hit->window, in->grab_surface, &ox, &oy)) {
+        surface = in->grab_surface;
+        sx = cx - ox;
+        sy = cy - oy;
+    } else {
+        surface = window_surface_at(hit->window, cx, cy, &sx, &sy);
+    }
+    if (!surface || surface == server->seat->pointer_state.focused_surface) return;
+    wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
+}
+
+static bool is_remote_axis(const struct wlr_pointer_axis_event *event) {
+    if (!event->pointer) return true;
+    return event->pointer->impl && event->pointer->impl->name &&
+           !strcmp(event->pointer->impl->name, "proscenium-remote-pointer");
+}
+
+static void dispatch_axis(struct server *server, struct wlr_pointer_axis_event *event) {
+    struct input *in = input_of(server);
     if (event->delta) notify_watcher(server, "wheel", NULL, -1);
     struct node *binding = find_binding(server, KIND_WHEEL_BINDING, NULL, NULL);
     struct event message;
@@ -1591,8 +1708,8 @@ static void handle_axis(struct wl_listener *listener, void *data) {
         /* The wheel may pass through compositor nodes to a client: it is hovered now. */
         if (!grab && !(in->has_hovered && same_client(&in->hovered, &copy)))
             set_hovered(server, &copy);
-        deliver_motion(server, &copy, grab != NULL);
         if (copy.page) {
+            deliver_motion(server, &copy, grab != NULL);
             double cx, cy;
             content_point(server, &copy, grab != NULL, &cx, &cy);
             web_page_pointer_axis(
@@ -1600,8 +1717,16 @@ static void handle_axis(struct wl_listener *listener, void *data) {
                 event->delta,
                 event->relative_direction == WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED);
         } else {
-            wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
-                                         event->delta, event->delta_discrete, event->source,
+            ensure_pointer_enter(server, &copy, grab != NULL);
+            double delta = event->delta;
+            /* Remote continuous deltas are in logical px; X11 scrolls ~120px/notch while Wayland GTK/browsers scroll ~84px/15 units. */
+            if (delta != 0 && event->delta_discrete == 0 &&
+                event->source == WL_POINTER_AXIS_SOURCE_FINGER && is_remote_axis(event)) {
+                double per_notch = copy.window->type == WINDOW_XWAYLAND ? 120.0 : 84.0;
+                delta *= 15.0 / per_notch;
+            }
+            wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation, delta,
+                                         event->delta_discrete, event->source,
                                          event->relative_direction);
         }
         clear_hit(&copy);
@@ -1618,9 +1743,374 @@ static void handle_axis(struct wl_listener *listener, void *data) {
     sync_constraint(server);
 }
 
+static void handle_axis(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_axis);
+    stop_touch_fling(input_of(server));
+    dispatch_axis(server, data);
+}
+
 static void handle_frame(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_frame);
     wlr_seat_pointer_notify_frame(server->seat);
+}
+
+/* Touch: native wl_touch to Wayland clients, pointer/scroll emulation fallback elsewhere. */
+
+static struct touch_slot *find_touch_slot(struct input *in, int32_t id) {
+    for (int i = 0; i < TOUCH_SLOT_COUNT; i++) {
+        if (in->touch_slots[i].active && in->touch_slots[i].id == id) return &in->touch_slots[i];
+    }
+    return NULL;
+}
+
+static struct touch_slot *alloc_touch_slot(struct input *in, int32_t id) {
+    struct touch_slot *existing = find_touch_slot(in, id);
+    if (existing) {
+        clear_hit(&existing->hit);
+        existing->active = false;
+        return existing;
+    }
+    for (int i = 0; i < TOUCH_SLOT_COUNT; i++) {
+        if (!in->touch_slots[i].active) return &in->touch_slots[i];
+    }
+    return NULL;
+}
+
+static bool surface_accepts_touch(struct server *server, struct wlr_surface *surface) {
+    if (!surface || !surface->resource) return false;
+    struct wlr_seat_client *sc =
+        wlr_seat_client_for_wl_client(server->seat, wl_resource_get_client(surface->resource));
+    return sc && !wl_list_empty(&sc->touches);
+}
+
+static int touch_hold_fired(void *data) {
+    struct server *server = data;
+    struct input *in = input_of(server);
+    if (!in->touch_emu.active || in->touch_emu.scrolling || in->touch_emu.dragging) return 0;
+    in->touch_emu.dragging = true;
+    press(server, BTN_LEFT);
+    wlr_seat_pointer_notify_frame(server->seat);
+    return 0;
+}
+
+static void emit_emulated_axis(struct server *server, enum wl_pointer_axis orientation,
+                               double delta, uint32_t ts) {
+    struct wlr_pointer_axis_event axis = {
+        .pointer = NULL,
+        .time_msec = ts,
+        .source = WL_POINTER_AXIS_SOURCE_FINGER,
+        .orientation = orientation,
+        .relative_direction = WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL,
+        .delta = delta,
+        .delta_discrete = 0,
+    };
+    dispatch_axis(server, &axis);
+}
+
+static int touch_fling_tick(void *data) {
+    struct server *server = data;
+    struct input *in = input_of(server);
+    if (!in->touch_emu.flinging) return 0;
+    double now = now_seconds();
+    double dt = CLAMP(now - in->touch_emu.fling_last_at, 0.004, 0.032);
+    in->touch_emu.fling_last_at = now;
+    double decay = exp(-dt / 0.26);
+    in->touch_emu.fling_vx *= decay;
+    in->touch_emu.fling_vy *= decay;
+    if (hypot(in->touch_emu.fling_vx, in->touch_emu.fling_vy) < 35.0) {
+        stop_touch_fling(in);
+        return 0;
+    }
+    double sdx = in->touch_emu.fling_vx * dt;
+    double sdy = in->touch_emu.fling_vy * dt;
+    if (sdy != 0) emit_emulated_axis(server, WL_POINTER_AXIS_VERTICAL_SCROLL, sdy, time_msec());
+    if (sdx != 0) emit_emulated_axis(server, WL_POINTER_AXIS_HORIZONTAL_SCROLL, sdx, time_msec());
+    wlr_seat_pointer_notify_frame(server->seat);
+    if (in->touch_emu.fling_timer) wl_event_source_timer_update(in->touch_emu.fling_timer, 16);
+    return 0;
+}
+
+static void end_emulated_touch(struct server *server, bool cancelled, uint32_t ts) {
+    struct input *in = input_of(server);
+    if (!in->touch_emu.active) return;
+    if (in->touch_emu.hold_timer) wl_event_source_timer_update(in->touch_emu.hold_timer, 0);
+    bool dragging = in->touch_emu.dragging;
+    bool scrolling = in->touch_emu.scrolling;
+    bool sent_v = in->touch_emu.sent_v;
+    bool sent_h = in->touch_emu.sent_h;
+    double lx = in->touch_emu.last_x;
+    double ly = in->touch_emu.last_y;
+    double vx = in->touch_emu.vel_x;
+    double vy = in->touch_emu.vel_y;
+    double last_move = in->touch_emu.last_move_at;
+    in->touch_emu.active = false;
+    in->touch_emu.dragging = false;
+    in->touch_emu.scrolling = false;
+    in->touch_emu.sent_v = false;
+    in->touch_emu.sent_h = false;
+    in->touch_emu.vel_x = 0;
+    in->touch_emu.vel_y = 0;
+    in->touch_emu.last_move_at = 0;
+
+    if (dragging) {
+        release(server, BTN_LEFT);
+        wlr_seat_pointer_notify_frame(server->seat);
+    } else if (scrolling) {
+        const struct hit *grab = client_grab(in);
+        const struct hit *target = grab ? current_grab(server, grab) : pick(server, wheel_target);
+        bool wants_compositor_fling =
+            !cancelled && target &&
+            (target->page || (target->window && target->window->type == WINDOW_XWAYLAND)) &&
+            last_move > 0 && now_seconds() - last_move < 0.08;
+        double speed = hypot(vx, vy);
+        if (wants_compositor_fling && speed >= 160.0) {
+            if (speed > 2800.0) {
+                double scale = 2800.0 / speed;
+                vx *= scale;
+                vy *= scale;
+            }
+            in->touch_emu.flinging = true;
+            in->touch_emu.fling_vx = vx;
+            in->touch_emu.fling_vy = vy;
+            in->touch_emu.fling_last_at = now_seconds();
+            if (in->touch_emu.fling_timer)
+                wl_event_source_timer_update(in->touch_emu.fling_timer, 16);
+            return;
+        }
+        if (sent_v) emit_emulated_axis(server, WL_POINTER_AXIS_VERTICAL_SCROLL, 0, ts);
+        if (sent_h) emit_emulated_axis(server, WL_POINTER_AXIS_HORIZONTAL_SCROLL, 0, ts);
+        if (sent_v || sent_h) wlr_seat_pointer_notify_frame(server->seat);
+    } else if (!cancelled) {
+        in->touch_emu.last_tap_at = now_seconds();
+        in->touch_emu.last_tap_x = lx;
+        in->touch_emu.last_tap_y = ly;
+        wlr_cursor_warp(server->cursor, NULL, lx, ly);
+        after_motion(server);
+        press(server, BTN_LEFT);
+        release(server, BTN_LEFT);
+        wlr_seat_pointer_notify_frame(server->seat);
+    }
+}
+
+static void handle_touch_down(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_touch_down);
+    struct input *in = input_of(server);
+    stop_touch_fling(in);
+    struct wlr_touch_down_event *event = data;
+    double lx, ly;
+    wlr_cursor_absolute_to_layout_coords(server->cursor, &event->touch->base, event->x, event->y,
+                                         &lx, &ly);
+    struct output *output = output_at(server, lx, ly);
+    if (!output) return;
+    double ox = lx - output->offset, oy = ly;
+
+    /* Multi-touch continuation goes to whichever Wayland window already owns a touch point. */
+    struct touch_slot *owner = NULL;
+    for (int i = 0; i < TOUCH_SLOT_COUNT; i++) {
+        if (in->touch_slots[i].active && in->touch_slots[i].is_client &&
+            in->touch_slots[i].hit.window && window_presentable(in->touch_slots[i].hit.window)) {
+            owner = &in->touch_slots[i];
+            break;
+        }
+    }
+    if (owner) {
+        double cx, cy, sx = 0, sy = 0;
+        const struct hit *cur = current_grab(server, &owner->hit);
+        hit_content(cur, ox, oy, &cx, &cy);
+        struct wlr_surface *surface = window_surface_at(owner->hit.window, cx, cy, &sx, &sy);
+        if (!surface) {
+            struct wlr_touch_point *pt = wlr_seat_touch_get_point(server->seat, owner->id);
+            if (pt && pt->surface) {
+                int sox, soy;
+                if (window_surface_offset(owner->hit.window, pt->surface, &sox, &soy)) {
+                    surface = pt->surface;
+                    sx = cx - sox;
+                    sy = cy - soy;
+                }
+            }
+        }
+        if (surface && surface_accepts_touch(server, surface)) {
+            struct touch_slot *slot = alloc_touch_slot(in, event->touch_id);
+            if (slot) {
+                slot->active = true;
+                slot->id = event->touch_id;
+                slot->is_client = true;
+                copy_hit(&slot->hit, cur);
+            }
+            wlr_seat_touch_notify_down(server->seat, surface, event->time_msec, event->touch_id,
+                                       sx, sy);
+        }
+        return;
+    }
+
+    struct hit *hit = pick_at(server, lx, ly, node_input_target);
+    if (hit && hit->window && hit->window->type == WINDOW_XDG &&
+        window_presentable(hit->window)) {
+        double cx, cy, sx, sy;
+        hit_content(hit, ox, oy, &cx, &cy);
+        struct wlr_surface *surface = window_surface_at(hit->window, cx, cy, &sx, &sy);
+        if (surface_accepts_touch(server, surface)) {
+            struct touch_slot *slot = alloc_touch_slot(in, event->touch_id);
+            if (slot) {
+                slot->active = true;
+                slot->id = event->touch_id;
+                slot->is_client = true;
+                copy_hit(&slot->hit, hit);
+            }
+            if (window_focusable(hit->window)) focus_window(server, hit->window);
+            wlr_seat_touch_notify_down(server->seat, surface, event->time_msec, event->touch_id,
+                                       sx, sy);
+            return;
+        }
+    }
+
+    struct touch_slot *slot = alloc_touch_slot(in, event->touch_id);
+    if (slot) {
+        slot->active = true;
+        slot->id = event->touch_id;
+        slot->is_client = false;
+    }
+    if (!in->touch_emu.active) {
+        in->touch_emu.active = true;
+        in->touch_emu.id = event->touch_id;
+        in->touch_emu.start_x = in->touch_emu.last_x = lx;
+        in->touch_emu.start_y = in->touch_emu.last_y = ly;
+        in->touch_emu.scrolling = false;
+        in->touch_emu.dragging = false;
+        in->touch_emu.axis_lock = 0;
+        in->touch_emu.sent_v = false;
+        in->touch_emu.sent_h = false;
+        in->touch_emu.vel_x = 0;
+        in->touch_emu.vel_y = 0;
+        in->touch_emu.last_move_at = 0;
+
+        wlr_cursor_warp(server->cursor, NULL, lx, ly);
+        after_motion(server);
+        wlr_seat_pointer_notify_frame(server->seat);
+
+        double now = now_seconds();
+        if (now - in->touch_emu.last_tap_at < 0.26 &&
+            hypot(lx - in->touch_emu.last_tap_x, ly - in->touch_emu.last_tap_y) < 28.0) {
+            in->touch_emu.last_tap_at = 0;
+            in->touch_emu.dragging = true;
+            press(server, BTN_LEFT);
+            wlr_seat_pointer_notify_frame(server->seat);
+        } else if (in->touch_emu.hold_timer) {
+            wl_event_source_timer_update(in->touch_emu.hold_timer, TOUCH_HOLD_MS);
+        }
+    }
+}
+
+static void handle_touch_motion(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_touch_motion);
+    struct input *in = input_of(server);
+    struct wlr_touch_motion_event *event = data;
+    struct touch_slot *slot = find_touch_slot(in, event->touch_id);
+    if (!slot) return;
+    double lx, ly;
+    wlr_cursor_absolute_to_layout_coords(server->cursor, &event->touch->base, event->x, event->y,
+                                         &lx, &ly);
+
+    if (slot->is_client) {
+        struct wlr_touch_point *pt = wlr_seat_touch_get_point(server->seat, event->touch_id);
+        if (!pt || !pt->surface || !slot->hit.window || !window_presentable(slot->hit.window))
+            return;
+        struct output *output = output_at(server, lx, ly);
+        if (!output) return;
+        double cx, cy;
+        const struct hit *cur = current_grab(server, &slot->hit);
+        hit_content(cur, lx - output->offset, ly, &cx, &cy);
+        int sox, soy;
+        if (!window_surface_offset(slot->hit.window, pt->surface, &sox, &soy)) return;
+        wlr_seat_touch_notify_motion(server->seat, event->time_msec, event->touch_id, cx - sox,
+                                     cy - soy);
+        return;
+    }
+
+    if (!in->touch_emu.active || in->touch_emu.id != event->touch_id) return;
+    double dx = lx - in->touch_emu.last_x;
+    double dy = ly - in->touch_emu.last_y;
+    in->touch_emu.last_x = lx;
+    in->touch_emu.last_y = ly;
+
+    if (in->touch_emu.dragging) {
+        wlr_cursor_warp(server->cursor, NULL, lx, ly);
+        after_motion(server);
+        wlr_seat_pointer_notify_frame(server->seat);
+        return;
+    }
+
+    double tdx = lx - in->touch_emu.start_x;
+    double tdy = ly - in->touch_emu.start_y;
+    if (!in->touch_emu.scrolling && hypot(tdx, tdy) >= TOUCH_SCROLL_SLOP) {
+        if (in->touch_emu.hold_timer) wl_event_source_timer_update(in->touch_emu.hold_timer, 0);
+        in->touch_emu.scrolling = true;
+        double ax = fabs(tdx), ay = fabs(tdy);
+        if (ay >= ax * 1.35) in->touch_emu.axis_lock = 1;
+        else if (ax >= ay * 1.35) in->touch_emu.axis_lock = 2;
+        else in->touch_emu.axis_lock = 3;
+    }
+    if (in->touch_emu.scrolling) {
+        if (in->touch_emu.axis_lock == 1) dx = 0;
+        else if (in->touch_emu.axis_lock == 2) dy = 0;
+        double sdx = -dx, sdy = -dy;
+        double now = now_seconds();
+        double dt = in->touch_emu.last_move_at > 0 ? now - in->touch_emu.last_move_at : 0;
+        if (dt >= 0.002 && dt < 0.09) {
+            double ivx = sdx / dt, ivy = sdy / dt;
+            in->touch_emu.vel_x = in->touch_emu.vel_x * 0.45 + ivx * 0.55;
+            in->touch_emu.vel_y = in->touch_emu.vel_y * 0.45 + ivy * 0.55;
+        } else if (dt >= 0.09) {
+            in->touch_emu.vel_x = 0;
+            in->touch_emu.vel_y = 0;
+        }
+        in->touch_emu.last_move_at = now;
+        if (sdy != 0) {
+            in->touch_emu.sent_v = true;
+            emit_emulated_axis(server, WL_POINTER_AXIS_VERTICAL_SCROLL, sdy, event->time_msec);
+        }
+        if (sdx != 0) {
+            in->touch_emu.sent_h = true;
+            emit_emulated_axis(server, WL_POINTER_AXIS_HORIZONTAL_SCROLL, sdx, event->time_msec);
+        }
+        if (sdx != 0 || sdy != 0) wlr_seat_pointer_notify_frame(server->seat);
+    }
+}
+
+static void handle_touch_up(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_touch_up);
+    struct input *in = input_of(server);
+    struct wlr_touch_up_event *event = data;
+    struct touch_slot *slot = find_touch_slot(in, event->touch_id);
+    if (!slot) return;
+    if (slot->is_client) {
+        wlr_seat_touch_notify_up(server->seat, event->time_msec, event->touch_id);
+    } else if (in->touch_emu.active && in->touch_emu.id == event->touch_id) {
+        end_emulated_touch(server, false, event->time_msec);
+    }
+    clear_hit(&slot->hit);
+    slot->active = false;
+}
+
+static void handle_touch_cancel(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_touch_cancel);
+    struct input *in = input_of(server);
+    struct wlr_touch_cancel_event *event = data;
+    struct touch_slot *slot = find_touch_slot(in, event->touch_id);
+    if (!slot) return;
+    if (slot->is_client) {
+        struct wlr_touch_point *pt = wlr_seat_touch_get_point(server->seat, event->touch_id);
+        if (pt && pt->client) wlr_seat_touch_notify_cancel(server->seat, pt->client);
+    } else if (in->touch_emu.active && in->touch_emu.id == event->touch_id) {
+        end_emulated_touch(server, true, event->time_msec);
+    }
+    clear_hit(&slot->hit);
+    slot->active = false;
+}
+
+static void handle_touch_frame(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_touch_frame);
+    wlr_seat_touch_notify_frame(server->seat);
 }
 
 /* Gestures. */
@@ -2045,6 +2535,9 @@ void input_init(struct server *server) {
     in->server = server;
     vec_init(&in->shortcuts, sizeof(struct shortcut));
     vec_init(&in->pressed, sizeof(struct pressed_key));
+    wl_list_init(&in->touch_devices);
+    in->touch_emu.hold_timer = wl_event_loop_add_timer(server->loop, touch_hold_fired, server);
+    in->touch_emu.fling_timer = wl_event_loop_add_timer(server->loop, touch_fling_tick, server);
     server->input = in;
 
     server->seat = wlr_seat_create(server->wl_display, "seat0");
@@ -2074,6 +2567,16 @@ void input_init(struct server *server) {
     wl_signal_add(&server->cursor->events.axis, &server->cursor_axis);
     server->cursor_frame.notify = handle_frame;
     wl_signal_add(&server->cursor->events.frame, &server->cursor_frame);
+    server->cursor_touch_down.notify = handle_touch_down;
+    wl_signal_add(&server->cursor->events.touch_down, &server->cursor_touch_down);
+    server->cursor_touch_up.notify = handle_touch_up;
+    wl_signal_add(&server->cursor->events.touch_up, &server->cursor_touch_up);
+    server->cursor_touch_motion.notify = handle_touch_motion;
+    wl_signal_add(&server->cursor->events.touch_motion, &server->cursor_touch_motion);
+    server->cursor_touch_cancel.notify = handle_touch_cancel;
+    wl_signal_add(&server->cursor->events.touch_cancel, &server->cursor_touch_cancel);
+    server->cursor_touch_frame.notify = handle_touch_frame;
+    wl_signal_add(&server->cursor->events.touch_frame, &server->cursor_touch_frame);
     server->swipe_begin.notify = handle_swipe_begin;
     wl_signal_add(&server->cursor->events.swipe_begin, &server->swipe_begin);
     server->swipe_update.notify = handle_swipe_update;
@@ -2117,6 +2620,11 @@ void input_finish(struct server *server) {
         &server->cursor_button,
         &server->cursor_axis,
         &server->cursor_frame,
+        &server->cursor_touch_down,
+        &server->cursor_touch_up,
+        &server->cursor_touch_motion,
+        &server->cursor_touch_cancel,
+        &server->cursor_touch_frame,
         &server->swipe_begin,
         &server->swipe_update,
         &server->swipe_end,
@@ -2148,6 +2656,17 @@ void input_finish(struct server *server) {
     stop_repeat(in);
     if (in->repeat_timer) wl_event_source_remove(in->repeat_timer);
     if (in->wake_timer) wl_event_source_remove(in->wake_timer);
+    if (in->touch_emu.hold_timer) wl_event_source_remove(in->touch_emu.hold_timer);
+    if (in->touch_emu.fling_timer) wl_event_source_remove(in->touch_emu.fling_timer);
+    for (int i = 0; i < TOUCH_SLOT_COUNT; i++) {
+        if (in->touch_slots[i].active) clear_hit(&in->touch_slots[i].hit);
+    }
+    struct touch_device *td, *tmp_td;
+    wl_list_for_each_safe(td, tmp_td, &in->touch_devices, link) {
+        wl_list_remove(&td->destroy.link);
+        wl_list_remove(&td->link);
+        free(td);
+    }
     if (in->manipulation) manipulation_free(in->manipulation);
     if (in->gesture_manipulation) manipulation_free(in->gesture_manipulation);
     VEC_FOR(&in->shortcuts, struct shortcut, shortcut) node_unref(shortcut->node);

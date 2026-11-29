@@ -21,6 +21,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define STREAM_MAX_OUTPUTS 16
+
 struct stream_options {
     /* Address to listen on: NULL or "" for every interface. */
     const char *address;
@@ -28,10 +30,24 @@ struct stream_options {
     /* Target bit rate in kilobits a second, and the most frames a second. */
     int bitrate;
     int fps;
+    /* Optional shared token required for HTTP API and WebSocket access. */
+    const char *token;
+    /* Optional comma-separated allowed Origin headers; NULL or "" allows any. */
+    const char *origins;
+    /* Optional PEM certificate and private key paths overriding the generated self-signed cert. */
+    const char *cert_path;
+    const char *key_path;
+};
+
+struct stream_output_info {
+    char name[64];
+    int width, height;
+    double scale;
+    bool resizable;
 };
 
 enum stream_event_type {
-    /* The number of viewers changed to `viewers`. */
+    /* The number of active (unpaused) viewers changed to `viewers`. */
     STREAM_EVENT_VIEWERS,
     /* A viewer moved the pointer to (x, y), each 0..1 across the frame. */
     STREAM_EVENT_MOTION,
@@ -47,6 +63,18 @@ enum stream_event_type {
     STREAM_EVENT_SWIPE,
     /* A pinch likewise: its centre moves by (dx, dy), `scale` since it began, `rotation` degrees since the last. */
     STREAM_EVENT_PINCH,
+    /* A viewer sent UTF-8 text (e.g. mobile keyboard / IME commit); owner frees via stream_event_finish. */
+    STREAM_EVENT_TEXT,
+    /* A viewer requested an output resize to logical (`width` x `height`) at `scale`. */
+    STREAM_EVENT_RESIZE,
+    /* Aggregate active-viewer stream cap changed: `max_width`, `max_height`, `fps`, `bitrate`. */
+    STREAM_EVENT_QUALITY,
+    /* A viewer asked to switch the streamed output to `name`. */
+    STREAM_EVENT_OUTPUT,
+    /* A viewer pushed clipboard UTF-8 text; owner frees via stream_event_finish. */
+    STREAM_EVENT_CLIPBOARD,
+    /* A viewer touched/moved/lifted touch contact `touch_id` at normalized (x, y). */
+    STREAM_EVENT_TOUCH,
 };
 
 enum stream_phase { STREAM_BEGIN, STREAM_UPDATE, STREAM_END, STREAM_CANCEL };
@@ -59,7 +87,13 @@ struct stream_event {
     bool pressed, discrete;
     enum stream_phase phase;
     uint32_t fingers;
+    int32_t touch_id;
+    uint32_t dt_ms;
     double scale, rotation;
+    int width, height, max_width, max_height, fps, bitrate;
+    char *text;
+    size_t text_length;
+    char name[64];
 };
 
 enum stream_format {
@@ -81,9 +115,10 @@ struct stream;
 struct stream *stream_create(const struct stream_options *options);
 void stream_destroy(struct stream *stream);
 
-/* Readable while events wait; drain with stream_next_event. */
+/* Readable while events wait; drain with stream_next_event and release payloads with stream_event_finish. */
 int stream_get_fd(struct stream *stream);
 bool stream_next_event(struct stream *stream, struct stream_event *event);
+void stream_event_finish(struct stream_event *event);
 
 /*
  * Stream the frame in *PIXELS: WIDTH x HEIGHT of FORMAT, top row first, both sides
@@ -96,6 +131,13 @@ void stream_push_frame(struct stream *stream, uint8_t **pixels, enum stream_form
 
 /* The pointer's shape as a CSS cursor name, which viewers show over the stream. */
 void stream_set_cursor(struct stream *stream, const char *name);
+
+/* Publish the current outputs and active output name for /api/info, config, and output switching. */
+void stream_set_outputs(struct stream *stream, const struct stream_output_info *outputs, int count,
+                        const char *active);
+
+/* Push compositor clipboard UTF-8 text to connected remote viewers. */
+void stream_set_clipboard(struct stream *stream, const char *text, size_t length);
 
 /* The URL viewers on this machine open, for the log. */
 const char *stream_local_url(struct stream *stream);

@@ -1369,6 +1369,7 @@ void web_page_pointer_button(struct web_page *page, double x, double y, uint32_t
 
 void web_page_pointer_axis(struct web_page *page, double x, double y, bool horizontal, double delta,
                            bool inverted) {
+    if (delta == 0) return;
     int amount = pixel((inverted ? 1 : -1) * delta);
     send_command(page, WEB_SCROLL, pixel(x), pixel(y), horizontal ? amount : 0,
                  horizontal ? 0 : amount, 0, NULL);

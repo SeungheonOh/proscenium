@@ -22,11 +22,14 @@
  */
 #define _GNU_SOURCE
 #include "stream.h"
+#include "json.h"
 #include "util.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <linux/sockios.h>
 #include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -38,6 +41,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -49,6 +53,7 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -58,12 +63,15 @@
 #include <openssl/x509v3.h>
 #include <wlr/util/log.h>
 
+#include "remote-client.h"
+#include "remote-icon-192.h"
+#include "remote-icon-512.h"
 #include "remote-page.h"
 
 #define MAX_CLIENTS 16
 /* Longest HTTP request head, and largest message a viewer may send. */
 #define MAX_REQUEST 16384
-#define MAX_MESSAGE 4096
+#define MAX_MESSAGE 65536
 /* Unsent bytes the kernel may hold per viewer: more would add latency the backlog check cannot see. */
 #define UNSENT_LIMIT (64 * 1024)
 /* Shortest time between keyframes asked for by viewers that fell behind. */
@@ -71,9 +79,32 @@
 /* Seconds of video a viewer may have queued before it skips to the next keyframe. */
 #define BACKLOG_SECONDS 0.15
 
+static const char manifest_json[] =
+    "{\"id\":\"./\",\"name\":\"Proscenium Remote\",\"short_name\":\"Proscenium\","
+    "\"description\":\"Remote desktop and agent workbench viewer\","
+    "\"start_url\":\"./\",\"scope\":\"./\",\"display\":\"standalone\","
+    "\"display_override\":[\"standalone\",\"fullscreen\"],"
+    "\"orientation\":\"any\",\"background_color\":\"#090b10\",\"theme_color\":\"#090b10\","
+    "\"icons\":["
+    "{\"src\":\"./icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any\"},"
+    "{\"src\":\"./icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"maskable\"},"
+    "{\"src\":\"./icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"any\"},"
+    "{\"src\":\"./icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"maskable\"}"
+    "]}";
+
+static const char service_worker_js[] =
+    "self.addEventListener('install',()=>self.skipWaiting());\n"
+    "self.addEventListener('activate',(e)=>e.waitUntil(self.clients.claim()));\n"
+    "self.addEventListener('fetch',(e)=>{\n"
+    "  if(e.request.method!=='GET')return;\n"
+    "  const url=new URL(e.request.url);\n"
+    "  if(url.origin!==self.location.origin||url.pathname.endsWith('/ws'))return;\n"
+    "  e.respondWith(fetch(e.request));\n"
+    "});\n";
+
 enum message_type {
     INPUT_MOTION = 1, INPUT_BUTTON, INPUT_SCROLL, INPUT_KEY, INPUT_RELEASE, INPUT_KEYFRAME,
-    INPUT_SWIPE, INPUT_PINCH, INPUT_PING,
+    INPUT_SWIPE, INPUT_PINCH, INPUT_PING, INPUT_TOUCH,
 };
 
 struct bytes {
@@ -120,7 +151,9 @@ struct client {
     bool close_after_flush, dead;
     /* The configuration the viewer decodes with; it takes no frame until its keyframe. */
     int generation;
-    bool needs_key;
+    bool needs_key, paused;
+    int max_width, max_height, fps, bitrate;
+    double last_rx;
 };
 
 struct encoder {
@@ -133,6 +166,7 @@ struct encoder {
     struct SwsContext *scale;
     enum stream_format input;
     int width, height;
+    int requested_bitrate, fps;
     int64_t last_pts;
     /* The newest parameter sets, Annex B, put before keyframes that come without them. */
     uint8_t headers[512];
@@ -146,9 +180,12 @@ struct stream {
     SSL_CTX *tls;
     int port, bitrate, fps;
     char url[64];
+    char token[256];
+    char origins[1024];
 
     pthread_mutex_t lock;
-    /* Under the lock: the newest frame not yet taken, a spare buffer, events for the owner. */
+    /* Under the lock: the newest frame not yet taken, a spare buffer, events for the owner,
+     * output metadata, and clipboard updates. */
     uint8_t *pending, *spare;
     int pending_width, pending_height;
     enum stream_format pending_format;
@@ -160,10 +197,23 @@ struct stream {
     size_t event_count, event_capacity;
     char cursor[32];
     bool cursor_changed, quit;
+    struct stream_output_info shared_outputs[STREAM_MAX_OUTPUTS];
+    int shared_output_count;
+    char shared_active[64];
+    bool outputs_changed;
+    char *shared_clipboard;
+    size_t shared_clipboard_length;
+    bool clipboard_changed;
+    char info_encoder[32], info_codec[32];
+    int info_width, info_height;
 
     /* The thread's own. */
     struct client clients[MAX_CLIENTS];
-    int client_count, viewers;
+    int client_count, viewers, active_viewers;
+    int effective_max_w, effective_max_h, effective_fps, effective_bitrate;
+    struct stream_output_info outputs[STREAM_MAX_OUTPUTS];
+    int output_count;
+    char active_output[64];
     uint8_t *work;
     int work_width, work_height;
     enum stream_format work_format;
@@ -174,7 +224,7 @@ struct stream {
     /* Encoders that failed to open or encode, by index in `candidates`. */
     uint32_t failed;
     int generation;
-    char config[256];
+    char config[512];
     /* A keyframe is wanted, and when the last forced one was. */
     bool key_wanted;
     double key_at;
@@ -218,6 +268,34 @@ static char *certificate_path(void) {
     return asprintf(&path, "%s/remote.pem", directory) < 0 ? NULL : path;
 }
 
+static void build_san_list(struct strbuf *san) {
+    strbuf_puts(san, "DNS:localhost,IP:127.0.0.1,IP:::1");
+    char host[128] = "";
+    if (gethostname(host, sizeof host) == 0 && host[0] && strcasecmp(host, "localhost")) {
+        bool ok = true;
+        for (const char *p = host; *p && ok; p++)
+            ok = isalnum((unsigned char)*p) || *p == '-' || *p == '.';
+        if (ok) strbuf_printf(san, ",DNS:%s", host);
+    }
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) < 0) return;
+    for (struct ifaddrs *a = list; a; a = a->ifa_next) {
+        if (!a->ifa_addr) continue;
+        if (a->ifa_addr->sa_family == AF_INET) {
+            char ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &((struct sockaddr_in *)a->ifa_addr)->sin_addr, ip, sizeof ip);
+            if (strncmp(ip, "127.", 4)) strbuf_printf(san, ",IP:%s", ip);
+        } else if (a->ifa_addr->sa_family == AF_INET6) {
+            const struct in6_addr *addr = &((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr;
+            if (IN6_IS_ADDR_LOOPBACK(addr) || IN6_IS_ADDR_LINKLOCAL(addr)) continue;
+            char ip[INET6_ADDRSTRLEN];
+            inet_ntop(AF_INET6, addr, ip, sizeof ip);
+            strbuf_printf(san, ",IP:%s", ip);
+        }
+    }
+    freeifaddrs(list);
+}
+
 static bool make_certificate(const char *path) {
     EVP_PKEY *key = EVP_EC_gen("P-256");
     X509 *cert = X509_new();
@@ -237,8 +315,13 @@ static bool make_certificate(const char *path) {
     X509V3_CTX v3;
     X509V3_set_ctx_nodb(&v3);
     X509V3_set_ctx(&v3, cert, cert, NULL, NULL, 0);
-    X509_EXTENSION *alt =
-        X509V3_EXT_conf_nid(NULL, &v3, NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1");
+    struct strbuf san;
+    strbuf_init(&san);
+    build_san_list(&san);
+    X509_EXTENSION *alt = X509V3_EXT_conf_nid(NULL, &v3, NID_subject_alt_name, san.data);
+    strbuf_finish(&san);
+    if (!alt)
+        alt = X509V3_EXT_conf_nid(NULL, &v3, NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1");
     if (alt) {
         X509_add_ext(cert, alt, -1);
         X509_EXTENSION_free(alt);
@@ -259,25 +342,32 @@ done:
     return made;
 }
 
-static SSL_CTX *make_tls(void) {
-    char *path = certificate_path();
-    if (!path) return NULL;
-    if (access(path, R_OK) != 0 && !make_certificate(path)) {
-        wlr_log(WLR_ERROR, "remote: cannot make a certificate at %s; https is off", path);
-        free(path);
-        return NULL;
+static SSL_CTX *make_tls(const struct stream_options *options) {
+    const char *cert_path = options->cert_path && *options->cert_path ? options->cert_path : NULL;
+    const char *key_path = options->key_path && *options->key_path ? options->key_path : NULL;
+    char *generated = NULL;
+    if (!cert_path || !key_path) {
+        generated = certificate_path();
+        if (!generated) return NULL;
+        if (access(generated, R_OK) != 0 && !make_certificate(generated)) {
+            wlr_log(WLR_ERROR, "remote: cannot make a certificate at %s; https is off", generated);
+            free(generated);
+            return NULL;
+        }
+        cert_path = generated;
+        key_path = generated;
     }
     SSL_CTX *tls = SSL_CTX_new(TLS_server_method());
-    if (tls && SSL_CTX_use_certificate_chain_file(tls, path) == 1 &&
-        SSL_CTX_use_PrivateKey_file(tls, path, SSL_FILETYPE_PEM) == 1) {
+    if (tls && SSL_CTX_use_certificate_chain_file(tls, cert_path) == 1 &&
+        SSL_CTX_use_PrivateKey_file(tls, key_path, SSL_FILETYPE_PEM) == 1) {
         SSL_CTX_set_min_proto_version(tls, TLS1_2_VERSION);
         SSL_CTX_set_mode(tls, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-        free(path);
+        free(generated);
         return tls;
     }
-    wlr_log(WLR_ERROR, "remote: cannot load the certificate at %s; https is off", path);
+    wlr_log(WLR_ERROR, "remote: cannot load the certificate at %s; https is off", cert_path);
     SSL_CTX_free(tls);
-    free(path);
+    free(generated);
     return NULL;
 }
 
@@ -354,18 +444,6 @@ static void send_text(struct client *c, const char *text) {
     send_frame(c, 0x1, text, strlen(text));
 }
 
-static void respond(struct client *c, const char *status, const char *type, const char *body,
-                    size_t length) {
-    char head[512];
-    int n = snprintf(head, sizeof head,
-                     "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-                     "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-                     status, type, length);
-    bytes_append(&c->out, head, (size_t)n);
-    bytes_append(&c->out, body, length);
-    c->close_after_flush = true;
-}
-
 /* The value of header NAME in the request head, without surrounding blanks, in OUT. */
 static bool header(const char *head, const char *name, char *out, size_t size) {
     size_t name_length = strlen(name);
@@ -395,6 +473,219 @@ static bool contains_token(const char *list, const char *token) {
     return false;
 }
 
+static bool origin_allowed(const struct stream *stream, const char *origin) {
+    if (!origin || !*origin) return true;
+    if (!stream->origins[0] || !strcmp(stream->origins, "*")) return true;
+    size_t length = strlen(origin);
+    const char *p = stream->origins;
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        const char *end = p;
+        while (*end && *end != ',') end++;
+        const char *trim = end;
+        while (trim > p && trim[-1] == ' ') trim--;
+        if ((size_t)(trim - p) == length && strncasecmp(p, origin, length) == 0) return true;
+        p = *end ? end + 1 : end;
+    }
+    return false;
+}
+
+static void respond_http(const struct stream *stream, struct client *c, const char *origin,
+                         const char *status, const char *type, const char *extra_headers,
+                         const void *body, size_t length, bool head_only) {
+    struct strbuf head;
+    strbuf_init(&head);
+    strbuf_printf(&head, "HTTP/1.1 %s\r\n", status);
+    if (type && *type) strbuf_printf(&head, "Content-Type: %s\r\n", type);
+    strbuf_printf(&head, "Content-Length: %zu\r\nCache-Control: no-store\r\nConnection: close\r\n",
+                  length);
+    if (!origin || !*origin) {
+        if (!stream->origins[0] || !strcmp(stream->origins, "*"))
+            strbuf_puts(&head, "Access-Control-Allow-Origin: *\r\n");
+    } else if (origin_allowed(stream, origin)) {
+        strbuf_printf(&head, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", origin);
+    }
+    if (extra_headers && *extra_headers) strbuf_puts(&head, extra_headers);
+    strbuf_puts(&head,
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+                "Access-Control-Allow-Private-Network: true\r\n"
+                "Access-Control-Max-Age: 600\r\n\r\n");
+    bytes_append(&c->out, head.data, head.length);
+    strbuf_finish(&head);
+    if (length && !head_only) bytes_append(&c->out, body, length);
+    c->close_after_flush = true;
+}
+
+static void respond_cors(const struct stream *stream, struct client *c, const char *origin,
+                         const char *status, const char *type, const void *body, size_t length) {
+    respond_http(stream, c, origin, status, type, NULL, body, length, false);
+}
+
+static bool token_matches(const char *expected, const char *got) {
+    size_t len = strlen(expected);
+    return strlen(got) == len && CRYPTO_memcmp(expected, got, len) == 0;
+}
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool query_param(const char *query, const char *name, char *out, size_t size) {
+    if (!query || !*query) return false;
+    size_t nlen = strlen(name);
+    for (const char *p = query; *p;) {
+        const char *amp = strchr(p, '&');
+        const char *end = amp ? amp : p + strlen(p);
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        if (eq && (size_t)(eq - p) == nlen && !strncmp(p, name, nlen)) {
+            size_t j = 0;
+            for (const char *v = eq + 1; v < end && j + 1 < size; v++) {
+                if (*v == '%' && v + 2 < end) {
+                    int h1 = hex_digit(v[1]), h2 = hex_digit(v[2]);
+                    if (h1 >= 0 && h2 >= 0) {
+                        out[j++] = (char)((h1 << 4) | h2);
+                        v += 2;
+                        continue;
+                    }
+                }
+                out[j++] = *v == '+' ? ' ' : *v;
+            }
+            out[j] = '\0';
+            return true;
+        }
+        p = amp ? amp + 1 : end;
+    }
+    return false;
+}
+
+static bool request_authorized(const struct stream *stream, const char *head, const char *query,
+                               char *ws_protocol_out, size_t ws_protocol_size) {
+    char protocols[512] = "";
+    bool has_proto = header(head, "Sec-WebSocket-Protocol", protocols, sizeof protocols);
+    if (ws_protocol_out && ws_protocol_size) {
+        ws_protocol_out[0] = '\0';
+        if (has_proto && contains_token(protocols, "proscenium.v2"))
+            snprintf(ws_protocol_out, ws_protocol_size, "proscenium.v2");
+    }
+    if (!stream->token[0]) return true;
+    char auth[512] = "";
+    if (header(head, "Authorization", auth, sizeof auth) && !strncasecmp(auth, "Bearer ", 7)) {
+        if (token_matches(stream->token, auth + 7)) return true;
+    }
+    char qtoken[256] = "";
+    if (query_param(query, "token", qtoken, sizeof qtoken) && token_matches(stream->token, qtoken))
+        return true;
+    if (has_proto) {
+        const char *p = protocols;
+        while (*p) {
+            while (*p == ' ' || *p == ',') p++;
+            const char *end = p;
+            while (*end && *end != ',') end++;
+            const char *trim = end;
+            while (trim > p && trim[-1] == ' ') trim--;
+            if ((size_t)(trim - p) > 5 && !strncmp(p, "auth.", 5)) {
+                char candidate[256];
+                size_t len = MIN((size_t)(trim - (p + 5)), sizeof candidate - 1);
+                memcpy(candidate, p + 5, len);
+                candidate[len] = '\0';
+                if (token_matches(stream->token, candidate)) return true;
+            }
+            p = *end ? end + 1 : end;
+        }
+    }
+    return false;
+}
+
+static void write_outputs_json(struct json_writer *w, const struct stream_output_info *outputs,
+                               int count, const char *active) {
+    json_key(w, "activeOutput");
+    json_string(w, active ? active : "");
+    json_key(w, "outputs");
+    json_array_begin(w);
+    for (int i = 0; i < count; i++) {
+        json_object_begin(w);
+        json_key(w, "name");
+        json_string(w, outputs[i].name);
+        json_key(w, "width");
+        json_int(w, outputs[i].width);
+        json_key(w, "height");
+        json_int(w, outputs[i].height);
+        json_key(w, "scale");
+        json_number(w, outputs[i].scale);
+        json_key(w, "resizable");
+        json_bool(w, outputs[i].resizable);
+        json_object_end(w);
+    }
+    json_array_end(w);
+}
+
+static void send_outputs(struct stream *stream, struct client *c) {
+    struct strbuf out;
+    strbuf_init(&out);
+    struct json_writer w;
+    json_writer_init(&w, &out);
+    json_object_begin(&w);
+    json_key(&w, "type");
+    json_string(&w, "outputs");
+    write_outputs_json(&w, stream->outputs, stream->output_count, stream->active_output);
+    json_object_end(&w);
+    if (c) {
+        send_text(c, out.data);
+    } else {
+        for (int i = 0; i < stream->client_count; i++) {
+            if (stream->clients[i].state == CLIENT_SOCKET && !stream->clients[i].dead &&
+                !stream->clients[i].close_after_flush)
+                send_text(&stream->clients[i], out.data);
+        }
+    }
+    strbuf_finish(&out);
+}
+
+static void recompute_viewers_and_quality(struct stream *stream) {
+    int active = 0;
+    int max_w = 0, max_h = 0, fps = 0, bitrate = 0;
+    for (int i = 0; i < stream->client_count; i++) {
+        const struct client *c = &stream->clients[i];
+        if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush || c->paused) continue;
+        active++;
+        if (c->max_width > max_w) max_w = c->max_width;
+        if (c->max_height > max_h) max_h = c->max_height;
+        if (c->fps > fps) fps = c->fps;
+        if (c->bitrate > bitrate) bitrate = c->bitrate;
+    }
+    if (active > 0) {
+        max_w = max_w > 0 ? CLAMP(max_w, 320, 2560) & ~15 : 2560;
+        max_h = max_h > 0 ? CLAMP(max_h, 320, 1600) & ~15 : 1600;
+        fps = fps > 0 ? CLAMP(fps, 10, stream->fps) : stream->fps;
+        bitrate = bitrate > 0 ? CLAMP(bitrate, 500, 40000) : stream->bitrate;
+        if (max_w != stream->effective_max_w || max_h != stream->effective_max_h ||
+            fps != stream->effective_fps || bitrate != stream->effective_bitrate) {
+            stream->effective_max_w = max_w;
+            stream->effective_max_h = max_h;
+            stream->effective_fps = fps;
+            stream->effective_bitrate = bitrate;
+            post(stream, &(struct stream_event){.type = STREAM_EVENT_QUALITY,
+                                                .max_width = max_w,
+                                                .max_height = max_h,
+                                                .fps = fps,
+                                                .bitrate = bitrate});
+        }
+    } else {
+        stream->effective_max_w = 2560;
+        stream->effective_max_h = 1600;
+        stream->effective_fps = stream->fps;
+        stream->effective_bitrate = stream->bitrate;
+    }
+    if (active != stream->active_viewers) {
+        stream->active_viewers = active;
+        post(stream, &(struct stream_event){.type = STREAM_EVENT_VIEWERS, .viewers = active});
+    }
+}
+
 /* Ask for a keyframe: at once for a viewer that just joined, else no sooner than KEY_INTERVAL
  * after the last, so a viewer that keeps falling behind cannot flood the link with them. */
 static void request_key(struct stream *stream, bool now) {
@@ -410,33 +701,119 @@ static void upgraded(struct stream *stream, struct client *c) {
     c->state = CLIENT_SOCKET;
     c->generation = -1;
     c->needs_key = true;
+    c->paused = false;
+    c->max_width = c->max_height = c->fps = c->bitrate = 0;
     stream->viewers++;
-    post(stream, &(struct stream_event){.type = STREAM_EVENT_VIEWERS, .viewers = stream->viewers});
     if (stream->cursor_shown[0]) {
         char text[96];
         snprintf(text, sizeof text, "{\"type\":\"cursor\",\"name\":\"%s\"}", stream->cursor_shown);
         send_text(c, text);
     }
+    if (stream->output_count > 0) send_outputs(stream, c);
+    recompute_viewers_and_quality(stream);
     request_key(stream, true);
-    wlr_log(WLR_INFO, "remote: a viewer joined (%d watching)", stream->viewers);
+    wlr_log(WLR_INFO, "remote: a viewer joined (%d watching, %d active)", stream->viewers,
+            stream->active_viewers);
+}
+
+static void handle_info(struct stream *stream, struct client *c, const char *origin,
+                        bool authorized) {
+    struct strbuf out;
+    strbuf_init(&out);
+    struct json_writer w;
+    json_writer_init(&w, &out);
+    json_object_begin(&w);
+    json_key(&w, "version");
+    json_int(&w, 2);
+    json_key(&w, "authRequired");
+    json_bool(&w, stream->token[0] != '\0');
+    json_key(&w, "authenticated");
+    json_bool(&w, authorized);
+    if (authorized) {
+        pthread_mutex_lock(&stream->lock);
+        struct stream_output_info outputs[STREAM_MAX_OUTPUTS];
+        int count = stream->shared_output_count;
+        memcpy(outputs, stream->shared_outputs, (size_t)count * sizeof *outputs);
+        char active[64], enc[32], codec[32];
+        snprintf(active, sizeof active, "%s", stream->shared_active);
+        snprintf(enc, sizeof enc, "%s", stream->info_encoder);
+        snprintf(codec, sizeof codec, "%s", stream->info_codec);
+        int width = stream->info_width, height = stream->info_height;
+        pthread_mutex_unlock(&stream->lock);
+
+        write_outputs_json(&w, outputs, count, active);
+        json_key(&w, "fps");
+        json_int(&w, stream->effective_fps > 0 ? stream->effective_fps : stream->fps);
+        json_key(&w, "encoder");
+        if (enc[0]) json_string(&w, enc);
+        else json_null(&w);
+        json_key(&w, "codec");
+        if (codec[0]) json_string(&w, codec);
+        else json_null(&w);
+        json_key(&w, "width");
+        json_int(&w, width);
+        json_key(&w, "height");
+        json_int(&w, height);
+        json_key(&w, "capabilities");
+        json_object_begin(&w);
+        json_key(&w, "resize");
+        json_bool(&w, true);
+        json_key(&w, "text");
+        json_bool(&w, true);
+        json_key(&w, "clipboard");
+        json_bool(&w, true);
+        json_key(&w, "outputs");
+        json_bool(&w, true);
+        json_key(&w, "quality");
+        json_bool(&w, true);
+        json_object_end(&w);
+    }
+    json_object_end(&w);
+    respond_cors(stream, c, origin, "200 OK", "application/json; charset=utf-8", out.data,
+                 out.length);
+    strbuf_finish(&out);
 }
 
 static void handle_request(struct stream *stream, struct client *c, char *head) {
-    char method[8], path[256];
-    if (sscanf(head, "%7s %255s", method, path) != 2 || strcmp(method, "GET")) {
-        respond(c, "405 Method Not Allowed", "text/plain", "", 0);
+    char method[16], raw_path[1024];
+    if (sscanf(head, "%15s %1023s", method, raw_path) != 2) {
+        respond_cors(stream, c, NULL, "400 Bad Request", "text/plain", "", 0);
         return;
     }
-    char *query = strchr(path, '?');
-    if (query) *query = '\0';
-    if (!strcmp(path, "/ws")) {
+    char origin[256] = "";
+    header(head, "Origin", origin, sizeof origin);
+    if (!strcmp(method, "OPTIONS")) {
+        if (origin[0] && !origin_allowed(stream, origin)) {
+            respond_cors(stream, c, origin, "403 Forbidden", "text/plain", "", 0);
+            return;
+        }
+        respond_cors(stream, c, origin, "204 No Content", NULL, "", 0);
+        return;
+    }
+    bool head_only = !strcmp(method, "HEAD");
+    if (strcmp(method, "GET") && !head_only) {
+        respond_cors(stream, c, origin, "405 Method Not Allowed", "text/plain", "", 0);
+        return;
+    }
+    char *query = strchr(raw_path, '?');
+    if (query) *query++ = '\0';
+    if (!strcmp(raw_path, "/ws")) {
+        if (origin[0] && !origin_allowed(stream, origin)) {
+            respond_cors(stream, c, origin, "403 Forbidden", "text/plain", "", 0);
+            return;
+        }
+        char ws_proto[64] = "";
+        if (!request_authorized(stream, head, query, ws_proto, sizeof ws_proto)) {
+            respond_cors(stream, c, origin, "401 Unauthorized", "text/plain", "unauthorized", 12);
+            return;
+        }
         char upgrade[64], connection[128], key[64];
         if (!header(head, "Upgrade", upgrade, sizeof upgrade) ||
             strcasecmp(upgrade, "websocket") ||
             !header(head, "Connection", connection, sizeof connection) ||
             !contains_token(connection, "upgrade") ||
             !header(head, "Sec-WebSocket-Key", key, sizeof key)) {
-            respond(c, "400 Bad Request", "text/plain", "", 0);
+            respond_cors(stream, c, origin, "400 Bad Request", "text/plain", "", 0);
             return;
         }
         char joined[128];
@@ -445,20 +822,63 @@ static void handle_request(struct stream *stream, struct client *c, char *head) 
         SHA1((const unsigned char *)joined, (size_t)n, digest);
         char accept[64];
         EVP_EncodeBlock((unsigned char *)accept, digest, SHA_DIGEST_LENGTH);
-        char response[256];
-        n = snprintf(response, sizeof response,
-                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-                     "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
-                     accept);
+        char response[384];
+        if (ws_proto[0]) {
+            n = snprintf(response, sizeof response,
+                         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                         "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n"
+                         "Sec-WebSocket-Protocol: %s\r\n\r\n",
+                         accept, ws_proto);
+        } else {
+            n = snprintf(response, sizeof response,
+                         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                         "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+                         accept);
+        }
         bytes_append(&c->out, response, (size_t)n);
         upgraded(stream, c);
         return;
     }
-    if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
-        respond(c, "200 OK", "text/html; charset=utf-8", remote_page, sizeof remote_page - 1);
+    if (!strcmp(raw_path, "/api/info")) {
+        if (origin[0] && !origin_allowed(stream, origin)) {
+            respond_cors(stream, c, origin, "403 Forbidden", "text/plain", "", 0);
+            return;
+        }
+        handle_info(stream, c, origin, request_authorized(stream, head, query, NULL, 0));
         return;
     }
-    respond(c, "404 Not Found", "text/plain", "", 0);
+    if (!strcmp(raw_path, "/") || !strcmp(raw_path, "/index.html")) {
+        respond_http(stream, c, origin, "200 OK", "text/html; charset=utf-8", NULL, remote_page,
+                     sizeof remote_page - 1, head_only);
+        return;
+    }
+    if (!strcmp(raw_path, "/remote.js") || !strcmp(raw_path, "/embed.js")) {
+        respond_http(stream, c, origin, "200 OK", "application/javascript; charset=utf-8", NULL,
+                     remote_client_js, sizeof remote_client_js - 1, head_only);
+        return;
+    }
+    if (!strcmp(raw_path, "/manifest.webmanifest")) {
+        respond_http(stream, c, origin, "200 OK", "application/manifest+json; charset=utf-8", NULL,
+                     manifest_json, sizeof manifest_json - 1, head_only);
+        return;
+    }
+    if (!strcmp(raw_path, "/sw.js")) {
+        respond_http(stream, c, origin, "200 OK", "application/javascript; charset=utf-8",
+                     "Service-Worker-Allowed: /\r\n", service_worker_js,
+                     sizeof service_worker_js - 1, head_only);
+        return;
+    }
+    if (!strcmp(raw_path, "/icon-192.png") || !strcmp(raw_path, "/apple-touch-icon.png")) {
+        respond_http(stream, c, origin, "200 OK", "image/png", NULL, remote_icon_192_png,
+                     sizeof remote_icon_192_png - 1, head_only);
+        return;
+    }
+    if (!strcmp(raw_path, "/icon-512.png")) {
+        respond_http(stream, c, origin, "200 OK", "image/png", NULL, remote_icon_512_png,
+                     sizeof remote_icon_512_png - 1, head_only);
+        return;
+    }
+    respond_cors(stream, c, origin, "404 Not Found", "text/plain", "", 0);
 }
 
 static float read_float(const uint8_t *p) {
@@ -466,6 +886,10 @@ static float read_float(const uint8_t *p) {
     float value;
     memcpy(&value, &bits, sizeof value);
     return isfinite(value) ? value : 0;
+}
+
+static uint16_t read_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | (uint16_t)p[1] << 8;
 }
 
 static uint32_t read_u32(const uint8_t *p) {
@@ -491,8 +915,18 @@ static void handle_input(struct stream *stream, const uint8_t *m, size_t length)
     case INPUT_SCROLL:
         event.type = STREAM_EVENT_SCROLL;
         event.discrete = m[1];
+        event.dt_ms = read_u16(m + 2);
         event.dx = CLAMP(read_float(m + 4), -10000, 10000);
         event.dy = CLAMP(read_float(m + 8), -10000, 10000);
+        break;
+    case INPUT_TOUCH:
+        if (m[1] > STREAM_CANCEL) return;
+        event.type = STREAM_EVENT_TOUCH;
+        event.phase = m[1];
+        event.touch_id = m[2];
+        event.dt_ms = m[3];
+        event.x = CLAMP(read_float(m + 4), 0, 1);
+        event.y = CLAMP(read_float(m + 8), 0, 1);
         break;
     case INPUT_KEY:
         event.type = STREAM_EVENT_KEY;
@@ -527,6 +961,88 @@ static void handle_input(struct stream *stream, const uint8_t *m, size_t length)
     post(stream, &event);
 }
 
+static void apply_client_quality(struct stream *stream, struct client *c,
+                                 const struct json_value *root) {
+    int64_t val = 0;
+    if (json_integer(json_given(root, "maxWidth"), 320, 3840, &val)) c->max_width = (int)val;
+    if (json_integer(json_given(root, "maxHeight"), 320, 2160, &val)) c->max_height = (int)val;
+    if (json_integer(json_given(root, "fps"), 10, 240, &val)) c->fps = (int)val;
+    if (json_integer(json_given(root, "bitrate"), 500, 40000, &val)) c->bitrate = (int)val;
+    recompute_viewers_and_quality(stream);
+}
+
+static void handle_control(struct stream *stream, struct client *c, const uint8_t *m,
+                           size_t length) {
+    struct json_document doc = {0};
+    char err[128];
+    if (!json_parse((const char *)m, length, &doc, err, sizeof err) || !doc.root ||
+        doc.root->type != JSON_OBJECT) {
+        json_document_finish(&doc);
+        return;
+    }
+    const struct json_value *type = json_given(doc.root, "type");
+    if (!type || type->type != JSON_STRING) {
+        json_document_finish(&doc);
+        return;
+    }
+    if (json_is_string(type, "viewport")) {
+        int64_t w = 0, h = 0;
+        const struct json_value *sv = json_given(doc.root, "scale");
+        double scale = sv && sv->type == JSON_NUMBER && isfinite(sv->number) ? sv->number : 1.0;
+        if (json_integer(json_given(doc.root, "width"), 320, 3840, &w) &&
+            json_integer(json_given(doc.root, "height"), 320, 2160, &h)) {
+            post(stream, &(struct stream_event){.type = STREAM_EVENT_RESIZE,
+                                                .width = (int)w,
+                                                .height = (int)h,
+                                                .scale = CLAMP(scale, 1.0, 3.0)});
+        }
+        apply_client_quality(stream, c, doc.root);
+    } else if (json_is_string(type, "quality")) {
+        apply_client_quality(stream, c, doc.root);
+    } else if (json_is_string(type, "text")) {
+        const struct json_value *tv = json_given(doc.root, "text");
+        if (tv && tv->type == JSON_STRING && tv->string.length > 0 && tv->string.length <= 4096) {
+            char *copy = xmalloc(tv->string.length + 1);
+            memcpy(copy, tv->string.chars, tv->string.length);
+            copy[tv->string.length] = '\0';
+            post(stream, &(struct stream_event){.type = STREAM_EVENT_TEXT,
+                                                .text = copy,
+                                                .text_length = tv->string.length});
+        }
+    } else if (json_is_string(type, "output")) {
+        const struct json_value *nv = json_given(doc.root, "name");
+        if (nv && nv->type == JSON_STRING && nv->string.length > 0) {
+            struct stream_event ev = {.type = STREAM_EVENT_OUTPUT};
+            size_t len = MIN(nv->string.length, sizeof ev.name - 1);
+            memcpy(ev.name, nv->string.chars, len);
+            ev.name[len] = '\0';
+            post(stream, &ev);
+        }
+    } else if (json_is_string(type, "clipboard")) {
+        const struct json_value *tv = json_given(doc.root, "text");
+        if (tv && tv->type == JSON_STRING && tv->string.length <= 65536) {
+            char *copy = xmalloc(tv->string.length + 1);
+            memcpy(copy, tv->string.chars, tv->string.length);
+            copy[tv->string.length] = '\0';
+            post(stream, &(struct stream_event){.type = STREAM_EVENT_CLIPBOARD,
+                                                .text = copy,
+                                                .text_length = tv->string.length});
+        }
+    } else if (json_is_string(type, "pause")) {
+        const struct json_value *pv = json_given(doc.root, "paused");
+        bool paused = pv && pv->type == JSON_TRUE;
+        if (paused != c->paused) {
+            c->paused = paused;
+            if (!paused) {
+                c->needs_key = true;
+                request_key(stream, true);
+            }
+            recompute_viewers_and_quality(stream);
+        }
+    }
+    json_document_finish(&doc);
+}
+
 /* Take whole WebSocket messages from the viewer's input. */
 static void read_messages(struct stream *stream, struct client *c) {
     for (;;) {
@@ -553,11 +1069,13 @@ static void read_messages(struct stream *stream, struct client *c) {
             return;
         }
         if (available < head + 4 + length) return;
-        uint8_t message[MAX_MESSAGE];
+        uint8_t stack_buf[4096];
+        uint8_t *message = length <= sizeof stack_buf ? stack_buf : xmalloc((size_t)length);
         const uint8_t *mask = p + head;
         for (size_t i = 0; i < length; i++) message[i] = p[head + 4 + i] ^ mask[i & 3];
         bytes_consume(&c->in, head + 4 + (size_t)length);
         switch (opcode) {
+        case 0x1: handle_control(stream, c, message, (size_t)length); break;
         case 0x2:
             if (length >= 8 && message[0] == INPUT_PING) {
                 char pong[64];
@@ -570,10 +1088,12 @@ static void read_messages(struct stream *stream, struct client *c) {
         case 0x8:
             send_frame(c, 0x8, message, MIN((size_t)length, 2));
             c->close_after_flush = true;
+            if (message != stack_buf) free(message);
             return;
         case 0x9: send_frame(c, 0xA, message, (size_t)length); break;
         default: break;
         }
+        if (message != stack_buf) free(message);
     }
 }
 
@@ -605,6 +1125,7 @@ static void client_readable(struct stream *stream, struct client *c) {
             c->dead = true;
             return;
         }
+        c->last_rx = now_seconds();
         if (c->close_after_flush) continue;
         bytes_append(&c->in, buffer, (size_t)n);
         if (c->state == CLIENT_HTTP) {
@@ -629,19 +1150,20 @@ static void client_readable(struct stream *stream, struct client *c) {
 }
 
 static void drop(struct stream *stream, struct client *c) {
-    if (c->state == CLIENT_SOCKET) {
-        stream->viewers--;
-        post(stream, &(struct stream_event){.type = STREAM_EVENT_RELEASE});
-        post(stream,
-             &(struct stream_event){.type = STREAM_EVENT_VIEWERS, .viewers = stream->viewers});
-        wlr_log(WLR_INFO, "remote: a viewer left (%d watching)", stream->viewers);
-    }
+    bool was_socket = c->state == CLIENT_SOCKET;
+    if (was_socket) stream->viewers--;
     if (c->ssl) SSL_free(c->ssl);
     close(c->fd);
     free(c->in.data);
     free(c->out.data);
     *c = stream->clients[--stream->client_count];
     stream->clients[stream->client_count] = (struct client){0};
+    if (was_socket) {
+        post(stream, &(struct stream_event){.type = STREAM_EVENT_RELEASE});
+        recompute_viewers_and_quality(stream);
+        wlr_log(WLR_INFO, "remote: a viewer left (%d watching, %d active)", stream->viewers,
+                stream->active_viewers);
+    }
 }
 
 static void accept_clients(struct stream *stream) {
@@ -655,8 +1177,22 @@ static void accept_clients(struct stream *stream) {
         int one = 1, unsent = UNSENT_LIMIT;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &unsent, sizeof unsent);
-        stream->clients[stream->client_count++] = (struct client){.fd = fd};
+#ifdef TCP_USER_TIMEOUT
+        int timeout_ms = 10000;
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout_ms, sizeof timeout_ms);
+#endif
+        stream->clients[stream->client_count++] = (struct client){
+            .fd = fd,
+            .last_rx = now_seconds(),
+        };
     }
+}
+
+static size_t client_queued_bytes(const struct client *c) {
+    size_t queued = bytes_pending(&c->out);
+    int outq = 0;
+    if (ioctl(c->fd, TIOCOUTQ, &outq) == 0 && outq > 0) queued += (size_t)outq;
+    return queued;
 }
 
 /* Encoding. */
@@ -693,6 +1229,71 @@ static enum AVPixelFormat input_format(const AVCodec *codec) {
     return AV_PIX_FMT_YUV420P;
 }
 
+static void populate_encoder_options(const char *name, AVCodecContext *c, AVDictionary **options) {
+    if (!strcmp(name, "h264_vaapi")) {
+        av_dict_set(options, "async_depth", "1", 0);
+        av_dict_set(options, "rc_mode", "CBR", 0);
+    } else if (!strcmp(name, "h264_nvenc")) {
+        av_dict_set(options, "preset", "p1", 0);
+        av_dict_set(options, "tune", "ull", 0);
+        av_dict_set(options, "zerolatency", "1", 0);
+        av_dict_set(options, "rc", "cbr", 0);
+        av_dict_set(options, "delay", "0", 0);
+    } else if (!strcmp(name, "libx264")) {
+        av_dict_set(options, "preset", "ultrafast", 0);
+        av_dict_set(options, "tune", "zerolatency", 0);
+        long cores = sysconf(_SC_NPROCESSORS_ONLN);
+        c->thread_count = (int)CLAMP(cores / 2, 1, 8);
+    } else if (!strcmp(name, "h264_v4l2m2m")) {
+        av_dict_set(options, "num_output_buffers", "2", 0);
+        av_dict_set(options, "num_capture_buffers", "4", 0);
+    }
+}
+
+static bool init_encoder_context(struct encoder *e, const AVCodec *codec, int width, int height,
+                                 int target_fps, int bitrate, enum AVPixelFormat software,
+                                 int profile, int level) {
+    AVCodecContext *c = e->context = avcodec_alloc_context3(codec);
+    if (!c) return false;
+    c->width = width;
+    c->height = height;
+    c->time_base = (AVRational){1, 1000};
+    c->framerate = (AVRational){target_fps, 1};
+    /* Keyframes when a viewer needs one; between, one every ten seconds. */
+    c->gop_size = target_fps * 10;
+    c->max_b_frames = 0;
+    c->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    c->bit_rate = bitrate;
+    c->rc_max_rate = bitrate;
+    c->rc_buffer_size = bitrate / 4;
+    c->profile = profile;
+    c->level = level;
+    c->color_range = AVCOL_RANGE_MPEG;
+    c->colorspace = AVCOL_SPC_BT709;
+    c->color_primaries = AVCOL_PRI_BT709;
+    c->color_trc = AVCOL_TRC_BT709;
+    if (!strcmp(e->name, "h264_vaapi")) {
+        c->hw_frames_ctx = av_buffer_ref(e->frames);
+        c->pix_fmt = AV_PIX_FMT_VAAPI;
+    } else {
+        c->pix_fmt = software;
+    }
+    AVDictionary *options = NULL;
+    populate_encoder_options(e->name, c, &options);
+    int error = avcodec_open2(c, codec, &options);
+    av_dict_free(&options);
+    if (error < 0) {
+        if (profile == AV_PROFILE_UNKNOWN && level == AV_LEVEL_UNKNOWN) {
+            char reason[128];
+            av_strerror(error, reason, sizeof reason);
+            wlr_log(WLR_INFO, "remote: %s cannot encode %dx%d: %s", e->name, width, height, reason);
+        }
+        avcodec_free_context(&e->context);
+        return false;
+    }
+    return true;
+}
+
 static struct encoder *open_encoder(struct stream *stream, int index, int width, int height) {
     const char *name = candidates[index];
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
@@ -701,27 +1302,14 @@ static struct encoder *open_encoder(struct stream *stream, int index, int width,
     e->name = name;
     e->width = width;
     e->height = height;
+    int req_bitrate = stream->effective_bitrate > 0 ? stream->effective_bitrate : stream->bitrate;
+    int target_fps = CLAMP(stream->effective_fps > 0 ? stream->effective_fps : stream->fps, 1, 240);
+    e->requested_bitrate = req_bitrate;
+    e->fps = target_fps;
     e->last_pts = -1;
-    AVCodecContext *c = e->context = avcodec_alloc_context3(codec);
-    int bitrate = stream->bitrate > 0 ? stream->bitrate * 1000
-                                      : (int)CLAMP((double)width * height * stream->fps / 12, 2e6, 4e7);
-    c->width = width;
-    c->height = height;
-    c->time_base = (AVRational){1, 1000};
-    c->framerate = (AVRational){stream->fps, 1};
-    /* Keyframes when a viewer needs one; between, one every ten seconds. */
-    c->gop_size = stream->fps * 10;
-    c->max_b_frames = 0;
-    c->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    c->bit_rate = bitrate;
-    c->rc_max_rate = bitrate;
-    c->rc_buffer_size = bitrate / 2;
-    c->color_range = AVCOL_RANGE_MPEG;
-    c->colorspace = AVCOL_SPC_BT709;
-    c->color_primaries = AVCOL_PRI_BT709;
-    c->color_trc = AVCOL_TRC_BT709;
+    int bitrate = req_bitrate > 0 ? req_bitrate * 1000
+                                  : (int)CLAMP((double)width * height * target_fps / 12, 2e6, 4e7);
     enum AVPixelFormat software = input_format(codec);
-    AVDictionary *options = NULL;
     bool vaapi = !strcmp(name, "h264_vaapi");
     if (vaapi) {
         software = AV_PIX_FMT_NV12;
@@ -737,37 +1325,18 @@ static struct encoder *open_encoder(struct stream *stream, int index, int width,
         frames->height = height;
         frames->initial_pool_size = 4;
         if (av_hwframe_ctx_init(e->frames) < 0) goto fail;
-        c->hw_frames_ctx = av_buffer_ref(e->frames);
-        c->pix_fmt = AV_PIX_FMT_VAAPI;
-        av_dict_set(&options, "async_depth", "1", 0);
-        av_dict_set(&options, "rc_mode", "CBR", 0);
-    } else {
-        c->pix_fmt = software;
     }
-    if (!strcmp(name, "h264_nvenc")) {
-        av_dict_set(&options, "preset", "p1", 0);
-        av_dict_set(&options, "tune", "ull", 0);
-        av_dict_set(&options, "zerolatency", "1", 0);
-        av_dict_set(&options, "rc", "cbr", 0);
-        av_dict_set(&options, "delay", "0", 0);
-    } else if (!strcmp(name, "libx264")) {
-        av_dict_set(&options, "preset", "ultrafast", 0);
-        av_dict_set(&options, "tune", "zerolatency", 0);
-        /* Slices on half the cores: the compositor and its render thread keep the rest. */
-        long cores = sysconf(_SC_NPROCESSORS_ONLN);
-        c->thread_count = (int)CLAMP(cores / 2, 1, 8);
-    } else if (!strcmp(name, "h264_v4l2m2m")) {
-        av_dict_set(&options, "num_output_buffers", "2", 0);
-        av_dict_set(&options, "num_capture_buffers", "4", 0);
-    }
-    int error = avcodec_open2(c, codec, &options);
-    av_dict_free(&options);
-    if (error < 0) {
-        char reason[128];
-        av_strerror(error, reason, sizeof reason);
-        wlr_log(WLR_INFO, "remote: %s cannot encode %dx%d: %s", name, width, height, reason);
+    /* Prefer Constrained Baseline Level 4.2 (avc1.42e02a) for universal mobile MediaCodec HW
+     * decoding, falling back gracefully if an encoder requires higher level or auto profile. */
+    if (!init_encoder_context(e, codec, width, height, target_fps, bitrate, software,
+                              AV_PROFILE_H264_CONSTRAINED_BASELINE, 42) &&
+        !init_encoder_context(e, codec, width, height, target_fps, bitrate, software,
+                              AV_PROFILE_H264_CONSTRAINED_BASELINE, AV_LEVEL_UNKNOWN) &&
+        !init_encoder_context(e, codec, width, height, target_fps, bitrate, software,
+                              AV_PROFILE_UNKNOWN, AV_LEVEL_UNKNOWN)) {
         goto fail;
     }
+    AVCodecContext *c = e->context;
     e->frame = av_frame_alloc();
     e->frame->format = software;
     e->frame->width = width;
@@ -845,6 +1414,13 @@ static void scan_packet(struct encoder *e, const uint8_t *data, size_t length, b
     }
 }
 
+static const struct stream_output_info *find_active_output(const struct stream *stream) {
+    for (int i = 0; i < stream->output_count; i++) {
+        if (!strcmp(stream->outputs[i].name, stream->active_output)) return &stream->outputs[i];
+    }
+    return stream->output_count > 0 ? &stream->outputs[0] : NULL;
+}
+
 static void deliver(struct stream *stream, struct encoder *e, const AVPacket *packet) {
     bool has_sps, has_idr;
     scan_packet(e, packet->data, (size_t)packet->size, &has_sps, &has_idr);
@@ -854,15 +1430,50 @@ static void deliver(struct stream *stream, struct encoder *e, const AVPacket *pa
         scan_packet(e, e->headers, e->headers_length, &ignored_sps, &ignored_idr);
     }
     if (key && e->codec[0]) {
-        char config[256];
-        snprintf(config, sizeof config,
-                 "{\"type\":\"config\",\"codec\":\"%s\",\"width\":%d,\"height\":%d,"
-                 "\"encoder\":\"%s\"}",
-                 e->codec, e->width, e->height, e->name);
-        if (strcmp(config, stream->config)) {
-            stream->generation++;
-            snprintf(stream->config, sizeof stream->config, "%s", config);
+        const struct stream_output_info *out_info = find_active_output(stream);
+        struct strbuf cfg;
+        strbuf_init(&cfg);
+        struct json_writer w;
+        json_writer_init(&w, &cfg);
+        json_object_begin(&w);
+        json_key(&w, "type");
+        json_string(&w, "config");
+        json_key(&w, "codec");
+        json_string(&w, e->codec);
+        json_key(&w, "width");
+        json_int(&w, e->width);
+        json_key(&w, "height");
+        json_int(&w, e->height);
+        json_key(&w, "encoder");
+        json_string(&w, e->name);
+        json_key(&w, "fps");
+        json_int(&w, e->fps);
+        json_key(&w, "bitrate");
+        json_int(&w, e->context->bit_rate / 1000);
+        if (out_info) {
+            json_key(&w, "output");
+            json_string(&w, out_info->name);
+            json_key(&w, "logicalWidth");
+            json_int(&w, out_info->width);
+            json_key(&w, "logicalHeight");
+            json_int(&w, out_info->height);
+            json_key(&w, "scale");
+            json_number(&w, out_info->scale);
+            json_key(&w, "resizable");
+            json_bool(&w, out_info->resizable);
         }
+        json_object_end(&w);
+        if (strcmp(cfg.data, stream->config)) {
+            stream->generation++;
+            snprintf(stream->config, sizeof stream->config, "%s", cfg.data);
+            pthread_mutex_lock(&stream->lock);
+            snprintf(stream->info_encoder, sizeof stream->info_encoder, "%s", e->name);
+            snprintf(stream->info_codec, sizeof stream->info_codec, "%s", e->codec);
+            stream->info_width = e->width;
+            stream->info_height = e->height;
+            pthread_mutex_unlock(&stream->lock);
+        }
+        strbuf_finish(&cfg);
     }
     bool prepend = key && !has_sps && e->headers_length;
     size_t length = 12 + (prepend ? e->headers_length : 0) + (size_t)packet->size;
@@ -886,8 +1497,8 @@ static void deliver(struct stream *stream, struct encoder *e, const AVPacket *pa
     size_t backlog = (size_t)(BACKLOG_SECONDS * e->context->bit_rate / 8);
     for (int i = 0; i < stream->client_count; i++) {
         struct client *c = &stream->clients[i];
-        if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush) continue;
-        size_t queued = bytes_pending(&c->out);
+        if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush || c->paused) continue;
+        size_t queued = client_queued_bytes(c);
         if (!key) {
             if (c->needs_key || c->generation != stream->generation) continue;
             if (queued > backlog) {
@@ -983,10 +1594,13 @@ static bool encode(struct stream *stream, bool force_key) {
 
 /* Encode the newest frame, opening an encoder for its size first if needed. */
 static void encode_current(struct stream *stream) {
-    if (!stream->have_frame || stream->viewers == 0) return;
+    if (!stream->have_frame || stream->active_viewers == 0) return;
     int width = stream->work_width, height = stream->work_height;
+    int req_bitrate = stream->effective_bitrate > 0 ? stream->effective_bitrate : stream->bitrate;
+    int target_fps = CLAMP(stream->effective_fps > 0 ? stream->effective_fps : stream->fps, 1, 240);
     struct encoder *e = stream->encoder;
-    if (e && (e->width != width || e->height != height)) {
+    if (e && (e->width != width || e->height != height || e->requested_bitrate != req_bitrate ||
+              e->fps != target_fps)) {
         close_encoder(e);
         stream->encoder = e = NULL;
     }
@@ -1064,6 +1678,51 @@ static void update_cursor(struct stream *stream) {
     }
 }
 
+static void update_shared_state(struct stream *stream) {
+    bool outputs_changed = false;
+    bool clipboard_changed = false;
+    char *clip = NULL;
+    size_t clip_len = 0;
+    pthread_mutex_lock(&stream->lock);
+    if (stream->outputs_changed) {
+        stream->output_count = stream->shared_output_count;
+        memcpy(stream->outputs, stream->shared_outputs,
+               (size_t)stream->output_count * sizeof *stream->outputs);
+        snprintf(stream->active_output, sizeof stream->active_output, "%s", stream->shared_active);
+        stream->outputs_changed = false;
+        outputs_changed = true;
+    }
+    if (stream->clipboard_changed) {
+        clip = stream->shared_clipboard;
+        clip_len = stream->shared_clipboard_length;
+        stream->shared_clipboard = NULL;
+        stream->shared_clipboard_length = 0;
+        stream->clipboard_changed = false;
+        clipboard_changed = true;
+    }
+    pthread_mutex_unlock(&stream->lock);
+    if (outputs_changed) send_outputs(stream, NULL);
+    if (clipboard_changed && clip && clip_len) {
+        struct strbuf msg;
+        strbuf_init(&msg);
+        struct json_writer w;
+        json_writer_init(&w, &msg);
+        json_object_begin(&w);
+        json_key(&w, "type");
+        json_string(&w, "clipboard");
+        json_key(&w, "text");
+        json_string_n(&w, clip, clip_len);
+        json_object_end(&w);
+        for (int i = 0; i < stream->client_count; i++) {
+            if (stream->clients[i].state == CLIENT_SOCKET && !stream->clients[i].dead &&
+                !stream->clients[i].close_after_flush)
+                send_text(&stream->clients[i], msg.data);
+        }
+        strbuf_finish(&msg);
+    }
+    free(clip);
+}
+
 static void *run(void *data) {
     struct stream *stream = data;
     /* Encoding yields to the compositor: this thread and the encoder's, which inherit it,
@@ -1080,10 +1739,13 @@ static void *run(void *data) {
             fds[2 + i] = (struct pollfd){.fd = c->fd, .events = events};
         }
         int count = 2 + stream->client_count;
-        /* A keyframe asked for by a viewer that fell behind waits out the interval. */
-        int timeout = -1;
-        if (stream->key_wanted && stream->have_frame && stream->viewers)
-            timeout = MAX(0, (int)ceil(1000 * (stream->key_at + KEY_INTERVAL - now_seconds())));
+        /* A keyframe asked for by a viewer that fell behind waits out the interval,
+         * and connected viewers are swept for keepalive timeouts at least every 2s. */
+        int timeout = stream->client_count > 0 ? 2000 : -1;
+        if (stream->key_wanted && stream->have_frame && stream->active_viewers) {
+            int key_wait = MAX(0, (int)ceil(1000 * (stream->key_at + KEY_INTERVAL - now_seconds())));
+            timeout = timeout < 0 ? key_wait : MIN(timeout, key_wait);
+        }
         if (poll(fds, (nfds_t)count, timeout) < 0 && errno != EINTR) break;
         if (fds[0].revents & POLLIN) {
             uint64_t value;
@@ -1108,6 +1770,7 @@ static void *run(void *data) {
             }
         }
         update_cursor(stream);
+        update_shared_state(stream);
         /* A new frame, or the last again as the keyframe a viewer waits for on a still screen. */
         if (take_frame(stream)) {
             encode_current(stream);
@@ -1115,15 +1778,30 @@ static void *run(void *data) {
             stream->work_at = 0;
             encode_current(stream);
         }
-        for (int i = 0; i < stream->client_count; i++) flush(&stream->clients[i]);
+        double now = now_seconds();
+        for (int i = 0; i < stream->client_count; i++) {
+            struct client *c = &stream->clients[i];
+            double limit = c->state == CLIENT_SOCKET ? 15.0 : 30.0;
+            if (!c->dead && now - c->last_rx > limit) {
+                wlr_log(WLR_INFO, "remote: dropping unresponsive client after %.0fs",
+                        now - c->last_rx);
+                c->dead = true;
+            }
+            flush(c);
+        }
         for (int i = stream->client_count - 1; i >= 0; i--) {
             if (stream->clients[i].dead) drop(stream, &stream->clients[i]);
         }
         /* With nobody watching the encoder lets the GPU go. */
-        if (stream->viewers == 0 && stream->encoder) {
+        if (stream->active_viewers == 0 && stream->encoder) {
             close_encoder(stream->encoder);
             stream->encoder = NULL;
             stream->config[0] = '\0';
+            pthread_mutex_lock(&stream->lock);
+            stream->info_encoder[0] = '\0';
+            stream->info_codec[0] = '\0';
+            stream->info_width = stream->info_height = 0;
+            pthread_mutex_unlock(&stream->lock);
         }
     }
     while (stream->client_count) {
@@ -1191,12 +1869,20 @@ struct stream *stream_create(const struct stream_options *options) {
     stream->port = options->port;
     stream->bitrate = options->bitrate;
     stream->fps = CLAMP(options->fps > 0 ? options->fps : 60, 1, 240);
+    stream->effective_max_w = 2560;
+    stream->effective_max_h = 1600;
+    stream->effective_fps = stream->fps;
+    stream->effective_bitrate = stream->bitrate;
+    if (options->token && *options->token)
+        snprintf(stream->token, sizeof stream->token, "%s", options->token);
+    if (options->origins && *options->origins)
+        snprintf(stream->origins, sizeof stream->origins, "%s", options->origins);
     stream->started_at = now_seconds();
     snprintf(stream->url, sizeof stream->url, "http://localhost:%d/", options->port);
     pthread_mutex_init(&stream->lock, NULL);
     stream->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     stream->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    stream->tls = make_tls();
+    stream->tls = make_tls(options);
     if (stream->wake_fd < 0 || stream->event_fd < 0 ||
         pthread_create(&stream->thread, NULL, run, stream) != 0) {
         wlr_log(WLR_ERROR, "remote: cannot start its thread");
@@ -1219,6 +1905,13 @@ static void wake(struct stream *stream) {
     }
 }
 
+void stream_event_finish(struct stream_event *event) {
+    if (!event) return;
+    free(event->text);
+    event->text = NULL;
+    event->text_length = 0;
+}
+
 void stream_destroy(struct stream *stream) {
     if (!stream) return;
     pthread_mutex_lock(&stream->lock);
@@ -1233,6 +1926,8 @@ void stream_destroy(struct stream *stream) {
     free(stream->pending);
     free(stream->spare);
     free(stream->work);
+    free(stream->shared_clipboard);
+    for (size_t i = 0; i < stream->event_count; i++) stream_event_finish(&stream->events[i]);
     free(stream->events);
     pthread_mutex_destroy(&stream->lock);
     free(stream);
@@ -1292,6 +1987,32 @@ void stream_set_cursor(struct stream *stream, const char *name) {
     bool changed = stream->cursor_changed;
     pthread_mutex_unlock(&stream->lock);
     if (changed) wake(stream);
+}
+
+void stream_set_outputs(struct stream *stream, const struct stream_output_info *outputs, int count,
+                        const char *active) {
+    int clamped = CLAMP(count, 0, STREAM_MAX_OUTPUTS);
+    pthread_mutex_lock(&stream->lock);
+    stream->shared_output_count = clamped;
+    if (clamped) memcpy(stream->shared_outputs, outputs, (size_t)clamped * sizeof *outputs);
+    snprintf(stream->shared_active, sizeof stream->shared_active, "%s", active ? active : "");
+    stream->outputs_changed = true;
+    pthread_mutex_unlock(&stream->lock);
+    wake(stream);
+}
+
+void stream_set_clipboard(struct stream *stream, const char *text, size_t length) {
+    if (!text || !length || length > 65536) return;
+    char *copy = xmalloc(length + 1);
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    pthread_mutex_lock(&stream->lock);
+    free(stream->shared_clipboard);
+    stream->shared_clipboard = copy;
+    stream->shared_clipboard_length = length;
+    stream->clipboard_changed = true;
+    pthread_mutex_unlock(&stream->lock);
+    wake(stream);
 }
 
 const char *stream_local_url(struct stream *stream) {

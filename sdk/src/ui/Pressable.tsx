@@ -23,6 +23,8 @@ export interface PressableProps extends Omit<BoxProps, "style" | "children" | ke
   onSecondaryPress?: (event: StagePointerEvent) => void;
   /** Takes no presses and shows no hover, press, or focus. */
   disabled?: boolean;
+  /** Clear hovered state right before firing onPress (useful when pressing mounts an overlay). */
+  clearHoverOnPress?: boolean;
   /** Allow keyboard focus via Tab and Space/Return activation. */
   focusable?: boolean;
   /** Focus this control on mount (when `focusable` is true). */
@@ -68,6 +70,7 @@ export function Pressable({
   onDoublePress,
   onSecondaryPress,
   disabled = false,
+  clearHoverOnPress = false,
   focusable = false,
   autoFocus = false,
   hitSlop = 0,
@@ -175,7 +178,13 @@ export function Pressable({
           if (!holding.current) return;
           holding.current = false;
           setHeld(null);
-          if (over(event) && !disabled) onPress?.();
+          if (over(event) && !disabled) {
+            if (clearHoverOnPress) {
+              setHovered(false);
+              onHoverChange?.(false);
+            }
+            onPress?.();
+          }
         }}
       />
     </Box>

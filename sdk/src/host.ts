@@ -19,13 +19,15 @@ import { createContext, version } from "react";
 import type { Node as YogaNode } from "yoga-layout";
 import { toStageEvent, type StageElement } from "./events.js";
 import {
-  applyLayoutStyle, calculateLayout, createLayoutNode, textKeys, textMeasure, TextMetrics,
+  applyLayoutStyle, calculateLayout, createLayoutNode, leading, textKeys, textMeasure, TextMetrics,
   type LayoutBox, type MeasureRequest,
 } from "./layout.js";
 import {
   type EventHandler, type HostType, type SpanFont, diffKeys, diffWire, escapeMarkup, isTextContent,
   normalizeProps, patchProps, spanAttributes, textContent, wireType,
 } from "./props.js";
+import { boxProps, htmlKind, imageProps, isBlock, rootTextStyle, sameTextStyle, spanProps, stringProps,
+  textElementProps, textStyle, type TextStyle } from "./html.js";
 import type { Op, WireEvent, WireProps } from "./protocol.js";
 import { shaderOps } from "./shader.js";
 
@@ -58,6 +60,17 @@ export interface Instance extends StageElement {
    * become part of the outer Text's content instead of nodes of their own.
    */
   inline: { text: string | null; props: Record<string, unknown> } | null;
+  /** A web element (html.ts): its tag ("#text" for a string in a box) and props as written. */
+  html: HtmlSource | null;
+}
+
+interface HtmlSource {
+  tag: string;
+  props: Record<string, unknown>;
+  /** A box laying its children out as a block: they keep their heights. */
+  block: boolean;
+  /** The text style it hands its children. */
+  style: TextStyle;
 }
 
 type Parent = Instance | Container;
@@ -138,8 +151,86 @@ export class Container {
     return {
       id: this.nextId++, type, container: this, props, declared: wire, holdsNaN: undefined, wire, handlers,
       style, onLayout, parent: null, children: [], yoga: null, layout: null, hidden: false, attached: false,
-      inline: null,
+      inline: null, html: null,
     };
+  }
+
+  // Web elements: html.ts turns their props into a Box's, a Text's or an Image's.
+
+  /** A web element TAG as the node it is; in a Text, the part of the text it styles. */
+  createHtml(tag: string, props: Record<string, unknown>, inText: boolean): Instance {
+    const kind = htmlKind(tag)!;
+    if (kind === "break") {
+      if (!inText) throw new TypeError("<br> belongs inside a text element");
+      return this.createInline("\n", {});
+    }
+    if (inText) {
+      if (kind !== "text") throw new TypeError(`A text element can hold text and text elements, not <${tag}>`);
+      const instance = this.createInline(null, spanProps(tag, props));
+      instance.html = { tag, props, block: false, style: rootTextStyle };
+      return instance;
+    }
+    const style = textStyle(tag, (props.style as Record<string, unknown>) ?? {}, rootTextStyle);
+    const instance = kind === "box" ? this.create("box", boxProps(props))
+      : kind === "image" ? this.create("image", imageProps(props))
+      : this.create("text", textElementProps(props, style));
+    instance.html = { tag, props, block: kind === "box" && isBlock(props), style };
+    return instance;
+  }
+
+  /** A string directly in a box element: a Text of its own, in the box's text style. */
+  createHtmlString(text: string): Instance {
+    const instance = this.create("text", stringProps(text, rootTextStyle));
+    instance.html = { tag: "#text", props: { text }, block: false, style: rootTextStyle };
+    return instance;
+  }
+
+  updateHtml(instance: Instance, props: Record<string, unknown>): void {
+    const html = instance.html!;
+    html.props = props;
+    if (instance.inline) {
+      this.update(instance, spanProps(html.tag, props));
+      return;
+    }
+    html.block = instance.type === "box" && isBlock(props);
+    this.inherit(instance, true);
+  }
+
+  /** The text style INSTANCE's children inherit: that of the nearest web element around them. */
+  private inherited(instance: Instance | null): TextStyle {
+    for (let node = instance; node; node = node.parent) if (node.html && !node.inline) return node.html.style;
+    return rootTextStyle;
+  }
+
+  /**
+   * Resolves the text style of web element INSTANCE from what it now inherits,
+   * and those of the elements below it when it changed; with CHANGED its own
+   * props are new, so they are translated again whatever it inherits.
+   */
+  private inherit(instance: Instance, changed = false): void {
+    const html = instance.html;
+    if (instance.inline) return;
+    if (html) {
+      const css = (html.props.style as Record<string, unknown>) ?? {};
+      const style = textStyle(html.tag, css, this.inherited(instance.parent));
+      const same = sameTextStyle(style, html.style);
+      if (same && !changed) return;
+      html.style = style;
+      if (instance.type === "text") {
+        this.update(instance, html.tag === "#text" ? stringProps(String(html.props.text), style)
+          : textElementProps(html.props, style));
+      } else if (changed) {
+        this.update(instance, instance.type === "image" ? imageProps(html.props) : boxProps(html.props));
+      }
+      if (same) return;
+    }
+    for (const child of instance.children) this.inherit(child);
+  }
+
+  /** Lays a child of a block out as a block does: it keeps its height however full the block is. */
+  private applyStyle(instance: Instance): void {
+    applyLayoutStyle(instance.yoga!, instance.style, instance.type === "box");
+    if (instance.parent?.html?.block && instance.style.flexShrink === undefined) instance.yoga!.setFlexShrink(0);
   }
 
   createText(text: string): Instance {
@@ -151,7 +242,7 @@ export class Container {
       id: this.nextId++, type: "text", container: this, props, declared: {}, holdsNaN: false, wire: {},
       handlers: new Map(),
       style: {}, onLayout: null, parent: null, children: [], yoga: null, layout: null,
-      hidden: false, attached: false, inline: { text, props },
+      hidden: false, attached: false, inline: { text, props }, html: null,
     };
   }
 
@@ -325,6 +416,7 @@ export class Container {
   appendInitial(parent: Instance, child: Instance): void {
     parent.children.push(child);
     child.parent = parent;
+    if (parent.html) this.inherit(child);
   }
 
   insert(parent: Parent, child: Instance, before: Instance | null): void {
@@ -334,6 +426,7 @@ export class Container {
     if (before) siblings.splice(siblings.indexOf(before), 0, child);
     else siblings.push(child);
     child.parent = parent === this ? null : (parent as Instance);
+    if (child.html || child.parent?.html) this.inherit(child);
     if (child.inline) {
       this.contentChanged(child);
       return;
@@ -383,7 +476,7 @@ export class Container {
     instance.wire = this.compose(instance);
     if (instance.yoga) {
       if (instance.style !== style && !sameStyle(style, instance.style)) {
-        applyLayoutStyle(instance.yoga, instance.style, instance.type === "box");
+        this.applyStyle(instance);
       }
       if (instance.type === "text" && textChanged(previous, instance.wire)) instance.yoga.markDirty();
     }
@@ -461,11 +554,11 @@ export class Container {
 
   private createLayoutNode(instance: Instance): YogaNode {
     const yoga = createLayoutNode();
-    applyLayoutStyle(yoga, instance.style, instance.type === "box");
-    if (instance.type === "text") {
-      yoga.setMeasureFunc(textMeasure(this.textMetrics, () => instance.wire));
-    }
     instance.yoga = yoga;
+    this.applyStyle(instance);
+    if (instance.type === "text") {
+      yoga.setMeasureFunc(textMeasure(this.textMetrics, () => instance.wire, instance.html !== null));
+    }
     return yoga;
   }
 
@@ -536,6 +629,10 @@ export class Container {
   /** Wire props placing `instance` in `box`; a layout root keeps its own position. */
   private geometry(instance: Instance, box: LayoutBox): WireProps {
     const values: WireProps = this.isLayoutRoot(instance) ? {} : { x: box.x, y: box.y };
+    // A web element's lines sit in the middle of their line height, as CSS puts them.
+    if (instance.html && instance.type === "text" && values.y !== undefined) {
+      values.y = box.y + leading(this.textMetrics, instance.wire) / 2;
+    }
     values.width = box.width;
     // Text takes its height from its lines.
     if (instance.type !== "text") values.height = box.height;
@@ -675,6 +772,8 @@ let updatePriority: number = NoEventPriority;
 const hostContext = {};
 /** The context below a <Text>, where strings and Texts are inline content. */
 const textContext = {};
+/** The context below a box web element, where a string is a Text of its own. */
+const boxContext = {};
 
 // The published typings trail react-reconciler 0.34, so the configuration is
 // checked against the methods React actually calls rather than those types.
@@ -695,28 +794,34 @@ const hostConfig = {
 
   // React treats a null host context as missing.
   getRootHostContext: () => hostContext,
-  getChildHostContext: (parent: object, type: HostType) => (type === "text" ? textContext : parent),
+  getChildHostContext: (_parent: object, type: string) => {
+    const kind = htmlKind(type);
+    return type === "text" || kind === "text" ? textContext : kind === "box" ? boxContext : hostContext;
+  },
   getPublicInstance: (instance: Instance): StageElement => instance,
   prepareForCommit: () => null,
   resetAfterCommit: (container: Container) => container.commit(),
   preparePortalMount: () => undefined,
   // A Text node's string children are its content, not child nodes.
-  shouldSetTextContent: (type: HostType, props: Record<string, unknown>) =>
-    type === "text" && isTextContent(props.children),
+  shouldSetTextContent: (type: string, props: Record<string, unknown>) =>
+    (type === "text" || htmlKind(type) === "text") && isTextContent(props.children),
   createTextInstance(text: string, container: Container, context: object) {
+    if (context === boxContext) return container.createHtmlString(text);
     if (context !== textContext) {
       throw new TypeError(`Stage has no text nodes; wrap ${JSON.stringify(text)} in <Text>`);
     }
     return container.createText(text);
   },
   commitTextUpdate(instance: Instance, _previous: string, text: string) {
-    instance.container.setText(instance, text);
+    if (instance.html) instance.container.updateHtml(instance, { text });
+    else instance.container.setText(instance, text);
   },
   resetTextContent(instance: Instance) {
     instance.container.contentChanged(instance);
   },
 
   createInstance(type: HostType, props: Record<string, unknown>, container: Container, context: object) {
+    if (htmlKind(type)) return container.createHtml(type, props, context === textContext);
     return container.create(type, props, context === textContext);
   },
   appendInitialChild(parent: Instance, child: Instance) {
@@ -749,7 +854,8 @@ const hostConfig = {
     for (const child of [...container.children]) container.remove(container, child);
   },
   commitUpdate(instance: Instance, _type: HostType, _previous: unknown, next: Record<string, unknown>) {
-    instance.container.update(instance, next);
+    if (instance.html) instance.container.updateHtml(instance, next);
+    else instance.container.update(instance, next);
   },
   hideInstance(instance: Instance) {
     instance.container.setHidden(instance, true);

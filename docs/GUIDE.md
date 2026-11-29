@@ -535,6 +535,48 @@ measured before waits for the sizes (one round trip, cached afterwards), so
 text never jumps into place. `onLayout` reports a node's new box after the commit
 that changed it.
 
+### Web elements
+
+A component written for the web, with `<div>`, `<span>`, `<img>` and inline
+`style` objects, renders as scene nodes too, so one module can be shown by the
+compositor and by a browser and look the same
+([`examples/html.tsx`](../examples/html.tsx) puts both side by side):
+
+```tsx
+<div style={{ width: 320, padding: 16, borderRadius: 12, backgroundColor: "#fff", boxShadow: "0 8px 24px #0003" }}>
+  <h2 style={{ fontSize: 17, fontWeight: 700 }}>Title</h2>
+  <p style={{ lineHeight: 1.5 }}>Some <b>bold</b> text.</p>
+  <button style={{ padding: "8px 14px" }} onClick={save}>Save</button>
+</div>
+```
+
+This is a translation of props ([`html.ts`](../sdk/src/html.ts)), not an HTML
+engine: each element becomes the Box, Text or Image it stands for. What it
+takes is the part of the web that comes out the same on both sides:
+
+- **Boxes** (`div`, `section`, `button`, `ul`, `li`, ...) are blocks, children
+  top to bottom and as wide as the box, or flex containers with
+  `display: "flex"`. Sizes are border-box. `position: "absolute"` with
+  `left`/`top`/`right`/`bottom`, margins, padding, gaps and the flex properties
+  work as in CSS.
+- **Text** goes in text elements (`span`, `p`, `h1`..`h6`, `b`, `i`, `a`,
+  `code`, ...), which nest to style parts of it, with `<br>` between lines; a
+  box may hold strings instead when they are all it holds. `color`, `font*`,
+  `lineHeight`, `textAlign` and `whiteSpace: "nowrap"` are inherited.
+- **Looks**: `backgroundColor` (or a two-color `linear-gradient`), one `border`
+  for all sides, one `borderRadius`, the first `boxShadow`, `opacity`,
+  `transform`, `overflow: "hidden"`, `backdropFilter: "blur()"`, `cursor`, and
+  `transition` of opacity, transform, colors, shadow and radius, which the
+  compositor animates.
+- **Events**: `onClick`, `onContextMenu`, `onMouse*`, `onPointer*` and `onWheel`,
+  with `clientX`/`clientY`, `button` and the modifier keys.
+
+There is no cascade: `className`, stylesheets, `:hover`, grid, floats, inline
+flow of boxes among text, scrolling, forms and focus are not there, and what is
+left out warns once in the log. A browser needs the SDK's `webBaseCss`
+(`import { webBaseCss } from "proscenium/page"`, in a `<style>`), a reset giving
+it the same defaults. Web elements and the SDK's own nodes mix freely in a world.
+
 ### Input
 
 Input is resolved synchronously in the compositor against what was last

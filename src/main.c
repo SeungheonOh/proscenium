@@ -71,6 +71,7 @@ struct options {
     bool once, dev;
     /* --remote: PORT or ADDRESS:PORT to stream to browsers on, or NULL. */
     const char *remote;
+    const char *remote_token;
 };
 
 static pid_t director_pid, setup_pid;
@@ -79,7 +80,8 @@ static void usage(void) {
     printf("Usage: proscenium [--script WORLD.tsx] [--socket PATH]\n"
            "                  [--headless [--size WxH] [--outputs N]] [--no-xwayland]\n"
            "                  [--screen-sharing | --no-screen-sharing] [--damage-debug]\n"
-           "                  [--run-for SECONDS] [--once] [--dev] [--remote [ADDRESS:]PORT]\n");
+           "                  [--run-for SECONDS] [--once] [--dev]\n"
+           "                  [--remote [ADDRESS:]PORT] [--remote-token TOKEN]\n");
 }
 
 static bool parse_options(int argc, char **argv, struct options *options) {
@@ -97,7 +99,7 @@ static bool parse_options(int argc, char **argv, struct options *options) {
         {"no-xwayland", no_argument, NULL, 'X'},    {"no-screen-sharing", no_argument, NULL, 'P'},
         {"screen-sharing", no_argument, NULL, 'p'}, {"damage-debug", no_argument, NULL, 'd'},
         {"once", no_argument, NULL, 'o'},           {"dev", no_argument, NULL, 'D'},
-        {"remote", required_argument, NULL, 'R'},
+        {"remote", required_argument, NULL, 'R'},   {"remote-token", required_argument, NULL, 'T'},
         {"help", no_argument, NULL, 'h'},           {0},
     };
     int option;
@@ -118,6 +120,7 @@ static bool parse_options(int argc, char **argv, struct options *options) {
         case 'o': options->once = true; break;
         case 'D': options->dev = true; break;
         case 'R': options->remote = optarg; break;
+        case 'T': options->remote_token = optarg; break;
         default: return false;
         }
     }
@@ -126,6 +129,9 @@ static bool parse_options(int argc, char **argv, struct options *options) {
     const char *remote = getenv("PROSCENIUM_REMOTE");
     if (!options->remote && remote && *remote && strcmp(remote, "off")) options->remote = strdup(remote);
     unsetenv("PROSCENIUM_REMOTE");
+    const char *token = getenv("PROSCENIUM_REMOTE_TOKEN");
+    if (!options->remote_token && token && *token) options->remote_token = strdup(token);
+    unsetenv("PROSCENIUM_REMOTE_TOKEN");
     /* Refuse a world that cannot load before taking the seat, not after. */
     struct stat st;
     if (options->script && (stat(options->script, &st) < 0 || !S_ISREG(st.st_mode))) {
@@ -391,6 +397,9 @@ static bool server_start(struct server *server, const struct options *options) {
     }
     server->socket = socket;
     setenv("WAYLAND_DISPLAY", socket, 1);
+    setenv("XDG_SESSION_TYPE", "wayland", 1);
+    setenv("MOZ_ENABLE_WAYLAND", "1", 1);
+    setenv("ELECTRON_OZONE_PLATFORM_HINT", "auto", 1);
 
     if (options->xwayland) xwayland_init(server);
 
@@ -431,7 +440,7 @@ static bool server_start(struct server *server, const struct options *options) {
     for (int i = 0; options->headless && i < options->outputs; i++)
         wlr_headless_add_output(server->backend, options->width, options->height);
     if (server->screen_sharing) share_init(server);
-    if (options->remote) remote_init(server, options->remote);
+    if (options->remote) remote_init(server, options->remote, options->remote_token);
     return true;
 }
 

@@ -15,7 +15,7 @@ import { FocusScope, useFocusable } from "./focus.js";
 import { Pressable } from "./Pressable.js";
 import { StyleSheet } from "./styles.js";
 import { makeStyles } from "./theme.js";
-import { Divider, Icon, Label, Pill, Surface } from "./views.js";
+import { Divider, Icon, Kbd, Label, Pill, Row, Surface } from "./views.js";
 
 const shownScale = scale(1);
 const menuEnterScale = scale(0.95);
@@ -48,6 +48,8 @@ const useMenuStyles = makeStyles(({ colors, radii, motion }) => ({
 
 export interface MenuItem {
   label: string;
+  /** Optional muted secondary label shown on the right. */
+  detail?: string;
   /** Optional shortcut hint shown on the right. */
   keys?: string;
   icon?: string;
@@ -206,9 +208,15 @@ export function Menu({
                   {confirming ? item.confirm! : item.confirm !== undefined ? `${item.label}…` : item.label}
                 </Label>
                 <Spacer />
-                {item.keys && !confirming && (
-                  <Label variant="caption" tone="faint">{item.keys}</Label>
+                {item.detail && !confirming && (
+                  <Label variant="caption" tone="muted" maxLines={1} flexShrink={0}>
+                    {item.detail}
+                  </Label>
                 )}
+                {item.checked && item.icon && !item.keys && !confirming && (
+                  <Label variant="strong" tone="accent">✓</Label>
+                )}
+                {item.keys && !confirming && <Kbd keys={item.keys} />}
               </Pressable>
             );
           })}
@@ -347,12 +355,22 @@ export function Dialog({
 
 let lastTooltipClosedAt = 0;
 
-const useTooltipStyles = makeStyles(({ motion }) => ({
+const useTooltipStyles = makeStyles(({ colors, motion }) => ({
   ...StyleSheet.create({
     wrap: { flexDirection: "column", alignItems: "center", flexShrink: 0 },
+    wrapLeft: { alignItems: "flex-start" },
+    wrapRight: { alignItems: "flex-end" },
     bubble: {
       position: "absolute",
       transition: motion.menu,
+    },
+    shortcutCap: {
+      fill: colors.clear,
+      border: { width: 1, color: colors.faint },
+    },
+    shortcutText: {
+      color: colors.inverse,
+      opacity: 0.78,
     },
   }),
   motion,
@@ -360,14 +378,18 @@ const useTooltipStyles = makeStyles(({ motion }) => ({
 
 export interface TooltipProps {
   label: string;
+  /** Optional key combo badge inside the tooltip. */
+  shortcut?: string;
   /** Delay before showing (ms); defaults to 450, skipped during 300ms warmup across neighbors. */
   delay?: number;
   placement?: "top" | "bottom";
+  /** Horizontal alignment relative to child so edge buttons never clip off-screen. */
+  align?: "center" | "left" | "right";
   children: ReactNode;
 }
 
 /** A compact dark pill label shown above or below a hovered control. */
-export function Tooltip({ label, delay = 450, placement = "bottom", children }: TooltipProps) {
+export function Tooltip({ label, shortcut, delay = 450, placement = "bottom", align = "center", children }: TooltipProps) {
   const styles = useTooltipStyles();
   const [shown, setShown] = useState(false);
   const [box, setBox] = useState<{ width: number; height: number } | null>(null);
@@ -395,7 +417,11 @@ export function Tooltip({ label, delay = 450, placement = "bottom", children }: 
 
   return (
     <Box
-      style={styles.wrap}
+      style={[
+        styles.wrap,
+        align === "left" && styles.wrapLeft,
+        align === "right" && styles.wrapRight,
+      ]}
       onLayout={(layout) => setBox({ width: layout.width, height: layout.height })}
       onPointerEnter={enter}
       onPointerLeave={leave}
@@ -413,7 +439,14 @@ export function Tooltip({ label, delay = 450, placement = "bottom", children }: 
           exit={{ opacity: 0, transform: menuEnterScale }}
           transition={styles.motion.menu}
         >
-          <Label variant="caption" tone="inverse">{label}</Label>
+          {shortcut ? (
+            <Row gap={6} alignItems="center">
+              <Label variant="caption" tone="inverse">{label}</Label>
+              <Kbd keys={shortcut} keyStyle={styles.shortcutCap} textStyle={styles.shortcutText} />
+            </Row>
+          ) : (
+            <Label variant="caption" tone="inverse">{label}</Label>
+          )}
         </Pill>
       )}
     </Box>

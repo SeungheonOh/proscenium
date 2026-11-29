@@ -1,13 +1,13 @@
-/* A light editor, in the herdr world's palette; CodeMirror themes the code itself (Editor.tsx). */
+/* Light & dark unified workbench viewer styles; CodeMirror syntax lives in modus.ts / Editor.tsx. */
 
 :root {
   --bg: #ffffff;
-  --panel: #f6f8fa;
-  --line: #d0d7de;
-  --ink: #1f2328;
-  --muted: #656d76;
-  --accent: #0969da;
-  --mono: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+  --panel: #f5f7fa;
+  --line: #0f172a16;
+  --ink: #141821;
+  --muted: #596375;
+  --accent: #4f46e5;
+  --mono: "Ubuntu Sans Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
 }
 * {
   box-sizing: border-box;
@@ -18,7 +18,7 @@ body {
   height: 100%;
   background: var(--bg);
   color: var(--ink);
-  font: 12px "Noto Sans", system-ui, sans-serif;
+  font: 12px "Ubuntu Sans", "Noto Sans", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
 }
@@ -64,8 +64,9 @@ button {
 }
 .icon {
   flex: none;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
   display: grid;
   place-items: center;
   background: transparent;
@@ -74,15 +75,15 @@ button {
   line-height: 1;
 }
 .icon:hover {
-  background: #0000000f;
+  background: #0f172a0d;
   border-color: var(--line);
   color: var(--ink);
 }
 .tree header {
-  padding: 4px 6px;
+  padding: 6px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   border-bottom: 1px solid var(--line);
 }
 .project {
@@ -94,7 +95,8 @@ button {
 .filter {
   background: #ffffff;
   border: 1px solid var(--line);
-  padding: 2px 6px;
+  border-radius: 5px;
+  padding: 4px 8px;
   color: var(--ink);
   font: inherit;
   outline: none;
@@ -104,40 +106,43 @@ button {
 }
 .toggles {
   display: flex;
-  gap: 1px;
+  gap: 3px;
 }
 .toggles button {
   flex: 1;
   background: transparent;
   border: 1px solid var(--line);
-  padding: 1px 0;
+  border-radius: 5px;
+  padding: 3px 0;
   color: var(--muted);
 }
 .toggles button.on {
-  background: #0969da14;
-  border-color: #0969da55;
+  background: #4f46e514;
+  border-color: #4f46e555;
   color: var(--ink);
 }
 .toggles span {
-  opacity: 0.6;
+  opacity: 0.65;
   margin-left: 4px;
 }
 .rows {
   flex: 1;
   overflow: auto;
-  padding: 2px 0 8px;
+  padding: 3px 0 8px;
 }
 .row {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 19px;
-  padding-right: 6px;
+  height: 24px;
+  border-radius: 5px;
+  margin: 1px 4px;
+  padding-right: 8px;
   cursor: pointer;
   white-space: nowrap;
 }
 .row:hover {
-  background: #0000000a;
+  background: #0f172a0a;
 }
 .row .name {
   flex: 1;
@@ -145,7 +150,7 @@ button {
   text-overflow: ellipsis;
 }
 .row.dir .name {
-  color: #1f2328;
+  color: var(--ink);
 }
 /* The triangle's ink overhangs its advance; centred in a box wider than the glyph, it
    stays inside the area Chromium repaints, so removed rows leave no sliver behind. */
@@ -158,11 +163,12 @@ button {
 .dot {
   width: 6px;
   height: 6px;
+  border-radius: 50%;
   background: #9a6700;
 }
 /* Selected: the accent tint and an accent bar on the left, as everywhere in the world. */
 .row.chosen {
-  background: #0969da1a;
+  background: #4f46e51a;
   box-shadow: inset 2px 0 0 var(--accent);
 }
 /* The ⋯ every row shows on hover: its menu, as right-clicking it opens. */
@@ -208,12 +214,12 @@ button {
   flex-direction: column;
 }
 .code header {
-  height: 24px;
+  height: 30px;
   flex: none;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 6px;
+  padding: 0 10px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
@@ -231,11 +237,17 @@ button {
 .diff-toggle {
   background: transparent;
   border: 1px solid var(--line);
-  padding: 0 8px;
+  border-radius: 5px;
+  padding: 2px 9px;
+  color: var(--muted);
+}
+.diff-toggle:hover {
+  color: var(--ink);
 }
 .diff-toggle.on {
-  background: #fff8c5;
-  border-color: #d4a72c;
+  background: #fef3c7;
+  border-color: #d9770666;
+  color: #92400e;
 }
 .scroll {
   flex: 1;
@@ -407,3 +419,111 @@ button {
 .menu button:hover { background: #0969da1a; }
 .binary { display: flex; flex-direction: column; align-items: center; gap: 10px; }
 .binary .diff-toggle { padding: 3px 12px; }
+
+/* Dark workbench palette */
+.viewer.dark {
+  --bg: #0c0e13;
+  --panel: #11141b;
+  --line: #ffffff14;
+  --ink: #eceff4;
+  --muted: #7e889b;
+  --accent: #7c8aff;
+  color: var(--ink);
+  background: var(--bg);
+}
+.viewer.dark .row.file { color: #c2cbd9; }
+.viewer.dark .filter { background: #181c26; border-color: #ffffff14; color: var(--ink); border-radius: 5px; padding: 4px 8px; }
+.viewer.dark .path { color: var(--ink); }
+.viewer.dark .icon { color: #c2cbd9; width: 22px; height: 22px; border-radius: 5px; }
+.viewer.dark .icon:hover { background: #ffffff12; }
+.viewer.dark .code header { height: 30px; padding: 0 10px; background: #11141b; }
+.viewer.dark .row { height: 24px; border-radius: 5px; margin: 1px 4px; padding-right: 8px; }
+.viewer.dark .row:hover { background: #ffffff0a; }
+.viewer.dark .row.dir .name { color: #c2cbd9; }
+.viewer.dark .row.chosen { background: #7c8aff24; box-shadow: inset 2px 0 0 #7c8aff; }
+.viewer.dark .toggles button { border-radius: 5px; padding: 3px 0; }
+.viewer.dark .toggles button.on { background: #7c8aff22; border-color: #7c8aff55; color: var(--ink); }
+.viewer.dark .diff-toggle { border-radius: 5px; padding: 2px 9px; }
+.viewer.dark .diff-toggle.on { background: #f59e0b22; border-color: #f59e0b66; color: #fde68a; }
+.viewer.dark ::-webkit-scrollbar-thumb { background: #ffffff20; }
+.viewer.dark ::-webkit-scrollbar-thumb:hover { background: #ffffff38; }
+.viewer.dark .change-M { color: #fbbf24; }
+.viewer.dark .change-A,
+.viewer.dark .change-U { color: #4ade80; }
+.viewer.dark .change-D { color: #fb7185; }
+.viewer.dark .change-R { color: #c084fc; }
+.viewer.dark .menu { background: #11141b; border-color: #ffffff1c; }
+.viewer.dark .menu button:hover { background: #7c8aff24; }
+.viewer.dark .markdown code { background: #ffffff18; color: #eceff4; border-radius: 4px; }
+.viewer.dark .markdown pre.md-code { background: #181c26; color: #eceff4; }
+.viewer.dark .markdown pre.md-code code { background: none; }
+.viewer.dark .markdown blockquote { border-left-color: #ffffff20; color: #8b95a8; }
+.viewer.dark .markdown th, .viewer.dark .markdown td { border-color: #ffffff18; }
+.viewer.dark .markdown tr:nth-child(2n) { background: #ffffff06; }
+
+/* Hunk Navigation & Git Review Controls */
+.hunk-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0 3px;
+  height: 22px;
+}
+.hunk-nav .icon {
+  width: 18px;
+  height: 18px;
+}
+.hunk-count {
+  font: 600 10.5px var(--mono);
+  color: var(--muted);
+  padding: 0 4px;
+  white-space: nowrap;
+}
+.git-btn.staged {
+  background: #10b98122;
+  border-color: #10b98166;
+  color: #15803d;
+}
+.viewer.dark .git-btn.staged {
+  color: #6ee7b7;
+}
+.git-btn.danger:hover {
+  border-color: #ef444466;
+  color: #dc2626;
+}
+.viewer.dark .git-btn.danger:hover {
+  color: #fca5a5;
+}
+.git-btn.danger.armed {
+  background: #ef4444;
+  border-color: #ef4444;
+  color: #ffffff;
+}
+
+/* Additional GPUI Slate & Warm Paper Preset Overrides */
+.viewer.dark.theme-slate {
+  --bg: #12151c;
+  --panel: #171b23;
+  --line: #2d3442;
+  --ink: #e6edf5;
+  --muted: #7e8ca3;
+  --accent: #38bdf8;
+}
+.viewer.dark.theme-slate .code header { background: #171b23; }
+.viewer.dark.theme-slate .filter { background: #222731; border-color: #2d3442; }
+.viewer.dark.theme-slate .row.chosen { background: #38bdf822; box-shadow: inset 2px 0 0 #38bdf8; }
+.viewer.dark.theme-slate .toggles button.on { background: #38bdf822; border-color: #38bdf855; }
+
+.viewer.theme-paper {
+  --bg: #fbf7ef;
+  --panel: #f3ecde;
+  --line: #241e1818;
+  --ink: #241e18;
+  --muted: #756556;
+  --accent: #c84b31;
+}
+.viewer.theme-paper .filter { background: #fffdf8; }
+.viewer.theme-paper .row.chosen { background: #c84b311a; box-shadow: inset 2px 0 0 #c84b31; }
+.viewer.theme-paper .toggles button.on { background: #c84b3118; border-color: #c84b3155; }

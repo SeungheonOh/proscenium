@@ -343,16 +343,15 @@ static bool place_glyph(struct server *server, const struct media_glyph *glyph, 
                         bool rasterize, struct vec *uploads, bool *possible,
                         struct content_glyph *out) {
     /* Vertical stems are Cairo-hinted to integer rows, so snap Y to whole pixels (phase_y = 0);
-     * horizontally use quarter-pixel phases at HiDPI (scale >= 1.5) and whole pixels at 1x DPI. */
+     * horizontally keep 4-phase quarter-pixel positioning at every scale since metrics are unhinted. */
     double device_x = glyph->x * scale, device_y = glyph->y * scale;
-    bool subpixel_x = scale >= 1.5;
-    long quarter_x = subpixel_x ? lround(device_x * 4) : 0;
-    int phase_x = subpixel_x ? (int)(quarter_x & 3) : 0;
+    long quarter_x = lround(device_x * 4);
+    int phase_x = (int)(quarter_x & 3);
     int phase_y = 0;
     const struct atlas_glyph *entry =
         atlas_glyph(server, glyph, scale, phase_x, phase_y, rasterize, uploads, possible);
     if (!entry) return false;
-    long x = (entry->colored || !subpixel_x) ? lround(device_x) : (quarter_x - phase_x) / 4;
+    long x = entry->colored ? lround(device_x) : (quarter_x - phase_x) / 4;
     long y = lround(device_y);
     *out = (struct content_glyph){
         .page = entry->page,

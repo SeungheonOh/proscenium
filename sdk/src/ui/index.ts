@@ -11,13 +11,13 @@
 // renders, and never on pointer motion; and changes animate in the compositor
 // through `transition`, never by rendering frames.
 
-export { breathe, colors, createTheme, darkTheme, font, glassBorder, lightTheme, makeStyles, motion, paperTheme,
-  radii, shadows, slateTheme, space, ThemeProvider, type, useTheme } from "./theme.js";
-export type { TextRole, Theme, ThemeColors, ThemeOverrides } from "./theme.js";
+export { breathe, colors, createTheme, crispLightTheme, darkTheme, font, glassBorder, lightTheme, makeStyles, motion,
+  obsidianTheme, paperTheme, radii, shadows, slateTheme, space, ThemeProvider, type, useTheme, withDensity } from "./theme.js";
+export type { Density, TextRole, Theme, ThemeColors, ThemeOverrides } from "./theme.js";
 export { resolveStyle, StyleSheet, variants } from "./styles.js";
 export type { AnyStyle, BoxStyle, StateStyle, TextStyle } from "./styles.js";
-export { Badge, Column, Divider, Icon, Label, Pill, Row, Surface } from "./views.js";
-export type { BadgeProps, BadgeTone, DividerProps, IconProps, LabelProps, LabelVariant, PillProps, SurfaceProps,
+export { Badge, Column, Divider, Icon, Kbd, Label, Pill, Row, Surface } from "./views.js";
+export type { BadgeProps, BadgeTone, DividerProps, IconProps, KbdProps, LabelProps, LabelVariant, PillProps, SurfaceProps,
   SurfaceVariant, Tone } from "./views.js";
 export { Pressable } from "./Pressable.js";
 export type { PressableProps, PressState } from "./Pressable.js";
@@ -32,6 +32,19 @@ export { ScrollView } from "./ScrollView.js";
 export type { ScrollViewHandle, ScrollViewProps } from "./ScrollView.js";
 export { Dialog, Menu, Tooltip } from "./overlays.js";
 export type { DialogAction, DialogProps, MenuItem, MenuProps, TooltipProps } from "./overlays.js";
+export { StatusBar, StatusBarItem } from "./StatusBar.js";
+export type { StatusBarItemProps, StatusBarProps } from "./StatusBar.js";
+export { SplitPane, computeSplitRects } from "./SplitPane.js";
+export type { ComputeSplitOptions, SplitLayout, SplitOrientation, SplitPaneProps } from "./SplitPane.js";
+export { DragOverlay, DragProvider, useDragContext, useDraggable, useDropZone } from "./Drag.js";
+export type { ActiveDrag, DraggableHandlers, DragVisualState, DropTargetMatch, DropZoneConfig, UseDraggableOptions } from "./Drag.js";
+export { TabBar } from "./TabBar.js";
+export type { DockTabDragPayload, TabBarItem, TabBarProps } from "./TabBar.js";
+export { DockLayout, addDockTab, computeDockDropZone, createPane, dropDockTab, findDockPane, findTabPane,
+  layoutDockTree, listDockPanes, removeDockTab, reorderDockTab, setDockActiveTab, setDockSplitRatio } from "./Dock.js";
+export type { DockLayoutProps, DockNode, DockPaneNode, DockSplitNode, DockZone, LaidOutDivider, LaidOutPane } from "./Dock.js";
+export { CommandPalette, fuzzyMatchCommand } from "./CommandPalette.js";
+export type { CommandItem, CommandPaletteProps } from "./CommandPalette.js";
 export { Toast, useRetained, useToast } from "./Toast.js";
 export type { ToastMessage, ToastProps } from "./Toast.js";
 export { Spacer } from "../components.js";

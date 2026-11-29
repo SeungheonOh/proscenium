@@ -879,7 +879,7 @@ function writeFields(type: HostType, props: Props, out: WireProps, only?: Set<st
 
 /** Props a <Box> reads to place and size a node. */
 const layoutKeys = new Set([
-  "x", "y", "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight", "aspectRatio",
+  "x", "y", "right", "bottom", "borderWidth", "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight", "aspectRatio",
   "flexGrow", "flexShrink", "flexBasis", "alignSelf", "position", "display",
   "margin", "marginX", "marginY", "marginTop", "marginRight", "marginBottom", "marginLeft",
   "flexDirection", "flexWrap", "justifyContent", "alignItems", "alignContent",

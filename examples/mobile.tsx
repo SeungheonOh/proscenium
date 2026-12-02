@@ -114,6 +114,7 @@ function ShellWindow({
   focused,
   radius,
   hoverFocus,
+  interactive = true,
   onSelect,
 }: {
   id: number;
@@ -121,6 +122,7 @@ function ShellWindow({
   focused: boolean;
   radius: number;
   hoverFocus: boolean;
+  interactive?: boolean;
   onSelect: (id: number) => void;
 }) {
   const theme = useTheme();
@@ -130,6 +132,7 @@ function ShellWindow({
       {...box}
       radius={radius}
       tiled
+      interactive={interactive}
       border={{
         width: radius === 0 ? 0 : focused ? 2 : 1,
         color: focused ? theme.colors.accent : theme.colors.cardLine,
@@ -170,6 +173,7 @@ function RecentsCard({
       fill={theme.colors.card}
       border={{ width: active ? 2 : 1, color: active ? theme.colors.accent : theme.colors.cardLine }}
       shadow={{ color: "#00000050", blur: 24, y: 8 }}
+      onPointerDown={(e) => e.stopPropagation()}
     >
       <Row gap={8} alignItems="center">
         <Badge count={win?.appId || "app"} tone={active ? "accent" : "muted"} />
@@ -362,6 +366,7 @@ function OutputShell({
           focused={place.key === activeId}
           radius={mobile && !split ? 0 : 10}
           hoverFocus={!mobile}
+          interactive={!showApps && !showTabs}
           onSelect={(wid) => focus(wid)}
         />
       ))}
@@ -373,16 +378,20 @@ function OutputShell({
           y={stageArea.y}
           width={output.width}
           height={stageArea.height}
-          fill={isDark ? "#0d1017ee" : "#edf0f7ee"}
+          fill={isDark ? "#05070b88" : "#0f172a36"}
           alignItems="center"
           justifyContent="center"
           padding={compact ? 12 : 24}
+          onPointerDown={() => {
+            if (ids.length > 0) setOverlay("none");
+          }}
         >
           <Surface
             variant="glass"
             width={Math.min(620, output.width - (compact ? 24 : 48))}
             height={Math.min(540, stageArea.height - (compact ? 16 : 36))}
             flexDirection="column"
+            onPointerDown={(e) => e.stopPropagation()}
           >
             <Column padding={compact ? 14 : 20} gap={12} flexGrow={1} minHeight={0}>
               <Row gap={10} alignItems="center">
@@ -489,7 +498,8 @@ function OutputShell({
           y={stageArea.y}
           width={output.width}
           height={stageArea.height}
-          fill={isDark ? "#0d1017ec" : "#edf0f7ec"}
+          fill={isDark ? "#05070b99" : "#0f172a36"}
+          onPointerDown={() => setOverlay("none")}
         >
           <Row paddingX={16} paddingY={12} gap={10} alignItems="center">
             <Label variant="title">Open Windows ({ids.length})</Label>

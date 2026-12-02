@@ -54,6 +54,8 @@ enum web_op {
     WEB_RELEASE,
     /* Read the number the page marks its frames with (A: whether to). */
     WEB_TAGGED,
+    /* Touch event: (A, B) = CSS coords * 16, C = touch id, D = cef_touch_event_type_t. */
+    WEB_TOUCH,
 };
 
 /* Only the used prefix of TEXT travels. */

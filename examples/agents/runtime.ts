@@ -11,6 +11,7 @@ import {
   type AgentKind,
 } from "./personas.js";
 import { herdr, sessionArgs, type Agent, type Pane, type Session } from "../herdr/client.js";
+import { PLANNOTATOR_OPENER_BIN } from "./plannotator.js";
 
 export type AgentStatus = "working" | "needs_input" | "ready" | "exited";
 
@@ -97,9 +98,12 @@ export function spawnAgent(kind: AgentKind, cwd: string, isDark: boolean): Agent
   const label = basename(targetDir) || targetDir;
 
   const extraPath = "/home/sho/.local/bin:/home/sho/.vite-plus/bin";
-  const waylandEnv = "export XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 ELECTRON_OZONE_PLATFORM_HINT=auto";
+  const waylandEnv =
+    `export XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 ELECTRON_OZONE_PLATFORM_HINT=auto` +
+    ` PLANNOTATOR_BROWSER=${shellQuote(PLANNOTATOR_OPENER_BIN)} PLANNOTATOR_GIT_REMOTE_CHECK=0` +
+    ` PATH=${shellQuote(extraPath)}:"$PATH"`;
   const agentRun = persona.launchable
-    ? `${waylandEnv}; export PATH=${shellQuote(extraPath)}:"$PATH"; cd ${shellQuote(targetDir)} && ${persona.command}; echo ""; echo "[Session ended — press Enter to restart or close window]"; read -r _; exec ${shellQuote("/bin/bash")} -l`
+    ? `${waylandEnv}; cd ${shellQuote(targetDir)} && ${persona.command}; echo ""; echo "[Session ended — press Enter to restart or close window]"; read -r _; exec ${shellQuote("/bin/bash")} -l`
     : `${waylandEnv}; exec /bin/bash -l`;
 
   const tmuxCreateArgs = [

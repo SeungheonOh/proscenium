@@ -162,6 +162,8 @@ class App final : public CefApp, public CefRenderProcessHandler {
         line->AppendSwitch("disable-component-update");
         line->AppendSwitch("disable-sync");
         line->AppendSwitch("no-first-run");
+        line->AppendSwitch("disable-pinch");
+        line->AppendSwitchWithValue("touch-events", "enabled");
         // Pages keep no secrets, and asking the desktop keyring would prompt to unlock it.
         line->AppendSwitchWithValue("password-store", "basic");
     }
@@ -232,6 +234,7 @@ class View final : public CefClient,
     unsigned buttons = 0, modifiers = 0;
     int clicks = 0, last_button = 0, last_x = 0, last_y = 0;
     std::chrono::steady_clock::time_point last_click;
+    std::map<int, std::pair<float, float>> active_touches;
     bool visible = true, closing = false, loaded = false;
     std::vector<std::string> scripts;
     CefRect popup;
@@ -594,6 +597,21 @@ class View final : public CefClient,
         case WEB_FOCUS:
             host->SetFocus(c.a);
             if (!c.a) {
+                for (const auto &[tid, pos] : active_touches) {
+                    CefTouchEvent cancel;
+                    cancel.id = tid;
+                    cancel.x = pos.first;
+                    cancel.y = pos.second;
+                    cancel.radius_x = 0.0f;
+                    cancel.radius_y = 0.0f;
+                    cancel.rotation_angle = 0.0f;
+                    cancel.pressure = 0.0f;
+                    cancel.type = CEF_TET_CANCELLED;
+                    cancel.modifiers = 0;
+                    cancel.pointer_type = CEF_POINTER_TYPE_TOUCH;
+                    host->SendTouchEvent(cancel);
+                }
+                active_touches.clear();
                 buttons = 0;
                 modifiers = 0;
             }
@@ -621,6 +639,34 @@ class View final : public CefClient,
             break;
         }
         case WEB_SCROLL: host->SendMouseWheelEvent(mouse, c.c, c.d); break;
+        case WEB_TOUCH: {
+            float factor = accelerated ? (float)scale : 1.0f;
+            float tx = (c.a / 16.0f) * factor;
+            float ty = (c.b / 16.0f) * factor;
+            auto type = static_cast<cef_touch_event_type_t>(c.d);
+            if (type == CEF_TET_PRESSED) {
+                active_touches[c.c] = {tx, ty};
+            } else if (type == CEF_TET_MOVED) {
+                if (!active_touches.count(c.c)) break;
+                active_touches[c.c] = {tx, ty};
+            } else {
+                if (!active_touches.count(c.c)) break;
+                active_touches.erase(c.c);
+            }
+            CefTouchEvent touch;
+            touch.id = c.c;
+            touch.x = tx;
+            touch.y = ty;
+            touch.radius_x = 12.0f * factor;
+            touch.radius_y = 12.0f * factor;
+            touch.rotation_angle = 0.0f;
+            touch.pressure = (type == CEF_TET_RELEASED || type == CEF_TET_CANCELLED) ? 0.0f : 1.0f;
+            touch.type = type;
+            touch.modifiers = modifiers;
+            touch.pointer_type = CEF_POINTER_TYPE_TOUCH;
+            host->SendTouchEvent(touch);
+            break;
+        }
         case WEB_KEY: {
             CefKeyEvent key;
             key.type = c.b ? KEYEVENT_RAWKEYDOWN : KEYEVENT_KEYUP;

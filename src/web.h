@@ -169,6 +169,14 @@ void web_page_pointer_button(struct web_page *page, double x, double y, uint32_t
  */
 void web_page_pointer_axis(struct web_page *page, double x, double y, bool horizontal, double delta,
                            bool inverted);
+enum web_touch_phase {
+    WEB_TOUCH_RELEASED = 0,
+    WEB_TOUCH_PRESSED = 1,
+    WEB_TOUCH_MOVED = 2,
+    WEB_TOUCH_CANCELLED = 3,
+};
+/* A touch contact ID in PHASE at (X, Y) in page CSS coordinates. */
+void web_page_touch(struct web_page *page, int id, enum web_touch_phase phase, double x, double y);
 /*
  * A key: KEYCODE as libinput reports it (without xkb's offset of 8), the KEYSYMS
  * xkb_state_key_get_syms gives for it, and MODIFIERS as wlr_keyboard_get_modifiers

@@ -35,6 +35,7 @@ import {
   layoutDockTree,
   lightTheme,
   listDockPanes,
+  mergeAllDockPanes,
   Menu,
   obsidianTheme,
   paperTheme,
@@ -46,6 +47,7 @@ import {
   SegmentedControl,
   setDockActiveTab,
   slateTheme,
+  toggleDockSplitOrientation,
   Slider,
   SplitPane,
   StatusBar,
@@ -644,6 +646,62 @@ test("Dock tree operations (layout, drop zones, split, merge, reorder, prune) & 
     computeDockDropZone(narrowMobileBox, 206, 590, { minSplitWidth: 420, minSplitHeight: 260 }).zone,
     "bottom",
   );
+
+  // Landscape top/bottom split: wide short pane keeps a generous center merge zone under left-aligned tabs
+  const landscapeBottomPane = { x: 0, y: 380, width: 933, height: 268 };
+  assert.equal(
+    computeDockDropZone(landscapeBottomPane, 120, 460, { minSplitWidth: 420, minSplitHeight: 320 }).zone,
+    "center",
+  );
+  assert.equal(
+    computeDockDropZone(landscapeBottomPane, 32, 460, { minSplitWidth: 420, minSplitHeight: 320 }).zone,
+    "left",
+  );
+
+  // Moving last tab from top pane into bottom pane collapses vertical split back to single view
+  const stacked = {
+    type: "split",
+    id: "split-v",
+    orientation: "vertical",
+    ratio: 0.5,
+    first: createPane("pane-top", ["code"], "code"),
+    second: createPane("pane-bottom", ["win:1"], "win:1"),
+  };
+  const mergedViaDrop = dropDockTab(stacked, "code", "pane-bottom", "center");
+  assert.equal(mergedViaDrop.type, "pane");
+  assert.deepEqual(mergedViaDrop.tabs, ["win:1", "code"]);
+  assert.equal(mergedViaDrop.activeTab, "code");
+
+  const mergedViaHelper = mergeAllDockPanes(stacked, "pane-bottom");
+  assert.equal(mergedViaHelper.type, "pane");
+  assert.equal(mergedViaHelper.id, "pane-bottom");
+  assert.deepEqual(mergedViaHelper.tabs, ["code", "win:1"]);
+  assert.equal(mergedViaHelper.activeTab, "win:1");
+
+  // Vertical mode allows both horizontal (side-by-side) and vertical splits; only ultra-narrow rects auto-stack
+  const sideBySide = {
+    type: "split",
+    id: "split-h",
+    orientation: "horizontal",
+    ratio: 0.5,
+    first: createPane("pane-left", ["code"], "code"),
+    second: createPane("pane-right", ["win:1"], "win:1"),
+  };
+  const portraitLayout = layoutDockTree(sideBySide, { x: 0, y: 42, width: 704, height: 837 });
+  assert.equal(portraitLayout.dividers[0].orientation, "horizontal");
+  assert.ok(portraitLayout.panes[1].rect.x > portraitLayout.panes[0].rect.x);
+
+  const flipped = toggleDockSplitOrientation(sideBySide);
+  const flippedLayout = layoutDockTree(flipped, { x: 0, y: 42, width: 704, height: 837 });
+  assert.equal(flippedLayout.dividers[0].orientation, "vertical");
+  assert.ok(flippedLayout.panes[1].rect.y > flippedLayout.panes[0].rect.y);
+
+  const ultraNarrowLayout = layoutDockTree(sideBySide, { x: 0, y: 42, width: 240, height: 600 });
+  assert.equal(ultraNarrowLayout.dividers[0].orientation, "vertical");
+
+  const landscapeLayout = layoutDockTree(sideBySide, { x: 0, y: 38, width: 933, height: 611 });
+  assert.equal(landscapeLayout.dividers[0].orientation, "horizontal");
+  assert.ok(landscapeLayout.panes[1].rect.x > landscapeLayout.panes[0].rect.x);
 
   // Layout produces rects and dividers cleanly
   const layoutRes = layoutDockTree(tree, { x: 0, y: 0, width: 1001, height: 600 });

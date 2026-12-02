@@ -52,11 +52,14 @@ import {
   findTabPane,
   layoutDockTree,
   listDockPanes,
+  mergeAllDockPanes,
   obsidianTheme,
   paperTheme,
   removeDockTab,
   setDockActiveTab,
+  setDockSplitRatio,
   slateTheme,
+  toggleDockSplitOrientation,
   useToast,
   withDensity,
   type CommandItem,
@@ -157,6 +160,22 @@ import {
   type OrphanTmuxSession,
   type WorkspaceOption,
 } from "./agents/runtime.js";
+import {
+  ensurePlannotatorInbox,
+  ensurePlannotatorOpener,
+  launchPlannotatorAnnotate,
+  launchPlannotatorReview,
+  listPlannotatorSessions,
+  mergePlannotatorSessions,
+  parsePlannotatorTabId,
+  plannotatorTabId,
+  sessionIdFromUrl,
+  stopPlannotatorSession,
+  watchPlannotatorRequests,
+  type PlannotatorDecision,
+  type PlannotatorOpenRequest,
+  type PlannotatorSession,
+} from "./agents/plannotator.js";
 
 type SplitMode = "code" | "split" | "console";
 type OverlayKind = "none" | "studio" | "apps" | "inbox" | "mission";
@@ -232,7 +251,12 @@ function herdrTabId(key: string): string {
 
 function parseDockTabId(
   tabId: string,
-): { kind: "code" } | { kind: "window"; windowId: number } | { kind: "herdr"; key: string } | null {
+):
+  | { kind: "code" }
+  | { kind: "window"; windowId: number }
+  | { kind: "herdr"; key: string }
+  | { kind: "plannotator"; sessionId: string }
+  | null {
   if (tabId === "code") return { kind: "code" };
   if (tabId.startsWith("win:")) {
     const id = Number(tabId.slice(4));
@@ -242,6 +266,8 @@ function parseDockTabId(
     const key = tabId.slice(6);
     return key ? { kind: "herdr", key } : null;
   }
+  const planId = parsePlannotatorTabId(tabId);
+  if (planId) return { kind: "plannotator", sessionId: planId };
   return null;
 }
 
@@ -302,6 +328,7 @@ function WorkbenchOutput({
   );
   const [splitShare, setSplitShare] = usePersistentState("agents.splitShare", 0.48);
   const [dragShare, setDragShare] = useState<number | null>(null);
+  const [liveDockSplit, setLiveDockSplit] = useState<{ id: string; ratio: number } | null>(null);
   const [dividerHover, setDividerHover] = useState(false);
 
   const [bottomDrawerOpen, setBottomDrawerOpen] = usePersistentState(
@@ -385,6 +412,11 @@ function WorkbenchOutput({
   const [repoSnap, setRepoSnap] = useState<RepoSnapshot | null>(null);
   const [repoRev, setRepoRev] = useState(0);
   const [manualSeq, setManualSeq] = useState(0);
+  const [plannotatorPolled, setPlannotatorPolled] = useState<PlannotatorSession[]>([]);
+  const [plannotatorPending, setPlannotatorPending] = useState<PlannotatorOpenRequest[]>([]);
+  const [plannotatorInbox, setPlannotatorInbox] = useState<PlannotatorSession | null>(null);
+  const seenPlannotatorIdsRef = useRef<Set<string>>(new Set());
+  const plannotatorCleanupRef = useRef<Array<() => void>>([]);
 
   const prevWindowCount = useRef(windows.length);
   const knownWindowIdsRef = useRef<Set<number>>(new Set());
@@ -393,8 +425,10 @@ function WorkbenchOutput({
   const herdrLaunchTimes = useRef(new Map<string, number>());
 
   const activeWorkspaceKey = normalizeDir(workspacePath || "/home/sho/fun/proscenium");
-  const compact = output.width < 720;
+  const compact = output.width < 600;
   const phoneNarrow = output.width < 520;
+  const portrait = output.height > output.width;
+  const shortHeight = output.height < 560;
   const effectiveSplit: SplitMode =
     compact && splitMode === "split" ? "console" : splitMode;
 
@@ -591,8 +625,54 @@ function WorkbenchOutput({
     setSplitMode("split");
   };
 
+  const mergeDockToSingleView = (preferredPaneId?: string | null) => {
+    const merged = mergeAllDockPanes(activeDockTree, preferredPaneId ?? activePaneId);
+    setActiveDockTree(merged);
+    setActivePaneId(merged.id);
+    if (merged.activeTab) {
+      const parsed = parseDockTabId(merged.activeTab);
+      if (parsed?.kind === "window") {
+        setSelection({ kind: "window", windowId: parsed.windowId });
+        focus(parsed.windowId);
+      } else if (parsed?.kind === "herdr") {
+        const bar = parsed.key.indexOf("|");
+        if (parsed.key.startsWith("p:") && bar > 2) {
+          setSelection({
+            kind: "herdr",
+            key: parsed.key as `p:${string}|${string}`,
+            sessionName: parsed.key.slice(2, bar),
+            paneId: parsed.key.slice(bar + 1),
+          });
+        }
+      }
+    }
+    say({ label: "Single View", detail: `${merged.tabs.length} tabs merged`, dot: "on" });
+  };
+
+  const plannotatorSessions = useMemo(
+    () =>
+      mergePlannotatorSessions({
+        polled: plannotatorPolled,
+        pendingOpens: plannotatorPending,
+        inboxSession: plannotatorInbox,
+        now: nowTick,
+      }),
+    [plannotatorPolled, plannotatorPending, plannotatorInbox, nowTick],
+  );
+
+  const plannotatorById = useMemo(
+    () => new Map(plannotatorSessions.map((s) => [s.id, s])),
+    [plannotatorSessions],
+  );
+
+  const activeEphemeralReviews = useMemo(
+    () => plannotatorSessions.filter((s) => s.ephemeral),
+    [plannotatorSessions],
+  );
+
   useEffect(() => {
     const validWinIds = new Set(nonHerdrWindows.map((w) => w.id));
+    const validPlanIds = new Set(plannotatorSessions.map((s) => s.id));
     const newlyOpened = nonHerdrWindows.filter((w) => !knownWindowIdsRef.current.has(w.id));
     knownWindowIdsRef.current = validWinIds;
 
@@ -618,6 +698,7 @@ function WorkbenchOutput({
         const parsed = parseDockTabId(tabId);
         if (!parsed) return false;
         if (parsed.kind === "code") return true;
+        if (parsed.kind === "plannotator") return validPlanIds.has(parsed.sessionId);
         if (parsed.kind === "window") {
           if (!validWinIds.has(parsed.windowId)) return false;
           const win = nonHerdrWindows.find((w) => w.id === parsed.windowId);
@@ -690,6 +771,7 @@ function WorkbenchOutput({
     telemetries,
     sessionDirs,
     knownWorkspacePaths,
+    plannotatorSessions,
   ]);
 
   useEffect(() => {
@@ -1109,6 +1191,10 @@ function WorkbenchOutput({
 
   const openFinder = (mode: FinderMode) => {
     setOverlay("none");
+    setPaletteOpen(false);
+    setBroadcastOpen(false);
+    setAddWorkspaceOpen(false);
+    setContextMenu(null);
     setFinder((cur) =>
       cur && cur.mode === mode ? null : { mode, opened: Date.now() },
     );
@@ -1150,8 +1236,189 @@ function WorkbenchOutput({
     }
   };
 
+  const plannotatorCtxRef = useRef({
+    activeWorkspaceKey,
+    knownWorkspacePaths,
+    compact,
+    activeSessionId: activeSessionId as string | null,
+    activePersonaName: activePersona.name,
+  });
+  plannotatorCtxRef.current = {
+    activeWorkspaceKey,
+    knownWorkspacePaths,
+    compact,
+    activeSessionId,
+    activePersonaName: activePersona.name,
+  };
+
+  const openPlannotatorTab = (sessionId: string, targetPath?: string | null) => {
+    const ctx = plannotatorCtxRef.current;
+    const owner = targetPath
+      ? resolveOwnerWorkspace(targetPath, ctx.knownWorkspacePaths, ctx.activeWorkspaceKey)
+      : ctx.activeWorkspaceKey;
+    if (owner !== ctx.activeWorkspaceKey) setWorkspacePath(owner);
+    ensureTabInDock(plannotatorTabId(sessionId), ctx.compact ? "pane-mobile" : "pane-left", owner);
+    if (!ctx.compact) setSplitMode("split");
+  };
+
+  const handlePlannotatorDecision = (label: string, decision: PlannotatorDecision) => {
+    const feedback = decision.message.trim();
+    if (decision.decision === "annotated" && feedback) {
+      const targetSession = plannotatorCtxRef.current.activeSessionId;
+      if (targetSession) {
+        void sendAgentPrompt(targetSession, feedback);
+        say({
+          label: "Sent Review Feedback",
+          detail: plannotatorCtxRef.current.activePersonaName,
+          dot: "on",
+        });
+      } else {
+        clipboard.set(feedback);
+        say({ label: "Review Feedback Copied", detail: label, dot: "on" });
+      }
+    } else if (decision.decision === "approved") {
+      say({ label: "Approved", detail: label, dot: "on" });
+    }
+  };
+
+  const handleOpenPlannotatorReview = () => {
+    setFinder(null);
+    setOverlay("none");
+    setContextMenu(null);
+    const dir = activeRepoRoot;
+    const handle = launchPlannotatorReview(
+      dir,
+      (d) => handlePlannotatorDecision("Diff Review", d),
+      (err) => say({ label: "Plannotator Error", detail: shortText(err, 64), dot: "#f59e0b" }),
+    );
+    plannotatorCleanupRef.current.push(handle.kill);
+    say({ label: "Opening Diff Review", detail: compactPath(dir), dot: "#34d399" });
+  };
+
+  const handleOpenPlannotatorAnnotate = () => {
+    setFinder(null);
+    setOverlay("none");
+    setContextMenu(null);
+    const rel = chosenFiles[activeRepoRoot];
+    const target = rel ? insideProject(activeRepoRoot, rel) ?? activeRepoRoot : activeRepoRoot;
+    const title = rel ? rel.split("/").pop() ?? rel : compactPath(activeRepoRoot);
+    const handle = launchPlannotatorAnnotate(
+      target,
+      activeRepoRoot,
+      (d) => handlePlannotatorDecision(`Annotate · ${title}`, d),
+      (err) => say({ label: "Plannotator Error", detail: shortText(err, 64), dot: "#f59e0b" }),
+    );
+    plannotatorCleanupRef.current.push(handle.kill);
+    say({ label: "Opening Annotator", detail: title, dot: "#34d399" });
+  };
+
+  const handleOpenPlannotatorInbox = () => {
+    setFinder(null);
+    setOverlay("none");
+    setContextMenu(null);
+    void ensurePlannotatorInbox().then((session) => {
+      if (!session) {
+        say({ label: "Plannotator Inbox Unavailable", detail: "Check ~/.local/bin/plannotator", dot: "#f59e0b" });
+        return;
+      }
+      setPlannotatorInbox(session);
+      openPlannotatorTab(session.id);
+    });
+  };
+
+  const openReviewMenu = (x: number, y: number) => {
+    const currentFile = chosenFiles[activeRepoRoot];
+    const items: (MenuItem | "separator")[] = [
+      {
+        label: "Review Git Diff",
+        icon: icons.check,
+        shortcut: "Super+Shift+R",
+        onSelect: handleOpenPlannotatorReview,
+      },
+      {
+        label: currentFile ? `Annotate ${shortText(currentFile.split("/").pop() ?? currentFile, 22)}` : "Annotate Workspace Folder",
+        icon: icons.code,
+        onSelect: handleOpenPlannotatorAnnotate,
+      },
+      {
+        label: "Open Review Inbox",
+        icon: icons.inbox,
+        onSelect: handleOpenPlannotatorInbox,
+      },
+    ];
+    if (activeEphemeralReviews.length > 0) {
+      items.push("separator");
+      for (const s of activeEphemeralReviews) {
+        items.push({
+          label: `Focus: ${shortText(s.label, 24)}`,
+          icon: s.mode === "plan" ? icons.inbox : icons.check,
+          onSelect: () => openPlannotatorTab(s.id, s.target || null),
+        });
+      }
+    }
+    setContextMenu({ x, y, width: 256, title: "Plannotator", items });
+  };
+
+  useEffect(() => {
+    let alive = true;
+    void ensurePlannotatorOpener();
+
+    const refreshSessions = async () => {
+      const list = await listPlannotatorSessions();
+      if (!alive) return;
+      setPlannotatorPolled(list);
+      for (const s of list) {
+        if (!seenPlannotatorIdsRef.current.has(s.id)) {
+          seenPlannotatorIdsRef.current.add(s.id);
+          openPlannotatorTab(s.id, s.target || null);
+        }
+      }
+      const liveIds = new Set(list.map((s) => s.id));
+      for (const id of [...seenPlannotatorIdsRef.current]) {
+        if (!liveIds.has(id)) seenPlannotatorIdsRef.current.delete(id);
+      }
+    };
+
+    const stopWatch = watchPlannotatorRequests((req) => {
+      if (!alive) return;
+      const id = sessionIdFromUrl(req.url, "plan");
+      seenPlannotatorIdsRef.current.add(id);
+      setPlannotatorPending((prev) => [
+        ...prev.filter((p) => p.url !== req.url && Date.now() - p.ts < 8000),
+        req,
+      ]);
+      openPlannotatorTab(id, req.cwd || null);
+      void refreshSessions();
+    });
+
+    void refreshSessions();
+    const poll = setInterval(() => {
+      void refreshSessions();
+    }, 2000);
+
+    return () => {
+      alive = false;
+      stopWatch();
+      clearInterval(poll);
+      for (const kill of plannotatorCleanupRef.current) kill();
+      plannotatorCleanupRef.current = [];
+    };
+  }, []);
+
   const inboxItems = useMemo<InboxItem[]>(() => {
     const items: InboxItem[] = [];
+    for (const s of activeEphemeralReviews) {
+      items.push({
+        id: `plan:${s.id}`,
+        title: s.mode === "plan" ? `${s.label} awaiting approval` : s.label,
+        detail: s.target ? compactPath(s.target) : s.url,
+        tone: s.mode === "plan" ? "blocked" : "done",
+        onJump: () => {
+          openPlannotatorTab(s.id, s.target || null);
+          setOverlay("none");
+        },
+      });
+    }
     for (const w of agentWindows) {
       const parsed = parseAgentAppId(w.appId, w.title);
       if (!parsed.sessionId) continue;
@@ -1200,7 +1467,7 @@ function WorkbenchOutput({
       }
     }
     return items;
-  }, [agentWindows, telemetries, herdrState.sessions, activeWorkspaceKey, sessionWorkspaces, windowWorkspaces, knownWorkspacePaths]);
+  }, [agentWindows, telemetries, herdrState.sessions, activeWorkspaceKey, sessionWorkspaces, windowWorkspaces, knownWorkspacePaths, activeEphemeralReviews]);
 
   const urgentCount = inboxItems.filter((i) => i.tone === "blocked").length;
 
@@ -1340,12 +1607,13 @@ function WorkbenchOutput({
     finder !== null ||
     paletteOpen ||
     broadcastOpen ||
+    addWorkspaceOpen ||
     contextMenu !== null;
 
   const foldUnfolded = !compact && output.width < 1040;
-  const headerH = compact ? 44 : density === "compact" ? 38 : 42;
-  const statusBarH = compact ? 0 : density === "compact" ? 24 : 26;
-  const bottomChromeH = compact ? 0 : statusBarH;
+  const headerH = compact ? 44 : portrait ? 42 : density === "compact" ? 38 : 42;
+  const statusBarH = compact || shortHeight ? 0 : density === "compact" ? 24 : 26;
+  const bottomChromeH = statusBarH;
   const stageTop = headerH;
   const stageH = Math.max(200, output.height - headerH - bottomChromeH);
 
@@ -1355,7 +1623,7 @@ function WorkbenchOutput({
   const hasInteractiveControls = Boolean(activeSessionId || resolvedHerdr) && promptOpen;
   const controlFooterH = hasInteractiveControls ? 77 : 0;
 
-  const showBottomDrawer = !compact && bottomDrawerOpen && !showStartupStudio;
+  const showBottomDrawer = !compact && !shortHeight && bottomDrawerOpen && !showStartupStudio;
   const stageBounds = { x: mainX, y: stageTop, width: mainW, height: stageH };
   const drawerSplit = showBottomDrawer
     ? computeSplitRects(
@@ -1369,19 +1637,26 @@ function WorkbenchOutput({
   const bottomDrawerRect = drawerSplit ? drawerSplit.second : null;
 
   const useDesktopDock = !showStartupStudio && (compact || effectiveSplit === "split");
-  const dockTabBarH = compact ? 38 : foldUnfolded ? 34 : 30;
-  const dockDividerHit = compact ? 22 : foldUnfolded ? 16 : 9;
-  const legacySplitHit = compact ? 22 : foldUnfolded ? 16 : 11;
-  const drawerDividerHit = compact ? 22 : foldUnfolded ? 16 : 11;
+  const dockTabBarH = compact ? 38 : foldUnfolded || portrait ? 36 : 30;
+  const dockDividerHit = compact ? 22 : foldUnfolded || portrait ? 18 : 9;
+  const legacySplitHit = compact ? 22 : foldUnfolded || portrait ? 18 : 11;
+  const drawerDividerHit = compact ? 22 : foldUnfolded || portrait ? 18 : 11;
   const dockMinPane = compact ? 140 : 160;
+  const liveDockTree = useMemo(
+    () =>
+      liveDockSplit
+        ? setDockSplitRatio(activeDockTree, liveDockSplit.id, liveDockSplit.ratio)
+        : activeDockTree,
+    [activeDockTree, liveDockSplit],
+  );
   const dockLayout = useMemo(
     () =>
       useDesktopDock
-        ? layoutDockTree(activeDockTree, topStageRect, { minPaneSize: dockMinPane, dividerSize: 1 })
+        ? layoutDockTree(liveDockTree, topStageRect, { minPaneSize: dockMinPane, dividerSize: 1 })
         : null,
     [
       useDesktopDock,
-      activeDockTree,
+      liveDockTree,
       dockMinPane,
       topStageRect.x,
       topStageRect.y,
@@ -1394,6 +1669,28 @@ function WorkbenchOutput({
     () => dockLayout?.panes.find((lp) => lp.pane.activeTab === "code") ?? null,
     [dockLayout],
   );
+
+  const dockPlannotatorPanes = useMemo(() => {
+    const map = new Map<string, (NonNullable<typeof dockLayout>["panes"])[number]>();
+    if (!dockLayout) return map;
+    for (const lp of dockLayout.panes) {
+      if (!lp.pane.activeTab) continue;
+      const planId = parsePlannotatorTabId(lp.pane.activeTab);
+      if (planId) map.set(planId, lp);
+    }
+    return map;
+  }, [dockLayout]);
+
+  const openPlannotatorSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const pane of listDockPanes(activeDockTree)) {
+      for (const tabId of pane.tabs) {
+        const planId = parsePlannotatorTabId(tabId);
+        if (planId) ids.add(planId);
+      }
+    }
+    return ids;
+  }, [activeDockTree]);
 
   const dockMountedWindowIds = useMemo(() => {
     const ids = new Set<number>();
@@ -1471,7 +1768,7 @@ function WorkbenchOutput({
   const leftTabsH = showLeftTabs ? 30 : 0;
   const showCodeViewer = showLeftPane && leftCompareWindow === null;
   const codeInteractive = showCodeViewer && !modalCoveringStage;
-  const canMountLeftWindow = showLeftPane && leftCompareWindow !== null && !modalCoveringStage;
+  const canMountLeftWindow = showLeftPane && leftCompareWindow !== null;
 
   const windowBox = {
     x: consoleRect.x,
@@ -1483,7 +1780,6 @@ function WorkbenchOutput({
   const canMountWindow =
     !showStartupStudio &&
     activeWindow !== null &&
-    !modalCoveringStage &&
     effectiveSplit !== "code" &&
     consoleRect.width > 40 &&
     consoleRect.height > 40;
@@ -1493,7 +1789,6 @@ function WorkbenchOutput({
     showBottomDrawer &&
     bottomDrawerRect !== null &&
     effectiveBottomWindow !== null &&
-    !modalCoveringStage &&
     bottomDrawerRect.height > drawerBarH + 40;
 
   const activeTransition =
@@ -1914,6 +2209,29 @@ function WorkbenchOutput({
               },
             ]
           : []),
+        ...(activeDockTree.type === "split"
+          ? [
+              {
+                label:
+                  activeDockTree.orientation === "horizontal"
+                    ? "Stack Split Top / Bottom"
+                    : "Split Side-by-Side",
+                icon: icons.split,
+                onSelect: () => {
+                  setActiveDockTree((prev) => toggleDockSplitOrientation(prev));
+                },
+              },
+            ]
+          : []),
+        ...(dockLayout && dockLayout.panes.length > 1
+          ? [
+              {
+                label: "Merge All Panes (Single View)",
+                icon: icons.split,
+                onSelect: () => mergeDockToSingleView(activePaneId),
+              },
+            ]
+          : []),
         {
           label: "Reset Dock Layout",
           icon: icons.apps,
@@ -2125,6 +2443,31 @@ function WorkbenchOutput({
         onSelect: () => openBranchMenu(compact ? 10 : 180, headerH + 6),
       },
       {
+        id: "plannotator-review",
+        title: "Plannotator: Review Git Diff",
+        subtitle: compactPath(activeRepoRoot),
+        category: "Review",
+        icon: icons.check,
+        shortcut: "Super+Shift+R",
+        onSelect: handleOpenPlannotatorReview,
+      },
+      {
+        id: "plannotator-annotate",
+        title: "Plannotator: Annotate Current File",
+        subtitle: chosenFiles[activeRepoRoot] ?? compactPath(activeRepoRoot),
+        category: "Review",
+        icon: icons.code,
+        onSelect: handleOpenPlannotatorAnnotate,
+      },
+      {
+        id: "plannotator-inbox",
+        title: "Plannotator: Open Review Inbox",
+        subtitle: "Unified async plan, diff, and question inbox",
+        category: "Review",
+        icon: icons.inbox,
+        onSelect: handleOpenPlannotatorInbox,
+      },
+      {
         id: "open-mission-control",
         title: "Open Mission Control Overview",
         subtitle: "Live multi-agent grid preview & quick approvals",
@@ -2195,6 +2538,33 @@ function WorkbenchOutput({
         icon: icons.chevRight,
         onSelect: () => setPromptOpen((v) => !v),
       },
+      ...(activeDockTree.type === "split"
+        ? [
+            {
+              id: "flip-dock-split-orientation",
+              title:
+                activeDockTree.orientation === "horizontal"
+                  ? "Stack Split Panes Top / Bottom"
+                  : "Arrange Split Panes Side-by-Side",
+              subtitle: "Toggle root split between horizontal and vertical",
+              category: "View",
+              icon: icons.split,
+              onSelect: () => setActiveDockTree((prev) => toggleDockSplitOrientation(prev)),
+            },
+          ]
+        : []),
+      ...(dockLayout && dockLayout.panes.length > 1
+        ? [
+            {
+              id: "merge-dock-single-view",
+              title: "Merge All Panes into Single View",
+              subtitle: "Combine all split groups back into one tabbed pane",
+              category: "View",
+              icon: icons.split,
+              onSelect: () => mergeDockToSingleView(activePaneId),
+            },
+          ]
+        : []),
       {
         id: "reset-dock-layout",
         title: "Reset Dock Layout",
@@ -2473,6 +2843,7 @@ function WorkbenchOutput({
       <Shortcut keys="Super+O" onPress={() => openFinder("projects")} />
       <Shortcut keys="Super+Shift+T" onPress={() => openFinder("workspace")} />
       <Shortcut keys="Super+B" onPress={() => openBranchMenu(compact ? 10 : 180, headerH + 6)} />
+      <Shortcut keys="Super+Shift+R" onPress={handleOpenPlannotatorReview} />
       <Shortcut keys="Super+1" onPress={() => handleLaunchAgent("claude", activeCwd)} />
       <Shortcut keys="Super+2" onPress={() => handleLaunchAgent("codex", activeCwd)} />
       <Shortcut keys="Super+3" onPress={() => handleLaunchAgent("antigravity", activeCwd)} />
@@ -2530,14 +2901,14 @@ function WorkbenchOutput({
                 size={7}
               />
             )}
-            <Text size={compact ? 13 : 12.5} weight="bold" color={p.ink} maxLines={1} flexShrink={0}>
+            <Text size={compact ? 13 : 12.5} weight="bold" color={p.ink} maxLines={1} flexShrink={1}>
               {activeRepoSnap?.isRepo
                 ? activeRepoSnap.repoName
                 : activeRepoRoot.split("/").filter(Boolean).pop() || "Workbench"}
             </Text>
           </Pressable>
 
-          {activeRepoSnap?.isRepo && (
+          {activeRepoSnap?.isRepo && (activeRepoSnap.isLinkedWorktree || !phoneNarrow) && (
             <Pressable
               clearHoverOnPress
               onPress={() => {
@@ -2574,9 +2945,11 @@ function WorkbenchOutput({
 
           {activeRepoSnap?.isRepo && activeBranch && (
             <>
-              <Text size={12} color={p.faint} maxLines={1} flexShrink={0}>
-                /
-              </Text>
+              {(activeRepoSnap.isLinkedWorktree || !phoneNarrow) && (
+                <Text size={12} color={p.faint} maxLines={1} flexShrink={0}>
+                  /
+                </Text>
+              )}
               <Pressable
                 clearHoverOnPress
                 onPress={() => {
@@ -2628,6 +3001,10 @@ function WorkbenchOutput({
                 tone="urgent"
                 onPress={() => {
                   setFinder(null);
+                  setPaletteOpen(false);
+                  setBroadcastOpen(false);
+                  setAddWorkspaceOpen(false);
+                  setContextMenu(null);
                   setOverlay((o) => (o === "inbox" ? "none" : "inbox"));
                 }}
               />
@@ -2636,12 +3013,27 @@ function WorkbenchOutput({
             {compact ? (
               <>
                 <ToolbarButton
+                  icon={icons.check}
+                  label={activeEphemeralReviews.length > 0 ? String(activeEphemeralReviews.length) : undefined}
+                  isDark={isDark}
+                  themePreset={themePreset}
+                  active={contextMenu?.title === "Plannotator" || dockPlannotatorPanes.size > 0}
+                  onPress={() => {
+                    if (contextMenu?.title === "Plannotator") setContextMenu(null);
+                    else openReviewMenu(Math.max(10, output.width - 280), headerH + 6);
+                  }}
+                />
+                <ToolbarButton
                   icon={icons.plus}
                   isDark={isDark}
                   themePreset={themePreset}
                   active={activeOverlay === "studio"}
                   onPress={() => {
                     setFinder(null);
+                    setPaletteOpen(false);
+                    setBroadcastOpen(false);
+                    setAddWorkspaceOpen(false);
+                    setContextMenu(null);
                     setOverlay((o) => (o === "studio" ? "none" : "studio"));
                   }}
                 />
@@ -2653,16 +3045,43 @@ function WorkbenchOutput({
                   onPress={() => {
                     setFinder(null);
                     setOverlay("none");
+                    setBroadcastOpen(false);
+                    setAddWorkspaceOpen(false);
                     setContextMenu(null);
                     setPaletteOpen((v) => !v);
                   }}
+                />
+                <ToolbarButton
+                  icon={icons.sliders}
+                  isDark={isDark}
+                  themePreset={themePreset}
+                  onPress={() => openThemeMenu(Math.max(10, output.width - 12), headerH + 6)}
                 />
               </>
             ) : (
               <>
                 <ToolbarButton
+                  icon={icons.check}
+                  label={
+                    output.width >= 680
+                      ? activeEphemeralReviews.length > 0
+                        ? `Review (${activeEphemeralReviews.length})`
+                        : "Review"
+                      : activeEphemeralReviews.length > 0
+                        ? String(activeEphemeralReviews.length)
+                        : undefined
+                  }
+                  isDark={isDark}
+                  themePreset={themePreset}
+                  active={contextMenu?.title === "Plannotator" || dockPlannotatorPanes.size > 0}
+                  onPress={() => {
+                    if (contextMenu?.title === "Plannotator") setContextMenu(null);
+                    else openReviewMenu(Math.max(12, output.width - 280), headerH + 6);
+                  }}
+                />
+                <ToolbarButton
                   icon={icons.search}
-                  label="Search"
+                  label={output.width >= 820 ? "Search" : undefined}
                   isDark={isDark}
                   themePreset={themePreset}
                   active={paletteOpen}
@@ -2732,28 +3151,28 @@ function WorkbenchOutput({
           width={
             useDesktopDock
               ? Math.max(
-                  220,
+                  80,
                   dockCodePane ? dockCodePane.rect.width : Math.round(topStageRect.width * 0.48),
                 )
               : Math.max(
-                  220,
+                  80,
                   codeRect.width > 0 ? codeRect.width : Math.round(topStageRect.width * liveShare),
                 )
           }
           height={
             useDesktopDock
               ? Math.max(
-                  120,
+                  80,
                   (dockCodePane ? dockCodePane.rect.height : topStageRect.height) - dockTabBarH,
                 )
               : Math.max(
-                  120,
+                  80,
                   (codeRect.height > 0 ? codeRect.height : topStageRect.height) - leftTabsH,
                 )
           }
           opacity={useDesktopDock ? (dockCodePane !== null ? 1 : 0) : showCodeViewer ? 1 : 0}
           interactive={useDesktopDock ? dockCodePane !== null && !modalCoveringStage : codeInteractive}
-          transition={activeTransition}
+          transition={liveDockSplit ? undefined : activeTransition}
           props={{
             root: activeRepoRoot,
             title: activeRepoRoot.split("/").pop() ?? "",
@@ -2788,6 +3207,38 @@ function WorkbenchOutput({
         />
       )}
 
+      {/* Persistent Plannotator <Web> Review / Plan / Inbox Tabs */}
+      {!showStartupStudio &&
+        useDesktopDock &&
+        plannotatorSessions
+          .filter((s) => openPlannotatorSessionIds.has(s.id))
+          .map((s) => {
+            const activePane = dockPlannotatorPanes.get(s.id) ?? null;
+            const rx = activePane ? activePane.rect.x : topStageRect.x;
+            const ry = activePane ? activePane.rect.y + dockTabBarH : topStageRect.y + dockTabBarH;
+            const rw = Math.max(
+              80,
+              activePane ? activePane.rect.width : Math.round(topStageRect.width * 0.48),
+            );
+            const rh = Math.max(
+              80,
+              (activePane ? activePane.rect.height : topStageRect.height) - dockTabBarH,
+            );
+            return (
+              <Web
+                key={`plannotator:${s.id}`}
+                src={s.url}
+                x={rx}
+                y={ry}
+                width={rw}
+                height={rh}
+                opacity={activePane !== null ? 1 : 0}
+                interactive={activePane !== null && !modalCoveringStage}
+                transition={liveDockSplit ? undefined : activeTransition}
+              />
+            );
+          })}
+
       {/* Interactive Recursive Split / Tab Dock (Desktop & Mobile Touch) */}
       {useDesktopDock && dockLayout && (
         <DockLayout
@@ -2798,6 +3249,7 @@ function WorkbenchOutput({
           dividerHitSize={dockDividerHit}
           closeIcon={icons.close}
           activePaneId={activePaneId}
+          onLiveSplitChange={setLiveDockSplit}
           onFocusPane={(paneId) => {
             setActivePaneId(paneId);
             const pane = findDockPane(activeDockTree, paneId);
@@ -2820,9 +3272,12 @@ function WorkbenchOutput({
               }
             }
           }}
-          onChange={(nextTree) => {
+          onChange={(nextTree, focusedPaneId) => {
             setActiveDockTree(nextTree);
-            const targetPane = findDockPane(nextTree, activePaneId) ?? listDockPanes(nextTree)[0];
+            const targetPane =
+              (focusedPaneId ? findDockPane(nextTree, focusedPaneId) : null) ??
+              findDockPane(nextTree, activePaneId) ??
+              listDockPanes(nextTree)[0];
             if (targetPane) {
               if (targetPane.id !== activePaneId) setActivePaneId(targetPane.id);
               const tId = targetPane.activeTab;
@@ -2854,6 +3309,24 @@ function WorkbenchOutput({
                 label: "Code",
                 icon: icons.code,
                 iconTint: "#7c8aff",
+                closable: true,
+              };
+            }
+            if (parsed.kind === "plannotator") {
+              const session = plannotatorById.get(parsed.sessionId);
+              if (!session) return null;
+              return {
+                id: tabId,
+                label: shortText(session.label, 20),
+                icon: session.mode === "inbox" ? icons.inbox : icons.check,
+                iconTint:
+                  session.mode === "plan"
+                    ? "#f59e0b"
+                    : session.mode === "inbox"
+                      ? "#38bdf8"
+                      : "#34d399",
+                badge: session.mode === "plan" ? "!" : undefined,
+                badgeColor: "#f59e0b",
                 closable: true,
               };
             }
@@ -2898,6 +3371,16 @@ function WorkbenchOutput({
             const parsed = parseDockTabId(tabId);
             if (parsed?.kind === "window") {
               handleCloseWindow(parsed.windowId);
+            } else if (parsed?.kind === "plannotator") {
+              const session = plannotatorById.get(parsed.sessionId);
+              setActiveDockTree((prev) => removeDockTab(prev, tabId));
+              if (session?.ephemeral) {
+                void stopPlannotatorSession(session);
+                setPlannotatorPolled((prev) => prev.filter((s) => s.id !== session.id));
+                setPlannotatorPending((prev) =>
+                  prev.filter((req) => sessionIdFromUrl(req.url, "plan") !== session.id),
+                );
+              }
             } else {
               setActiveDockTree((prev) => removeDockTab(prev, tabId));
             }
@@ -2926,6 +3409,16 @@ function WorkbenchOutput({
                     onSelect: () => openFinder("files"),
                   },
                   {
+                    label: "Review Git Diff (Plannotator)",
+                    icon: icons.check,
+                    onSelect: handleOpenPlannotatorReview,
+                  },
+                  {
+                    label: "Annotate Current File",
+                    icon: icons.code,
+                    onSelect: handleOpenPlannotatorAnnotate,
+                  },
+                  {
                     label: "Reset Dock Layout",
                     icon: icons.grid,
                     onSelect: resetDockLayout,
@@ -2942,27 +3435,40 @@ function WorkbenchOutput({
           }}
           renderTabBarTrailing={(pane: DockPaneNode) => {
             const onlyCode = pane.tabs.length === 1 && pane.tabs[0] === "code";
-            if (onlyCode) return null;
+            const canMerge = dockLayout.panes.length > 1;
+            if (onlyCode && !canMerge) return null;
             return (
-              <ToolbarButton
-                icon={icons.plus}
-                isDark={isDark}
-                themePreset={themePreset}
-                onPress={() => {
-                  setActivePaneId(pane.id);
-                  const meta = launchTrackedAgent("shell", activeCwd, pane.id);
-                  say({
-                    label: "Launched Shell",
-                    detail: compactPath(meta.cwd),
-                    dot: AGENT_PERSONAS.shell.accent,
-                  });
-                }}
-              />
+              <>
+                {canMerge && (
+                  <ToolbarButton
+                    icon={icons.split}
+                    isDark={isDark}
+                    themePreset={themePreset}
+                    onPress={() => mergeDockToSingleView(pane.id)}
+                  />
+                )}
+                {!onlyCode && (
+                  <ToolbarButton
+                    icon={icons.plus}
+                    isDark={isDark}
+                    themePreset={themePreset}
+                    onPress={() => {
+                      setActivePaneId(pane.id);
+                      const meta = launchTrackedAgent("shell", activeCwd, pane.id);
+                      say({
+                        label: "Launched Shell",
+                        detail: compactPath(meta.cwd),
+                        dot: AGENT_PERSONAS.shell.accent,
+                      });
+                    }}
+                  />
+                )}
+              </>
             );
           }}
           renderPaneContent={(tabId, contentRect, pane, draggingSplit) => {
             const parsed = tabId ? parseDockTabId(tabId) : null;
-            if (parsed?.kind === "code") {
+            if (parsed?.kind === "code" || parsed?.kind === "plannotator") {
               return null;
             }
             if (!parsed) {
@@ -3019,7 +3525,7 @@ function WorkbenchOutput({
               const attActive = tel?.status === "needs_input";
               const attH = attActive ? 40 : 0;
               const isFocusPane = pane.id === activePaneId || win.id === activeWindow?.id;
-              const showStrip = Boolean(info.sessionId) && isFocusPane && promptOpen;
+              const showStrip = Boolean(info.sessionId) && isFocusPane && promptOpen && contentRect.height >= 220;
               const stripH = showStrip ? 77 : 0;
               const winH = Math.max(80, contentRect.height - attH - stripH);
 
@@ -3037,7 +3543,7 @@ function WorkbenchOutput({
                       />
                     </Box>
                   )}
-                  {!modalCoveringStage && contentRect.width > 40 && winH > 40 && (
+                  {contentRect.width > 40 && winH > 40 && (
                     <Window
                       window={win.id}
                       x={contentRect.x}
@@ -3046,6 +3552,7 @@ function WorkbenchOutput({
                       height={winH}
                       radius={0}
                       tiled
+                      interactive={!modalCoveringStage}
                       transition={draggingSplit ? undefined : activeTransition}
                       onActivateRequest={() => {
                         setActivePaneId(pane.id);
@@ -3096,7 +3603,7 @@ function WorkbenchOutput({
             const isFocusPane =
               pane.id === activePaneId ||
               (selection?.kind === "herdr" && selection.key === parsed.key);
-            const showHerdrStrip = isFocusPane && promptOpen;
+            const showHerdrStrip = isFocusPane && promptOpen && contentRect.height >= 220;
             const stripH = showHerdrStrip ? 77 : 0;
             const winH = Math.max(80, contentRect.height - attH - stripH);
 
@@ -3120,7 +3627,7 @@ function WorkbenchOutput({
                     />
                   </Box>
                 )}
-                {!modalCoveringStage && hWindow && contentRect.width > 40 && winH > 40 ? (
+                {hWindow && contentRect.width > 40 && winH > 40 ? (
                   <Window
                     window={hWindow.id}
                     x={contentRect.x}
@@ -3129,6 +3636,7 @@ function WorkbenchOutput({
                     height={winH}
                     radius={0}
                     tiled
+                    interactive={!modalCoveringStage}
                     transition={draggingSplit ? undefined : activeTransition}
                     onActivateRequest={() => {
                       setActivePaneId(pane.id);
@@ -3212,6 +3720,7 @@ function WorkbenchOutput({
           height={Math.max(120, codeRect.height - leftTabsH)}
           radius={0}
           tiled
+          interactive={!modalCoveringStage}
           transition={activeTransition}
           onActivateRequest={() => focus(leftCompareWindow.id)}
         />
@@ -3242,6 +3751,7 @@ function WorkbenchOutput({
               {...windowBox}
               radius={0}
               tiled
+              interactive={!modalCoveringStage}
               transition={activeTransition}
               onActivateRequest={() => {
                 setSelection({ kind: "window", windowId: activeWindow.id });
@@ -3332,6 +3842,7 @@ function WorkbenchOutput({
               height={Math.max(60, bottomDrawerRect.height - drawerBarH)}
               radius={0}
               tiled
+              interactive={!modalCoveringStage}
               transition={activeTransition}
               onActivateRequest={() => {
                 setBottomWindowId(effectiveBottomWindow.id);

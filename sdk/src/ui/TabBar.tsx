@@ -96,30 +96,43 @@ export function TabBar({
   const tabBoxesRef = useRef<Record<string, LayoutBox>>({});
   const scrollOffsetRef = useRef(0);
 
+  const dropBounds: Rectangle = {
+    x: bounds.x,
+    y: bounds.y - 6,
+    width: bounds.width,
+    height: bounds.height + 20,
+  };
+
   useDropZone({
     id: `tabbar:${paneId}`,
-    rect: bounds,
+    rect: dropBounds,
     priority: 25,
     accepts: (drag) => drag.kind === "dock-tab" || drag.kind === "sidebar-tab",
-    evaluate: (drag, x, _y, rect) => {
-      const localX = x - rect.x + scrollOffsetRef.current;
+    evaluate: (drag, x, y) => {
+      const payload = drag.payload as Partial<DockTabDragPayload> | undefined;
+      const samePane = drag.kind === "dock-tab" && payload?.paneId === paneId;
+      // Keep same-pane reorder tight to the strip so pulling down splits cleanly,
+      // while giving cross-pane drops a generous landing strip around the tab bar.
+      if (samePane && (y < bounds.y - 4 || y > bounds.y + bounds.height + 2)) {
+        return null;
+      }
+      const localX = x - bounds.x + scrollOffsetRef.current;
       let insertIndex = tabs.length;
-      let insertX = rect.x + 6;
+      let insertX = bounds.x + 6;
       for (let i = 0; i < tabs.length; i++) {
         const box = tabBoxesRef.current[tabs[i]!.id];
         if (!box) continue;
         const mid = box.x + box.width / 2;
         if (localX < mid) {
           insertIndex = i;
-          insertX = rect.x + box.x - scrollOffsetRef.current - 2;
+          insertX = bounds.x + box.x - scrollOffsetRef.current - 2;
           break;
         }
-        insertX = rect.x + box.x + box.width - scrollOffsetRef.current + 2;
+        insertX = bounds.x + box.x + box.width - scrollOffsetRef.current + 2;
       }
-      insertX = Math.max(rect.x + 4, Math.min(insertX, rect.x + rect.width - 4));
-      const payload = drag.payload as Partial<DockTabDragPayload> | undefined;
-      const samePane = drag.kind === "dock-tab" && payload?.paneId === paneId;
+      insertX = Math.max(bounds.x + 4, Math.min(insertX, bounds.x + bounds.width - 4));
       return {
+        previewRect: samePane ? undefined : bounds,
         insertIndex,
         insertX,
         hint: samePane ? "Reorder" : "Move Here",
@@ -146,6 +159,7 @@ export function TabBar({
         <Box flexGrow={1} flexShrink={1} minWidth={0} height={barH - 1}>
           <ScrollView
             horizontal
+            bounces={false}
             showsIndicator={false}
             width="100%"
             height={barH - 1}

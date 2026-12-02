@@ -41,7 +41,8 @@ export type { ActiveDrag, DraggableHandlers, DragVisualState, DropTargetMatch, D
 export { TabBar } from "./TabBar.js";
 export type { DockTabDragPayload, TabBarItem, TabBarProps } from "./TabBar.js";
 export { DockLayout, addDockTab, computeDockDropZone, createPane, dropDockTab, findDockPane, findTabPane,
-  layoutDockTree, listDockPanes, removeDockTab, reorderDockTab, setDockActiveTab, setDockSplitRatio } from "./Dock.js";
+  layoutDockTree, listDockPanes, mergeAllDockPanes, removeDockTab, reorderDockTab, setDockActiveTab, setDockSplitRatio,
+  toggleDockSplitOrientation } from "./Dock.js";
 export type { DockLayoutProps, DockNode, DockPaneNode, DockSplitNode, DockZone, LaidOutDivider, LaidOutPane } from "./Dock.js";
 export { CommandPalette, fuzzyMatchCommand } from "./CommandPalette.js";
 export type { CommandItem, CommandPaletteProps } from "./CommandPalette.js";

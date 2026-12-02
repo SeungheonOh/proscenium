@@ -256,31 +256,82 @@ export function dropDockTab(
 }
 
 /**
+ * Collapses any split tree into a single pane holding all tabs in tree order,
+ * preserving the active tab of `preferredPaneId` (or the first non-empty pane).
+ */
+export function mergeAllDockPanes(
+  root: DockNode,
+  preferredPaneId?: string | null,
+): DockPaneNode {
+  const panes = listDockPanes(root);
+  const preferred =
+    (preferredPaneId && panes.find((p) => p.id === preferredPaneId)) ||
+    panes.find((p) => p.activeTab !== null) ||
+    panes[0];
+  const tabs: string[] = [];
+  for (const pane of panes) {
+    for (const t of pane.tabs) {
+      if (!tabs.includes(t)) tabs.push(t);
+    }
+  }
+  const activeTab =
+    (preferred?.activeTab && tabs.includes(preferred.activeTab) ? preferred.activeTab : null) ??
+    tabs[0] ??
+    null;
+  return createPane(preferred?.id ?? "pane-main", tabs, activeTab);
+}
+
+/**
+ * Toggles the orientation (`horizontal` <-> `vertical`) of a split node (defaults to root split).
+ */
+export function toggleDockSplitOrientation(root: DockNode, splitId?: string): DockNode {
+  if (root.type === "pane") return root;
+  if (!splitId || root.id === splitId) {
+    return {
+      ...root,
+      orientation: root.orientation === "horizontal" ? "vertical" : "horizontal",
+    };
+  }
+  const first = toggleDockSplitOrientation(root.first, splitId);
+  const second = toggleDockSplitOrientation(root.second, splitId);
+  return first === root.first && second === root.second ? root : { ...root, first, second };
+}
+
+/**
  * Recursively computes pixel-snapped pane bounds and divider lines for a `DockNode` tree.
  */
 export function layoutDockTree(
   root: DockNode,
   bounds: Rectangle,
-  options: { minPaneSize?: number; dividerSize?: number } = {},
+  options: { minPaneSize?: number; dividerSize?: number; minHorizontalSplit?: number } = {},
 ): { panes: LaidOutPane[]; dividers: LaidOutDivider[] } {
   const panes: LaidOutPane[] = [];
   const dividers: LaidOutDivider[] = [];
   const minSize = options.minPaneSize ?? 140;
   const dividerSize = options.dividerSize ?? 1;
+  // Respect the user's explicit split orientation; only fall back to vertical when a
+  // horizontal split literally cannot fit two minimum-size panes side by side.
+  const minHorizontalSplit = options.minHorizontalSplit ?? minSize * 2;
 
   const visit = (node: DockNode, rect: Rectangle) => {
     if (node.type === "pane") {
       panes.push({ pane: node, rect });
       return;
     }
-    const split = computeSplitRects(rect, node.orientation, node.ratio, {
+    const effectiveOrientation: SplitOrientation =
+      node.orientation === "horizontal" &&
+      rect.width < minHorizontalSplit &&
+      rect.height >= minSize * 2
+        ? "vertical"
+        : node.orientation;
+    const split = computeSplitRects(rect, effectiveOrientation, node.ratio, {
       minFirst: minSize,
       minSecond: minSize,
       dividerSize,
     });
     dividers.push({
       splitId: node.id,
-      orientation: node.orientation,
+      orientation: effectiveOrientation,
       splitBounds: rect,
       divider: split.divider,
       ratio: split.ratio,
@@ -303,18 +354,19 @@ export function computeDockDropZone(
   y: number,
   options?: { minSplitWidth?: number; minSplitHeight?: number },
 ): { zone: DockZone; previewRect: Rectangle; hint: string } {
-  const nx = (x - rect.x) / Math.max(1, rect.width);
-  const ny = (y - rect.y) / Math.max(1, rect.height);
-  const edge = 0.26;
   const allowHorizontal = rect.width >= (options?.minSplitWidth ?? 0);
   const allowVertical = rect.height >= (options?.minSplitHeight ?? 0);
-  const dLeft = allowHorizontal ? nx : Infinity;
-  const dRight = allowHorizontal ? 1 - nx : Infinity;
-  const dTop = allowVertical ? ny : Infinity;
-  const dBottom = allowVertical ? 1 - ny : Infinity;
+  // Cap split edge bands in pixels so both vertical and landscape panes keep a crisp,
+  // deliberate outer split border while preserving a large center merge zone.
+  const edgeW = allowHorizontal ? Math.max(24, Math.min(rect.width * 0.18, 76)) : 0;
+  const edgeH = allowVertical ? Math.max(24, Math.min(rect.height * 0.18, 72)) : 0;
+  const dLeft = edgeW > 0 ? (x - rect.x) / edgeW : Infinity;
+  const dRight = edgeW > 0 ? (rect.x + rect.width - x) / edgeW : Infinity;
+  const dTop = edgeH > 0 ? (y - rect.y) / edgeH : Infinity;
+  const dBottom = edgeH > 0 ? (rect.y + rect.height - y) / edgeH : Infinity;
   const minDist = Math.min(dLeft, dRight, dTop, dBottom);
 
-  if (minDist <= edge) {
+  if (minDist <= 1) {
     if (minDist === dLeft) {
       return {
         zone: "left",
@@ -367,7 +419,8 @@ export interface DockLayoutProps {
     pane: DockPaneNode,
     draggingSplit: boolean,
   ) => ReactNode;
-  onChange: (next: DockNode) => void;
+  onChange: (next: DockNode, focusedPaneId?: string) => void;
+  onLiveSplitChange?: (split: { id: string; ratio: number } | null) => void;
   onCloseTab?: (tabId: string, paneId: string) => void;
   onTabSecondaryPress?: (tabId: string, paneId: string, event: StagePointerEvent) => void;
   renderTabBarTrailing?: (pane: DockPaneNode) => ReactNode;
@@ -395,6 +448,7 @@ export function DockLayout({
   getTabItem,
   renderPaneContent,
   onChange,
+  onLiveSplitChange,
   onCloseTab,
   onTabSecondaryPress,
   renderTabBarTrailing,
@@ -414,7 +468,7 @@ export function DockLayout({
     [liveRoot, bounds.x, bounds.y, bounds.width, bounds.height, minPaneSize],
   );
   const splitConstraint = {
-    minSplitWidth: Math.max(minPaneSize * 2, 420),
+    minSplitWidth: Math.max(minPaneSize * 2, 360),
     minSplitHeight: Math.max(minPaneSize * 2, 260),
   };
 
@@ -486,7 +540,7 @@ export function DockLayout({
             )}
             <Rect
               x={horizontal ? div.divider.x - halfHit : div.divider.x}
-              y={horizontal ? div.divider.y : div.divider.y - halfHit}
+              y={horizontal ? div.divider.y : div.divider.y - Math.max(4, dividerHitSize - 4)}
               width={horizontal ? dividerHitSize : div.divider.width}
               height={horizontal ? div.divider.height : dividerHitSize}
               fill="#ffffff01"
@@ -499,12 +553,15 @@ export function DockLayout({
                 }
               }}
               onDrag={(pos) => {
-                setDragSplit({ id: div.splitId, ratio: ratioFromPointer(pos) });
+                const next = { id: div.splitId, ratio: ratioFromPointer(pos) };
+                setDragSplit(next);
+                onLiveSplitChange?.(next);
               }}
               onDragEnd={(pos) => {
                 const finalRatio = ratioFromPointer(pos);
                 setDragSplit(null);
                 setHoverSplitId(null);
+                onLiveSplitChange?.(null);
                 onChange(setDockSplitRatio(root, div.splitId, finalRatio));
               }}
             />
@@ -542,7 +599,7 @@ function DockPaneShell({
   draggingSplit: boolean;
   getTabItem: (tabId: string) => TabBarItem | null;
   renderPaneContent: DockLayoutProps["renderPaneContent"];
-  onChange: (next: DockNode) => void;
+  onChange: (next: DockNode, focusedPaneId?: string) => void;
   onCloseTab?: (tabId: string, paneId: string) => void;
   onTabSecondaryPress?: (tabId: string, paneId: string, event: StagePointerEvent) => void;
   renderTabBarTrailing?: (pane: DockPaneNode) => ReactNode;
@@ -570,6 +627,9 @@ function DockPaneShell({
       return true;
     },
     evaluate: (drag, x, y, box) => {
+      if (pane.tabs.length === 0) {
+        return { previewRect: box, hint: "Move to Pane" };
+      }
       const result = computeDockDropZone(box, x, y, splitConstraint);
       const payload = drag.payload as Partial<DockTabDragPayload> | undefined;
       if (result.zone === "center" && payload?.paneId === pane.id) return null;
@@ -578,14 +638,18 @@ function DockPaneShell({
     onDrop: (drag, match) => {
       const tabId = extractDragTabId(drag);
       if (!tabId) return;
-      const { zone } = computeDockDropZone(
-        match.rect,
-        match.rect.x + match.relX,
-        match.rect.y + match.relY,
-        splitConstraint,
-      );
-      onChange(dropDockTab(root, tabId, pane.id, zone));
-      onFocusPane?.(pane.id);
+      const zone: DockZone =
+        pane.tabs.length === 0
+          ? "center"
+          : computeDockDropZone(
+              match.rect,
+              match.rect.x + match.relX,
+              match.rect.y + match.relY,
+              splitConstraint,
+            ).zone;
+      const next = dropDockTab(root, tabId, pane.id, zone);
+      const destPaneId = findTabPane(next, tabId)?.id ?? pane.id;
+      onChange(next, destPaneId);
     },
   });
 
@@ -607,8 +671,12 @@ function DockPaneShell({
           height={barH}
           closeIcon={closeIcon}
           onSelect={(tabId) => {
-            onFocusPane?.(pane.id);
-            onChange(setDockActiveTab(root, pane.id, tabId));
+            const next = setDockActiveTab(root, pane.id, tabId);
+            if (next === root) {
+              onFocusPane?.(pane.id);
+            } else {
+              onChange(next, pane.id);
+            }
           }}
           onClose={
             onCloseTab
@@ -616,14 +684,14 @@ function DockPaneShell({
               : (tabId) => onChange(removeDockTab(root, tabId))
           }
           onReorder={(tabId, toIndex) => {
-            onFocusPane?.(pane.id);
-            onChange(reorderDockTab(root, pane.id, tabId, toIndex));
+            onChange(reorderDockTab(root, pane.id, tabId, toIndex), pane.id);
           }}
           onDropExternal={(drag, toIndex) => {
             const tabId = extractDragTabId(drag);
             if (!tabId) return;
-            onFocusPane?.(pane.id);
-            onChange(dropDockTab(root, tabId, pane.id, "center", toIndex));
+            const next = dropDockTab(root, tabId, pane.id, "center", toIndex);
+            const destPaneId = findTabPane(next, tabId)?.id ?? pane.id;
+            onChange(next, destPaneId);
           }}
           onSecondaryPress={
             onTabSecondaryPress ? (tab, e) => onTabSecondaryPress(tab.id, pane.id, e) : undefined

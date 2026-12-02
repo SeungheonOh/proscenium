@@ -45,6 +45,7 @@ export function AddWorkspaceModal({
   open,
   bounds,
   compact,
+  isDark,
   themePreset,
   initialPath,
   existingWorkspaces,
@@ -113,10 +114,14 @@ export function AddWorkspaceModal({
 
   if (!open) return null;
 
-  const cardW = Math.min(540, Math.max(272, bounds.width - 24));
-  const cardX = Math.round(bounds.x + (bounds.width - cardW) / 2);
-  const cardY = Math.max(bounds.y + 18, Math.round(bounds.y + bounds.height * 0.12));
-  const listH = Math.min(200, Math.max(44, suggestions.length * 34 + 8));
+  const shortScreen = compact || bounds.height < 480;
+  const cardW = Math.min(540, Math.max(260, bounds.width - (shortScreen ? 16 : 24)));
+  const cardX = Math.round((bounds.width - cardW) / 2);
+  const cardY = shortScreen
+    ? Math.max(8, Math.round(bounds.height * 0.04))
+    : Math.max(18, Math.round(bounds.height * 0.12));
+  const maxListH = Math.max(44, Math.min(200, bounds.height - cardY - 196));
+  const listH = Math.min(maxListH, Math.max(44, suggestions.length * 34 + 8));
 
   const canSubmit = !submitting && (check.status === "exists" || check.status === "missing");
   const submitLabel =
@@ -183,6 +188,7 @@ export function AddWorkspaceModal({
           flexDirection="column"
           radius={theme.radii.lg}
           clip
+          onPointerDown={(e) => e.stopPropagation()}
         >
           <Row width="100%" gap={8} alignItems="center">
             <Icon src={icons.plus} size={15} tint={theme.colors.accent} />
@@ -201,7 +207,8 @@ export function AddWorkspaceModal({
             />
             <SmallIconButton
               icon={icons.close}
-              p={p}
+              isDark={isDark}
+              themePreset={themePreset}
               size={24}
               iconSize={11}
               onPress={onClose}

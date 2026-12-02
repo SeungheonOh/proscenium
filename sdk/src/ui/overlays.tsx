@@ -13,6 +13,7 @@ import type { BoxProps, Style } from "../props.js";
 import { Button, type ButtonProps } from "./controls.js";
 import { FocusScope, useFocusable } from "./focus.js";
 import { Pressable } from "./Pressable.js";
+import { ScrollView } from "./ScrollView.js";
 import { StyleSheet } from "./styles.js";
 import { makeStyles } from "./theme.js";
 import { Divider, Icon, Kbd, Label, Pill, Row, Surface } from "./views.js";
@@ -134,10 +135,78 @@ export function Menu({
 
   if (!open) return null;
 
+  const compact = bounds.width < 720;
+  const rowH = compact ? 34 : itemHeight;
+  const panelW = Math.min(width, Math.max(180, bounds.width - 16));
+  const titleH = title ? 24 : 0;
   const separators = items.filter((item) => item === "separator").length;
-  const estHeight = (title ? 24 : 0) + (items.length - separators) * itemHeight + separators * separatorHeight + 10;
-  const clampedX = Math.max(bounds.x + 8, Math.min(x, bounds.x + bounds.width - width - 8));
-  const clampedY = Math.max(bounds.y + 8, Math.min(y, bounds.y + bounds.height - estHeight - 8));
+  const listNaturalH = (items.length - separators) * rowH + separators * separatorHeight;
+  const estHeight = titleH + listNaturalH + 10;
+  const maxPanelH = Math.max(120, bounds.height - 16);
+  const clampedH = Math.min(estHeight, maxPanelH);
+  const scrollable = estHeight > maxPanelH;
+  const scrollH = Math.max(60, maxPanelH - titleH - 10);
+  const clampedX = Math.max(bounds.x + 8, Math.min(x, bounds.x + bounds.width - panelW - 8));
+  const clampedY = Math.max(bounds.y + 8, Math.min(y, bounds.y + bounds.height - clampedH - 8));
+
+  const renderedItems = items.map((item, index) => {
+    if (item === "separator") {
+      return <Divider key={`sep-${index}`} style={styles.separator} />;
+    }
+    const confirming = confirmingIndex === index;
+    const active = activeIndex === index;
+    const destructive = item.danger || item.confirm !== undefined;
+    const tone = confirming
+      ? "onAccent"
+      : item.disabled
+        ? "faint"
+        : destructive
+          ? "danger"
+          : "ink";
+    return (
+      <Pressable
+        key={`${index}-${item.label}`}
+        disabled={item.disabled}
+        onHoverChange={(hovered) => {
+          if (hovered && !item.disabled) setActiveIndex(index);
+        }}
+        onPress={() => activate(index)}
+        style={({ hovered }) => [
+          styles.item,
+          { height: rowH },
+          confirming
+            ? styles.itemDangerConfirm
+            : (active || hovered) && !item.disabled
+              ? styles.itemSelected
+              : undefined,
+          item.disabled && styles.itemDisabled,
+        ]}
+      >
+        {(item.icon || items.some((entry) => entry !== "separator" && (entry.checked !== undefined || entry.icon))) && (
+          <Box style={styles.checkSlot}>
+            {item.icon ? (
+              <Icon src={item.icon} size={14} tone={tone} />
+            ) : item.checked ? (
+              <Label variant="strong" tone={tone}>✓</Label>
+            ) : null}
+          </Box>
+        )}
+        <Label variant={confirming ? "strong" : "body"} tone={tone} flexShrink={1} maxLines={1}>
+          {confirming ? item.confirm! : item.confirm !== undefined ? `${item.label}…` : item.label}
+        </Label>
+        <Spacer />
+        {item.detail && !confirming && (
+          <Label variant="caption" tone="muted" maxLines={1} flexShrink={0}>
+            {item.detail}
+          </Label>
+        )}
+        {item.checked && item.icon && !item.keys && !confirming && (
+          <Label variant="strong" tone="accent">✓</Label>
+        )}
+        {item.keys && !confirming && !compact && <Kbd keys={item.keys} />}
+      </Pressable>
+    );
+  });
 
   return (
     <FocusScope trap autoFocus onEscape={onClose}>
@@ -153,73 +222,24 @@ export function Menu({
           style={[styles.panel, style]}
           x={clampedX - bounds.x}
           y={clampedY - bounds.y}
-          width={width}
+          width={panelW}
           initial={{ opacity: 0, transform: menuEnterScale }}
           exit={{ opacity: 0, transform: menuEnterScale }}
           transition={styles.motion.menu}
+          onPointerDown={(e) => e.stopPropagation()}
         >
           {title && (
             <Box style={styles.title}>
               <Label variant="caption" tone="muted" maxLines={1}>{title}</Label>
             </Box>
           )}
-          {items.map((item, index) => {
-            if (item === "separator") {
-              return <Divider key={`sep-${index}`} style={styles.separator} />;
-            }
-            const confirming = confirmingIndex === index;
-            const active = activeIndex === index;
-            const destructive = item.danger || item.confirm !== undefined;
-            const tone = confirming
-              ? "onAccent"
-              : item.disabled
-                ? "faint"
-                : destructive
-                  ? "danger"
-                  : "ink";
-            return (
-              <Pressable
-                key={`${index}-${item.label}`}
-                disabled={item.disabled}
-                onHoverChange={(hovered) => {
-                  if (hovered && !item.disabled) setActiveIndex(index);
-                }}
-                onPress={() => activate(index)}
-                style={({ hovered }) => [
-                  styles.item,
-                  confirming
-                    ? styles.itemDangerConfirm
-                    : (active || hovered) && !item.disabled
-                      ? styles.itemSelected
-                      : undefined,
-                  item.disabled && styles.itemDisabled,
-                ]}
-              >
-                {(item.icon || items.some((entry) => entry !== "separator" && (entry.checked !== undefined || entry.icon))) && (
-                  <Box style={styles.checkSlot}>
-                    {item.icon ? (
-                      <Icon src={item.icon} size={14} tone={tone} />
-                    ) : item.checked ? (
-                      <Label variant="strong" tone={tone}>✓</Label>
-                    ) : null}
-                  </Box>
-                )}
-                <Label variant={confirming ? "strong" : "body"} tone={tone} flexShrink={1} maxLines={1}>
-                  {confirming ? item.confirm! : item.confirm !== undefined ? `${item.label}…` : item.label}
-                </Label>
-                <Spacer />
-                {item.detail && !confirming && (
-                  <Label variant="caption" tone="muted" maxLines={1} flexShrink={0}>
-                    {item.detail}
-                  </Label>
-                )}
-                {item.checked && item.icon && !item.keys && !confirming && (
-                  <Label variant="strong" tone="accent">✓</Label>
-                )}
-                {item.keys && !confirming && <Kbd keys={item.keys} />}
-              </Pressable>
-            );
-          })}
+          {scrollable ? (
+            <ScrollView width="100%" height={scrollH} contentStyle={{ flexDirection: "column" }}>
+              {renderedItems}
+            </ScrollView>
+          ) : (
+            renderedItems
+          )}
         </Surface>
       </Box>
     </FocusScope>
@@ -326,6 +346,7 @@ export function Dialog({
           exit={{ opacity: 0, transform: dialogEnterScale }}
           transform={shownScale}
           transition={styles.motion.pop}
+          onPointerDown={(e) => e.stopPropagation()}
         >
           {(title || description) && (
             <Box style={styles.header}>

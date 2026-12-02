@@ -1375,6 +1375,12 @@ void web_page_pointer_axis(struct web_page *page, double x, double y, bool horiz
                  horizontal ? 0 : amount, 0, NULL);
 }
 
+void web_page_touch(struct web_page *page, int id, enum web_touch_phase phase, double x, double y) {
+    int fx = (int)lround(CLAMP(x, -1e5, 1e5) * 16.0);
+    int fy = (int)lround(CLAMP(y, -1e5, 1e5) * 16.0);
+    send_command(page, WEB_TOUCH, fx, fy, id, (int)phase, 0, NULL);
+}
+
 void web_page_key(struct web_page *page, uint32_t keycode, const uint32_t *keysyms, int count,
                   bool pressed, uint32_t modifiers) {
     int flags = event_flags(modifiers);

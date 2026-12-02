@@ -390,9 +390,9 @@ const useOverlayStyles = makeStyles(({ colors, radii }) =>
     },
     insertBar: {
       position: "absolute",
-      width: 2,
+      width: 3,
       fill: colors.accent,
-      radius: 1,
+      radius: 2,
     },
     ghost: {
       position: "absolute",
@@ -446,9 +446,10 @@ export function DragOverlay({ bounds }: { bounds: Rectangle }) {
           y={hoveredTarget.previewRect.y - bounds.y}
           width={hoveredTarget.previewRect.width}
           height={hoveredTarget.previewRect.height}
+          radius={hoveredTarget.insertX !== undefined ? 4 : undefined}
           interactive={false}
         >
-          {hoveredTarget.hint && (
+          {hoveredTarget.hint && hoveredTarget.insertX === undefined && (
             <Pill variant="ink" height={26} interactive={false}>
               <Label variant="strong" tone="inverse" style={{ size: 11.5 }}>
                 {hoveredTarget.hint}
@@ -461,9 +462,9 @@ export function DragOverlay({ bounds }: { bounds: Rectangle }) {
       {hoveredTarget?.insertX !== undefined && (
         <Rect
           style={styles.insertBar}
-          x={Math.round(hoveredTarget.insertX - bounds.x - 1)}
-          y={Math.round(hoveredTarget.rect.y - bounds.y + 3)}
-          height={Math.max(12, hoveredTarget.rect.height - 6)}
+          x={Math.round(hoveredTarget.insertX - bounds.x - 1.5)}
+          y={Math.round((hoveredTarget.previewRect?.y ?? hoveredTarget.rect.y) - bounds.y + 3)}
+          height={Math.max(12, (hoveredTarget.previewRect?.height ?? hoveredTarget.rect.height) - 6)}
           interactive={false}
         />
       )}

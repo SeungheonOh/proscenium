@@ -39,8 +39,14 @@ export function FinderOverlay({ output, open, root, recent, projects, dark = fal
     if (action === "grep") return grepProject(root, String(args.pattern ?? ""));
     throw new Error(`unknown request ${action}`);
   });
-  const width = Math.min(760, output.width - 32);
-  const height = Math.min(480, output.height - 72);
+  const compact = output.width < 520 || output.height < 480;
+  const width = Math.max(240, Math.min(760, output.width - (compact ? 16 : 32)));
+  const height = Math.max(160, Math.min(480, output.height - (compact ? 32 : 72)));
+  const cardX = Math.round((output.width - width) / 2);
+  const cardY = Math.max(
+    compact ? 10 : 20,
+    Math.min(output.height - height - (compact ? 10 : 20), Math.round(output.height * (compact ? 0.05 : 0.1))),
+  );
   const props: FinderProps = {
     shown: open !== null,
     mode: open?.mode ?? "files",
@@ -68,8 +74,8 @@ export function FinderOverlay({ output, open, root, recent, projects, dark = fal
       />
       {/* Solid behind the page, so nothing under the finder shows through while it fades. */}
       <Rect
-        x={(output.width - width) / 2}
-        y={Math.max(20, output.height * 0.1)}
+        x={cardX}
+        y={cardY}
         width={width}
         height={height}
         radius={12}
@@ -85,8 +91,8 @@ export function FinderOverlay({ output, open, root, recent, projects, dark = fal
         props={props}
         autoFocus
         interactive={open !== null}
-        x={(output.width - width) / 2}
-        y={Math.max(20, output.height * 0.1)}
+        x={cardX}
+        y={cardY}
         width={width}
         height={height}
         radius={12}

@@ -1936,6 +1936,7 @@ export function StudioOverlay(props: StudioProps) {
         flexDirection="column"
         radius={14}
         clip
+        onPointerDown={(e) => e.stopPropagation()}
       >
         <StudioInner {...props} />
       </Surface>
@@ -1971,7 +1972,13 @@ export function InboxDrawer({
   return (
     <Row width="100%" height="100%" justifyContent="flex-end">
       <Rect width={1} height="100%" fill={p.hairline} />
-      <Column width={340} maxWidth="100%" height="100%" fill={p.sidebar}>
+      <Column
+        width={340}
+        maxWidth="100%"
+        height="100%"
+        fill={p.sidebar}
+        onPointerDown={(e) => e.stopPropagation()}
+      >
         <Row height={44} paddingX={14} gap={8} alignItems="center" fill={p.bar}>
           <Text size={13} weight="bold" color={p.ink}>
             Inbox ({items.length})

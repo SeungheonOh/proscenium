@@ -311,7 +311,7 @@ export function ScrollView({
     <Box
       {...box}
       style={[styles.viewport, style]}
-      scrollAxis={horizontal ? "horizontal" : "vertical"}
+      scrollAxis={max > 0 || bounces ? (horizontal ? "horizontal" : "vertical") : "none"}
       onLayout={(boxLayout) => {
         setViewport(boxLayout);
         onLayout?.(boxLayout);

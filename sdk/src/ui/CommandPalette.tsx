@@ -190,10 +190,16 @@ export function CommandPalette({
 
   const clampedIndex = filtered.length === 0 ? -1 : Math.min(Math.max(0, activeIndex), filtered.length - 1);
 
-  const cardW = Math.min(width, Math.max(240, bounds.width - 24));
+  const compact = bounds.width < 520 || bounds.height < 480;
+  const cardW = Math.min(width, Math.max(240, bounds.width - (compact ? 16 : 24)));
   const cardX = Math.round((bounds.width - cardW) / 2);
-  const cardY = Math.max(16, Math.round(bounds.height * 0.11));
-  const maxListH = Math.max(140, Math.min(360, bounds.height - cardY - 110));
+  const cardY = compact
+    ? Math.max(8, Math.round(bounds.height * 0.04))
+    : Math.max(16, Math.round(bounds.height * 0.11));
+  const showFooterHints = cardW >= 420 && bounds.height >= 360;
+  const showRowShortcuts = cardW >= 440;
+  const chromeH = showFooterHints ? 106 : 82;
+  const maxListH = Math.max(84, Math.min(360, bounds.height - cardY - chromeH));
   const naturalListH = filtered.length === 0
     ? 80
     : LIST_PAD_Y * 2 + filtered.length * ROW_H + Math.max(0, filtered.length - 1) * ROW_GAP;
@@ -270,6 +276,7 @@ export function CommandPalette({
           exit={{ opacity: 0, transform: enterScale }}
           transform={shownScale}
           transition={styles.motion.pop}
+          onPointerDown={(e) => e.stopPropagation()}
         >
           <Row style={styles.inputRow}>
             <Label variant="strong" tone="accent">⌘</Label>
@@ -283,7 +290,25 @@ export function CommandPalette({
               width="100%"
               style={styles.inputField}
             />
-            {query.length > 0 && <Kbd keys="Esc" />}
+            {compact ? (
+              <Pressable
+                clearHoverOnPress
+                onPress={onClose}
+                style={({ hovered, pressed }) => ({
+                  height: 26,
+                  paddingX: 8,
+                  radius: theme.radii.sm,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                  fill: pressed || hovered ? theme.colors.hover : theme.colors.clear,
+                })}
+              >
+                <Label variant="caption" tone="muted">Close</Label>
+              </Pressable>
+            ) : (
+              query.length > 0 && <Kbd keys="Esc" />
+            )}
           </Row>
 
           <Divider style={{ marginY: 0 }} />
@@ -357,32 +382,36 @@ export function CommandPalette({
                         </Label>
                       </Box>
                     )}
-                    {item.shortcut && <Kbd keys={item.shortcut} />}
+                    {showRowShortcuts && item.shortcut && <Kbd keys={item.shortcut} />}
                   </Pressable>
                 );
               })
             )}
           </ScrollView>
 
-          <Divider style={{ marginY: 0 }} />
-          <Row style={styles.footer}>
-            <Row gap={4} alignItems="center">
-              <Kbd keys={["↑", "↓"]} />
-              <Label variant="caption" tone="faint">Move</Label>
-            </Row>
-            <Row gap={4} alignItems="center">
-              <Kbd keys="Return" />
-              <Label variant="caption" tone="faint">Run</Label>
-            </Row>
-            <Row gap={4} alignItems="center">
-              <Kbd keys="Escape" />
-              <Label variant="caption" tone="faint">Close</Label>
-            </Row>
-            <Spacer />
-            <Label variant="caption" tone="faint">
-              {filtered.length} {filtered.length === 1 ? "command" : "commands"}
-            </Label>
-          </Row>
+          {showFooterHints && (
+            <>
+              <Divider style={{ marginY: 0 }} />
+              <Row style={styles.footer}>
+                <Row gap={4} alignItems="center">
+                  <Kbd keys={["↑", "↓"]} />
+                  <Label variant="caption" tone="faint">Move</Label>
+                </Row>
+                <Row gap={4} alignItems="center">
+                  <Kbd keys="Return" />
+                  <Label variant="caption" tone="faint">Run</Label>
+                </Row>
+                <Row gap={4} alignItems="center">
+                  <Kbd keys="Escape" />
+                  <Label variant="caption" tone="faint">Close</Label>
+                </Row>
+                <Spacer />
+                <Label variant="caption" tone="faint">
+                  {filtered.length} {filtered.length === 1 ? "command" : "commands"}
+                </Label>
+              </Row>
+            </>
+          )}
         </Surface>
       </Box>
     </FocusScope>

@@ -11,7 +11,7 @@ import closeIcon from "./icons/close.svg";
 import codeIcon from "./icons/code.svg";
 import codexIcon from "./icons/codex.svg";
 import commandIcon from "./icons/command.svg";
-import geminiIcon from "./icons/gemini.svg";
+import antigravityIcon from "./icons/gemini.svg";
 import gridIcon from "./icons/grid.svg";
 import inboxIcon from "./icons/inbox.svg";
 import menuIcon from "./icons/menu.svg";
@@ -42,7 +42,7 @@ export const icons = {
   code: codeIcon,
   codex: codexIcon,
   command: commandIcon,
-  gemini: geminiIcon,
+  antigravity: antigravityIcon,
   grid: gridIcon,
   inbox: inboxIcon,
   menu: menuIcon,
@@ -62,7 +62,7 @@ export const icons = {
 export const PERSONA_ICONS: Record<AgentKind, string> = {
   claude: claudeIcon,
   codex: codexIcon,
-  gemini: geminiIcon,
+  antigravity: antigravityIcon,
   opencode: opencodeIcon,
   shell: shellIcon,
   app: appIcon,

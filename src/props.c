@@ -11,6 +11,7 @@ static const char *const GESTURES[] = {"swipe", "pinch", "hold", NULL};
 static const char *const ACTIONS[] = {"none", "move", "resize", "pan", "zoom", NULL};
 static const char *const ALIGNS[] = {"start", "center", "end", NULL};
 static const char *const FITS[] = {"fill", "contain", "cover", NULL};
+static const char *const SCROLL_AXES[] = {"none", "vertical", "horizontal", "both", NULL};
 static const char *const CURSORS[CURSOR_COUNT + 1] = {
     "none",      "default",     "pointer",     "text",        "crosshair", "move",    "grab",
     "grabbing",  "not-allowed", "help",        "wait",        "progress",  "zoom-in", "zoom-out",
@@ -115,6 +116,7 @@ const struct prop_spec PROP_SPECS[PROP_COUNT] = {
     [PROP_LEFT] = {"left", TYPE_NUMBER, NUMBER(0)},
     /* No default: a node without a cursor shows its parent's. */
     [PROP_CURSOR] = {"cursor", TYPE_CHOICE, .choices = CURSORS},
+    [PROP_SCROLL_AXIS] = {"scrollAxis", TYPE_CHOICE, .choices = SCROLL_AXES},
 };
 
 #define TRANSFORM_PROPS                                                                            \
@@ -132,7 +134,7 @@ static const struct kind_row KINDS[KIND_COUNT] = {
     [KIND_ROOT] = {"root", {END}},
     [KIND_GROUP] = {"group",
                     {TRANSFORM_PROPS, BOX_PROPS, PROP_CLIP, PROP_DRAGGABLE, PROP_INTERACTIVE,
-                     PROP_CURSOR, END}},
+                     PROP_CURSOR, PROP_SCROLL_AXIS, END}},
     [KIND_TEXT] = {"text",
                    {TRANSFORM_PROPS, PROP_WIDTH, PROP_TEXT, PROP_MARKUP, PROP_FONT, PROP_FONT_SIZE,
                     PROP_FONT_WEIGHT, PROP_ITALIC, PROP_COLOR, PROP_ALIGN, PROP_LINE_HEIGHT,

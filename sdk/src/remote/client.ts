@@ -15,12 +15,17 @@ import {
   resolveRemoteUrls,
   type ClientControlMessage,
   type RemoteInfoResponse,
+  type RemoteInputKind,
   type RemoteOutputInfo,
   type ServerTextMessage,
   type StreamConfigMessage,
 } from "./protocol.js";
 import {
+  INITIAL_ADAPTIVE_BITRATE_STATE,
+  computeAdaptedBitrate,
   computeViewportRequest,
+  stepAdaptiveBitrate,
+  type AdaptiveBitrateState,
   type FitMode,
   type NetworkHints,
   type Posture,
@@ -36,10 +41,19 @@ export type ConnectionState =
   | "auth_required"
   | "unsupported";
 
+export interface RemoteSessionState {
+  viewers: number;
+  activeViewers: number;
+  sizeLocked: boolean;
+  isController: boolean;
+}
+
 export interface RemoteStatsSample {
   state: ConnectionState;
   wsUrl: string;
   config: StreamConfigMessage | null;
+  session: RemoteSessionState;
+  adaptiveScale: number;
   fps: number;
   mbps: number;
   serverMs: number | null;
@@ -74,10 +88,19 @@ export interface ProsceniumRemoteOptions {
 }
 
 export interface ProsceniumRemoteEventMap {
-  state: CustomEvent<{ state: ConnectionState; reason?: string }>;
+  state: CustomEvent<{
+    state: ConnectionState;
+    reason?: string;
+    attempt?: number;
+    retryInMs?: number;
+  }>;
+  ready: CustomEvent<{ config: StreamConfigMessage | null; elapsedMs: number }>;
   config: CustomEvent<StreamConfigMessage>;
+  session: CustomEvent<RemoteSessionState>;
   outputs: CustomEvent<{ activeOutput: string; outputs: RemoteOutputInfo[] }>;
   cursor: CustomEvent<{ name: string }>;
+  input: CustomEvent<{ kind: RemoteInputKind }>;
+  touch: CustomEvent<{ kind: "drag-start" | "drag-end" }>;
   clipboard: CustomEvent<{ text: string }>;
   stats: CustomEvent<RemoteStatsSample>;
 }
@@ -109,6 +132,9 @@ export class ProsceniumRemote extends EventTarget {
   private destroyed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelay = 500;
+  private reconnectAttempt = 0;
+  private hasFrameThisConnection = false;
+  private connectStartedAt = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -117,10 +143,20 @@ export class ProsceniumRemote extends EventTarget {
   private outputs: RemoteOutputInfo[] = [];
   private activeOutput = "";
   private cursorName = "default";
+  private inputKind: RemoteInputKind = "none";
   private lastWsUrl = "";
+  private sessionState: RemoteSessionState = {
+    viewers: 1,
+    activeViewers: 1,
+    sizeLocked: false,
+    isController: true,
+  };
 
   // Viewport & quality debounced desired state.
   private desiredViewport: ViewportRequest | null = null;
+  private currentQualityPreset: QualityPreset = "auto";
+  private adaptiveState: AdaptiveBitrateState = { ...INITIAL_ADAPTIVE_BITRATE_STATE };
+  private prevDroppedTotal = 0;
   private lastSentViewportKey = "";
 
   // Telemetry & watchdog state.
@@ -213,9 +249,13 @@ export class ProsceniumRemote extends EventTarget {
     this.dispatchEvent(new CustomEvent(type, { detail }));
   }
 
-  private setState(next: ConnectionState, reason?: string): void {
+  private setState(
+    next: ConnectionState,
+    reason?: string,
+    meta?: { attempt?: number; retryInMs?: number },
+  ): void {
     this.state = next;
-    this.emit("state", { state: next, reason });
+    this.emit("state", { state: next, reason, ...meta });
     if (next !== "live") this.emitStats(null);
   }
 
@@ -229,6 +269,14 @@ export class ProsceniumRemote extends EventTarget {
 
   getOutputs(): { activeOutput: string; outputs: RemoteOutputInfo[] } {
     return { activeOutput: this.activeOutput, outputs: this.outputs };
+  }
+
+  getInputKind(): RemoteInputKind {
+    return this.inputKind;
+  }
+
+  getSession(): RemoteSessionState {
+    return { ...this.sessionState };
   }
 
   attachCanvas(canvas: HTMLCanvasElement): void {
@@ -287,7 +335,9 @@ export class ProsceniumRemote extends EventTarget {
 
     const resolved = resolveRemoteUrls(this.src, this.token);
     this.lastWsUrl = resolved.wsUrl;
-    this.setState("connecting");
+    this.hasFrameThisConnection = false;
+    this.connectStartedAt = performance.now();
+    this.setState("connecting", undefined, { attempt: this.reconnectAttempt });
 
     let opened = false;
     const ws = new WebSocket(resolved.wsUrl, resolved.wsProtocols);
@@ -298,10 +348,13 @@ export class ProsceniumRemote extends EventTarget {
       if (this.socket !== ws) return;
       opened = true;
       this.reconnectDelay = 500;
+      this.reconnectAttempt = 0;
       this.lastServerActivityAt = performance.now();
       this.lastKeyframeAt = -Infinity;
       this.decoderPreferenceIndex = 0;
       this.lastSentViewportKey = "";
+      this.adaptiveState = { ...INITIAL_ADAPTIVE_BITRATE_STATE };
+      this.prevDroppedTotal = 0;
       this.totals = { frames: 0, dropped: 0, keys: 0, bytes: 0, connectedAt: performance.now() };
       this.stats = {
         frames: 0,
@@ -348,10 +401,14 @@ export class ProsceniumRemote extends EventTarget {
       if (!opened) {
         void this.diagnoseFailure();
       } else {
-        this.setState("disconnected");
-        this.scheduleReconnect();
+        this.enterDisconnected();
       }
     };
+  }
+
+  reconnect(): void {
+    this.reconnectDelay = 500;
+    this.connect();
   }
 
   disconnect(): void {
@@ -359,6 +416,8 @@ export class ProsceniumRemote extends EventTarget {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.reconnectAttempt = 0;
+    this.hasFrameThisConnection = false;
     this.closeSocketOnly();
     void this.releaseWakeLock();
     this.setState("idle");
@@ -387,14 +446,25 @@ export class ProsceniumRemote extends EventTarget {
       // Network offline or unreachable: fall through to backoff reconnect.
     }
     if (this.destroyed) return;
-    this.setState("disconnected");
-    this.scheduleReconnect();
+    this.enterDisconnected();
   }
 
-  private scheduleReconnect(): void {
-    if (!this.autoReconnect || this.destroyed || this.reconnectTimer !== null) return;
+  private enterDisconnected(): void {
+    this.hasFrameThisConnection = false;
+    if (!this.autoReconnect || this.destroyed) {
+      this.setState("disconnected");
+      return;
+    }
     const delay = this.reconnectDelay;
     this.reconnectDelay = Math.min(5000, Math.round(this.reconnectDelay * 1.6));
+    this.reconnectAttempt++;
+    this.setState("disconnected", undefined, {
+      attempt: this.reconnectAttempt,
+      retryInMs: delay,
+    });
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+    }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
@@ -475,10 +545,40 @@ export class ProsceniumRemote extends EventTarget {
       this.gaps.sum = 0;
       this.gaps.count = 0;
 
+      const queueSize = this.decoder?.state === "configured" ? this.decoder.decodeQueueSize : 0;
+      const droppedDelta = Math.max(0, this.totals.dropped - this.prevDroppedTotal);
+      this.prevDroppedTotal = this.totals.dropped;
+
+      if (this.currentQualityPreset === "auto" && this.desiredViewport) {
+        const nextAdaptive = stepAdaptiveBitrate(this.adaptiveState, {
+          roundTripMs: this.roundTrip,
+          queueSize,
+          droppedDelta,
+          dtSeconds: seconds,
+        });
+        const prevBitrate = computeAdaptedBitrate(
+          this.desiredViewport.bitrate,
+          this.adaptiveState.scale,
+        );
+        const nextBitrate = computeAdaptedBitrate(this.desiredViewport.bitrate, nextAdaptive.scale);
+        this.adaptiveState = nextAdaptive;
+        if (nextBitrate !== prevBitrate) {
+          this.sendControl({
+            type: "quality",
+            maxWidth: this.desiredViewport.maxWidth,
+            maxHeight: this.desiredViewport.maxHeight,
+            fps: this.desiredViewport.fps,
+            bitrate: nextBitrate,
+          });
+        }
+      }
+
       this.emitStats({
         state: this.state,
         wsUrl: this.lastWsUrl,
         config: this.config,
+        session: { ...this.sessionState },
+        adaptiveScale: this.currentQualityPreset === "auto" ? this.adaptiveState.scale : 1,
         fps,
         mbps,
         serverMs: this.lastServerMs,
@@ -487,7 +587,7 @@ export class ProsceniumRemote extends EventTarget {
         latencyMs,
         gapAvgMs,
         gapMaxMs,
-        queueSize: this.decoder?.state === "configured" ? this.decoder.decodeQueueSize : 0,
+        queueSize,
         decoderMode: this.decoderMode,
         cursor: this.cursorName,
         totals: {
@@ -536,6 +636,8 @@ export class ProsceniumRemote extends EventTarget {
       state: this.state,
       wsUrl: this.lastWsUrl,
       config: this.config,
+      session: { ...this.sessionState },
+      adaptiveScale: this.currentQualityPreset === "auto" ? this.adaptiveState.scale : 1,
       fps: 0,
       mbps: 0,
       serverMs: this.lastServerMs,
@@ -601,6 +703,13 @@ export class ProsceniumRemote extends EventTarget {
     this.stats.frames++;
     this.totals.frames++;
     const now = performance.now();
+    if (!this.hasFrameThisConnection) {
+      this.hasFrameThisConnection = true;
+      this.emit("ready", {
+        config: this.config,
+        elapsedMs: this.connectStartedAt > 0 ? Math.max(0, Math.round(now - this.connectStartedAt)) : 0,
+      });
+    }
     if (this.gaps.last) {
       const gap = now - this.gaps.last;
       if (gap < 1000) {
@@ -735,6 +844,14 @@ export class ProsceniumRemote extends EventTarget {
     }
     if (msg.type === "config") {
       this.configureDecoder(msg);
+    } else if (msg.type === "session") {
+      this.sessionState = {
+        viewers: msg.viewers,
+        activeViewers: msg.activeViewers,
+        sizeLocked: Boolean(msg.sizeLocked),
+        isController: Boolean(msg.isController),
+      };
+      this.emit("session", { ...this.sessionState });
     } else if (msg.type === "outputs") {
       this.outputs = msg.outputs;
       this.activeOutput = msg.activeOutput;
@@ -742,6 +859,13 @@ export class ProsceniumRemote extends EventTarget {
     } else if (msg.type === "cursor") {
       this.cursorName = msg.name;
       this.emit("cursor", { name: msg.name });
+    } else if (msg.type === "input") {
+      const kind: RemoteInputKind =
+        msg.kind === "text" || msg.kind === "terminal" ? msg.kind : "none";
+      this.inputKind = kind;
+      this.emit("input", { kind });
+    } else if (msg.type === "touch") {
+      this.emit("touch", { kind: msg.kind });
     } else if (msg.type === "clipboard") {
       this.emit("clipboard", { text: msg.text });
     } else if (msg.type === "pong" && this.pings.has(msg.id)) {
@@ -810,6 +934,10 @@ export class ProsceniumRemote extends EventTarget {
     this.sendControl({ type: "pause", paused });
   }
 
+  setSizeLocked(locked: boolean): void {
+    this.sendControl({ type: "lockSize", locked });
+  }
+
   setViewport(opts: {
     width: number;
     height: number;
@@ -831,6 +959,10 @@ export class ProsceniumRemote extends EventTarget {
         }
       : undefined;
 
+    if (opts.quality !== this.currentQualityPreset) {
+      this.currentQualityPreset = opts.quality;
+      this.adaptiveState = { ...INITIAL_ADAPTIVE_BITRATE_STATE };
+    }
     this.desiredViewport = computeViewportRequest({ ...opts, net });
     if (this.resizeTimer !== null) {
       clearTimeout(this.resizeTimer);
@@ -849,18 +981,22 @@ export class ProsceniumRemote extends EventTarget {
   private flushViewportControl(): void {
     const req = this.desiredViewport;
     if (!req || this.socket?.readyState !== WebSocket.OPEN) return;
-    const key = `${req.width ?? ""}x${req.height ?? ""}@${req.scale ?? ""}|${req.maxWidth}x${req.maxHeight}@${req.fps}:${req.bitrate}`;
+    const effectiveBitrate =
+      this.currentQualityPreset === "auto"
+        ? computeAdaptedBitrate(req.bitrate, this.adaptiveState.scale)
+        : req.bitrate;
+    const key = `${req.width ?? ""}x${req.height ?? ""}@${req.scale ?? ""}|${req.maxWidth}x${req.maxHeight}@${req.fps}:${effectiveBitrate}`;
     if (key === this.lastSentViewportKey) return;
     this.lastSentViewportKey = key;
     if (req.width && req.height) {
-      this.sendControl({ type: "viewport", ...req });
+      this.sendControl({ type: "viewport", ...req, bitrate: effectiveBitrate });
     } else {
       this.sendControl({
         type: "quality",
         maxWidth: req.maxWidth,
         maxHeight: req.maxHeight,
         fps: req.fps,
-        bitrate: req.bitrate,
+        bitrate: effectiveBitrate,
       });
     }
   }

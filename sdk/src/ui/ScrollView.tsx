@@ -311,6 +311,7 @@ export function ScrollView({
     <Box
       {...box}
       style={[styles.viewport, style]}
+      scrollAxis={horizontal ? "horizontal" : "vertical"}
       onLayout={(boxLayout) => {
         setViewport(boxLayout);
         onLayout?.(boxLayout);
@@ -346,6 +347,7 @@ export function ScrollView({
           />
           <Group
             style={styles.trackHit}
+            scrollAxis="none"
             x={horizontal ? 0 : Math.max(0, viewCross - 14)}
             y={horizontal ? Math.max(0, viewCross - 14) : 0}
             width={horizontal ? viewExtent : 14}

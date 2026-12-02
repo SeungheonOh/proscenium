@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #define STREAM_MAX_OUTPUTS 16
+#define STREAM_HW_SLOTS 4
 
 struct stream_options {
     /* Address to listen on: NULL or "" for every interface. */
@@ -37,6 +38,8 @@ struct stream_options {
     /* Optional PEM certificate and private key paths overriding the generated self-signed cert. */
     const char *cert_path;
     const char *key_path;
+    /* Optional DRM render node matching the compositor's EGL GPU (e.g. /dev/dri/renderD128). */
+    const char *drm_node;
 };
 
 struct stream_output_info {
@@ -129,8 +132,46 @@ void stream_event_finish(struct stream_event *event);
 void stream_push_frame(struct stream *stream, uint8_t **pixels, enum stream_format format,
                        int width, int height);
 
+struct stream_hw_plane {
+    int fd;
+    uint32_t format;
+    uint64_t modifier;
+    int width, height;
+    int offset, pitch;
+};
+
+struct stream_hw_slot_desc {
+    struct stream_hw_plane y;
+    struct stream_hw_plane uv;
+};
+
+/*
+ * Allocate a VA-API NV12 surface pool matching WIDTH x HEIGHT and export
+ * per-slot DMA-BUF plane descriptors (dup'd fds owned by caller) for direct
+ * GLES3 rendering. Returns false when VA-API zero-copy is unavailable.
+ */
+bool stream_hw_configure(struct stream *stream, int width, int height, uint64_t *pool_id,
+                         struct stream_hw_slot_desc slots[STREAM_HW_SLOTS]);
+
+/*
+ * Hand a GPU-rendered zero-copy slot to the encoder thread. Returns true when
+ * accepted (slot remains owned by stream until its bit clears in
+ * stream_hw_in_use_mask); returns false if pool_id is stale.
+ */
+bool stream_push_hw_frame(struct stream *stream, uint64_t pool_id, int slot_index, int width,
+                          int height);
+
+/* Bitmask of slots in POOL_ID currently owned by the stream/encoder thread. */
+uint32_t stream_hw_in_use_mask(struct stream *stream, uint64_t pool_id);
+
 /* The pointer's shape as a CSS cursor name, which viewers show over the stream. */
 void stream_set_cursor(struct stream *stream, const char *name);
+
+/* Current focused input target hint ("none", "text", or "terminal") for mobile smart keyboard. */
+void stream_set_input_kind(struct stream *stream, const char *kind);
+
+/* Transient remote touch feedback ("drag-start" / "drag-end"). */
+void stream_set_touch_feedback(struct stream *stream, const char *kind);
 
 /* Publish the current outputs and active output name for /api/info, config, and output switching. */
 void stream_set_outputs(struct stream *stream, const struct stream_output_info *outputs, int count,

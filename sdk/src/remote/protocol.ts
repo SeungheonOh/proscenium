@@ -75,6 +75,7 @@ export interface RemoteInfoResponse {
   outputs?: RemoteOutputInfo[];
   fps?: number;
   encoder?: string | null;
+  zeroCopy?: boolean;
   codec?: string | null;
   width?: number;
   height?: number;
@@ -87,6 +88,7 @@ export interface StreamConfigMessage {
   width: number;
   height: number;
   encoder: string;
+  zeroCopy?: boolean;
   fps?: number;
   bitrate?: number;
   output?: string;
@@ -94,6 +96,14 @@ export interface StreamConfigMessage {
   logicalHeight?: number;
   scale?: number;
   resizable?: boolean;
+}
+
+export interface SessionStateMessage {
+  type: "session";
+  viewers: number;
+  activeViewers: number;
+  sizeLocked: boolean;
+  isController: boolean;
 }
 
 export interface OutputsMessage {
@@ -107,9 +117,21 @@ export interface CursorMessage {
   name: string;
 }
 
+export interface TouchFeedbackMessage {
+  type: "touch";
+  kind: "drag-start" | "drag-end";
+}
+
 export interface ClipboardMessage {
   type: "clipboard";
   text: string;
+}
+
+export type RemoteInputKind = "none" | "text" | "terminal";
+
+export interface InputHintMessage {
+  type: "input";
+  kind: RemoteInputKind;
 }
 
 export interface PongMessage {
@@ -119,8 +141,11 @@ export interface PongMessage {
 
 export type ServerTextMessage =
   | StreamConfigMessage
+  | SessionStateMessage
   | OutputsMessage
   | CursorMessage
+  | InputHintMessage
+  | TouchFeedbackMessage
   | ClipboardMessage
   | PongMessage;
 
@@ -142,6 +167,7 @@ export type ClientControlMessage =
       fps?: number;
       bitrate?: number;
     }
+  | { type: "lockSize"; locked: boolean }
   | { type: "text"; text: string }
   | { type: "output"; name: string }
   | { type: "clipboard"; text: string }

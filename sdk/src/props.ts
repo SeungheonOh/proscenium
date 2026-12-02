@@ -186,6 +186,8 @@ export interface DragProps {
   onDragEnd?: (event: StageDragEvent) => void;
 }
 
+export type ScrollAxis = "none" | "vertical" | "horizontal" | "both";
+
 export interface GroupProps extends TransformProps, MotionProps, PointerHandlers, DragProps,
   PassThroughProps, CursorProps, ShaderProps, ElementProps<GroupProps> {
   /**
@@ -198,6 +200,8 @@ export interface GroupProps extends TransformProps, MotionProps, PointerHandlers
   radius?: number;
   /** Hide children outside the box (axis-aligned on screen). */
   clip?: boolean;
+  /** Which axes consume touch scrolling on this container (`"none"` disables touch scroll hold). */
+  scrollAxis?: ScrollAxis;
   children?: ReactNode;
 }
 
@@ -207,6 +211,8 @@ export interface RectProps extends ShapeProps, MotionProps, PointerHandlers, Dra
   fill?: Paint;
   /** Hide children outside the box (axis-aligned on screen). */
   clip?: boolean;
+  /** Which axes consume touch scrolling on this container (`"none"` disables touch scroll hold). */
+  scrollAxis?: ScrollAxis;
   children?: ReactNode;
 }
 
@@ -576,9 +582,10 @@ export function spanAttributes(props: Props, outer: SpanFont): [string, SpanFont
 }
 
 const cursor = text("cursor");
+const scrollAxis = text("scrollAxis");
 
 const group = {
-  ...box, clip: flag("clip"), draggable: flag("draggable"), interactive: flag("interactive"), cursor,
+  ...box, clip: flag("clip"), draggable: flag("draggable"), interactive: flag("interactive"), cursor, scrollAxis,
 };
 
 const fields: Record<HostType, Record<string, Writer>> = {

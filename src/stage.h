@@ -102,6 +102,8 @@ void remote_output_removed(struct server *server, struct output *output);
 void remote_output_changed(struct server *server, struct output *output);
 /* The pointer shows the CSS cursor NAME, or "none". */
 void remote_cursor(struct server *server, const char *name);
+void remote_input_kind(struct server *server, const char *kind);
+void remote_touch_feedback(struct server *server, const char *kind);
 void remote_clipboard(struct server *server, const char *text, size_t length);
 bool remote_has_viewers(struct server *server);
 

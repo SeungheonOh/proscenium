@@ -1,10 +1,11 @@
 // Proscenium Agent & Herdr Workbench:
 // Edge-to-edge multi-agent desktop & touch workbench uniting Claude Code, Codex,
-// Gemini CLI, OpenCode, Shell, and live herdr sessions with Proscenium's real
+// Antigravity CLI, OpenCode, Shell, and live herdr sessions with Proscenium's real
 // CodeMirror 6 <Web> code & unified diff viewer, dark fuzzy Finder, side-by-side
 // multi-agent comparison tabs, draggable split divider, and Toast feedback.
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve, sep } from "node:path";
 import {
@@ -120,6 +121,7 @@ import {
   type WorkbenchSelection,
 } from "./agents/components.js";
 import { BroadcastModal, type BroadcastTarget } from "./agents/BroadcastModal.js";
+import { AddWorkspaceModal } from "./agents/AddWorkspaceModal.js";
 import {
   checkoutBranch,
   formatLinkedWorktreeLabel,
@@ -131,6 +133,8 @@ import {
 import { MissionControlOverlay } from "./agents/MissionControl.js";
 import {
   buildWorkspaceMenuItems,
+  expandWorkspacePath,
+  mergeWorkspaceOptions,
   normalizeDir,
   resolveOwnerWorkspace,
 } from "./agents/workspace.js";
@@ -141,7 +145,9 @@ import {
   discoverWorkspaces,
   killAgentSession,
   listOrphanTmuxSessions,
+  loadPreviouslyAttachedSessions,
   reattachTmuxSession,
+  saveAttachedSessions,
   sendAgentKey,
   sendAgentPrompt,
   spawnAgent,
@@ -194,7 +200,9 @@ function herdrAgentKind(agentName: string | undefined | null): AgentKind {
   const lower = (agentName ?? "").toLowerCase();
   if (lower.includes("claude")) return "claude";
   if (lower.includes("codex")) return "codex";
-  if (lower.includes("gemini")) return "gemini";
+  if (lower.includes("antigravity") || lower.includes("agy") || lower.includes("gemini")) {
+    return "antigravity";
+  }
   if (lower.includes("opencode")) return "opencode";
   return "shell";
 }
@@ -325,6 +333,10 @@ function WorkbenchOutput({
     "agents.recentWorkspaces.v1",
     [],
   );
+  const [savedWorkspaces, setSavedWorkspaces] = usePersistentState<string[]>(
+    "agents.savedWorkspaces.v1",
+    [],
+  );
   const [windowWorkspaces, setWindowWorkspaces] = useState<Record<number, string>>({});
   const [activePaneByWs, setActivePaneByWs] = useState<Record<string, string>>({});
   const [selectionByWs, setSelectionByWs] = useState<Record<string, WorkbenchSelection | null>>({});
@@ -349,6 +361,7 @@ function WorkbenchOutput({
   const [overlay, setOverlay] = useState<OverlayKind>("none");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [broadcastOpen, setBroadcastOpen] = useState(false);
+  const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -419,14 +432,35 @@ function WorkbenchOutput({
   }, [agentWindows, otherWindows, tabOrder]);
 
   const knownWorkspacePaths = useMemo(() => {
+    const home = homedir();
     const out = new Set<string>([activeWorkspaceKey]);
+    for (const s of savedWorkspaces) {
+      const p = expandWorkspacePath(s, home);
+      if (p) out.add(p);
+    }
     for (const w of workspaces) out.add(normalizeDir(w.path));
-    for (const r of recentWorkspaces) out.add(normalizeDir(r));
+    for (const r of recentWorkspaces) {
+      const p = expandWorkspacePath(r, home);
+      if (p) out.add(p);
+    }
     for (const wt of repoSnap?.worktrees ?? []) {
       if (!wt.bare) out.add(normalizeDir(wt.path));
     }
     return [...out];
-  }, [activeWorkspaceKey, workspaces, recentWorkspaces, repoSnap]);
+  }, [activeWorkspaceKey, savedWorkspaces, workspaces, recentWorkspaces, repoSnap]);
+
+  const mergedWorkspaces = useMemo(
+    () =>
+      mergeWorkspaceOptions({
+        activeWorkspace: activeWorkspaceKey,
+        savedWorkspaces,
+        recentWorkspaces,
+        discovered: workspaces,
+        homeDir: homedir(),
+        limit: 12,
+      }),
+    [activeWorkspaceKey, savedWorkspaces, recentWorkspaces, workspaces],
+  );
 
   const ownerWorkspaceOfWindow = (w: WindowInfo): string => {
     const parsed = parseAgentAppId(w.appId, w.title);
@@ -816,6 +850,9 @@ function WorkbenchOutput({
   const telemetryRef = useRef(telemetries);
   telemetryRef.current = telemetries;
   const orphansSigRef = useRef("");
+  const autoReattachedRef = useRef(false);
+  const isDarkRef = useRef(isDark);
+  isDarkRef.current = isDark;
 
   useEffect(() => {
     let alive = true;
@@ -829,6 +866,26 @@ function WorkbenchOutput({
       );
       const foundOrphans = await listOrphanTmuxSessions(activeSet);
       if (!alive) return;
+
+      // On initial compositor startup, automatically reattach surviving agent tmux sessions
+      // that were attached right before restart so running harnesses seamlessly return.
+      if (!autoReattachedRef.current) {
+        autoReattachedRef.current = true;
+        const prevAttached = await loadPreviouslyAttachedSessions();
+        const toReattach = foundOrphans.filter((o) => prevAttached.has(o.sessionId));
+        if (toReattach.length > 0) {
+          for (const orphan of toReattach) {
+            reattachTmuxSession(orphan.sessionId, orphan.kind, orphan.cwd, isDarkRef.current);
+          }
+          setSessionDirs((prev) => {
+            const next = { ...prev };
+            for (const orphan of toReattach) next[orphan.sessionId] = orphan.cwd;
+            return next;
+          });
+        }
+      } else {
+        void saveAttachedSessions(activeManagedIds);
+      }
 
       const prevTel = telemetryRef.current;
       const prevKeys = Object.keys(prevTel);
@@ -1082,8 +1139,7 @@ function WorkbenchOutput({
       return;
     }
     if ("directory" in target) {
-      const dir = normalizeDir(target.directory);
-      switchWorkspace(dir);
+      void addWorkspace(target.directory, false);
       return;
     }
     openFileInViewer(activeRepoRoot, target.path);
@@ -1315,6 +1371,8 @@ function WorkbenchOutput({
   const useDesktopDock = !showStartupStudio && (compact || effectiveSplit === "split");
   const dockTabBarH = compact ? 38 : foldUnfolded ? 34 : 30;
   const dockDividerHit = compact ? 22 : foldUnfolded ? 16 : 9;
+  const legacySplitHit = compact ? 22 : foldUnfolded ? 16 : 11;
+  const drawerDividerHit = compact ? 22 : foldUnfolded ? 16 : 11;
   const dockMinPane = compact ? 140 : 160;
   const dockLayout = useMemo(
     () =>
@@ -1485,16 +1543,20 @@ function WorkbenchOutput({
   };
 
   const switchWorkspace = (dir: string) => {
-    const target = normalizeDir(dir);
-    if (target === activeWorkspaceKey) return;
+    const home = homedir();
+    const target = expandWorkspacePath(dir, home);
+    if (!target || target === activeWorkspaceKey) return;
 
     setSelectionByWs((prev) => ({ ...prev, [activeWorkspaceKey]: selection }));
     setWorkspacePath(target);
-    setRecentWorkspaces((prev) => [target, ...prev.filter((p) => normalizeDir(p) !== target)].slice(0, 12));
+    setRecentWorkspaces((prev) => [
+      target,
+      ...prev.filter((p) => expandWorkspacePath(p, home) !== target),
+    ].slice(0, 16));
     setWorkspaces((prev) => {
       if (prev.some((w) => normalizeDir(w.path) === target)) return prev;
-      const label = target === homedir() ? "~ Home" : (target.split("/").filter(Boolean).pop() || target);
-      return [{ path: target, label }, ...prev].slice(0, 12);
+      const label = target === home ? "~ Home" : (target.split("/").filter(Boolean).pop() || target);
+      return [{ path: target, label }, ...prev];
     });
 
     const targetWinList = nonHerdrWindows.filter((w) => ownerWorkspaceOfWindow(w) === target);
@@ -1550,6 +1612,65 @@ function WorkbenchOutput({
       ensureTabInDock("code", compact ? "pane-mobile" : "pane-left", target);
     }
     say({ label: "Workspace", detail: compactPath(target), dot: "on" });
+  };
+
+  const addWorkspace = async (rawPath: string, createIfMissing = false): Promise<void> => {
+    const home = homedir();
+    const target = expandWorkspacePath(rawPath, home);
+    if (!target) return;
+    try {
+      const info = await stat(target);
+      if (!info.isDirectory()) {
+        say({ label: "Not a directory", detail: compactPath(target), dot: "#ef4444" });
+        return;
+      }
+    } catch {
+      if (!createIfMissing) {
+        say({ label: "Folder not found", detail: compactPath(target), dot: "#ef4444" });
+        return;
+      }
+      try {
+        await mkdir(target, { recursive: true });
+      } catch (err) {
+        say({
+          label: "Could not create folder",
+          detail: err instanceof Error ? err.message : compactPath(target),
+          dot: "#ef4444",
+        });
+        return;
+      }
+    }
+
+    setSavedWorkspaces((prev) => [
+      target,
+      ...prev.filter((p) => expandWorkspacePath(p, home) !== target),
+    ]);
+    setRecentWorkspaces((prev) => [
+      target,
+      ...prev.filter((p) => expandWorkspacePath(p, home) !== target),
+    ].slice(0, 16));
+    setWorkspaces((prev) => {
+      if (prev.some((w) => normalizeDir(w.path) === target)) return prev;
+      const label = target === home ? "~ Home" : (target.split("/").filter(Boolean).pop() || target);
+      return [{ path: target, label }, ...prev];
+    });
+    if (target !== activeWorkspaceKey) {
+      switchWorkspace(target);
+    } else {
+      say({ label: "Workspace Added", detail: compactPath(target), dot: "on" });
+    }
+  };
+
+  const removeSavedWorkspace = (rawPath: string) => {
+    const home = homedir();
+    const target = expandWorkspacePath(rawPath, home);
+    setSavedWorkspaces((prev) => prev.filter((p) => expandWorkspacePath(p, home) !== target));
+    setRecentWorkspaces((prev) => prev.filter((p) => expandWorkspacePath(p, home) !== target));
+    if (target === activeWorkspaceKey) {
+      const fallback = mergedWorkspaces.find((w) => normalizeDir(w.path) !== target);
+      if (fallback) switchWorkspace(fallback.path);
+    }
+    say({ label: "Workspace Removed", detail: compactPath(target), dot: "off" });
   };
 
   const handleBranchPick = (branchName: string, worktreePath: string | null) => {
@@ -1678,6 +1799,7 @@ function WorkbenchOutput({
       activeRepoWorktreePaths: wtPaths,
       discovered: workspaces,
       recentWorkspaces,
+      savedWorkspaces,
       tabCounts,
       homeDir: homedir(),
     });
@@ -1692,18 +1814,39 @@ function WorkbenchOutput({
       });
     }
 
+    const activeSavedItem = wsItems.find((w) => w.checked && w.saved);
+
     items.push(
       "separator",
       {
-        label: "Open Directory…",
+        label: "Add Workspace…",
+        icon: icons.plus,
+        onSelect: () => {
+          setFinder(null);
+          setPaletteOpen(false);
+          setOverlay("none");
+          setAddWorkspaceOpen(true);
+        },
+      },
+      {
+        label: "Browse Directories…",
         keys: compact ? undefined : "Super+Shift+T",
         icon: icons.search,
         onSelect: () => openFinder("workspace"),
       },
+      ...(activeSavedItem
+        ? [
+            {
+              label: `Remove "${shortText(activeSavedItem.label, 16)}"`,
+              icon: icons.close,
+              onSelect: () => removeSavedWorkspace(activeSavedItem.path),
+            } as MenuItem,
+          ]
+        : []),
       {
         label: "New Session…",
         keys: compact ? undefined : "Super+Space",
-        icon: icons.plus,
+        icon: icons.apps,
         onSelect: () => {
           setFinder(null);
           setOverlay("studio");
@@ -1953,10 +2096,22 @@ function WorkbenchOutput({
         onSelect: () => openFinder("projects"),
       },
       {
-        id: "finder-workspace",
-        title: "Open Workspace Directory",
+        id: "add-workspace",
+        title: "Add Workspace…",
+        subtitle: "Add an existing folder or create a new workspace directory",
         category: "Workspace",
         icon: icons.plus,
+        onSelect: () => {
+          setFinder(null);
+          setOverlay("none");
+          setAddWorkspaceOpen(true);
+        },
+      },
+      {
+        id: "finder-workspace",
+        title: "Browse Workspace Directories",
+        category: "Workspace",
+        icon: icons.search,
         shortcut: "Super+Shift+T",
         onSelect: () => openFinder("workspace"),
       },
@@ -2124,14 +2279,14 @@ function WorkbenchOutput({
         onSelect: () => handleLaunchAgent("codex", activeCwd),
       },
       {
-        id: "launch-gemini",
-        title: "Launch Gemini CLI",
+        id: "launch-antigravity",
+        title: "Launch Antigravity CLI",
         subtitle: compactPath(activeCwd),
         category: "Launch",
-        icon: PERSONA_ICONS.gemini,
-        iconTint: AGENT_PERSONAS.gemini.accent,
+        icon: PERSONA_ICONS.antigravity,
+        iconTint: AGENT_PERSONAS.antigravity.accent,
         shortcut: "Super+3",
-        onSelect: () => handleLaunchAgent("gemini", activeCwd),
+        onSelect: () => handleLaunchAgent("antigravity", activeCwd),
       },
       {
         id: "launch-opencode",
@@ -2269,16 +2424,19 @@ function WorkbenchOutput({
     <>
       <Screen output={output.name}>
       {/* Keyboard Shortcuts */}
-      <Shortcut
-        keys="Escape"
-        onPress={() => {
-          setFinder(null);
-          setOverlay("none");
-          setPaletteOpen(false);
-          setBroadcastOpen(false);
-          setContextMenu(null);
-        }}
-      />
+      {(finder !== null || overlay !== "none" || paletteOpen || broadcastOpen || addWorkspaceOpen || contextMenu !== null) && (
+        <Shortcut
+          keys="Escape"
+          onPress={() => {
+            setFinder(null);
+            setOverlay("none");
+            setPaletteOpen(false);
+            setBroadcastOpen(false);
+            setAddWorkspaceOpen(false);
+            setContextMenu(null);
+          }}
+        />
+      )}
       <Shortcut
         keys="Super+Shift+B"
         onPress={() => {
@@ -2317,7 +2475,7 @@ function WorkbenchOutput({
       <Shortcut keys="Super+B" onPress={() => openBranchMenu(compact ? 10 : 180, headerH + 6)} />
       <Shortcut keys="Super+1" onPress={() => handleLaunchAgent("claude", activeCwd)} />
       <Shortcut keys="Super+2" onPress={() => handleLaunchAgent("codex", activeCwd)} />
-      <Shortcut keys="Super+3" onPress={() => handleLaunchAgent("gemini", activeCwd)} />
+      <Shortcut keys="Super+3" onPress={() => handleLaunchAgent("antigravity", activeCwd)} />
       <Shortcut keys="Super+4" onPress={() => handleLaunchAgent("opencode", activeCwd)} />
       <Shortcut keys="Super+T" onPress={() => handleLaunchAgent("shell", activeCwd)} />
       <Shortcut keys="Super+N" onPress={() => { setFinder(null); setOverlay((o) => (o === "inbox" ? "none" : "inbox")); }} />
@@ -3106,7 +3264,7 @@ function WorkbenchOutput({
                 <Text size={11.5} color={p.muted}>
                   {resolvedHerdr
                     ? "Connecting borderless terminal to herdr pane"
-                    : "Launch Claude Code, Codex, Gemini, OpenCode, or Shell"}
+                    : "Launch Claude Code, Codex, Antigravity, OpenCode, or Shell"}
                 </Text>
                 {!resolvedHerdr && (
                   <Button label="Open Studio" variant="filled" onPress={() => setOverlay("studio")} />
@@ -3227,23 +3385,23 @@ function WorkbenchOutput({
           <Rect
             x={
               splitOrientation === "horizontal"
-                ? primarySplit.divider.x - (foldUnfolded ? 7 : 4)
+                ? primarySplit.divider.x - Math.floor(legacySplitHit / 2)
                 : primarySplit.divider.x
             }
             y={
               splitOrientation === "horizontal"
                 ? primarySplit.divider.y
-                : primarySplit.divider.y - (foldUnfolded ? 7 : 4)
+                : primarySplit.divider.y - Math.floor(legacySplitHit / 2)
             }
             width={
               splitOrientation === "horizontal"
-                ? (foldUnfolded ? 15 : 9)
+                ? legacySplitHit
                 : primarySplit.divider.width
             }
             height={
               splitOrientation === "horizontal"
                 ? primarySplit.divider.height
-                : (foldUnfolded ? 15 : 9)
+                : legacySplitHit
             }
             fill="#ffffff01"
             cursor={splitOrientation === "horizontal" ? "ew-resize" : "ns-resize"}
@@ -3284,9 +3442,9 @@ function WorkbenchOutput({
           />
           <Rect
             x={drawerSplit.divider.x}
-            y={drawerSplit.divider.y - 4}
+            y={drawerSplit.divider.y - Math.floor(drawerDividerHit / 2)}
             width={drawerSplit.divider.width}
-            height={9}
+            height={drawerDividerHit}
             fill="#ffffff01"
             cursor="ns-resize"
             draggable
@@ -3318,12 +3476,14 @@ function WorkbenchOutput({
             themePreset={themePreset}
             hasActiveStage={false}
             workspacePath={workspacePath}
-            workspaces={workspaces}
+            workspaces={mergedWorkspaces}
             sessions={herdrState.sessions}
             orphans={orphans}
             windows={nonHerdrWindows}
             apps={apps}
-            onChangeWorkspacePath={setWorkspacePath}
+            onChangeWorkspacePath={(dir) => switchWorkspace(dir)}
+            onAddWorkspace={(dir) => void addWorkspace(dir, true)}
+            onBrowseWorkspace={() => openFinder("workspace")}
             onLaunchAgent={handleLaunchAgent}
             onStartHerdrSession={(s) => {
               startSession(s);
@@ -3392,12 +3552,14 @@ function WorkbenchOutput({
             themePreset={themePreset}
             hasActiveStage={windows.length > 0 || resolvedHerdr !== null}
             workspacePath={workspacePath}
-            workspaces={workspaces}
+            workspaces={mergedWorkspaces}
             sessions={herdrState.sessions}
             orphans={orphans}
             windows={nonHerdrWindows}
             apps={apps}
-            onChangeWorkspacePath={setWorkspacePath}
+            onChangeWorkspacePath={(dir) => switchWorkspace(dir)}
+            onAddWorkspace={(dir) => void addWorkspace(dir, true)}
+            onBrowseWorkspace={() => openFinder("workspace")}
             onLaunchAgent={handleLaunchAgent}
             onStartHerdrSession={(s) => {
               startSession(s);
@@ -3683,6 +3845,18 @@ function WorkbenchOutput({
           targets={broadcastTargets}
           onSend={handleBroadcastSend}
           onClose={() => setBroadcastOpen(false)}
+        />
+        <AddWorkspaceModal
+          open={addWorkspaceOpen}
+          bounds={{ x: 0, y: 0, width: output.width, height: output.height }}
+          compact={compact}
+          isDark={isDark}
+          themePreset={themePreset}
+          initialPath={activeWorkspaceKey}
+          existingWorkspaces={knownWorkspacePaths}
+          onAdd={addWorkspace}
+          onBrowse={() => openFinder("workspace")}
+          onClose={() => setAddWorkspaceOpen(false)}
         />
         <Menu
           open={contextMenu !== null}

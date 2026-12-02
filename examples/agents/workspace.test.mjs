@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildWorkspaceMenuItems, normalizeDir, resolveOwnerWorkspace } from "./workspace.ts";
+import {
+  buildWorkspaceMenuItems,
+  expandWorkspacePath,
+  mergeWorkspaceOptions,
+  normalizeDir,
+  resolveOwnerWorkspace,
+} from "./workspace.ts";
 
 test("normalizeDir and resolveOwnerWorkspace isolate worktrees and match deepest owning workspace", () => {
   assert.equal(normalizeDir("/home/sho/fun/proscenium///"), "/home/sho/fun/proscenium");
@@ -83,4 +89,46 @@ test("buildWorkspaceMenuItems puts distinct projects first and omits linked git 
       { path: "/home/sho/fun/other-proj", label: "other-proj", checked: false, detail: undefined },
     ],
   );
+});
+
+test("added/saved and recent workspaces never disappear when switching away even with 12+ discovered dirs", () => {
+  assert.equal(expandWorkspacePath("~/projects/new-app///", "/home/sho"), "/home/sho/projects/new-app");
+  assert.equal(expandWorkspacePath("~", "/home/sho"), "/home/sho");
+
+  const discovered = Array.from({ length: 14 }, (_, i) => ({
+    path: `/home/sho/fun/repo-${i}`,
+    label: `repo-${i}`,
+  }));
+
+  // User added "/home/sho/work/custom-ws" and opened "/home/sho/work/recent-ws", then switched back to repo-0
+  const items = buildWorkspaceMenuItems({
+    activeWorkspace: "/home/sho/fun/repo-0",
+    activeMainRoot: null,
+    activeRepoWorktreePaths: new Set(),
+    discovered,
+    savedWorkspaces: ["~/work/custom-ws"],
+    recentWorkspaces: ["/home/sho/work/recent-ws"],
+    tabCounts: new Map(),
+    homeDir: "/home/sho",
+    maxItems: 10,
+  });
+
+  const paths = items.map((i) => i.path);
+  assert.equal(paths[0], "/home/sho/fun/repo-0");
+  assert.equal(paths[1], "/home/sho/work/custom-ws");
+  assert.equal(items[1].saved, true);
+  assert.ok(paths.includes("/home/sho/work/recent-ws"), "recent workspace must not be evicted by discovered dirs");
+  assert.equal(items.length, 10);
+
+  const merged = mergeWorkspaceOptions({
+    activeWorkspace: "/home/sho/fun/repo-0",
+    savedWorkspaces: ["~/work/custom-ws"],
+    recentWorkspaces: ["/home/sho/work/recent-ws"],
+    discovered,
+    homeDir: "/home/sho",
+    limit: 8,
+  });
+  assert.equal(merged[0].path, "/home/sho/fun/repo-0");
+  assert.equal(merged[1].path, "/home/sho/work/custom-ws");
+  assert.equal(merged[2].path, "/home/sho/work/recent-ws");
 });

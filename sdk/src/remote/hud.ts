@@ -1,6 +1,7 @@
 // Pure HUD positioning, edge snapping, adaptive popover placement, and preference storage.
 
 import type { TouchMode } from "./input.js";
+import type { RemoteInputKind } from "./protocol.js";
 import type { FitMode, QualityPreset } from "./viewport.js";
 
 export type HudEdge = "left" | "right" | "top" | "bottom";
@@ -18,6 +19,7 @@ export interface RemotePrefs {
   touchMode?: TouchMode;
   swipeWheel?: boolean;
   kbdMode?: KeyboardMode;
+  smartKbd?: boolean;
   hud?: HudAnchor;
 }
 
@@ -204,6 +206,9 @@ export function loadRemotePrefs(storage?: Pick<Storage, "getItem"> | null): Remo
     if (parsed.kbdMode === "direct" || parsed.kbdMode === "ime") {
       prefs.kbdMode = parsed.kbdMode;
     }
+    if (typeof parsed.smartKbd === "boolean") {
+      prefs.smartKbd = parsed.smartKbd;
+    }
     if (parsed.hud && typeof parsed.hud === "object") {
       const h = parsed.hud as Record<string, unknown>;
       if (
@@ -256,4 +261,27 @@ export function computeSoftKeyboardLayout(opts: {
     opts.isResize && opts.wasSoftKeyboardOpen && keyboardHeight < 80 && opts.keyboardRequested;
   const stripBottom = Math.max(0, opts.innerHeight - (opts.vvHeight + opts.vvOffsetTop));
   return { keyboardHeight, softKeyboardOpen, dismissedByUser, stripBottom };
+}
+
+export function isTextCursorName(cursor: string): boolean {
+  const c = cursor.trim().toLowerCase();
+  return c === "text" || c === "vertical-text" || c === "xterm" || c === "ibeam";
+}
+
+export function shouldAutoOpenKeyboardOnTap(opts: {
+  enabled: boolean;
+  keyboardAlreadyOpen: boolean;
+  inputKind: RemoteInputKind;
+  cursor: string;
+  tapCount: 1 | 2;
+}): boolean {
+  if (!opts.enabled || opts.keyboardAlreadyOpen) return false;
+  if (opts.inputKind === "text") {
+    return true;
+  }
+  if (opts.inputKind === "terminal") {
+    // In terminals, single-tap focuses/positions cleanly; quick double-tap raises the keyboard.
+    return opts.tapCount >= 2;
+  }
+  return isTextCursorName(opts.cursor);
 }

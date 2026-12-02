@@ -329,3 +329,11 @@ test("a spring may start at a velocity of its own", () => {
   const { wire } = normalizeProps("group", { x: 3, transition: spring({ velocity: 40 }) });
   assert.equal(wire.transition.default.velocity, 40);
 });
+
+test("scrollAxis normalizes onto group, box, and rect wire props", () => {
+  assert.equal(normalizeProps("box", { scrollAxis: "vertical" }).wire.scrollAxis, "vertical");
+  assert.equal(normalizeProps("box", { scrollAxis: "horizontal" }).wire.scrollAxis, "horizontal");
+  assert.equal(normalizeProps("group", { scrollAxis: "none" }).wire.scrollAxis, "none");
+  assert.equal(normalizeProps("rect", { scrollAxis: "both" }).wire.scrollAxis, "both");
+  assert.equal(normalizeProps("box", {}).wire.scrollAxis, undefined);
+});

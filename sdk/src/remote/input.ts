@@ -40,6 +40,8 @@ export interface InputTransport {
   onHaptic?(kind: "tap" | "longpress"): void;
   onTouchFeedback?(kind: "tap" | "drag-start" | "drag-move" | "drag-end", x: number, y: number): void;
   onLocalZoom?(scaleDelta: number, panDx: number, panDy: number): void;
+  onThreeFingerTap?(): void;
+  onTouchTap?(x: number, y: number, info: { tapCount: 1 | 2; now: number }): void;
 }
 
 export class ModifierDeck {
@@ -140,6 +142,16 @@ interface ActiveGesture {
 
 const DIRECT_HOLD_MS = 220;
 const DIRECT_HOLD_SLOP = 8;
+const DIRECT_DOUBLE_TAP_MS = 340;
+const DIRECT_DOUBLE_TAP_RADIUS = 36;
+const NATIVE_TAP_SLOP = 12;
+const NATIVE_TAP_MAX_MS = 300;
+const TRACKPAD_DOUBLE_TAP_MS = 340;
+const TRACKPAD_TAP_SLOP = 14;
+const THREE_FINGER_TAP_MAX_MS = 340;
+const THREE_FINGER_TAP_SLOP = 18;
+const DOUBLE_TAP_QUICK_MS = 220;
+const DOUBLE_TAP_MOVE_SLOP = 12;
 const MAX_TOUCH_SLOTS = 16;
 
 type ScrollAxisLock = "none" | "vertical" | "horizontal" | "free";
@@ -174,12 +186,26 @@ export class PointerInputController {
   private multiScrollOriginY = 0;
   private readonly touchSlots = new Map<number, number>();
   private lastTouchAt = 0;
+  private nativeTouchDownAt = 0;
+  private nativeTouchMoved = false;
+  private nativeTouchMaxFingers = 0;
+  private directDragPointerId: number | null = null;
+  private directDragFromDoubleTap = false;
+  private directDragStartedAt = 0;
+  private directDragStartX = 0;
+  private directDragStartY = 0;
+  private directDragMoved = false;
   private trackpadDragging = false;
+  private trackpadDragStartedAt = 0;
+  private trackpadDragStartX = 0;
+  private trackpadDragStartY = 0;
+  private trackpadDragMoved = false;
   private lastTapAt = -Infinity;
   private singleTouchMoved = false;
   private multiTouchDownAt = 0;
   private multiTouchMaxFingers = 0;
   private multiTouchMoved = false;
+  private threeFingerMoved = false;
   private wheelGesture: {
     type: typeof INPUT_OP.SWIPE | typeof INPUT_OP.PINCH;
     fingers: number;
@@ -389,6 +415,9 @@ export class PointerInputController {
     if (this.multiTouchDownAt === 0) this.multiTouchDownAt = now;
 
     if (shape.fingers >= 3) {
+      if (this.multiTouchMaxFingers === 3) {
+        this.threeFingerMoved = false;
+      }
       const fingers = Math.min(shape.fingers, 5);
       this.gesture = {
         kind: "swipe",
@@ -427,6 +456,14 @@ export class PointerInputController {
 
     if (Math.hypot(dxCss, dyCss) > 2 || Math.abs(spreadDelta) > 2) {
       this.multiTouchMoved = true;
+    }
+    if (this.multiTouchMaxFingers === 3 && !this.threeFingerMoved) {
+      for (const tp of this.touches.values()) {
+        if (Math.hypot(tp.x - tp.startX, tp.y - tp.startY) >= THREE_FINGER_TAP_SLOP) {
+          this.threeFingerMoved = true;
+          break;
+        }
+      }
     }
 
     if (g.kind === "scroll") {
@@ -518,10 +555,46 @@ export class PointerInputController {
     const useTrackpad = Boolean(e.forceTrackpad || this.mode === "trackpad");
     const useNativeTouch = !useTrackpad && Boolean(this.transport.sendTouch);
     if (useNativeTouch) {
+      if (this.directDragging) {
+        return;
+      }
       if (this.touches.size >= 3 || (this.touches.size === 2 && this.localZoomActive)) {
+        this.lastDirectTap = null;
         this.cancelNativeTouches(now);
         this.startMultiTouch(now);
         return;
+      }
+      if (this.touches.size === 1) {
+        if (
+          this.lastDirectTap &&
+          now - this.lastDirectTap.at < DIRECT_DOUBLE_TAP_MS &&
+          Math.hypot(e.clientX - this.lastDirectTap.x, e.clientY - this.lastDirectTap.y) <
+            DIRECT_DOUBLE_TAP_RADIUS
+        ) {
+          this.lastDirectTap = null;
+          this.directDragging = true;
+          this.directButtonDown = true;
+          this.directDragPointerId = e.pointerId;
+          this.directDragFromDoubleTap = true;
+          this.directDragStartedAt = now;
+          this.directDragStartX = e.clientX;
+          this.directDragStartY = e.clientY;
+          this.directDragMoved = false;
+          const [x, y] = this.toNormalized(e.clientX, e.clientY);
+          this.cursorX = x;
+          this.cursorY = y;
+          this.transport.onHaptic?.("longpress");
+          this.transport.onTouchFeedback?.("drag-start", x, y);
+          this.transport.sendMotion(x, y);
+          this.transport.sendButton(true, MOUSE_BUTTONS[0]);
+          return;
+        }
+        this.nativeTouchDownAt = now;
+        this.nativeTouchMoved = false;
+        this.nativeTouchMaxFingers = 1;
+      } else {
+        this.nativeTouchMaxFingers = Math.max(this.nativeTouchMaxFingers, this.touches.size);
+        this.lastDirectTap = null;
       }
       const slot = this.allocTouchSlot(e.pointerId);
       if (slot !== null) {
@@ -546,12 +619,18 @@ export class PointerInputController {
     this.multiTouchMoved = false;
 
     if (useTrackpad) {
-      // Double-tap-and-hold within 260ms engages drag mode with the left button held.
-      if (now - this.lastTapAt < 260) {
+      // Double-tap-and-hold within 340ms engages drag mode with the left button held.
+      if (now - this.lastTapAt < TRACKPAD_DOUBLE_TAP_MS) {
+        this.lastTapAt = -Infinity;
         this.trackpadDragging = true;
+        this.trackpadDragStartedAt = now;
+        this.trackpadDragStartX = e.clientX;
+        this.trackpadDragStartY = e.clientY;
+        this.trackpadDragMoved = false;
         this.transport.sendMotion(this.cursorX, this.cursorY);
         this.transport.sendButton(true, MOUSE_BUTTONS[0]);
-        this.transport.onHaptic?.("tap");
+        this.transport.onHaptic?.("longpress");
+        this.transport.onTouchFeedback?.("drag-start", this.cursorX, this.cursorY);
       }
       this.transport.onVirtualCursor?.(this.cursorX, this.cursorY, true);
       return;
@@ -575,6 +654,11 @@ export class PointerInputController {
       this.lastDirectTap = null;
       this.directDragging = true;
       this.directButtonDown = true;
+      this.directDragFromDoubleTap = true;
+      this.directDragStartedAt = now;
+      this.directDragStartX = e.clientX;
+      this.directDragStartY = e.clientY;
+      this.directDragMoved = false;
       this.transport.onHaptic?.("longpress");
       this.transport.onTouchFeedback?.("drag-start", this.cursorX, this.cursorY);
       this.transport.sendButton(true, MOUSE_BUTTONS[0]);
@@ -586,6 +670,7 @@ export class PointerInputController {
       if (this.touches.size !== 1 || this.directScrolling || this.singleTouchMoved) return;
       this.directDragging = true;
       this.directButtonDown = true;
+      this.directDragFromDoubleTap = false;
       this.transport.onHaptic?.("longpress");
       this.transport.onTouchFeedback?.("drag-start", this.cursorX, this.cursorY);
       this.transport.sendMotion(this.cursorX, this.cursorY);
@@ -628,6 +713,9 @@ export class PointerInputController {
 
     const slot = this.touchSlots.get(e.pointerId);
     if (slot !== undefined && !e.forceTrackpad && this.mode === "direct" && this.transport.sendTouch) {
+      if (Math.hypot(tp.x - tp.startX, tp.y - tp.startY) >= NATIVE_TAP_SLOP) {
+        this.nativeTouchMoved = true;
+      }
       const [x, y] = this.toNormalized(e.clientX, e.clientY);
       this.cursorX = x;
       this.cursorY = y;
@@ -637,18 +725,29 @@ export class PointerInputController {
       return;
     }
 
+    const useTrackpad = Boolean(e.forceTrackpad || this.mode === "trackpad");
     const totalTravel = Math.hypot(tp.x - tp.startX, tp.y - tp.startY);
-    if (totalTravel >= DIRECT_HOLD_SLOP && !this.singleTouchMoved) {
+    const tapSlop = useTrackpad ? TRACKPAD_TAP_SLOP : DIRECT_HOLD_SLOP;
+    if (totalTravel >= tapSlop && !this.singleTouchMoved) {
       this.singleTouchMoved = true;
     }
 
-    const useTrackpad = e.forceTrackpad || this.mode === "trackpad";
     if (useTrackpad) {
       this.applyTrackpadDelta(dx, dy, dt);
+      if (this.trackpadDragging) {
+        if (Math.hypot(e.clientX - this.trackpadDragStartX, e.clientY - this.trackpadDragStartY) >= DOUBLE_TAP_MOVE_SLOP) {
+          this.trackpadDragMoved = true;
+        }
+        this.transport.onTouchFeedback?.("drag-move", this.cursorX, this.cursorY);
+      }
       return;
     }
 
     if (this.directDragging && this.directButtonDown) {
+      if (this.directDragPointerId !== null && this.directDragPointerId !== e.pointerId) return;
+      if (Math.hypot(e.clientX - this.directDragStartX, e.clientY - this.directDragStartY) >= DOUBLE_TAP_MOVE_SLOP) {
+        this.directDragMoved = true;
+      }
       const [x, y] = this.toNormalized(e.clientX, e.clientY);
       this.cursorX = x;
       this.cursorY = y;
@@ -700,14 +799,40 @@ export class PointerInputController {
       this.lastTouchAt = this.touchSlots.size > 0 ? now : 0;
       this.transport.sendTouch(e.cancelled ? TOUCH_PHASE.CANCEL : TOUCH_PHASE.UP, slot, x, y, dtMs);
       if (this.touches.size === 0) {
+        if (
+          !e.cancelled &&
+          this.nativeTouchMaxFingers === 1 &&
+          !this.nativeTouchMoved &&
+          now - this.nativeTouchDownAt < NATIVE_TAP_MAX_MS
+        ) {
+          this.lastDirectTap = { at: now, x: e.clientX, y: e.clientY };
+          this.transport.onTouchTap?.(x, y, { tapCount: 1, now });
+        } else {
+          this.lastDirectTap = null;
+        }
+        this.nativeTouchDownAt = 0;
+        this.nativeTouchMoved = false;
+        this.nativeTouchMaxFingers = 0;
         this.multiTouchDownAt = 0;
         this.multiTouchMaxFingers = 0;
+        this.multiTouchMoved = false;
+        this.threeFingerMoved = false;
       }
       return;
     }
 
     if (this.gesture) {
+      const pendingThreeFingerTap =
+        !e.cancelled &&
+        this.multiTouchMaxFingers === 3 &&
+        !this.threeFingerMoved &&
+        now - this.multiTouchDownAt < THREE_FINGER_TAP_MAX_MS;
       if (this.touches.size >= 2) {
+        if (pendingThreeFingerTap) {
+          // Cancel the 3-finger swipe cleanly and wait for remaining fingers to lift.
+          this.cancelGesture(true);
+          return;
+        }
         this.startMultiTouch(now);
         return;
       }
@@ -717,7 +842,7 @@ export class PointerInputController {
         !this.multiTouchMoved &&
         now - this.multiTouchDownAt < 260;
       const wasScroll = this.gesture.kind === "scroll";
-      this.cancelGesture(Boolean(e.cancelled));
+      this.cancelGesture(Boolean(e.cancelled) || pendingThreeFingerTap);
       if (wasTwoFingerTap) {
         this.transport.onHaptic?.("tap");
         this.transport.sendButton(true, MOUSE_BUTTONS[2]);
@@ -726,15 +851,50 @@ export class PointerInputController {
         this.finishTouchScroll(now);
       }
       if (this.touches.size === 0) {
+        if (pendingThreeFingerTap) {
+          this.transport.onHaptic?.("tap");
+          this.transport.onThreeFingerTap?.();
+        }
         this.multiTouchDownAt = 0;
         this.multiTouchMaxFingers = 0;
+        this.multiTouchMoved = false;
+        this.threeFingerMoved = false;
+      }
+      return;
+    }
+
+    // Remaining fingers lifting after a multi-touch gesture (e.g., 3-finger tap completion).
+    if (this.multiTouchMaxFingers >= 2) {
+      if (this.touches.size === 0) {
+        const wasThreeFingerTap =
+          !e.cancelled &&
+          this.multiTouchMaxFingers === 3 &&
+          !this.threeFingerMoved &&
+          now - this.multiTouchDownAt < THREE_FINGER_TAP_MAX_MS;
+        this.multiTouchDownAt = 0;
+        this.multiTouchMaxFingers = 0;
+        this.multiTouchMoved = false;
+        this.threeFingerMoved = false;
+        if (wasThreeFingerTap) {
+          this.transport.onHaptic?.("tap");
+          this.transport.onThreeFingerTap?.();
+        }
       }
       return;
     }
 
     if (this.trackpadDragging) {
+      const wasQuickDoubleTap =
+        !e.cancelled &&
+        !this.trackpadDragMoved &&
+        now - this.trackpadDragStartedAt < DOUBLE_TAP_QUICK_MS;
       this.trackpadDragging = false;
+      this.trackpadDragMoved = false;
+      this.transport.onTouchFeedback?.("drag-end", this.cursorX, this.cursorY);
       this.transport.sendButton(false, MOUSE_BUTTONS[0]);
+      if (wasQuickDoubleTap) {
+        this.transport.onTouchTap?.(this.cursorX, this.cursorY, { tapCount: 2, now });
+      }
       return;
     }
 
@@ -746,6 +906,7 @@ export class PointerInputController {
         this.transport.sendMotion(this.cursorX, this.cursorY);
         this.transport.sendButton(true, MOUSE_BUTTONS[0]);
         this.transport.sendButton(false, MOUSE_BUTTONS[0]);
+        this.transport.onTouchTap?.(this.cursorX, this.cursorY, { tapCount: 1, now });
       }
       return;
     }
@@ -753,10 +914,24 @@ export class PointerInputController {
     // Direct touch mode: handle drag release, scroll end (+ inertia), or crisp tap click.
     this.clearDirectTimer();
     if (this.directDragging || this.directButtonDown) {
+      if (this.directDragPointerId !== null && this.directDragPointerId !== e.pointerId && this.touches.size > 0) {
+        return;
+      }
+      const wasQuickDoubleTap =
+        !e.cancelled &&
+        this.directDragFromDoubleTap &&
+        !this.directDragMoved &&
+        now - this.directDragStartedAt < DOUBLE_TAP_QUICK_MS;
+      this.directDragPointerId = null;
       this.directDragging = false;
       this.directButtonDown = false;
+      this.directDragFromDoubleTap = false;
+      this.directDragMoved = false;
       this.transport.onTouchFeedback?.("drag-end", this.cursorX, this.cursorY);
       this.transport.sendButton(false, MOUSE_BUTTONS[0]);
+      if (wasQuickDoubleTap) {
+        this.transport.onTouchTap?.(this.cursorX, this.cursorY, { tapCount: 2, now });
+      }
       return;
     }
     if (this.directScrolling) {
@@ -764,7 +939,7 @@ export class PointerInputController {
       this.finishTouchScroll(now);
       return;
     }
-    if (!e.cancelled && !this.singleTouchMoved) {
+    if (!e.cancelled && !this.singleTouchMoved && this.multiTouchMaxFingers <= 1) {
       const [x, y] = this.toNormalized(e.clientX, e.clientY);
       this.cursorX = x;
       this.cursorY = y;
@@ -774,6 +949,7 @@ export class PointerInputController {
       this.transport.sendMotion(x, y);
       this.transport.sendButton(true, MOUSE_BUTTONS[0]);
       this.transport.sendButton(false, MOUSE_BUTTONS[0]);
+      this.transport.onTouchTap?.(x, y, { tapCount: 1, now });
     }
   }
 
@@ -895,6 +1071,18 @@ export class PointerInputController {
     this.clearDirectTimer();
     this.directScrolling = false;
     this.directDragging = false;
+    this.directDragPointerId = null;
+    this.directDragFromDoubleTap = false;
+    this.directDragMoved = false;
+    this.trackpadDragMoved = false;
+    this.lastDirectTap = null;
+    this.nativeTouchDownAt = 0;
+    this.nativeTouchMoved = false;
+    this.nativeTouchMaxFingers = 0;
+    this.multiTouchDownAt = 0;
+    this.multiTouchMaxFingers = 0;
+    this.multiTouchMoved = false;
+    this.threeFingerMoved = false;
     this.touches.clear();
     if (this.directButtonDown) {
       this.directButtonDown = false;

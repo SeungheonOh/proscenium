@@ -18,17 +18,23 @@
  * of the remote's own, attached like any other device, so shortcuts, bindings,
  * gestures on the scene and clients all see it as they see local input.
  */
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <wlr/backend/headless.h>
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
 #include <wlr/interfaces/wlr_touch.h>
+#include <wlr/render/egl.h>
+#include <wlr/render/gles2.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_xcursor_manager.h>
@@ -41,6 +47,10 @@
 #include "stage.h"
 #include "stream.h"
 
+#ifndef DRM_FORMAT_MOD_INVALID
+#define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
+#endif
+
 /* Largest stream; larger outputs are scaled down to fit. */
 #define REMOTE_WIDTH 2560
 #define REMOTE_HEIGHT 1600
@@ -51,12 +61,12 @@
 #define BUTTON_COUNT 8
 #define KEY_COUNT 0x300
 #define TOUCH_COUNT 16
-/* Readbacks in flight at once. */
-#define SLOTS 3
+/* Readbacks / zero-copy DMA-BUF surfaces in flight at once. */
+#define SLOTS STREAM_HW_SLOTS
 /* How often to look whether a readback finished. */
 #define COLLECT_MS 1
 
-enum slot_state { SLOT_FREE, SLOT_FILLING, SLOT_FLIGHT };
+enum slot_state { SLOT_FREE, SLOT_FILLING, SLOT_FLIGHT, SLOT_ENCODING };
 
 struct slot {
     enum slot_state state;
@@ -66,12 +76,22 @@ struct slot {
     size_t capacity;
     /* STREAM_I420, converted on the GPU, or STREAM_RGBA where the shader would not build. */
     enum stream_format format;
+    bool is_hw;
+    uint64_t hw_pool_id;
     /* Taps fill slots in order; the oldest in flight is collected first. */
     uint64_t sequence;
 };
 
+struct hw_gl_slot {
+    EGLImageKHR y_img, uv_img;
+    GLuint y_tex, uv_tex;
+    GLuint y_fbo, uv_fbo;
+};
+
 /* What the tap shares between the thread that draws and the compositor's loop. */
 struct tap {
+    struct stream *stream;
+    EGLDisplay egl_display;
     pthread_mutex_t lock;
     /* Under the lock. */
     bool enabled;
@@ -83,12 +103,28 @@ struct tap {
     bool unsupported;
     struct slot slots[SLOTS];
     uint64_t sequence;
+    /* Zero-copy DMA-BUF pool handoff from main thread -> render thread. */
+    uint64_t hw_active_pool_id;
+    uint64_t hw_pending_pool_id;
+    bool hw_pending_valid;
+    bool hw_import_failed;
+    struct stream_hw_slot_desc hw_pending_slots[SLOTS];
     /* The drawing thread's own: the frame scaled to the stream's size, the same in I420
-     * planes, and the program that converts it. */
-    bool checked, shader_failed;
+     * planes, and the programs that convert it (I420 PBO fallback or NV12 DMA-BUF zero-copy). */
+    bool checked, shader_failed, nv12_shader_failed;
     struct render_target *target, *planes;
     GLuint program, vao;
     GLint source_uniform, size_uniform;
+    GLuint nv12_y_program, nv12_uv_program;
+    GLint nv12_y_source, nv12_uv_source;
+    bool hw_egl_checked;
+    PFNEGLCREATEIMAGEKHRPROC egl_create_image;
+    PFNEGLDESTROYIMAGEKHRPROC egl_destroy_image;
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC gl_egl_image_target_tex;
+    uint64_t hw_gl_pool_id;
+    int hw_gl_width, hw_gl_height;
+    bool hw_gl_ready;
+    struct hw_gl_slot hw_gl[SLOTS];
 };
 
 struct remote {
@@ -104,6 +140,7 @@ struct remote {
     struct output *output, *tapped;
     /* The stream's size for the output now. */
     int width, height;
+    int hw_configured_width, hw_configured_height;
     /* Pixels for the next frame pushed; the stream trades them for a buffer of the same size. */
     uint8_t *pixels;
     size_t pixels_size;
@@ -131,6 +168,7 @@ struct remote {
     bool gesturing;
     bool scrolling_v, scrolling_h;
     char cursor[32];
+    char input_kind[16];
 };
 
 static const struct wlr_pointer_impl pointer_impl = {.name = "proscenium-remote-pointer"};
@@ -213,6 +251,34 @@ static const char fragment_source[] =
     "                 chroma(x + 3, row, k));\n"
     "}\n";
 
+static const char nv12_y_fragment_source[] =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform sampler2D source;\n"
+    "out vec4 color;\n"
+    "const vec3 toY = vec3(0.1826, 0.6142, 0.0620);\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    float y = dot(texelFetch(source, p, 0).rgb, toY) + 16.0 / 255.0;\n"
+    "    color = vec4(y, 0.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char nv12_uv_fragment_source[] =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform sampler2D source;\n"
+    "out vec4 color;\n"
+    "const vec3 toU = vec3(-0.1006, -0.3386, 0.4392);\n"
+    "const vec3 toV = vec3(0.4392, -0.3989, -0.0403);\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy) * 2;\n"
+    "    vec3 c = (texelFetch(source, p, 0).rgb +\n"
+    "              texelFetch(source, p + ivec2(1, 0), 0).rgb +\n"
+    "              texelFetch(source, p + ivec2(0, 1), 0).rgb +\n"
+    "              texelFetch(source, p + ivec2(1, 1), 0).rgb) * 0.25;\n"
+    "    color = vec4(dot(c, toU) + 128.0 / 255.0, dot(c, toV) + 128.0 / 255.0, 0.0, 1.0);\n"
+    "}\n";
+
 static GLuint compile(GLenum type, const char *source) {
     GLuint shader = glCreateShader(type);
     glShaderSource(shader, 1, &source, NULL);
@@ -222,40 +288,263 @@ static GLuint compile(GLenum type, const char *source) {
     if (!ok) {
         char log[512] = "";
         glGetShaderInfoLog(shader, sizeof log, NULL, log);
-        wlr_log(WLR_ERROR, "remote: the I420 shader does not build: %s", log);
+        wlr_log(WLR_ERROR, "remote: the YUV shader does not build: %s", log);
         glDeleteShader(shader);
         return 0;
     }
     return shader;
 }
 
+static GLuint link_program(GLuint vertex, const char *frag_src) {
+    GLuint fragment = compile(GL_FRAGMENT_SHADER, frag_src);
+    if (!fragment) return 0;
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glLinkProgram(program);
+    glDeleteShader(fragment);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        glDeleteProgram(program);
+        return 0;
+    }
+    return program;
+}
+
 static bool build_program(struct tap *tap) {
     if (tap->program) return true;
     if (tap->shader_failed) return false;
     GLuint vertex = compile(GL_VERTEX_SHADER, vertex_source);
-    GLuint fragment = vertex ? compile(GL_FRAGMENT_SHADER, fragment_source) : 0;
-    if (fragment) {
-        GLuint program = glCreateProgram();
-        glAttachShader(program, vertex);
-        glAttachShader(program, fragment);
-        glLinkProgram(program);
-        GLint ok = 0;
-        glGetProgramiv(program, GL_LINK_STATUS, &ok);
-        if (ok) {
-            tap->program = program;
-            tap->source_uniform = glGetUniformLocation(program, "source");
-            tap->size_uniform = glGetUniformLocation(program, "size");
-            glGenVertexArrays(1, &tap->vao);
+    if (vertex) {
+        tap->program = link_program(vertex, fragment_source);
+        if (tap->program) {
+            tap->source_uniform = glGetUniformLocation(tap->program, "source");
+            tap->size_uniform = glGetUniformLocation(tap->program, "size");
+            if (!tap->vao) glGenVertexArrays(1, &tap->vao);
         } else {
             wlr_log(WLR_ERROR, "remote: the I420 shader does not link");
-            glDeleteProgram(program);
         }
+        glDeleteShader(vertex);
     }
-    if (vertex) glDeleteShader(vertex);
-    if (fragment) glDeleteShader(fragment);
     tap->shader_failed = !tap->program;
     if (tap->shader_failed) wlr_log(WLR_INFO, "remote: converting frames on the CPU instead");
     return tap->program;
+}
+
+static bool build_nv12_programs(struct tap *tap) {
+    if (tap->nv12_y_program && tap->nv12_uv_program) return true;
+    if (tap->nv12_shader_failed) return false;
+    GLuint vertex = compile(GL_VERTEX_SHADER, vertex_source);
+    if (vertex) {
+        tap->nv12_y_program = link_program(vertex, nv12_y_fragment_source);
+        tap->nv12_uv_program =
+            tap->nv12_y_program ? link_program(vertex, nv12_uv_fragment_source) : 0;
+        glDeleteShader(vertex);
+    }
+    if (tap->nv12_y_program && tap->nv12_uv_program) {
+        tap->nv12_y_source = glGetUniformLocation(tap->nv12_y_program, "source");
+        tap->nv12_uv_source = glGetUniformLocation(tap->nv12_uv_program, "source");
+        if (!tap->vao) glGenVertexArrays(1, &tap->vao);
+        return true;
+    }
+    if (tap->nv12_y_program) glDeleteProgram(tap->nv12_y_program);
+    if (tap->nv12_uv_program) glDeleteProgram(tap->nv12_uv_program);
+    tap->nv12_y_program = tap->nv12_uv_program = 0;
+    tap->nv12_shader_failed = true;
+    return false;
+}
+
+static void close_pending_hw_fds_locked(struct tap *tap) {
+    if (!tap->hw_pending_valid) return;
+    for (int i = 0; i < SLOTS; i++) {
+        if (tap->hw_pending_slots[i].y.fd >= 0) close(tap->hw_pending_slots[i].y.fd);
+        if (tap->hw_pending_slots[i].uv.fd >= 0) close(tap->hw_pending_slots[i].uv.fd);
+        tap->hw_pending_slots[i].y.fd = tap->hw_pending_slots[i].uv.fd = -1;
+    }
+    tap->hw_pending_valid = false;
+}
+
+static void destroy_hw_gl_slots(struct tap *tap) {
+    EGLDisplay dpy = tap->egl_display != EGL_NO_DISPLAY ? tap->egl_display : eglGetCurrentDisplay();
+    for (int i = 0; i < SLOTS; i++) {
+        struct hw_gl_slot *s = &tap->hw_gl[i];
+        if (s->y_fbo) glDeleteFramebuffers(1, &s->y_fbo);
+        if (s->uv_fbo) glDeleteFramebuffers(1, &s->uv_fbo);
+        if (s->y_tex) glDeleteTextures(1, &s->y_tex);
+        if (s->uv_tex) glDeleteTextures(1, &s->uv_tex);
+        if (tap->egl_destroy_image && dpy != EGL_NO_DISPLAY) {
+            if (s->y_img != EGL_NO_IMAGE_KHR && s->y_img != NULL)
+                tap->egl_destroy_image(dpy, s->y_img);
+            if (s->uv_img != EGL_NO_IMAGE_KHR && s->uv_img != NULL)
+                tap->egl_destroy_image(dpy, s->uv_img);
+        }
+        *s = (struct hw_gl_slot){0};
+    }
+    tap->hw_gl_ready = false;
+    tap->hw_gl_pool_id = 0;
+    tap->hw_gl_width = tap->hw_gl_height = 0;
+}
+
+static bool import_dmabuf_plane(struct tap *tap, EGLDisplay dpy,
+                                const struct stream_hw_plane *plane, EGLImageKHR *out_img,
+                                GLuint *out_tex, GLuint *out_fbo) {
+    EGLImageKHR img = EGL_NO_IMAGE_KHR;
+    for (int with_mod = (plane->modifier != DRM_FORMAT_MOD_INVALID ? 1 : 0); with_mod >= 0;
+         with_mod--) {
+        EGLint attrs[20];
+        int n = 0;
+        attrs[n++] = EGL_WIDTH;
+        attrs[n++] = plane->width;
+        attrs[n++] = EGL_HEIGHT;
+        attrs[n++] = plane->height;
+        attrs[n++] = EGL_LINUX_DRM_FOURCC_EXT;
+        attrs[n++] = (EGLint)plane->format;
+        attrs[n++] = EGL_DMA_BUF_PLANE0_FD_EXT;
+        attrs[n++] = plane->fd;
+        attrs[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
+        attrs[n++] = plane->offset;
+        attrs[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
+        attrs[n++] = plane->pitch;
+        if (with_mod) {
+            attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+            attrs[n++] = (EGLint)(plane->modifier & 0xffffffffu);
+            attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
+            attrs[n++] = (EGLint)(plane->modifier >> 32);
+        }
+        attrs[n++] = EGL_NONE;
+        img = tap->egl_create_image(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+        if (img != EGL_NO_IMAGE_KHR && img != NULL) break;
+    }
+    if (img == EGL_NO_IMAGE_KHR || img == NULL) return false;
+
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    tap->gl_egl_image_target_tex(GL_TEXTURE_2D, img);
+
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        tap->egl_destroy_image(dpy, img);
+        return false;
+    }
+    *out_img = img;
+    *out_tex = tex;
+    *out_fbo = fbo;
+    return true;
+}
+
+static void sync_hw_gl_pool(struct tap *tap) {
+    uint64_t pool_id = 0;
+    struct stream_hw_slot_desc descs[SLOTS];
+    bool have_pending = false;
+    pthread_mutex_lock(&tap->lock);
+    if (tap->hw_pending_valid) {
+        bool hw_in_flight = false;
+        for (int i = 0; i < SLOTS; i++) {
+            if (tap->slots[i].state == SLOT_FLIGHT && tap->slots[i].is_hw) hw_in_flight = true;
+        }
+        if (!hw_in_flight) {
+            pool_id = tap->hw_pending_pool_id;
+            memcpy(descs, tap->hw_pending_slots, sizeof descs);
+            for (int i = 0; i < SLOTS; i++) {
+                tap->hw_pending_slots[i].y.fd = tap->hw_pending_slots[i].uv.fd = -1;
+            }
+            tap->hw_pending_valid = false;
+            have_pending = true;
+        }
+    }
+    pthread_mutex_unlock(&tap->lock);
+    if (!have_pending) return;
+
+    if (!tap->hw_egl_checked) {
+        tap->hw_egl_checked = true;
+        tap->egl_create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+        tap->egl_destroy_image =
+            (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+        tap->gl_egl_image_target_tex =
+            (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    }
+
+    destroy_hw_gl_slots(tap);
+    EGLDisplay dpy = tap->egl_display != EGL_NO_DISPLAY ? tap->egl_display : eglGetCurrentDisplay();
+    bool ok = dpy != EGL_NO_DISPLAY && tap->egl_create_image && tap->egl_destroy_image &&
+              tap->gl_egl_image_target_tex && build_nv12_programs(tap);
+
+    if (ok) {
+        struct gl_binding saved;
+        gl_save_binding(&saved);
+        GLint active = 0, tex_binding = 0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex_binding);
+
+        for (int i = 0; i < SLOTS && ok; i++) {
+            ok = import_dmabuf_plane(tap, dpy, &descs[i].y, &tap->hw_gl[i].y_img,
+                                     &tap->hw_gl[i].y_tex, &tap->hw_gl[i].y_fbo) &&
+                 import_dmabuf_plane(tap, dpy, &descs[i].uv, &tap->hw_gl[i].uv_img,
+                                     &tap->hw_gl[i].uv_tex, &tap->hw_gl[i].uv_fbo);
+        }
+
+        glBindTexture(GL_TEXTURE_2D, (GLuint)tex_binding);
+        glActiveTexture((GLenum)active);
+        gl_restore_binding(&saved);
+    }
+
+    for (int i = 0; i < SLOTS; i++) {
+        if (descs[i].y.fd >= 0) close(descs[i].y.fd);
+        if (descs[i].uv.fd >= 0) close(descs[i].uv.fd);
+    }
+
+    if (ok) {
+        tap->hw_gl_pool_id = pool_id;
+        tap->hw_gl_width = descs[0].y.width;
+        tap->hw_gl_height = descs[0].y.height;
+        tap->hw_gl_ready = true;
+    } else {
+        destroy_hw_gl_slots(tap);
+        pthread_mutex_lock(&tap->lock);
+        tap->hw_import_failed = true;
+        tap->hw_active_pool_id = 0;
+        pthread_mutex_unlock(&tap->lock);
+        wlr_log(WLR_INFO, "remote: DMA-BUF EGL import unavailable; using PBO readback");
+    }
+}
+
+static void reclaim_encoding_slots(struct tap *tap) {
+    uint64_t pool_id = 0;
+    bool any = false;
+    pthread_mutex_lock(&tap->lock);
+    for (int i = 0; i < SLOTS; i++) {
+        if (tap->slots[i].state == SLOT_ENCODING) {
+            any = true;
+            if (tap->slots[i].hw_pool_id) pool_id = tap->slots[i].hw_pool_id;
+        }
+    }
+    uint64_t active_pool = tap->hw_active_pool_id;
+    pthread_mutex_unlock(&tap->lock);
+    if (!any) return;
+    uint32_t busy = pool_id ? stream_hw_in_use_mask(tap->stream, pool_id) : 0;
+    pthread_mutex_lock(&tap->lock);
+    for (int i = 0; i < SLOTS; i++) {
+        struct slot *s = &tap->slots[i];
+        if (s->state != SLOT_ENCODING) continue;
+        if (s->hw_pool_id != active_pool || s->hw_pool_id != pool_id || !(busy & (1u << i))) {
+            s->state = SLOT_FREE;
+            s->is_hw = false;
+            s->hw_pool_id = 0;
+        }
+    }
+    pthread_mutex_unlock(&tap->lock);
 }
 
 static struct render_target *fitted(struct render_target **slot, int width, int height) {
@@ -310,6 +599,67 @@ static bool convert(struct tap *tap, int width, int height) {
     return true;
 }
 
+/* Zero-copy path: scale FRAMEBUFFER to tap->target, convert straight into the slot's DMA-BUF Y/UV FBOs. */
+static bool fill_hw_slot(struct tap *tap, int slot_index, struct slot *slot, GLuint framebuffer,
+                         int buffer_width, int buffer_height, int width, int height) {
+    if (!fitted(&tap->target, width, height)) return false;
+    struct hw_gl_slot *hw = &tap->hw_gl[slot_index];
+    struct gl_binding saved;
+    gl_save_binding(&saved);
+    GLint program, vao, active, texture, sampler;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+    glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
+    GLboolean blend = glIsEnabled(GL_BLEND), scissor = glIsEnabled(GL_SCISSOR_TEST),
+              depth = glIsEnabled(GL_DEPTH_TEST), cull = glIsEnabled(GL_CULL_FACE);
+
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, tap->target->framebuffer);
+    glBlitFramebuffer(0, 0, buffer_width, buffer_height, 0, 0, width, height, GL_COLOR_BUFFER_BIT,
+                      GL_LINEAR);
+
+    glBindVertexArray(tap->vao);
+    glBindSampler(0, 0);
+    glBindTexture(GL_TEXTURE_2D, tap->target->texture);
+
+    /* Y plane (W x H, R8). */
+    glBindFramebuffer(GL_FRAMEBUFFER, hw->y_fbo);
+    glViewport(0, 0, width, height);
+    glUseProgram(tap->nv12_y_program);
+    glUniform1i(tap->nv12_y_source, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    /* Interleaved UV plane (W/2 x H/2, GR88). */
+    glBindFramebuffer(GL_FRAMEBUFFER, hw->uv_fbo);
+    glViewport(0, 0, width / 2, height / 2);
+    glUseProgram(tap->nv12_uv_program);
+    glUniform1i(tap->nv12_uv_source, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    slot->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+
+    glBindTexture(GL_TEXTURE_2D, (GLuint)texture);
+    glBindSampler(0, (GLuint)sampler);
+    glActiveTexture((GLenum)active);
+    glBindVertexArray((GLuint)vao);
+    glUseProgram((GLuint)program);
+    if (blend) glEnable(GL_BLEND);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (cull) glEnable(GL_CULL_FACE);
+    gl_restore_binding(&saved);
+    return slot->fence != NULL;
+}
+
 /* Scale the frame in FRAMEBUFFER, convert it where the GPU can, and start reading it into SLOT. */
 static bool fill_slot(struct tap *tap, struct slot *slot, GLuint framebuffer, int buffer_width,
                       int buffer_height, int width, int height, enum stream_format *format) {
@@ -354,13 +704,20 @@ static void tap_frame(unsigned int framebuffer, int buffer_width, int buffer_hei
             wlr_log(WLR_INFO, "remote: no GLES 3; frames are read back from the display list");
         }
     }
+    reclaim_encoding_slots(tap);
+    sync_hw_gl_pool(tap);
     double now = now_seconds();
     pthread_mutex_lock(&tap->lock);
     struct slot *slot = NULL;
+    int slot_index = -1;
+    uint64_t active_pool = tap->hw_active_pool_id;
     /* A little early is fine: frames come on the refresh, which jitters around the interval. */
     if (tap->enabled && !tap->unsupported && now - tap->last >= tap->interval * 0.75) {
         for (int i = 0; i < SLOTS && !slot; i++) {
-            if (tap->slots[i].state == SLOT_FREE) slot = &tap->slots[i];
+            if (tap->slots[i].state == SLOT_FREE) {
+                slot = &tap->slots[i];
+                slot_index = i;
+            }
         }
     }
     if (!slot) {
@@ -372,19 +729,28 @@ static void tap_frame(unsigned int framebuffer, int buffer_width, int buffer_hei
     int width = tap->width, height = tap->height;
     pthread_mutex_unlock(&tap->lock);
 
+    bool use_hw = tap->hw_gl_ready && active_pool != 0 && tap->hw_gl_pool_id == active_pool &&
+                  tap->hw_gl_width == width && tap->hw_gl_height == height;
     enum stream_format format = STREAM_RGBA;
-    bool filled = fill_slot(tap, slot, framebuffer, buffer_width, buffer_height, width, height,
-                            &format);
+    bool filled =
+        use_hw ? fill_hw_slot(tap, slot_index, slot, framebuffer, buffer_width, buffer_height,
+                              width, height)
+               : fill_slot(tap, slot, framebuffer, buffer_width, buffer_height, width, height,
+                           &format);
     pthread_mutex_lock(&tap->lock);
     if (filled) {
         slot->state = SLOT_FLIGHT;
         slot->width = width;
         slot->height = height;
         slot->format = format;
+        slot->is_hw = use_hw;
+        slot->hw_pool_id = use_hw ? tap->hw_gl_pool_id : 0;
         slot->sequence = ++tap->sequence;
         tap->last = now;
     } else {
         slot->state = SLOT_FREE;
+        slot->is_hw = false;
+        slot->hw_pool_id = 0;
         tap->missed = true;
     }
     pthread_mutex_unlock(&tap->lock);
@@ -393,12 +759,15 @@ static void tap_frame(unsigned int framebuffer, int buffer_width, int buffer_hei
 /* Free the tap's GL objects, on the thread that draws: framebuffers are not shared. */
 static void tap_release(void *data) {
     struct tap *tap = data;
+    destroy_hw_gl_slots(tap);
     render_target_destroy(tap->target);
     render_target_destroy(tap->planes);
     tap->target = tap->planes = NULL;
     if (tap->program) glDeleteProgram(tap->program);
+    if (tap->nv12_y_program) glDeleteProgram(tap->nv12_y_program);
+    if (tap->nv12_uv_program) glDeleteProgram(tap->nv12_uv_program);
     if (tap->vao) glDeleteVertexArrays(1, &tap->vao);
-    tap->program = tap->vao = 0;
+    tap->program = tap->nv12_y_program = tap->nv12_uv_program = tap->vao = 0;
     for (int i = 0; i < SLOTS; i++) {
         struct slot *slot = &tap->slots[i];
         if (slot->fence) glDeleteSync(slot->fence);
@@ -489,12 +858,36 @@ static void update_tap(struct remote *remote) {
         remote->tapped = want;
     }
     measure(remote);
+    bool want_hw = want != NULL && tapping(remote) && remote->width >= 16 && remote->height >= 16;
     pthread_mutex_lock(&remote->tap.lock);
+    bool import_failed = remote->tap.hw_import_failed;
     remote->tap.enabled = want != NULL;
     remote->tap.width = remote->width;
     remote->tap.height = remote->height;
     remote->tap.interval = remote->interval;
     pthread_mutex_unlock(&remote->tap.lock);
+
+    if (want_hw && !import_failed &&
+        (remote->hw_configured_width != remote->width ||
+         remote->hw_configured_height != remote->height)) {
+        uint64_t pool_id = 0;
+        struct stream_hw_slot_desc descs[SLOTS];
+        if (stream_hw_configure(remote->stream, remote->width, remote->height, &pool_id, descs)) {
+            pthread_mutex_lock(&remote->tap.lock);
+            close_pending_hw_fds_locked(&remote->tap);
+            memcpy(remote->tap.hw_pending_slots, descs, sizeof descs);
+            remote->tap.hw_pending_pool_id = pool_id;
+            remote->tap.hw_pending_valid = true;
+            remote->tap.hw_active_pool_id = pool_id;
+            pthread_mutex_unlock(&remote->tap.lock);
+            remote->hw_configured_width = remote->width;
+            remote->hw_configured_height = remote->height;
+        } else {
+            pthread_mutex_lock(&remote->tap.lock);
+            remote->tap.hw_active_pool_id = 0;
+            pthread_mutex_unlock(&remote->tap.lock);
+        }
+    }
 }
 
 /* Follow the output to stream, and the pointer onto it. */
@@ -505,6 +898,8 @@ static void retarget(struct remote *remote) {
     remote->output = output;
     remote->dirty = true;
     wlr_cursor_map_input_to_output(remote->server->cursor, &remote->pointer.base,
+                                   output ? output->wlr_output : NULL);
+    wlr_cursor_map_input_to_output(remote->server->cursor, &remote->touch.base,
                                    output ? output->wlr_output : NULL);
     update_tap(remote);
     publish_outputs(remote);
@@ -521,17 +916,21 @@ static uint8_t *frame_buffer(struct remote *remote, size_t size) {
     return remote->pixels;
 }
 
-/* Push the oldest finished readback; whether any is still on its way. */
+/* Push the oldest finished readback or zero-copy DMA-BUF frame; whether any is still on its way. */
 static bool collect(struct remote *remote) {
     struct tap *tap = &remote->tap;
+    reclaim_encoding_slots(tap);
     if (!server_gl_current(remote->server)) return false;
     for (;;) {
         pthread_mutex_lock(&tap->lock);
         struct slot *oldest = NULL;
+        int oldest_index = -1;
         for (int i = 0; i < SLOTS; i++) {
             struct slot *slot = &tap->slots[i];
-            if (slot->state == SLOT_FLIGHT && (!oldest || slot->sequence < oldest->sequence))
+            if (slot->state == SLOT_FLIGHT && (!oldest || slot->sequence < oldest->sequence)) {
                 oldest = slot;
+                oldest_index = i;
+            }
         }
         bool filling = false;
         for (int i = 0; i < SLOTS; i++) filling = filling || tap->slots[i].state == SLOT_FILLING;
@@ -540,23 +939,41 @@ static bool collect(struct remote *remote) {
         /* Slots in flight are the compositor's until freed: the tap takes only free ones. */
         GLenum status = glClientWaitSync(oldest->fence, 0, 0);
         if (status == GL_TIMEOUT_EXPIRED) return true;
+        bool pushed_hw = false;
         if (status != GL_WAIT_FAILED) {
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, oldest->buffer);
-            size_t size = stream_frame_size(oldest->format, oldest->width, oldest->height);
-            const void *mapped =
-                glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)size, GL_MAP_READ_BIT);
-            if (mapped && remote->viewers > 0) {
-                memcpy(frame_buffer(remote, size), mapped, size);
-                stream_push_frame(remote->stream, &remote->pixels, oldest->format, oldest->width,
-                                  oldest->height);
+            if (oldest->is_hw) {
+                if (remote->viewers > 0) {
+                    pushed_hw = stream_push_hw_frame(remote->stream, oldest->hw_pool_id,
+                                                     oldest_index, oldest->width, oldest->height);
+                }
+            } else {
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, oldest->buffer);
+                size_t size = stream_frame_size(oldest->format, oldest->width, oldest->height);
+                const void *mapped =
+                    glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)size, GL_MAP_READ_BIT);
+                if (mapped && remote->viewers > 0) {
+                    memcpy(frame_buffer(remote, size), mapped, size);
+                    stream_push_frame(remote->stream, &remote->pixels, oldest->format,
+                                      oldest->width, oldest->height);
+                }
+                if (mapped) glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             }
-            if (mapped) glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         }
         glDeleteSync(oldest->fence);
         pthread_mutex_lock(&tap->lock);
         oldest->fence = NULL;
-        oldest->state = SLOT_FREE;
+        if (pushed_hw) {
+            oldest->state = SLOT_ENCODING;
+        } else {
+            if (oldest->is_hw && status != GL_WAIT_FAILED && remote->viewers > 0 &&
+                tap->hw_active_pool_id == oldest->hw_pool_id) {
+                tap->hw_active_pool_id = 0;
+            }
+            oldest->state = SLOT_FREE;
+            oldest->is_hw = false;
+            oldest->hw_pool_id = 0;
+        }
         pthread_mutex_unlock(&tap->lock);
     }
 }
@@ -687,6 +1104,18 @@ void remote_cursor(struct server *server, const char *name) {
     if (!remote || !strcmp(remote->cursor, name)) return;
     snprintf(remote->cursor, sizeof remote->cursor, "%s", name);
     stream_set_cursor(remote->stream, name);
+}
+
+void remote_input_kind(struct server *server, const char *kind) {
+    struct remote *remote = server->remote;
+    if (!remote || !kind || !strcmp(remote->input_kind, kind)) return;
+    snprintf(remote->input_kind, sizeof remote->input_kind, "%s", kind);
+    stream_set_input_kind(remote->stream, kind);
+}
+
+void remote_touch_feedback(struct server *server, const char *kind) {
+    struct remote *remote = server->remote;
+    if (remote && remote->viewers > 0) stream_set_touch_feedback(remote->stream, kind);
 }
 
 void remote_clipboard(struct server *server, const char *text, size_t length) {
@@ -1101,6 +1530,26 @@ static int env_int(const char *name, int fallback) {
     return value && *value ? atoi(value) : fallback;
 }
 
+static void query_egl_drm_node(struct server *server, EGLDisplay *out_dpy, char *out_node,
+                               size_t node_size) {
+    *out_dpy = EGL_NO_DISPLAY;
+    out_node[0] = '\0';
+    struct wlr_egl *egl = wlr_gles2_renderer_get_egl(server->wlr_renderer);
+    if (!egl) return;
+    EGLDisplay dpy = wlr_egl_get_display(egl);
+    *out_dpy = dpy;
+    if (dpy == EGL_NO_DISPLAY) return;
+    PFNEGLQUERYDISPLAYATTRIBEXTPROC query_attrib =
+        (PFNEGLQUERYDISPLAYATTRIBEXTPROC)eglGetProcAddress("eglQueryDisplayAttribEXT");
+    PFNEGLQUERYDEVICESTRINGEXTPROC query_dev_str =
+        (PFNEGLQUERYDEVICESTRINGEXTPROC)eglGetProcAddress("eglQueryDeviceStringEXT");
+    if (!query_attrib || !query_dev_str) return;
+    EGLAttrib dev = 0;
+    if (!query_attrib(dpy, EGL_DEVICE_EXT, &dev) || !dev) return;
+    const char *node = query_dev_str((EGLDeviceEXT)dev, EGL_DRM_RENDER_NODE_FILE_EXT);
+    if (node && *node) snprintf(out_node, node_size, "%s", node);
+}
+
 void remote_init(struct server *server, const char *listen, const char *token) {
     /* PORT, or ADDRESS:PORT; an IPv6 address goes in brackets. */
     char address[256] = "";
@@ -1119,6 +1568,10 @@ void remote_init(struct server *server, const char *listen, const char *token) {
         wlr_log(WLR_ERROR, "remote: %s names no port; remote access is off", listen);
         return;
     }
+    EGLDisplay egl_display = EGL_NO_DISPLAY;
+    char drm_node[128] = "";
+    query_egl_drm_node(server, &egl_display, drm_node, sizeof drm_node);
+    if (drm_node[0]) wlr_log(WLR_INFO, "remote: EGL render node %s", drm_node);
     int fps = CLAMP(env_int("PROSCENIUM_REMOTE_FPS", 60), 1, 240);
     struct stream_options options = {
         .address = address,
@@ -1129,6 +1582,7 @@ void remote_init(struct server *server, const char *listen, const char *token) {
         .origins = getenv("PROSCENIUM_REMOTE_ORIGINS"),
         .cert_path = getenv("PROSCENIUM_REMOTE_CERT"),
         .key_path = getenv("PROSCENIUM_REMOTE_KEY"),
+        .drm_node = drm_node[0] ? drm_node : NULL,
     };
     struct stream *stream = stream_create(&options);
     if (!stream) {
@@ -1143,8 +1597,14 @@ void remote_init(struct server *server, const char *listen, const char *token) {
     remote->max_height = REMOTE_HEIGHT;
     remote->interval = 1.0 / fps;
     pthread_mutex_init(&remote->tap.lock, NULL);
+    remote->tap.stream = stream;
+    remote->tap.egl_display = egl_display;
     remote->tap.interval = remote->interval;
     remote->tap.last = -INFINITY;
+    for (int i = 0; i < SLOTS; i++) {
+        remote->tap.hw_pending_slots[i].y.fd = -1;
+        remote->tap.hw_pending_slots[i].uv.fd = -1;
+    }
     const char *wanted = getenv("PROSCENIUM_REMOTE_OUTPUT");
     if (wanted) snprintf(remote->wanted, sizeof remote->wanted, "%s", wanted);
     remote->readable = wl_event_loop_add_fd(server->loop, stream_get_fd(stream), WL_EVENT_READABLE,
@@ -1176,6 +1636,9 @@ void remote_finish(struct server *server) {
     stream_destroy(remote->stream);
     release_targets(remote);
     if (server_gl_current(server)) server_render(server, tap_release, &remote->tap);
+    pthread_mutex_lock(&remote->tap.lock);
+    close_pending_hw_fds_locked(&remote->tap);
+    pthread_mutex_unlock(&remote->tap.lock);
     pthread_mutex_destroy(&remote->tap.lock);
     free(remote->pixels);
     free(remote);

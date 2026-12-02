@@ -50,9 +50,20 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_drm.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
+
+#ifndef DRM_FORMAT_R8
+#define DRM_FORMAT_R8 0x20203852u
+#endif
+#ifndef DRM_FORMAT_GR88
+#define DRM_FORMAT_GR88 0x38385247u
+#endif
+#ifndef DRM_FORMAT_MOD_INVALID
+#define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
+#endif
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -153,7 +164,21 @@ struct client {
     int generation;
     bool needs_key, paused;
     int max_width, max_height, fps, bitrate;
+    uint32_t id;
+    int wanted_width, wanted_height;
+    double wanted_scale;
+    bool wants_resize;
+    double last_input_at;
     double last_rx;
+};
+
+struct hw_pool {
+    uint64_t id;
+    int width, height;
+    AVBufferRef *frames_ctx;
+    AVFrame *va_frames[STREAM_HW_SLOTS];
+    uint32_t in_use_mask;
+    int refs;
 };
 
 struct encoder {
@@ -162,11 +187,13 @@ struct encoder {
     AVBufferRef *device, *frames;
     AVFrame *frame, *hardware;
     AVPacket *packet;
+    struct hw_pool *hw_pool;
+    bool zero_copy;
     /* Into the encoder's format from `input`, unless they are the same. */
     struct SwsContext *scale;
     enum stream_format input;
     int width, height;
-    int requested_bitrate, fps;
+    int requested_bitrate, actual_bitrate_kbps, fps;
     int64_t last_pts;
     /* The newest parameter sets, Annex B, put before keyframes that come without them. */
     uint8_t headers[512];
@@ -182,6 +209,11 @@ struct stream {
     char url[64];
     char token[256];
     char origins[1024];
+    char drm_node[128];
+
+    pthread_mutex_t hw_lock;
+    AVBufferRef *vaapi_device;
+    bool vaapi_unavailable;
 
     pthread_mutex_t lock;
     /* Under the lock: the newest frame not yet taken, a spare buffer, events for the owner,
@@ -190,6 +222,12 @@ struct stream {
     int pending_width, pending_height;
     enum stream_format pending_format;
     size_t pending_size;
+    /* Zero-copy VA-API surface pool shared between compositor tap and encoder thread. */
+    uint64_t hw_pool_seq;
+    struct hw_pool *current_hw_pool;
+    struct hw_pool *pending_hw_pool;
+    int pending_hw_slot;
+    bool vaapi_failed;
     /* When the pending frame was pushed, and the work frame (now_seconds). */
     double pending_at;
     size_t spare_size;
@@ -197,6 +235,10 @@ struct stream {
     size_t event_count, event_capacity;
     char cursor[32];
     bool cursor_changed, quit;
+    char input_kind[16];
+    bool input_kind_changed;
+    char touch_feedback[24];
+    bool touch_feedback_changed;
     struct stream_output_info shared_outputs[STREAM_MAX_OUTPUTS];
     int shared_output_count;
     char shared_active[64];
@@ -206,11 +248,21 @@ struct stream {
     bool clipboard_changed;
     char info_encoder[32], info_codec[32];
     int info_width, info_height;
+    bool info_zero_copy;
 
     /* The thread's own. */
     struct client clients[MAX_CLIENTS];
     int client_count, viewers, active_viewers;
     int effective_max_w, effective_max_h, effective_fps, effective_bitrate;
+    uint32_t next_client_id;
+    uint32_t controller_id;
+    bool size_locked;
+    int last_resized_w, last_resized_h;
+    double last_resized_scale;
+    double adaptive_scale;
+    double last_congestion_at;
+    double last_recovery_at;
+    double last_bitrate_change_at;
     struct stream_output_info outputs[STREAM_MAX_OUTPUTS];
     int output_count;
     char active_output[64];
@@ -219,6 +271,9 @@ struct stream {
     enum stream_format work_format;
     double work_at;
     size_t work_size;
+    struct hw_pool *work_hw_pool;
+    int work_hw_slot;
+    bool work_is_hw;
     bool have_frame;
     struct encoder *encoder;
     /* Encoders that failed to open or encode, by index in `candidates`. */
@@ -229,8 +284,23 @@ struct stream {
     bool key_wanted;
     double key_at;
     char cursor_shown[32];
+    char input_kind_shown[16];
     double started_at;
 };
+
+static void hw_pool_destroy(struct hw_pool *pool) {
+    if (!pool) return;
+    for (int i = 0; i < STREAM_HW_SLOTS; i++) {
+        av_frame_free(&pool->va_frames[i]);
+    }
+    av_buffer_unref(&pool->frames_ctx);
+    free(pool);
+}
+
+static struct hw_pool *hw_pool_unref_locked(struct hw_pool *pool) {
+    if (!pool) return NULL;
+    return --pool->refs == 0 ? pool : NULL;
+}
 
 /* Events for the owner. */
 
@@ -645,6 +715,71 @@ static void send_outputs(struct stream *stream, struct client *c) {
     strbuf_finish(&out);
 }
 
+static void send_session(struct stream *stream, struct client *single) {
+    for (int i = 0; i < stream->client_count; i++) {
+        struct client *c = &stream->clients[i];
+        if (single && c != single) continue;
+        if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush) continue;
+        char text[160];
+        snprintf(text, sizeof text,
+                 "{\"type\":\"session\",\"viewers\":%d,\"activeViewers\":%d,"
+                 "\"sizeLocked\":%s,\"isController\":%s}",
+                 stream->viewers, stream->active_viewers, stream->size_locked ? "true" : "false",
+                 (c->id != 0 && c->id == stream->controller_id) ? "true" : "false");
+        send_text(c, text);
+    }
+}
+
+static struct client *find_client_by_id(struct stream *stream, uint32_t id) {
+    if (!id) return NULL;
+    for (int i = 0; i < stream->client_count; i++) {
+        struct client *c = &stream->clients[i];
+        if (c->state == CLIENT_SOCKET && !c->dead && !c->close_after_flush && c->id == id) return c;
+    }
+    return NULL;
+}
+
+static void maybe_apply_resize(struct stream *stream, const struct client *c) {
+    if (stream->size_locked || !c || !c->wants_resize) return;
+    if (c->wanted_width < 320 || c->wanted_height < 320) return;
+    if (c->wanted_width == stream->last_resized_w && c->wanted_height == stream->last_resized_h &&
+        fabs(c->wanted_scale - stream->last_resized_scale) < 0.01)
+        return;
+    stream->last_resized_w = c->wanted_width;
+    stream->last_resized_h = c->wanted_height;
+    stream->last_resized_scale = c->wanted_scale;
+    post(stream, &(struct stream_event){.type = STREAM_EVENT_RESIZE,
+                                        .width = c->wanted_width,
+                                        .height = c->wanted_height,
+                                        .scale = c->wanted_scale});
+}
+
+static void ensure_controller(struct stream *stream) {
+    struct client *cur = find_client_by_id(stream, stream->controller_id);
+    if (cur && !cur->paused) return;
+    struct client *best = NULL;
+    for (int i = 0; i < stream->client_count; i++) {
+        struct client *c = &stream->clients[i];
+        if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush || c->paused) continue;
+        if (!best || c->last_input_at > best->last_input_at) best = c;
+    }
+    uint32_t next_id = best ? best->id : 0;
+    if (next_id != stream->controller_id) {
+        stream->controller_id = next_id;
+        if (best) maybe_apply_resize(stream, best);
+    }
+}
+
+static void note_client_activity(struct stream *stream, struct client *c) {
+    if (!c || c->state != CLIENT_SOCKET || c->dead || c->close_after_flush) return;
+    c->last_input_at = now_seconds();
+    if (!c->paused && c->id != stream->controller_id) {
+        stream->controller_id = c->id;
+        maybe_apply_resize(stream, c);
+        send_session(stream, NULL);
+    }
+}
+
 static void recompute_viewers_and_quality(struct stream *stream) {
     int active = 0;
     int max_w = 0, max_h = 0, fps = 0, bitrate = 0;
@@ -679,11 +814,16 @@ static void recompute_viewers_and_quality(struct stream *stream) {
         stream->effective_max_h = 1600;
         stream->effective_fps = stream->fps;
         stream->effective_bitrate = stream->bitrate;
+        stream->adaptive_scale = 1.0;
+        stream->last_resized_w = stream->last_resized_h = 0;
+        stream->last_resized_scale = 0;
     }
     if (active != stream->active_viewers) {
         stream->active_viewers = active;
         post(stream, &(struct stream_event){.type = STREAM_EVENT_VIEWERS, .viewers = active});
     }
+    ensure_controller(stream);
+    send_session(stream, NULL);
 }
 
 /* Ask for a keyframe: at once for a viewer that just joined, else no sooner than KEY_INTERVAL
@@ -703,10 +843,20 @@ static void upgraded(struct stream *stream, struct client *c) {
     c->needs_key = true;
     c->paused = false;
     c->max_width = c->max_height = c->fps = c->bitrate = 0;
+    c->id = ++stream->next_client_id;
+    c->wanted_width = c->wanted_height = 0;
+    c->wanted_scale = 1.0;
+    c->wants_resize = false;
+    c->last_input_at = 0;
     stream->viewers++;
     if (stream->cursor_shown[0]) {
         char text[96];
         snprintf(text, sizeof text, "{\"type\":\"cursor\",\"name\":\"%s\"}", stream->cursor_shown);
+        send_text(c, text);
+    }
+    if (stream->input_kind_shown[0]) {
+        char text[64];
+        snprintf(text, sizeof text, "{\"type\":\"input\",\"kind\":\"%s\"}", stream->input_kind_shown);
         send_text(c, text);
     }
     if (stream->output_count > 0) send_outputs(stream, c);
@@ -739,6 +889,7 @@ static void handle_info(struct stream *stream, struct client *c, const char *ori
         snprintf(enc, sizeof enc, "%s", stream->info_encoder);
         snprintf(codec, sizeof codec, "%s", stream->info_codec);
         int width = stream->info_width, height = stream->info_height;
+        bool zero_copy = stream->info_zero_copy;
         pthread_mutex_unlock(&stream->lock);
 
         write_outputs_json(&w, outputs, count, active);
@@ -747,6 +898,8 @@ static void handle_info(struct stream *stream, struct client *c, const char *ori
         json_key(&w, "encoder");
         if (enc[0]) json_string(&w, enc);
         else json_null(&w);
+        json_key(&w, "zeroCopy");
+        json_bool(&w, zero_copy);
         json_key(&w, "codec");
         if (codec[0]) json_string(&w, codec);
         else json_null(&w);
@@ -896,9 +1049,10 @@ static uint32_t read_u32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-static void handle_input(struct stream *stream, const uint8_t *m, size_t length) {
+static void handle_input(struct stream *stream, struct client *c, const uint8_t *m, size_t length) {
     if (length < 12) return;
     struct stream_event event = {0};
+    bool intentional = false;
     switch (m[0]) {
     case INPUT_MOTION:
         event.type = STREAM_EVENT_MOTION;
@@ -911,6 +1065,7 @@ static void handle_input(struct stream *stream, const uint8_t *m, size_t length)
         event.pressed = m[1];
         /* BTN_MOUSE to BTN_TASK. */
         if (event.code < 0x110 || event.code > 0x117) return;
+        intentional = event.pressed;
         break;
     case INPUT_SCROLL:
         event.type = STREAM_EVENT_SCROLL;
@@ -918,6 +1073,7 @@ static void handle_input(struct stream *stream, const uint8_t *m, size_t length)
         event.dt_ms = read_u16(m + 2);
         event.dx = CLAMP(read_float(m + 4), -10000, 10000);
         event.dy = CLAMP(read_float(m + 8), -10000, 10000);
+        intentional = event.dx != 0 || event.dy != 0;
         break;
     case INPUT_TOUCH:
         if (m[1] > STREAM_CANCEL) return;
@@ -927,6 +1083,7 @@ static void handle_input(struct stream *stream, const uint8_t *m, size_t length)
         event.dt_ms = m[3];
         event.x = CLAMP(read_float(m + 4), 0, 1);
         event.y = CLAMP(read_float(m + 8), 0, 1);
+        intentional = event.phase == STREAM_BEGIN;
         break;
     case INPUT_KEY:
         event.type = STREAM_EVENT_KEY;
@@ -935,6 +1092,7 @@ static void handle_input(struct stream *stream, const uint8_t *m, size_t length)
         /* Keys, not buttons: below BTN_MISC, or KEY_OK and above. */
         if (event.code == 0 || (event.code >= 0x100 && event.code < 0x160) || event.code > 0x2ff)
             return;
+        intentional = event.pressed;
         break;
     case INPUT_RELEASE: event.type = STREAM_EVENT_RELEASE; break;
     case INPUT_SWIPE:
@@ -942,6 +1100,7 @@ static void handle_input(struct stream *stream, const uint8_t *m, size_t length)
         if (m[1] > STREAM_CANCEL || m[2] < 2 || m[2] > 5) return;
         event.phase = m[1];
         event.fingers = m[2];
+        intentional = event.phase == STREAM_BEGIN;
         if (m[0] == INPUT_SWIPE) {
             event.type = STREAM_EVENT_SWIPE;
             event.dx = CLAMP(read_float(m + 4), -10000, 10000);
@@ -958,6 +1117,7 @@ static void handle_input(struct stream *stream, const uint8_t *m, size_t length)
     case INPUT_KEYFRAME: request_key(stream, false); return;
     default: return;
     }
+    if (intentional) note_client_activity(stream, c);
     post(stream, &event);
 }
 
@@ -991,17 +1151,33 @@ static void handle_control(struct stream *stream, struct client *c, const uint8_
         double scale = sv && sv->type == JSON_NUMBER && isfinite(sv->number) ? sv->number : 1.0;
         if (json_integer(json_given(doc.root, "width"), 320, 3840, &w) &&
             json_integer(json_given(doc.root, "height"), 320, 2160, &h)) {
-            post(stream, &(struct stream_event){.type = STREAM_EVENT_RESIZE,
-                                                .width = (int)w,
-                                                .height = (int)h,
-                                                .scale = CLAMP(scale, 1.0, 3.0)});
+            c->wanted_width = (int)w;
+            c->wanted_height = (int)h;
+            c->wanted_scale = CLAMP(scale, 1.0, 3.0);
+            c->wants_resize = true;
+            ensure_controller(stream);
+            if (c->id == stream->controller_id) maybe_apply_resize(stream, c);
+        } else {
+            c->wants_resize = false;
         }
         apply_client_quality(stream, c, doc.root);
     } else if (json_is_string(type, "quality")) {
         apply_client_quality(stream, c, doc.root);
+    } else if (json_is_string(type, "lockSize")) {
+        const struct json_value *lv = json_given(doc.root, "locked");
+        bool locked = lv && lv->type == JSON_TRUE;
+        if (locked != stream->size_locked) {
+            stream->size_locked = locked;
+            if (!locked) {
+                struct client *ctrl = find_client_by_id(stream, stream->controller_id);
+                if (ctrl) maybe_apply_resize(stream, ctrl);
+            }
+            send_session(stream, NULL);
+        }
     } else if (json_is_string(type, "text")) {
         const struct json_value *tv = json_given(doc.root, "text");
         if (tv && tv->type == JSON_STRING && tv->string.length > 0 && tv->string.length <= 4096) {
+            note_client_activity(stream, c);
             char *copy = xmalloc(tv->string.length + 1);
             memcpy(copy, tv->string.chars, tv->string.length);
             copy[tv->string.length] = '\0';
@@ -1082,7 +1258,7 @@ static void read_messages(struct stream *stream, struct client *c) {
                 snprintf(pong, sizeof pong, "{\"type\":\"pong\",\"id\":%u}", read_u32(message + 4));
                 send_text(c, pong);
             } else {
-                handle_input(stream, message, (size_t)length);
+                handle_input(stream, c, message, (size_t)length);
             }
             break;
         case 0x8:
@@ -1202,7 +1378,7 @@ static const char *const candidates[] = {
 };
 #define CANDIDATES (int)(sizeof candidates / sizeof *candidates)
 
-static void close_encoder(struct encoder *e) {
+static void close_encoder(struct stream *stream, struct encoder *e) {
     if (!e) return;
     avcodec_free_context(&e->context);
     av_buffer_unref(&e->frames);
@@ -1211,7 +1387,26 @@ static void close_encoder(struct encoder *e) {
     av_frame_free(&e->hardware);
     av_packet_free(&e->packet);
     sws_freeContext(e->scale);
+    if (e->hw_pool) {
+        pthread_mutex_lock(&stream->lock);
+        struct hw_pool *dead = hw_pool_unref_locked(e->hw_pool);
+        pthread_mutex_unlock(&stream->lock);
+        hw_pool_destroy(dead);
+    }
     free(e);
+}
+
+static void release_work_hw(struct stream *stream) {
+    if (!stream->work_hw_pool) return;
+    pthread_mutex_lock(&stream->lock);
+    if (stream->work_hw_slot >= 0 && stream->work_hw_slot < STREAM_HW_SLOTS)
+        stream->work_hw_pool->in_use_mask &= ~(1u << stream->work_hw_slot);
+    struct hw_pool *dead = hw_pool_unref_locked(stream->work_hw_pool);
+    pthread_mutex_unlock(&stream->lock);
+    stream->work_hw_pool = NULL;
+    stream->work_hw_slot = -1;
+    stream->work_is_hw = false;
+    hw_pool_destroy(dead);
 }
 
 /* The software format NAME takes frames in: NV12 if it can, else planar 4:2:0. */
@@ -1294,7 +1489,8 @@ static bool init_encoder_context(struct encoder *e, const AVCodec *codec, int wi
     return true;
 }
 
-static struct encoder *open_encoder(struct stream *stream, int index, int width, int height) {
+static struct encoder *open_encoder(struct stream *stream, int index, int width, int height,
+                                    int target_kbps) {
     const char *name = candidates[index];
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
     if (!codec) return NULL;
@@ -1305,26 +1501,46 @@ static struct encoder *open_encoder(struct stream *stream, int index, int width,
     int req_bitrate = stream->effective_bitrate > 0 ? stream->effective_bitrate : stream->bitrate;
     int target_fps = CLAMP(stream->effective_fps > 0 ? stream->effective_fps : stream->fps, 1, 240);
     e->requested_bitrate = req_bitrate;
+    e->actual_bitrate_kbps = target_kbps;
     e->fps = target_fps;
     e->last_pts = -1;
-    int bitrate = req_bitrate > 0 ? req_bitrate * 1000
-                                  : (int)CLAMP((double)width * height * target_fps / 12, 2e6, 4e7);
+    int bitrate = target_kbps * 1000;
     enum AVPixelFormat software = input_format(codec);
     bool vaapi = !strcmp(name, "h264_vaapi");
     if (vaapi) {
         software = AV_PIX_FMT_NV12;
-        if (av_hwdevice_ctx_create(&e->device, AV_HWDEVICE_TYPE_VAAPI, NULL, NULL, 0) < 0) {
-            wlr_log(WLR_INFO, "remote: no VA-API device for %s", name);
-            goto fail;
+        if (stream->work_is_hw && stream->work_hw_pool && stream->work_hw_pool->width == width &&
+            stream->work_hw_pool->height == height) {
+            pthread_mutex_lock(&stream->hw_lock);
+            if (stream->vaapi_device) e->device = av_buffer_ref(stream->vaapi_device);
+            pthread_mutex_unlock(&stream->hw_lock);
+            if (!e->device) goto fail;
+            e->frames = av_buffer_ref(stream->work_hw_pool->frames_ctx);
+            if (!e->frames) goto fail;
+            pthread_mutex_lock(&stream->lock);
+            stream->work_hw_pool->refs++;
+            e->hw_pool = stream->work_hw_pool;
+            pthread_mutex_unlock(&stream->lock);
+            e->zero_copy = true;
+        } else {
+            const char *node = stream->drm_node[0] ? stream->drm_node : NULL;
+            pthread_mutex_lock(&stream->hw_lock);
+            if (stream->vaapi_device) e->device = av_buffer_ref(stream->vaapi_device);
+            pthread_mutex_unlock(&stream->hw_lock);
+            if (!e->device &&
+                av_hwdevice_ctx_create(&e->device, AV_HWDEVICE_TYPE_VAAPI, node, NULL, 0) < 0) {
+                wlr_log(WLR_INFO, "remote: no VA-API device for %s", name);
+                goto fail;
+            }
+            e->frames = av_hwframe_ctx_alloc(e->device);
+            AVHWFramesContext *frames = (AVHWFramesContext *)e->frames->data;
+            frames->format = AV_PIX_FMT_VAAPI;
+            frames->sw_format = AV_PIX_FMT_NV12;
+            frames->width = width;
+            frames->height = height;
+            frames->initial_pool_size = 4;
+            if (av_hwframe_ctx_init(e->frames) < 0) goto fail;
         }
-        e->frames = av_hwframe_ctx_alloc(e->device);
-        AVHWFramesContext *frames = (AVHWFramesContext *)e->frames->data;
-        frames->format = AV_PIX_FMT_VAAPI;
-        frames->sw_format = AV_PIX_FMT_NV12;
-        frames->width = width;
-        frames->height = height;
-        frames->initial_pool_size = 4;
-        if (av_hwframe_ctx_init(e->frames) < 0) goto fail;
     }
     /* Prefer Constrained Baseline Level 4.2 (avc1.42e02a) for universal mobile MediaCodec HW
      * decoding, falling back gracefully if an encoder requires higher level or auto profile. */
@@ -1337,16 +1553,18 @@ static struct encoder *open_encoder(struct stream *stream, int index, int width,
         goto fail;
     }
     AVCodecContext *c = e->context;
-    e->frame = av_frame_alloc();
-    e->frame->format = software;
-    e->frame->width = width;
-    e->frame->height = height;
-    e->frame->color_range = AVCOL_RANGE_MPEG;
-    e->frame->colorspace = AVCOL_SPC_BT709;
-    e->frame->color_primaries = AVCOL_PRI_BT709;
-    e->frame->color_trc = AVCOL_TRC_BT709;
-    if (av_frame_get_buffer(e->frame, 0) < 0) goto fail;
-    if (vaapi) e->hardware = av_frame_alloc();
+    if (!e->zero_copy) {
+        e->frame = av_frame_alloc();
+        e->frame->format = software;
+        e->frame->width = width;
+        e->frame->height = height;
+        e->frame->color_range = AVCOL_RANGE_MPEG;
+        e->frame->colorspace = AVCOL_SPC_BT709;
+        e->frame->color_primaries = AVCOL_PRI_BT709;
+        e->frame->color_trc = AVCOL_TRC_BT709;
+        if (av_frame_get_buffer(e->frame, 0) < 0) goto fail;
+        if (vaapi) e->hardware = av_frame_alloc();
+    }
     e->packet = av_packet_alloc();
     e->input = -1;
     if (c->extradata_size > 0 && (size_t)c->extradata_size <= sizeof e->headers &&
@@ -1354,9 +1572,10 @@ static struct encoder *open_encoder(struct stream *stream, int index, int width,
         memcpy(e->headers, c->extradata, (size_t)c->extradata_size);
         e->headers_length = (size_t)c->extradata_size;
     }
+    stream->last_bitrate_change_at = now_seconds();
     return e;
 fail:
-    close_encoder(e);
+    close_encoder(stream, e);
     return NULL;
 }
 
@@ -1446,6 +1665,8 @@ static void deliver(struct stream *stream, struct encoder *e, const AVPacket *pa
         json_int(&w, e->height);
         json_key(&w, "encoder");
         json_string(&w, e->name);
+        json_key(&w, "zeroCopy");
+        json_bool(&w, e->zero_copy);
         json_key(&w, "fps");
         json_int(&w, e->fps);
         json_key(&w, "bitrate");
@@ -1471,6 +1692,7 @@ static void deliver(struct stream *stream, struct encoder *e, const AVPacket *pa
             snprintf(stream->info_codec, sizeof stream->info_codec, "%s", e->codec);
             stream->info_width = e->width;
             stream->info_height = e->height;
+            stream->info_zero_copy = e->zero_copy;
             pthread_mutex_unlock(&stream->lock);
         }
         strbuf_finish(&cfg);
@@ -1494,23 +1716,27 @@ static void deliver(struct stream *stream, struct encoder *e, const AVPacket *pa
     }
     memcpy(message + at, packet->data, (size_t)packet->size);
     /* BACKLOG_SECONDS of video at the target rate, in bytes: how much a viewer may have queued. */
-    size_t backlog = (size_t)(BACKLOG_SECONDS * e->context->bit_rate / 8);
+    size_t backlog = MAX((size_t)32768, (size_t)(BACKLOG_SECONDS * e->context->bit_rate / 8));
+    bool congested = false, heavy_queue = false;
     for (int i = 0; i < stream->client_count; i++) {
         struct client *c = &stream->clients[i];
         if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush || c->paused) continue;
         size_t queued = client_queued_bytes(c);
+        if (queued > (backlog * 7) / 10) heavy_queue = true;
         if (!key) {
             if (c->needs_key || c->generation != stream->generation) continue;
             if (queued > backlog) {
                 /* Behind: skip to the next keyframe rather than fall further back. */
                 c->needs_key = true;
                 request_key(stream, false);
+                congested = true;
                 continue;
             }
         } else {
             if (queued > backlog + length) {
                 c->needs_key = true;
                 request_key(stream, false);
+                congested = true;
                 continue;
             }
             if (c->generation != stream->generation) {
@@ -1520,6 +1746,19 @@ static void deliver(struct stream *stream, struct encoder *e, const AVPacket *pa
             c->needs_key = false;
         }
         send_frame(c, 0x2, message, length);
+    }
+    double now = now_seconds();
+    if (congested || heavy_queue) {
+        if (now - stream->last_congestion_at >= 2.0) {
+            double factor = congested ? 0.72 : 0.85;
+            stream->adaptive_scale = MAX(0.30, stream->adaptive_scale * factor);
+            stream->last_congestion_at = now;
+            stream->last_recovery_at = now;
+        }
+    } else if (stream->adaptive_scale < 0.999 && now - stream->last_recovery_at >= 4.5 &&
+               now - stream->last_congestion_at >= 4.5) {
+        stream->adaptive_scale = MIN(1.0, stream->adaptive_scale + 0.12);
+        stream->last_recovery_at = now;
     }
     free(message);
 }
@@ -1563,16 +1802,22 @@ static bool fill_frame(struct stream *stream, struct encoder *e) {
 
 static bool encode(struct stream *stream, bool force_key) {
     struct encoder *e = stream->encoder;
-    if (av_frame_make_writable(e->frame) < 0 || !fill_frame(stream, e)) return false;
     int64_t pts = (int64_t)(1000 * (now_seconds() - stream->started_at));
     e->last_pts = pts = MAX(pts, e->last_pts + 1);
-    AVFrame *frame = e->frame;
-    if (e->hardware) {
-        av_frame_unref(e->hardware);
-        if (av_hwframe_get_buffer(e->frames, e->hardware, 0) < 0 ||
-            av_hwframe_transfer_data(e->hardware, e->frame, 0) < 0)
-            return false;
-        frame = e->hardware;
+    AVFrame *frame = NULL;
+    if (stream->work_is_hw && e->zero_copy && e->hw_pool == stream->work_hw_pool &&
+        stream->work_hw_slot >= 0 && stream->work_hw_slot < STREAM_HW_SLOTS) {
+        frame = stream->work_hw_pool->va_frames[stream->work_hw_slot];
+    } else {
+        if (!e->frame || av_frame_make_writable(e->frame) < 0 || !fill_frame(stream, e)) return false;
+        frame = e->frame;
+        if (e->hardware) {
+            av_frame_unref(e->hardware);
+            if (av_hwframe_get_buffer(e->frames, e->hardware, 0) < 0 ||
+                av_hwframe_transfer_data(e->hardware, e->frame, 0) < 0)
+                return false;
+            frame = e->hardware;
+        }
     }
     frame->pts = pts;
     frame->pict_type = force_key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -1598,10 +1843,33 @@ static void encode_current(struct stream *stream) {
     int width = stream->work_width, height = stream->work_height;
     int req_bitrate = stream->effective_bitrate > 0 ? stream->effective_bitrate : stream->bitrate;
     int target_fps = CLAMP(stream->effective_fps > 0 ? stream->effective_fps : stream->fps, 1, 240);
+    int base_kbps = req_bitrate > 0
+                        ? req_bitrate
+                        : (int)CLAMP((double)width * height * target_fps / 12000.0, 2000, 40000);
+    double scale = CLAMP(stream->adaptive_scale > 0 ? stream->adaptive_scale : 1.0, 0.30, 1.0);
+    int target_kbps = CLAMP((int)lround(base_kbps * scale), 600, 40000);
     struct encoder *e = stream->encoder;
-    if (e && (e->width != width || e->height != height || e->requested_bitrate != req_bitrate ||
-              e->fps != target_fps)) {
-        close_encoder(e);
+    bool need_reopen = false;
+    if (e) {
+        if (e->width != width || e->height != height || e->fps != target_fps) {
+            need_reopen = true;
+        } else if (stream->work_is_hw && (!e->zero_copy || e->hw_pool != stream->work_hw_pool)) {
+            need_reopen = true;
+        } else if (!stream->work_is_hw && e->zero_copy) {
+            need_reopen = true;
+        } else {
+            int diff = abs(target_kbps - e->actual_bitrate_kbps);
+            double since = now_seconds() - stream->last_bitrate_change_at;
+            bool sharp_drop =
+                target_kbps < e->actual_bitrate_kbps && diff >= MAX(300, e->actual_bitrate_kbps / 4);
+            bool meaningful = diff >= MAX(250, e->actual_bitrate_kbps / 6);
+            if ((sharp_drop && since >= 1.5) || (meaningful && since >= 2.5)) {
+                need_reopen = true;
+            }
+        }
+    }
+    if (need_reopen) {
+        close_encoder(stream, e);
         stream->encoder = e = NULL;
     }
     const char *forced = getenv("PROSCENIUM_REMOTE_ENCODER");
@@ -1610,13 +1878,27 @@ static void encode_current(struct stream *stream) {
             for (int i = 0; i < CANDIDATES && !stream->encoder; i++) {
                 if (stream->failed & (1u << i)) continue;
                 if (forced && *forced && strcmp(forced, candidates[i])) continue;
-                stream->encoder = open_encoder(stream, i, width, height);
-                if (!stream->encoder) stream->failed |= 1u << i;
-                else
-                    wlr_log(WLR_INFO, "remote: encoding %dx%d with %s", width, height,
-                            candidates[i]);
+                /* Zero-copy frames hold VA-API surfaces; only h264_vaapi can consume them directly. */
+                if (stream->work_is_hw && strcmp(candidates[i], "h264_vaapi")) continue;
+                stream->encoder = open_encoder(stream, i, width, height, target_kbps);
+                if (!stream->encoder) {
+                    stream->failed |= 1u << i;
+                } else {
+                    wlr_log(WLR_INFO, "remote: encoding %dx%d @ %d kbps with %s%s", width, height,
+                            target_kbps, candidates[i],
+                            stream->encoder->zero_copy ? " (zero-copy DMA-BUF)" : "");
+                }
             }
             if (!stream->encoder) {
+                if (stream->work_is_hw) {
+                    /* VA-API could not encode the zero-copy pool: signal remote.c to fall back cleanly. */
+                    pthread_mutex_lock(&stream->lock);
+                    stream->vaapi_failed = true;
+                    pthread_mutex_unlock(&stream->lock);
+                    release_work_hw(stream);
+                    stream->have_frame = false;
+                    return;
+                }
                 if (!(stream->failed & (1u << 31)))
                     wlr_log(WLR_ERROR, "remote: no H.264 encoder works%s%s",
                             forced ? " of PROSCENIUM_REMOTE_ENCODER=" : "", forced ? forced : "");
@@ -1633,18 +1915,52 @@ static void encode_current(struct stream *stream) {
         }
         if (encode(stream, key)) return;
         /* It broke while encoding: the next one takes over. */
+        bool was_vaapi = !strcmp(stream->encoder->name, "h264_vaapi");
         for (int i = 0; i < CANDIDATES; i++) {
             if (candidates[i] == stream->encoder->name) stream->failed |= 1u << i;
         }
-        close_encoder(stream->encoder);
+        close_encoder(stream, stream->encoder);
         stream->encoder = NULL;
+        if (was_vaapi && stream->work_is_hw) {
+            pthread_mutex_lock(&stream->lock);
+            stream->vaapi_failed = true;
+            pthread_mutex_unlock(&stream->lock);
+            release_work_hw(stream);
+            stream->have_frame = false;
+            return;
+        }
     }
 }
 
 static bool take_frame(struct stream *stream) {
+    struct hw_pool *dead = NULL;
     pthread_mutex_lock(&stream->lock);
-    bool taken = stream->pending != NULL;
-    if (taken) {
+    bool taken = false;
+    if (stream->pending_hw_pool != NULL) {
+        if (stream->work_hw_pool) {
+            if (stream->work_hw_slot >= 0 && stream->work_hw_slot < STREAM_HW_SLOTS)
+                stream->work_hw_pool->in_use_mask &= ~(1u << stream->work_hw_slot);
+            dead = hw_pool_unref_locked(stream->work_hw_pool);
+        }
+        stream->work_hw_pool = stream->pending_hw_pool;
+        stream->work_hw_slot = stream->pending_hw_slot;
+        stream->work_is_hw = true;
+        stream->work_width = stream->pending_width;
+        stream->work_height = stream->pending_height;
+        stream->work_at = stream->pending_at;
+        stream->pending_hw_pool = NULL;
+        stream->pending_hw_slot = -1;
+        stream->have_frame = true;
+        taken = true;
+    } else if (stream->pending != NULL) {
+        if (stream->work_hw_pool) {
+            if (stream->work_hw_slot >= 0 && stream->work_hw_slot < STREAM_HW_SLOTS)
+                stream->work_hw_pool->in_use_mask &= ~(1u << stream->work_hw_slot);
+            dead = hw_pool_unref_locked(stream->work_hw_pool);
+            stream->work_hw_pool = NULL;
+            stream->work_hw_slot = -1;
+        }
+        stream->work_is_hw = false;
         size_t size = stream->pending_size;
         if (stream->work) {
             free(stream->spare);
@@ -1659,8 +1975,10 @@ static bool take_frame(struct stream *stream) {
         stream->work_at = stream->pending_at;
         stream->pending = NULL;
         stream->have_frame = true;
+        taken = true;
     }
     pthread_mutex_unlock(&stream->lock);
+    hw_pool_destroy(dead);
     return taken;
 }
 
@@ -1673,6 +1991,37 @@ static void update_cursor(struct stream *stream) {
     if (!changed) return;
     char text[96];
     snprintf(text, sizeof text, "{\"type\":\"cursor\",\"name\":\"%s\"}", stream->cursor_shown);
+    for (int i = 0; i < stream->client_count; i++) {
+        if (stream->clients[i].state == CLIENT_SOCKET) send_text(&stream->clients[i], text);
+    }
+}
+
+static void update_input_kind(struct stream *stream) {
+    pthread_mutex_lock(&stream->lock);
+    bool changed = stream->input_kind_changed;
+    if (changed) {
+        snprintf(stream->input_kind_shown, sizeof stream->input_kind_shown, "%s", stream->input_kind);
+    }
+    stream->input_kind_changed = false;
+    pthread_mutex_unlock(&stream->lock);
+    if (!changed || !stream->input_kind_shown[0]) return;
+    char text[64];
+    snprintf(text, sizeof text, "{\"type\":\"input\",\"kind\":\"%s\"}", stream->input_kind_shown);
+    for (int i = 0; i < stream->client_count; i++) {
+        if (stream->clients[i].state == CLIENT_SOCKET) send_text(&stream->clients[i], text);
+    }
+}
+
+static void update_touch_feedback(struct stream *stream) {
+    char kind[24];
+    pthread_mutex_lock(&stream->lock);
+    bool changed = stream->touch_feedback_changed;
+    if (changed) snprintf(kind, sizeof kind, "%s", stream->touch_feedback);
+    stream->touch_feedback_changed = false;
+    pthread_mutex_unlock(&stream->lock);
+    if (!changed || !kind[0]) return;
+    char text[64];
+    snprintf(text, sizeof text, "{\"type\":\"touch\",\"kind\":\"%s\"}", kind);
     for (int i = 0; i < stream->client_count; i++) {
         if (stream->clients[i].state == CLIENT_SOCKET) send_text(&stream->clients[i], text);
     }
@@ -1770,6 +2119,8 @@ static void *run(void *data) {
             }
         }
         update_cursor(stream);
+        update_input_kind(stream);
+        update_touch_feedback(stream);
         update_shared_state(stream);
         /* A new frame, or the last again as the keyframe a viewer waits for on a still screen. */
         if (take_frame(stream)) {
@@ -1793,14 +2144,17 @@ static void *run(void *data) {
             if (stream->clients[i].dead) drop(stream, &stream->clients[i]);
         }
         /* With nobody watching the encoder lets the GPU go. */
-        if (stream->active_viewers == 0 && stream->encoder) {
-            close_encoder(stream->encoder);
+        if (stream->active_viewers == 0 && (stream->encoder || stream->work_hw_pool)) {
+            close_encoder(stream, stream->encoder);
             stream->encoder = NULL;
+            if (stream->work_is_hw) stream->have_frame = false;
+            release_work_hw(stream);
             stream->config[0] = '\0';
             pthread_mutex_lock(&stream->lock);
             stream->info_encoder[0] = '\0';
             stream->info_codec[0] = '\0';
             stream->info_width = stream->info_height = 0;
+            stream->info_zero_copy = false;
             pthread_mutex_unlock(&stream->lock);
         }
     }
@@ -1808,8 +2162,9 @@ static void *run(void *data) {
         stream->clients[0].state = CLIENT_HTTP;
         drop(stream, &stream->clients[0]);
     }
-    close_encoder(stream->encoder);
+    close_encoder(stream, stream->encoder);
     stream->encoder = NULL;
+    release_work_hw(stream);
     return NULL;
 }
 
@@ -1873,13 +2228,19 @@ struct stream *stream_create(const struct stream_options *options) {
     stream->effective_max_h = 1600;
     stream->effective_fps = stream->fps;
     stream->effective_bitrate = stream->bitrate;
+    stream->adaptive_scale = 1.0;
+    stream->pending_hw_slot = -1;
+    stream->work_hw_slot = -1;
     if (options->token && *options->token)
         snprintf(stream->token, sizeof stream->token, "%s", options->token);
     if (options->origins && *options->origins)
         snprintf(stream->origins, sizeof stream->origins, "%s", options->origins);
+    if (options->drm_node && *options->drm_node)
+        snprintf(stream->drm_node, sizeof stream->drm_node, "%s", options->drm_node);
     stream->started_at = now_seconds();
     snprintf(stream->url, sizeof stream->url, "http://localhost:%d/", options->port);
     pthread_mutex_init(&stream->lock, NULL);
+    pthread_mutex_init(&stream->hw_lock, NULL);
     stream->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     stream->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     stream->tls = make_tls(options);
@@ -1890,6 +2251,7 @@ struct stream *stream_create(const struct stream_options *options) {
         if (stream->event_fd >= 0) close(stream->event_fd);
         SSL_CTX_free(stream->tls);
         close(fd);
+        pthread_mutex_destroy(&stream->hw_lock);
         pthread_mutex_destroy(&stream->lock);
         free(stream);
         return NULL;
@@ -1923,12 +2285,24 @@ void stream_destroy(struct stream *stream) {
     close(stream->wake_fd);
     close(stream->event_fd);
     SSL_CTX_free(stream->tls);
+    if (stream->pending_hw_pool) {
+        struct hw_pool *dead = hw_pool_unref_locked(stream->pending_hw_pool);
+        stream->pending_hw_pool = NULL;
+        hw_pool_destroy(dead);
+    }
+    if (stream->current_hw_pool) {
+        struct hw_pool *dead = hw_pool_unref_locked(stream->current_hw_pool);
+        stream->current_hw_pool = NULL;
+        hw_pool_destroy(dead);
+    }
+    av_buffer_unref(&stream->vaapi_device);
     free(stream->pending);
     free(stream->spare);
     free(stream->work);
     free(stream->shared_clipboard);
     for (size_t i = 0; i < stream->event_count; i++) stream_event_finish(&stream->events[i]);
     free(stream->events);
+    pthread_mutex_destroy(&stream->hw_lock);
     pthread_mutex_destroy(&stream->lock);
     free(stream);
 }
@@ -1956,7 +2330,15 @@ bool stream_next_event(struct stream *stream, struct stream_event *event) {
 void stream_push_frame(struct stream *stream, uint8_t **pixels, enum stream_format format,
                        int width, int height) {
     size_t size = stream_frame_size(format, width, height);
+    struct hw_pool *dead_hw = NULL;
     pthread_mutex_lock(&stream->lock);
+    if (stream->pending_hw_pool) {
+        if (stream->pending_hw_slot >= 0 && stream->pending_hw_slot < STREAM_HW_SLOTS)
+            stream->pending_hw_pool->in_use_mask &= ~(1u << stream->pending_hw_slot);
+        dead_hw = hw_pool_unref_locked(stream->pending_hw_pool);
+        stream->pending_hw_pool = NULL;
+        stream->pending_hw_slot = -1;
+    }
     uint8_t *previous = stream->pending;
     size_t previous_size = stream->pending_size;
     stream->pending = *pixels;
@@ -1974,8 +2356,216 @@ void stream_push_frame(struct stream *stream, uint8_t **pixels, enum stream_form
         stream->spare = NULL;
     }
     pthread_mutex_unlock(&stream->lock);
+    hw_pool_destroy(dead_hw);
     *pixels = back ? back : xmalloc(size);
     wake(stream);
+}
+
+static void close_hw_slot_descs(struct stream_hw_slot_desc slots[STREAM_HW_SLOTS]) {
+    for (int i = 0; i < STREAM_HW_SLOTS; i++) {
+        if (slots[i].y.fd >= 0) close(slots[i].y.fd);
+        if (slots[i].uv.fd >= 0) close(slots[i].uv.fd);
+        slots[i].y.fd = slots[i].uv.fd = -1;
+    }
+}
+
+bool stream_hw_configure(struct stream *stream, int width, int height, uint64_t *pool_id,
+                         struct stream_hw_slot_desc slots[STREAM_HW_SLOTS]) {
+    if (!stream || width < 16 || height < 16 || (width & 1) || (height & 1)) return false;
+    for (int i = 0; i < STREAM_HW_SLOTS; i++) {
+        slots[i] = (struct stream_hw_slot_desc){.y = {.fd = -1}, .uv = {.fd = -1}};
+    }
+    const char *zc_env = getenv("PROSCENIUM_REMOTE_ZEROCOPY");
+    if (zc_env && !strcmp(zc_env, "0")) return false;
+    const char *forced = getenv("PROSCENIUM_REMOTE_ENCODER");
+    if (forced && *forced && strcmp(forced, "h264_vaapi")) return false;
+    if (!avcodec_find_encoder_by_name("h264_vaapi")) return false;
+
+    pthread_mutex_lock(&stream->lock);
+    bool vaapi_failed = stream->vaapi_failed;
+    pthread_mutex_unlock(&stream->lock);
+    if (vaapi_failed) return false;
+
+    pthread_mutex_lock(&stream->hw_lock);
+    if (stream->vaapi_unavailable) {
+        pthread_mutex_unlock(&stream->hw_lock);
+        return false;
+    }
+    if (!stream->vaapi_device) {
+        const char *node = stream->drm_node[0] ? stream->drm_node : NULL;
+        if (av_hwdevice_ctx_create(&stream->vaapi_device, AV_HWDEVICE_TYPE_VAAPI, node, NULL, 0) <
+            0) {
+            stream->vaapi_unavailable = true;
+            pthread_mutex_unlock(&stream->hw_lock);
+            return false;
+        }
+    }
+    AVBufferRef *dev_ref = av_buffer_ref(stream->vaapi_device);
+    pthread_mutex_unlock(&stream->hw_lock);
+    if (!dev_ref) return false;
+
+    struct hw_pool *pool = xcalloc(1, sizeof *pool);
+    pool->width = width;
+    pool->height = height;
+    pool->frames_ctx = av_hwframe_ctx_alloc(dev_ref);
+    av_buffer_unref(&dev_ref);
+    if (!pool->frames_ctx) goto fail;
+
+    AVHWFramesContext *fctx = (AVHWFramesContext *)pool->frames_ctx->data;
+    fctx->format = AV_PIX_FMT_VAAPI;
+    fctx->sw_format = AV_PIX_FMT_NV12;
+    fctx->width = width;
+    fctx->height = height;
+    fctx->initial_pool_size = STREAM_HW_SLOTS + 4;
+    if (av_hwframe_ctx_init(pool->frames_ctx) < 0) goto fail;
+
+    for (int i = 0; i < STREAM_HW_SLOTS; i++) {
+        pool->va_frames[i] = av_frame_alloc();
+        AVFrame *drm_frame = av_frame_alloc();
+        if (!pool->va_frames[i] || !drm_frame) {
+            av_frame_free(&drm_frame);
+            goto fail;
+        }
+        if (av_hwframe_get_buffer(pool->frames_ctx, pool->va_frames[i], 0) < 0) {
+            av_frame_free(&drm_frame);
+            goto fail;
+        }
+        pool->va_frames[i]->color_range = AVCOL_RANGE_MPEG;
+        pool->va_frames[i]->colorspace = AVCOL_SPC_BT709;
+        pool->va_frames[i]->color_primaries = AVCOL_PRI_BT709;
+        pool->va_frames[i]->color_trc = AVCOL_TRC_BT709;
+        drm_frame->format = AV_PIX_FMT_DRM_PRIME;
+        if (av_hwframe_map(drm_frame, pool->va_frames[i], AV_HWFRAME_MAP_READ) < 0) {
+            av_frame_free(&drm_frame);
+            goto fail;
+        }
+
+        const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)drm_frame->data[0];
+        if (!desc) {
+            av_frame_free(&drm_frame);
+            goto fail;
+        }
+
+        const AVDRMPlaneDescriptor *py = NULL, *puv = NULL;
+        uint32_t y_fmt = DRM_FORMAT_R8, uv_fmt = DRM_FORMAT_GR88;
+        if (desc->nb_layers == 2 && desc->layers[0].nb_planes >= 1 &&
+            desc->layers[1].nb_planes >= 1) {
+            py = &desc->layers[0].planes[0];
+            puv = &desc->layers[1].planes[0];
+            y_fmt = desc->layers[0].format;
+            uv_fmt = desc->layers[1].format;
+        } else if (desc->nb_layers == 1 && desc->layers[0].nb_planes == 2) {
+            py = &desc->layers[0].planes[0];
+            puv = &desc->layers[0].planes[1];
+        } else {
+            av_frame_free(&drm_frame);
+            goto fail;
+        }
+        if (y_fmt != DRM_FORMAT_R8 || uv_fmt != DRM_FORMAT_GR88 ||
+            py->object_index < 0 || py->object_index >= desc->nb_objects ||
+            puv->object_index < 0 || puv->object_index >= desc->nb_objects) {
+            av_frame_free(&drm_frame);
+            goto fail;
+        }
+
+        const AVDRMObjectDescriptor *oy = &desc->objects[py->object_index];
+        const AVDRMObjectDescriptor *ouv = &desc->objects[puv->object_index];
+        int y_fd = fcntl(oy->fd, F_DUPFD_CLOEXEC, 0);
+        int uv_fd = fcntl(ouv->fd, F_DUPFD_CLOEXEC, 0);
+        if (y_fd < 0 || uv_fd < 0) {
+            if (y_fd >= 0) close(y_fd);
+            if (uv_fd >= 0) close(uv_fd);
+            av_frame_free(&drm_frame);
+            goto fail;
+        }
+        slots[i].y = (struct stream_hw_plane){
+            .fd = y_fd,
+            .format = y_fmt,
+            .modifier = oy->format_modifier,
+            .width = width,
+            .height = height,
+            .offset = (int)py->offset,
+            .pitch = (int)py->pitch,
+        };
+        slots[i].uv = (struct stream_hw_plane){
+            .fd = uv_fd,
+            .format = uv_fmt,
+            .modifier = ouv->format_modifier,
+            .width = width / 2,
+            .height = height / 2,
+            .offset = (int)puv->offset,
+            .pitch = (int)puv->pitch,
+        };
+        /* Release temporary DRM mapping now that fds are dup'd, so va_frames[i] refcount returns to 1. */
+        av_frame_free(&drm_frame);
+    }
+
+    struct hw_pool *old_dead = NULL;
+    pthread_mutex_lock(&stream->lock);
+    pool->id = ++stream->hw_pool_seq;
+    pool->refs = 1;
+    old_dead = hw_pool_unref_locked(stream->current_hw_pool);
+    stream->current_hw_pool = pool;
+    *pool_id = pool->id;
+    pthread_mutex_unlock(&stream->lock);
+    hw_pool_destroy(old_dead);
+    return true;
+
+fail:
+    close_hw_slot_descs(slots);
+    hw_pool_destroy(pool);
+    return false;
+}
+
+bool stream_push_hw_frame(struct stream *stream, uint64_t pool_id, int slot_index, int width,
+                          int height) {
+    if (!stream || !pool_id || slot_index < 0 || slot_index >= STREAM_HW_SLOTS) return false;
+    struct hw_pool *dead = NULL;
+    bool accepted = false;
+    pthread_mutex_lock(&stream->lock);
+    struct hw_pool *pool = stream->current_hw_pool;
+    if (pool && pool->id == pool_id && !stream->vaapi_failed && pool->width == width &&
+        pool->height == height) {
+        if (stream->pending_hw_pool) {
+            if (stream->pending_hw_slot >= 0 && stream->pending_hw_slot < STREAM_HW_SLOTS)
+                stream->pending_hw_pool->in_use_mask &= ~(1u << stream->pending_hw_slot);
+            dead = hw_pool_unref_locked(stream->pending_hw_pool);
+        }
+        if (stream->pending) {
+            free(stream->pending);
+            stream->pending = NULL;
+        }
+        pool->refs++;
+        pool->in_use_mask |= 1u << slot_index;
+        stream->pending_hw_pool = pool;
+        stream->pending_hw_slot = slot_index;
+        stream->pending_width = width;
+        stream->pending_height = height;
+        stream->pending_at = now_seconds();
+        accepted = true;
+    }
+    pthread_mutex_unlock(&stream->lock);
+    hw_pool_destroy(dead);
+    if (accepted) wake(stream);
+    return accepted;
+}
+
+uint32_t stream_hw_in_use_mask(struct stream *stream, uint64_t pool_id) {
+    if (!stream || !pool_id) return 0;
+    pthread_mutex_lock(&stream->lock);
+    uint32_t mask = 0;
+    struct hw_pool *pool = stream->current_hw_pool;
+    if (pool && pool->id == pool_id) {
+        mask = pool->in_use_mask;
+        for (int i = 0; i < STREAM_HW_SLOTS; i++) {
+            if (pool->va_frames[i] && pool->va_frames[i]->buf[0] &&
+                av_buffer_get_ref_count(pool->va_frames[i]->buf[0]) > 1) {
+                mask |= 1u << i;
+            }
+        }
+    }
+    pthread_mutex_unlock(&stream->lock);
+    return mask;
 }
 
 void stream_set_cursor(struct stream *stream, const char *name) {
@@ -1987,6 +2577,27 @@ void stream_set_cursor(struct stream *stream, const char *name) {
     bool changed = stream->cursor_changed;
     pthread_mutex_unlock(&stream->lock);
     if (changed) wake(stream);
+}
+
+void stream_set_input_kind(struct stream *stream, const char *kind) {
+    if (!stream || !kind || !kind[0]) return;
+    pthread_mutex_lock(&stream->lock);
+    if (strcmp(stream->input_kind, kind)) {
+        snprintf(stream->input_kind, sizeof stream->input_kind, "%s", kind);
+        stream->input_kind_changed = true;
+    }
+    bool changed = stream->input_kind_changed;
+    pthread_mutex_unlock(&stream->lock);
+    if (changed) wake(stream);
+}
+
+void stream_set_touch_feedback(struct stream *stream, const char *kind) {
+    if (!stream || !kind || !kind[0]) return;
+    pthread_mutex_lock(&stream->lock);
+    snprintf(stream->touch_feedback, sizeof stream->touch_feedback, "%s", kind);
+    stream->touch_feedback_changed = true;
+    pthread_mutex_unlock(&stream->lock);
+    wake(stream);
 }
 
 void stream_set_outputs(struct stream *stream, const struct stream_output_info *outputs, int count,

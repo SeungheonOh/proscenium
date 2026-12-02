@@ -76,6 +76,7 @@ export interface SplitPaneProps {
   minFirst?: number;
   minSecond?: number;
   dividerSize?: number;
+  dividerHitSize?: number;
   onRatioChange: (ratio: number) => void;
   renderFirst: (rect: Rectangle, dragging: boolean) => ReactNode;
   renderSecond: (rect: Rectangle, dragging: boolean) => ReactNode;
@@ -95,6 +96,7 @@ export function SplitPane({
   minFirst = 120,
   minSecond = 120,
   dividerSize = 1,
+  dividerHitSize = 14,
   onRatioChange,
   renderFirst,
   renderSecond,
@@ -113,6 +115,8 @@ export function SplitPane({
   });
 
   const horizontal = orientation === "horizontal";
+  const hitSize = Math.max(dividerSize, Math.round(dividerHitSize));
+  const halfHit = Math.floor((hitSize - dividerSize) / 2);
   const lineFill = dragging || hovered ? (activeColor ?? colors.accent) : (dividerColor ?? colors.line);
 
   const ratioFromPointer = (pos: { x: number; y: number }): number => {
@@ -145,10 +149,10 @@ export function SplitPane({
         interactive={false}
       />
       <Rect
-        x={horizontal ? layout.divider.x - 4 : layout.divider.x}
-        y={horizontal ? layout.divider.y : layout.divider.y - 4}
-        width={horizontal ? dividerSize + 8 : layout.divider.width}
-        height={horizontal ? layout.divider.height : dividerSize + 8}
+        x={horizontal ? layout.divider.x - halfHit : layout.divider.x}
+        y={horizontal ? layout.divider.y : layout.divider.y - halfHit}
+        width={horizontal ? hitSize : layout.divider.width}
+        height={horizontal ? layout.divider.height : hitSize}
         fill="#ffffff01"
         cursor={horizontal ? "ew-resize" : "ns-resize"}
         draggable

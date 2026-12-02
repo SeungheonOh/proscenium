@@ -223,7 +223,7 @@ function TabItemRow({
     icon: tab.icon,
     iconTint: tab.iconTint,
     payload: { paneId, tabId: tab.id },
-    threshold: touchSized ? 8 : 6,
+    threshold: 6,
     onPress: onSelect,
     onSecondaryPress,
   });

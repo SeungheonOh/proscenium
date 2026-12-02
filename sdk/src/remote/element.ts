@@ -1,7 +1,13 @@
 // <proscenium-remote> Web Component: responsive desktop/mobile/Galaxy-Fold client
 // with dynamic viewport resizing, trackpad/direct-touch modes, IME keyboard bridge, and Shadow DOM UI.
 
-import { ProsceniumRemote, type RemoteStatsSample } from "./client.js";
+import {
+  ProsceniumRemote,
+  type ConnectionState,
+  type RemoteSessionState,
+  type RemoteStatsSample,
+} from "./client.js";
+import { deriveConnectionUiView } from "./connection-ui.js";
 import {
   DEFAULT_HUD_ANCHOR,
   clampHudPosition,
@@ -10,6 +16,7 @@ import {
   loadRemotePrefs,
   resolveHudRect,
   saveRemotePrefs,
+  shouldAutoOpenKeyboardOnTap,
   snapHudToEdge,
   type HudAnchor,
   type KeyboardMode,
@@ -22,7 +29,7 @@ import {
   type ModifierName,
   type TouchMode,
 } from "./input.js";
-import { MOUSE_BUTTONS, type RemoteOutputInfo } from "./protocol.js";
+import { EVDEV_KEYS, MOUSE_BUTTONS, type RemoteInputKind, type RemoteOutputInfo } from "./protocol.js";
 import {
   detectPosture,
   resolveEffectivePosture,
@@ -84,6 +91,17 @@ canvas {
   outline: none;
   touch-action: none;
   -webkit-tap-highlight-color: transparent;
+  opacity: 0;
+  filter: none;
+  transition:
+    opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 360ms ease;
+}
+.viewport.canvas-visible canvas {
+  opacity: 1;
+}
+.viewport.canvas-stale canvas {
+  filter: brightness(0.76) saturate(0.68);
 }
 canvas:focus, canvas:focus-visible { outline: none; }
 .cursor {
@@ -154,7 +172,27 @@ canvas:focus, canvas:focus-visible { outline: none; }
   z-index: 12;
   touch-action: none;
   cursor: grab;
-  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+  transition:
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.18s ease,
+    border-color 0.28s ease,
+    box-shadow 0.32s ease;
+}
+.bar[data-conn="connecting"] {
+  border-color: rgba(122, 162, 255, 0.34);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.44), 0 0 0 1px rgba(122, 162, 255, 0.12);
+}
+.bar[data-conn="syncing"] {
+  border-color: rgba(94, 200, 255, 0.4);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.44), 0 0 16px rgba(94, 200, 255, 0.16);
+}
+.bar[data-conn="reconnecting"] {
+  border-color: rgba(255, 134, 96, 0.44);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.44), 0 0 16px rgba(255, 110, 110, 0.18);
+}
+.bar[data-conn="connected"] {
+  border-color: rgba(76, 217, 149, 0.56);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42), 0 0 22px rgba(76, 217, 149, 0.26);
 }
 .root.mobile .bar {
   gap: 4px;
@@ -164,9 +202,15 @@ canvas:focus, canvas:focus-visible { outline: none; }
   transition: none;
   cursor: grabbing;
 }
-.bar.collapsed .status,
 .bar.collapsed [data-hide-collapsed] {
   display: none;
+}
+.bar.collapsed:not(.status-active) .status {
+  max-width: 0;
+  opacity: 0;
+}
+.bar.collapsed:not(.status-active) .status-hit {
+  gap: 0;
 }
 .root.mobile .bar.collapsed [data-act="kbd"] {
   display: inline-grid;
@@ -211,7 +255,7 @@ canvas:focus, canvas:focus-visible { outline: none; }
   font: inherit;
   cursor: pointer;
   min-width: 0;
-  transition: background 0.14s ease;
+  transition: background 0.14s ease, gap 0.22s ease;
 }
 .status-hit:hover {
   background: rgba(255, 255, 255, 0.08);
@@ -222,10 +266,38 @@ canvas:focus, canvas:focus-visible { outline: none; }
   border-radius: 50%;
   background: #8d94a5;
   flex: none;
+  transition: background 0.35s ease, box-shadow 0.35s ease, opacity 0.35s ease;
 }
-.dot.live { background: #4cd995; box-shadow: 0 0 9px rgba(76, 217, 149, 0.8); }
-.dot.down, .dot.auth_required, .dot.unsupported, .dot.disconnected { background: #ff6e6e; }
-.dot.connecting { background: #7aa2ff; }
+.dot.live {
+  background: #4cd995;
+  box-shadow: 0 0 8px rgba(76, 217, 149, 0.72);
+}
+.dot.connecting {
+  background: #7aa2ff;
+  box-shadow: 0 0 8px rgba(122, 162, 255, 0.7);
+  animation: dot-breathe 2s ease-in-out infinite;
+}
+.dot.syncing {
+  background: #5ec8ff;
+  box-shadow: 0 0 8px rgba(94, 200, 255, 0.75);
+  animation: dot-breathe 1.35s ease-in-out infinite;
+}
+.dot.reconnecting, .dot.disconnected {
+  background: #ff8c5a;
+  box-shadow: 0 0 8px rgba(255, 128, 92, 0.7);
+  animation: dot-breathe 2.2s ease-in-out infinite;
+}
+.dot.down, .dot.auth_required, .dot.unsupported {
+  background: #ff6e6e;
+  box-shadow: 0 0 8px rgba(255, 110, 110, 0.6);
+}
+.dot.idle {
+  background: #8d94a5;
+}
+@keyframes dot-breathe {
+  0%, 100% { opacity: 0.52; }
+  50% { opacity: 1; }
+}
 .status {
   color: #aeb5c5;
   font-size: 12px;
@@ -233,9 +305,40 @@ canvas:focus, canvas:focus-visible { outline: none; }
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 240px;
+  opacity: 1;
   font-variant-numeric: tabular-nums;
+  transition:
+    max-width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms ease,
+    color 260ms ease;
 }
-.root.compact .status { max-width: 112px; font-size: 11px; }
+.bar[data-conn="connected"] .status { color: #8af0be; }
+.bar[data-conn="connecting"] .status { color: #c7d7ff; }
+.bar[data-conn="syncing"] .status { color: #b5e7ff; }
+.bar[data-conn="reconnecting"] .status { color: #ffc1a6; }
+.root.compact .status { max-width: 128px; font-size: 11px; }
+button.retry-chip {
+  appearance: none;
+  border: 1px solid rgba(255, 152, 108, 0.32);
+  border-radius: 999px;
+  margin: 0 2px;
+  padding: 3px 9px;
+  background: rgba(255, 140, 90, 0.14);
+  color: #ffd3be;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  flex: none;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+button.retry-chip:hover {
+  background: rgba(255, 140, 90, 0.26);
+  border-color: rgba(255, 152, 108, 0.55);
+}
+button.retry-chip.hidden {
+  display: none;
+}
 
 /* Whisper-thin edge handle when HUD pill is hidden */
 .hud-tab {
@@ -286,6 +389,147 @@ canvas:focus, canvas:focus-visible { outline: none; }
   opacity: 0.95;
   background: #7aa2ff;
   transform: scale(1.08);
+}
+.hud-tab[data-conn="connecting"] .hud-tab-pill,
+.hud-tab[data-conn="syncing"] .hud-tab-pill {
+  background: #7aa2ff;
+  animation: dot-breathe 2s ease-in-out infinite;
+}
+.hud-tab[data-conn="reconnecting"] .hud-tab-pill {
+  background: #ff8c5a;
+  animation: dot-breathe 2.2s ease-in-out infinite;
+}
+.hud-tab[data-conn="connected"] .hud-tab-pill {
+  background: #4cd995;
+  opacity: 0.9;
+}
+
+/* Subtle Siri / Apple Intelligence style outer-edge perimeter glow */
+.edge-glow {
+  position: absolute;
+  inset: 0;
+  z-index: 11;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 560ms cubic-bezier(0.22, 1, 0.36, 1);
+  --edge-speed: 4.4s;
+}
+.edge-glow.visible {
+  opacity: 1;
+}
+.edge-glow[data-phase="syncing"] {
+  --edge-speed: 2.6s;
+}
+.edge-glow[data-phase="reconnecting"] {
+  --edge-speed: 5.6s;
+}
+.edge-glow[data-phase="connected"] {
+  --edge-speed: 3.4s;
+}
+.edge-tone {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 420ms ease;
+}
+.edge-glow[data-tone="cool"] .edge-tone.tone-cool,
+.edge-glow[data-tone="warm"] .edge-tone.tone-warm,
+.edge-glow[data-tone="emerald"] .edge-tone.tone-emerald {
+  opacity: 1;
+}
+.edge-bloom-wrap {
+  position: absolute;
+  inset: -4px;
+  filter: blur(18px);
+  opacity: 0.72;
+}
+.edge-bloom,
+.edge-rim {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+.edge-bloom {
+  padding: 10px;
+}
+.edge-rim {
+  padding: 2px;
+  opacity: 0.88;
+}
+.edge-bloom::before,
+.edge-rim::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 155vmax;
+  height: 155vmax;
+  transform: translate(-50%, -50%) rotate(0deg);
+  will-change: transform;
+  animation: edge-orbit var(--edge-speed, 4.4s) linear infinite;
+}
+.edge-glow:not(.visible) .edge-bloom::before,
+.edge-glow:not(.visible) .edge-rim::before {
+  animation-play-state: paused;
+}
+.tone-cool .edge-bloom::before,
+.tone-cool .edge-rim::before {
+  background: conic-gradient(
+    from 0deg,
+    rgba(84, 126, 255, 0.18) 0deg,
+    #5e8bff 65deg,
+    #9d8cff 135deg,
+    #56d6ff 210deg,
+    rgba(84, 126, 255, 0.22) 285deg,
+    #6b96ff 335deg,
+    rgba(84, 126, 255, 0.18) 360deg
+  );
+}
+.tone-warm .edge-bloom::before,
+.tone-warm .edge-rim::before {
+  background: conic-gradient(
+    from 0deg,
+    rgba(255, 130, 86, 0.12) 0deg,
+    #ff995c 80deg,
+    #ff6969 175deg,
+    rgba(255, 130, 86, 0.15) 265deg,
+    #ffb476 325deg,
+    rgba(255, 130, 86, 0.12) 360deg
+  );
+}
+.tone-emerald .edge-bloom::before,
+.tone-emerald .edge-rim::before {
+  background: conic-gradient(
+    from 0deg,
+    rgba(76, 217, 149, 0.26) 0deg,
+    #4cd995 90deg,
+    #5eead4 180deg,
+    #7ef0b8 270deg,
+    rgba(76, 217, 149, 0.26) 360deg
+  );
+}
+@keyframes edge-orbit {
+  from { transform: translate(-50%, -50%) rotate(0deg); }
+  to { transform: translate(-50%, -50%) rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  canvas,
+  .edge-glow,
+  .edge-tone,
+  .edge-bloom::before,
+  .edge-rim::before,
+  .dot,
+  .hud-tab-pill {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
 }
 
 button.icon-btn {
@@ -793,6 +1037,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   private cursorEl!: HTMLDivElement;
   private touchRingEl!: HTMLDivElement;
   private touchRingTimer: ReturnType<typeof setTimeout> | null = null;
+  private nativeTouchDragging = false;
   private barEl!: HTMLDivElement;
   private dotEl!: HTMLSpanElement;
   private statusEl!: HTMLSpanElement;
@@ -809,6 +1054,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   private statsEl!: HTMLDivElement;
   private overlayEl!: HTMLDivElement;
   private outputSelectEl!: HTMLSelectElement;
+  private edgeGlowEl!: HTMLDivElement;
+  private retryChipEl!: HTMLButtonElement;
 
   private quality: QualityPreset = "auto";
   private fit: FitMode = "match";
@@ -832,6 +1079,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   private keyboardRequested = false;
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private barResizeObserver: ResizeObserver | null = null;
   private dragCleanup: (() => void) | null = null;
   private kbdRepeatCleanup: (() => void) | null = null;
   private gestureCleanup: (() => void) | null = null;
@@ -839,6 +1087,27 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   private prefsLoaded = false;
   private rendered = false;
   private swipeWheel = false;
+  private smartKbd = true;
+  private remoteCursor = "default";
+  private remoteInputKind: RemoteInputKind = "none";
+  private pendingTouchFocus = false;
+  private sessionState: RemoteSessionState = {
+    viewers: 1,
+    activeViewers: 1,
+    sizeLocked: false,
+    isController: true,
+  };
+
+  private connState: ConnectionState = "idle";
+  private connAttempt = 0;
+  private connRetryInMs: number | undefined = undefined;
+  private retryDeadlineAt = 0;
+  private hasRenderedFrame = false;
+  private frameReadyThisConnection = false;
+  private warmSession = false;
+  private celebratingConnected = false;
+  private celebrateTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryCountdownTimer: ReturnType<typeof setInterval> | null = null;
 
   get remote(): ProsceniumRemote {
     return this.client;
@@ -853,12 +1122,17 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.attachObservers();
     if (this.getAttribute("autoconnect") !== "false") {
       this.client.connect();
+    } else {
+      this.updateConnectionUI();
     }
   }
 
   disconnectedCallback(): void {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.barResizeObserver?.disconnect();
+    this.barResizeObserver = null;
+    this.clearConnectionTimers();
     this.dragCleanup?.();
     this.dragCleanup = null;
     this.kbdRepeatCleanup?.();
@@ -926,6 +1200,20 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
             </div>
             <div class="touch-ring"></div>
           </div>
+          <div class="edge-glow" data-phase="idle" data-tone="none" aria-hidden="true">
+            <div class="edge-tone tone-cool">
+              <div class="edge-bloom-wrap"><div class="edge-bloom"></div></div>
+              <div class="edge-rim"></div>
+            </div>
+            <div class="edge-tone tone-warm">
+              <div class="edge-bloom-wrap"><div class="edge-bloom"></div></div>
+              <div class="edge-rim"></div>
+            </div>
+            <div class="edge-tone tone-emerald">
+              <div class="edge-bloom-wrap"><div class="edge-bloom"></div></div>
+              <div class="edge-rim"></div>
+            </div>
+          </div>
           <div class="bar">
             <span class="bar-grip" title="Drag pill to any edge">
               <svg viewBox="0 0 10 16" width="10" height="14" fill="currentColor">
@@ -938,6 +1226,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
               <span class="dot"></span>
               <span class="status">Connecting…</span>
             </button>
+            <button class="retry-chip hidden" data-act="retry" title="Reconnect now">Retry</button>
             <button class="icon-btn" data-act="kbd" data-hide-collapsed title="Toggle Keyboard / IME">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
                 <rect x="1.5" y="3.5" width="13" height="9" rx="1.6"/>
@@ -1012,6 +1301,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
               </div>
               <div class="menu-actions">
                 <button class="pill-btn" data-act="paste">Send Clipboard</button>
+                <button class="pill-btn" data-act="lock-size" title="Keep output size fixed across viewers">Lock Size</button>
+                <button class="pill-btn" data-act="smart-kbd">Smart Tap Kbd</button>
                 <button class="pill-btn" data-act="swipe-wheel">3-Finger Wheel</button>
                 <button class="pill-btn" data-act="stats">Stats</button>
                 <button class="pill-btn" data-act="full">Fullscreen</button>
@@ -1110,6 +1401,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.statsEl = shadow.querySelector(".stats")!;
     this.overlayEl = shadow.querySelector(".overlay")!;
     this.outputSelectEl = shadow.querySelector("select.field")!;
+    this.edgeGlowEl = shadow.querySelector(".edge-glow")!;
+    this.retryChipEl = shadow.querySelector(".retry-chip")!;
 
     this.client = new ProsceniumRemote({ canvas: this.canvasEl });
     this.mods = new ModifierDeck(
@@ -1156,6 +1449,25 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
           }
           this.layoutStream();
         },
+        onThreeFingerTap: () => {
+          const next = !(this.keyboardRequested || this.softKeyboardOpen);
+          this.pendingTouchFocus = next;
+          this.toggleSoftKeyboard(next);
+        },
+        onTouchTap: (_x, _y, info) => {
+          if (
+            shouldAutoOpenKeyboardOnTap({
+              enabled: this.smartKbd,
+              keyboardAlreadyOpen: this.keyboardRequested || this.softKeyboardOpen,
+              inputKind: this.remoteInputKind,
+              cursor: this.remoteCursor,
+              tapCount: info.tapCount,
+            })
+          ) {
+            this.pendingTouchFocus = true;
+            this.toggleSoftKeyboard(true);
+          }
+        },
       },
       getRect: () => this.canvasEl.getBoundingClientRect(),
       getStreamSize: () => this.streamSize,
@@ -1182,6 +1494,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         this.input.setSwipeWheelMode(this.swipeWheel);
       }
       if (prefs.kbdMode) this.kbdMode = prefs.kbdMode;
+      if (typeof prefs.smartKbd === "boolean") this.smartKbd = prefs.smartKbd;
       if (prefs.hud) this.hudAnchor = { ...prefs.hud };
     }
 
@@ -1212,6 +1525,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       touchMode: this.input.getMode(),
       swipeWheel: this.swipeWheel,
       kbdMode: this.kbdMode,
+      smartKbd: this.smartKbd,
       hud: this.hudAnchor,
     });
   }
@@ -1220,6 +1534,13 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(() => this.onContainerResize());
       this.resizeObserver.observe(this);
+      this.barResizeObserver = new ResizeObserver(() => {
+        if (!this.isDraggingHud) {
+          this.positionHud();
+          this.positionMenu();
+        }
+      });
+      this.barResizeObserver.observe(this.barEl);
     }
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -1570,6 +1891,10 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         clientY: e.clientY,
         now: e.timeStamp || performance.now(),
       });
+      if (e.pointerType === "touch" && this.nativeTouchDragging) {
+        const pos = this.input.getVirtualCursor();
+        this.drawTouchFeedback("drag-move", pos.x, pos.y);
+      }
     });
     const up = (e: PointerEvent) => {
       e.preventDefault();
@@ -1582,9 +1907,27 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         cancelled: e.type === "pointercancel",
         now: e.timeStamp || performance.now(),
       });
+      if (e.pointerType === "touch" && this.nativeTouchDragging) {
+        this.nativeTouchDragging = false;
+        const pos = this.input.getVirtualCursor();
+        this.drawTouchFeedback("drag-end", pos.x, pos.y);
+      }
     };
     this.canvasEl.addEventListener("pointerup", up);
     this.canvasEl.addEventListener("pointercancel", up);
+    // Reinforce IME focus inside touchend for iOS Safari / Android Chrome user-gesture rules.
+    this.canvasEl.addEventListener(
+      "touchend",
+      () => {
+        if (!this.pendingTouchFocus) return;
+        this.pendingTouchFocus = false;
+        if (this.keyboardRequested) {
+          if (this.composeOpen) this.composeInputEl.focus({ preventScroll: true });
+          else this.focusIme();
+        }
+      },
+      { passive: true },
+    );
     this.canvasEl.addEventListener("contextmenu", (e) => e.preventDefault());
     this.canvasEl.addEventListener("auxclick", (e) => e.preventDefault());
     this.canvasEl.addEventListener(
@@ -1674,6 +2017,18 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     };
     this.foldPadEl.addEventListener("pointerup", padUp);
     this.foldPadEl.addEventListener("pointercancel", padUp);
+    this.foldPadEl.addEventListener(
+      "touchend",
+      () => {
+        if (!this.pendingTouchFocus) return;
+        this.pendingTouchFocus = false;
+        if (this.keyboardRequested) {
+          if (this.composeOpen) this.composeInputEl.focus({ preventScroll: true });
+          else this.focusIme();
+        }
+      },
+      { passive: true },
+    );
 
     this.foldDeckEl.querySelectorAll<HTMLButtonElement>("button[data-btn]").forEach((btn) => {
       const index = Number(btn.dataset.btn);
@@ -1832,6 +2187,9 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       if (act === "kbd") {
         this.toggleSoftKeyboard();
         return;
+      } else if (act === "retry") {
+        this.client.reconnect();
+        return;
       } else if (act === "collapse") {
         this.barCollapsed = !this.barCollapsed;
         this.barEl.classList.toggle("collapsed", this.barCollapsed);
@@ -1893,6 +2251,14 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         this.input.setSwipeWheelMode(this.swipeWheel);
         this.updateControlsUI();
         this.savePrefs();
+        this.focusInputTarget();
+      } else if (act === "smart-kbd") {
+        this.smartKbd = !this.smartKbd;
+        this.updateControlsUI();
+        this.savePrefs();
+        this.focusInputTarget();
+      } else if (act === "lock-size") {
+        this.client.setSizeLocked(!this.sessionState.sizeLocked);
         this.focusInputTarget();
       } else if (act === "full") {
         this.menuEl.classList.remove("open");
@@ -2187,7 +2553,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         return true;
       }
     }
-    if (e.code === "Escape" && this.menuEl.classList.contains("open")) {
+    if ((e.code === "Escape" || e.key === "Escape") && this.menuEl.classList.contains("open")) {
       e.preventDefault();
       e.stopImmediatePropagation();
       this.menuEl.classList.remove("open");
@@ -2195,6 +2561,12 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       return true;
     }
     return false;
+  }
+
+  private resolveKeyCode(e: KeyboardEvent): string {
+    if (e.code && EVDEV_KEYS[e.code]) return e.code;
+    if (e.key && EVDEV_KEYS[e.key]) return e.key;
+    return e.code;
   }
 
   private onWindowKeyDown = (e: KeyboardEvent): void => {
@@ -2221,7 +2593,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       active === document.documentElement ||
       path.includes(this.canvasEl);
     if (!focusedWithin) return;
-    if (this.input.handleKeyEvent(e.code, true, e.repeat)) {
+    const code = this.resolveKeyCode(e);
+    if (this.input.handleKeyEvent(code, true, e.repeat)) {
       e.preventDefault();
     }
   };
@@ -2229,7 +2602,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   private onWindowKeyUp = (e: KeyboardEvent): void => {
     const path = e.composedPath();
     if (path.includes(this.imeEl)) return;
-    if (this.input.handleKeyEvent(e.code, false, false)) {
+    const code = this.resolveKeyCode(e);
+    if (this.input.handleKeyEvent(code, false, false)) {
       e.preventDefault();
     }
   };
@@ -2292,6 +2666,10 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
 
     const swipeBtn = this.menuEl.querySelector<HTMLButtonElement>('button[data-act="swipe-wheel"]');
     if (swipeBtn) swipeBtn.setAttribute("aria-pressed", String(this.swipeWheel));
+    const smartKbdBtn = this.menuEl.querySelector<HTMLButtonElement>('button[data-act="smart-kbd"]');
+    if (smartKbdBtn) smartKbdBtn.setAttribute("aria-pressed", String(this.smartKbd));
+    const lockSizeBtn = this.menuEl.querySelector<HTMLButtonElement>('button[data-act="lock-size"]');
+    if (lockSizeBtn) lockSizeBtn.setAttribute("aria-pressed", String(this.sessionState.sizeLocked));
     const statsBtn = this.menuEl.querySelector<HTMLButtonElement>('button[data-act="stats"]');
     if (statsBtn) statsBtn.setAttribute("aria-pressed", String(this.statsEl.classList.contains("open")));
     const fullBtn = this.menuEl.querySelector<HTMLButtonElement>('button[data-act="full"]');
@@ -2316,6 +2694,38 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.updateControlsUI();
   };
 
+  private clearConnectionTimers(): void {
+    if (this.celebrateTimer !== null) {
+      clearTimeout(this.celebrateTimer);
+      this.celebrateTimer = null;
+    }
+    if (this.retryCountdownTimer !== null) {
+      clearInterval(this.retryCountdownTimer);
+      this.retryCountdownTimer = null;
+    }
+  }
+
+  private startRetryCountdown(retryInMs?: number): void {
+    if (this.retryCountdownTimer !== null) {
+      clearInterval(this.retryCountdownTimer);
+      this.retryCountdownTimer = null;
+    }
+    if (!retryInMs || retryInMs <= 0) {
+      this.retryDeadlineAt = 0;
+      return;
+    }
+    this.retryDeadlineAt = performance.now() + retryInMs;
+    this.retryCountdownTimer = setInterval(() => {
+      const remaining = Math.max(0, this.retryDeadlineAt - performance.now());
+      this.connRetryInMs = remaining;
+      this.updateConnectionUI();
+      if (remaining <= 0 && this.retryCountdownTimer !== null) {
+        clearInterval(this.retryCountdownTimer);
+        this.retryCountdownTimer = null;
+      }
+    }, 250);
+  }
+
   private setStatusText(text: string, state?: string): void {
     this.statusEl.textContent = text;
     this.menuStatusEl.textContent = text;
@@ -2325,29 +2735,82 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     }
   }
 
+  private updateConnectionUI(): void {
+    const view = deriveConnectionUiView({
+      state: this.connState,
+      hasRenderedFrame: this.hasRenderedFrame,
+      frameReadyThisConnection: this.frameReadyThisConnection,
+      celebratingConnected: this.celebratingConnected,
+      warmSession: this.warmSession,
+      attempt: this.connAttempt,
+      retryInMs: this.connRetryInMs,
+    });
+
+    this.viewportEl.classList.toggle("canvas-visible", view.canvasVisible);
+    this.viewportEl.classList.toggle("canvas-stale", view.canvasStale);
+
+    this.edgeGlowEl.dataset.phase = view.phase;
+    if (view.edgeGlow !== "none") {
+      this.edgeGlowEl.dataset.tone = view.edgeGlow;
+    }
+    this.edgeGlowEl.classList.toggle("visible", view.edgeVisible);
+
+    const statusActive =
+      view.phase === "connecting" ||
+      view.phase === "syncing" ||
+      view.phase === "reconnecting" ||
+      view.phase === "connected";
+    this.barEl.dataset.conn = view.phase;
+    this.barEl.classList.toggle("status-active", statusActive);
+    this.hudTabEl.dataset.conn = view.phase;
+    this.retryChipEl.classList.toggle("hidden", !view.showRetry);
+
+    if (view.phase !== "live") {
+      this.setStatusText(view.hudText, view.dotState);
+    } else {
+      this.dotEl.className = `dot ${view.dotState}`;
+      this.menuDotEl.className = `dot menu-dot ${view.dotState}`;
+    }
+  }
+
   private wireClientEvents(): void {
     this.client.addEventListener("state", (e) => {
-      const { state, reason } = e.detail;
+      const { state, reason, attempt, retryInMs } = e.detail;
+      this.connState = state;
+      this.connAttempt = attempt ?? 0;
+      this.connRetryInMs = retryInMs;
+
+      if (this.celebrateTimer !== null) {
+        clearTimeout(this.celebrateTimer);
+        this.celebrateTimer = null;
+      }
+      this.celebratingConnected = false;
+
       if (state === "connecting") {
-        this.setStatusText("Connecting…", state);
+        this.frameReadyThisConnection = false;
+        this.startRetryCountdown(undefined);
         this.overlayEl.classList.remove("open");
       } else if (state === "live") {
-        this.setStatusText("Syncing stream…", state);
+        this.startRetryCountdown(undefined);
         this.overlayEl.classList.remove("open");
-        this.barCollapsed = true;
-        this.barEl.classList.add("collapsed");
         this.menuEl.classList.remove("open");
         this.updateControlsUI();
         this.showBar();
         if (!this.isCoarsePointer()) this.focusInputTarget();
       } else if (state === "disconnected") {
-        this.setStatusText("Reconnecting…", state);
+        this.frameReadyThisConnection = false;
+        this.startRetryCountdown(retryInMs);
         this.showBar();
+      } else if (state === "idle") {
+        this.frameReadyThisConnection = false;
+        this.startRetryCountdown(undefined);
       } else if (state === "auth_required") {
-        this.setStatusText("Auth required", state);
+        this.frameReadyThisConnection = false;
+        this.startRetryCountdown(undefined);
         this.showAuthPrompt();
       } else if (state === "unsupported") {
-        this.setStatusText("Unsupported", state);
+        this.frameReadyThisConnection = false;
+        this.startRetryCountdown(undefined);
         const secureUrl =
           typeof location !== "undefined"
             ? `https://${location.hostname}:${location.port || 443}/`
@@ -2361,11 +2824,33 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         }</p></div>`;
         this.overlayEl.classList.add("open");
       }
+
+      this.updateConnectionUI();
       this.drawVirtualCursor(
         this.input.getVirtualCursor().x,
         this.input.getVirtualCursor().y,
         this.input.getMode() === "trackpad",
       );
+    });
+
+    this.client.addEventListener("ready", () => {
+      this.hasRenderedFrame = true;
+      this.frameReadyThisConnection = true;
+      this.celebratingConnected = true;
+      this.updateConnectionUI();
+
+      if (this.celebrateTimer !== null) {
+        clearTimeout(this.celebrateTimer);
+      }
+      this.celebrateTimer = setTimeout(() => {
+        this.celebrateTimer = null;
+        this.celebratingConnected = false;
+        this.warmSession = true;
+        this.barCollapsed = true;
+        this.barEl.classList.add("collapsed");
+        this.updateControlsUI();
+        this.updateConnectionUI();
+      }, 720);
     });
 
     this.client.addEventListener("config", (e) => {
@@ -2378,12 +2863,37 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       this.layoutStream();
     });
 
+    this.client.addEventListener("session", (e) => {
+      this.sessionState = e.detail;
+      this.updateControlsUI();
+    });
+
     this.client.addEventListener("outputs", (e) => {
       this.updateOutputsDropdown(e.detail.outputs, e.detail.activeOutput);
     });
 
     this.client.addEventListener("cursor", (e) => {
+      this.remoteCursor = e.detail.name;
       this.canvasEl.style.cursor = e.detail.name;
+    });
+
+    this.client.addEventListener("input", (e) => {
+      this.remoteInputKind = e.detail.kind;
+    });
+
+    this.client.addEventListener("touch", (e) => {
+      if (e.detail.kind === "drag-start") {
+        this.nativeTouchDragging = true;
+        try {
+          navigator.vibrate?.(18);
+        } catch {}
+        const pos = this.input.getVirtualCursor();
+        this.drawTouchFeedback("drag-start", pos.x, pos.y);
+      } else if (e.detail.kind === "drag-end") {
+        this.nativeTouchDragging = false;
+        const pos = this.input.getVirtualCursor();
+        this.drawTouchFeedback("drag-end", pos.x, pos.y);
+      }
     });
 
     this.client.addEventListener("clipboard", async (e) => {
@@ -2439,21 +2949,31 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     const ms = (v: number | null) =>
       v === null ? "–" : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`;
 
-    if (sample.state === "live" && sample.config) {
+    if (sample.state === "live" && sample.config && this.frameReadyThisConnection && !this.celebratingConnected) {
       const cfg = sample.config;
       const lat = sample.latencyMs !== null ? ` · ~${Math.round(sample.latencyMs)} ms` : "";
       this.setStatusText(`${cfg.logicalWidth ?? cfg.width}×${cfg.logicalHeight ?? cfg.height} · ${sample.fps} fps${lat}`);
     }
 
+    const sessionParts: string[] = [sample.state];
+    if (sample.session.viewers > 1) {
+      sessionParts.push(
+        `${sample.session.viewers} viewers${sample.session.isController ? " · control" : ""}`,
+      );
+    }
+    if (sample.session.sizeLocked) {
+      sessionParts.push("size locked");
+    }
     const up = sample.totals.uptimeSeconds
       ? ` <span class="dim">· ${formatDuration(sample.totals.uptimeSeconds)}</span>`
       : "";
-    q("session").innerHTML = `${sample.state}${up}`;
+    q("session").innerHTML = `${sessionParts.join(' <span class="dim">·</span> ')}${up}`;
 
     if (sample.config) {
       const cfg = sample.config;
       const hw = /vaapi|nvenc|v4l2m2m|qsv|vulkan|videotoolbox/.test(cfg.encoder);
-      q("encoder").innerHTML = `${cfg.encoder} <span class="dim">(${hw ? "hw" : "sw"})</span>`;
+      const modeLabel = hw ? (cfg.zeroCopy ? "hw · zero-copy" : "hw") : "sw";
+      q("encoder").innerHTML = `${cfg.encoder} <span class="dim">(${modeLabel})</span>`;
       q("codec").innerHTML = describeCodec(cfg.codec);
       const rect = this.canvasEl.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
@@ -2467,8 +2987,14 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       sample.gapAvgMs === null
         ? "– (still)"
         : `avg ${sample.gapAvgMs.toFixed(1)} ms · max ${Math.round(sample.gapMaxMs)} ms`;
+    const targetNote =
+      sample.config?.bitrate
+        ? ` / ${(sample.config.bitrate / 1000).toFixed(1)}`
+        : "";
+    const adaptNote =
+      sample.adaptiveScale < 0.99 ? ` (${Math.round(sample.adaptiveScale * 100)}%)` : "";
     q("rate").textContent =
-      `${sample.mbps >= 10 ? sample.mbps.toFixed(0) : sample.mbps.toFixed(2)} Mb/s`;
+      `${sample.mbps >= 10 ? sample.mbps.toFixed(0) : sample.mbps.toFixed(2)}${targetNote} Mb/s${adaptNote}`;
     q("latency").textContent = sample.latencyMs === null ? "–" : `${Math.round(sample.latencyMs)} ms`;
     const net = sample.roundTripMs === null ? null : sample.roundTripMs / 2;
     q("split").textContent = `${ms(sample.serverMs)} / ${ms(net)} / ${ms(sample.decodeMs)}`;

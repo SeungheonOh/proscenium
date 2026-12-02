@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { readdir, readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { launch } from "proscenium";
 import {
@@ -102,19 +102,9 @@ export function spawnAgent(kind: AgentKind, cwd: string, isDark: boolean): Agent
     ? `${waylandEnv}; export PATH=${shellQuote(extraPath)}:"$PATH"; cd ${shellQuote(targetDir)} && ${persona.command}; echo ""; echo "[Session ended — press Enter to restart or close window]"; read -r _; exec ${shellQuote("/bin/bash")} -l`
     : `${waylandEnv}; exec /bin/bash -l`;
 
-  launch([
-    "foot",
-    "-a",
-    agentAppId(kind, sessionId),
-    "-D",
-    targetDir,
-    "-T",
-    `${persona.name} · ${label}`,
-    ...persona.footPalette(isDark),
-    "--",
-    "tmux",
+  const tmuxCreateArgs = [
     "new-session",
-    "-A",
+    "-d",
     "-s",
     sessionId,
     "-c",
@@ -134,7 +124,30 @@ export function spawnAgent(kind: AgentKind, cwd: string, isDark: boolean): Agent
     sessionId,
     "status",
     "off",
-  ]);
+  ];
+
+  // Create the tmux session (and server daemon, if not running yet) in an isolated user systemd
+  // scope outside proscenium.service so compositor restarts never kill running agent harnesses.
+  void (async () => {
+    const scoped = await runCmd(
+      "systemd-run",
+      [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        `--description=Proscenium Agent (${sessionId})`,
+        "--",
+        "tmux",
+        ...tmuxCreateArgs,
+      ],
+      4000,
+    );
+    if (scoped === null) {
+      await runCmd("tmux", tmuxCreateArgs, 4000);
+    }
+    reattachTmuxSession(sessionId, kind, targetDir, isDark);
+  })();
 
   return {
     sessionId,
@@ -227,6 +240,29 @@ export async function sendAgentKey(sessionId: string, key: string): Promise<void
 
 export async function killAgentSession(sessionId: string): Promise<void> {
   await runCmd("tmux", ["kill-session", "-t", sessionId]);
+}
+
+const ATTACHED_SESSIONS_FILE = join(tmpdir(), `proscenium-attached-${process.getuid?.() ?? "user"}.json`);
+
+export async function saveAttachedSessions(sessionIds: readonly string[]): Promise<void> {
+  try {
+    await writeFile(ATTACHED_SESSIONS_FILE, JSON.stringify([...new Set(sessionIds)]), "utf8");
+  } catch {
+    // Ignore transient fs errors.
+  }
+}
+
+export async function loadPreviouslyAttachedSessions(): Promise<Set<string>> {
+  try {
+    const raw = await readFile(ATTACHED_SESSIONS_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((s): s is string => typeof s === "string"));
+    }
+  } catch {
+    // No saved session list yet.
+  }
+  return new Set();
 }
 
 const ATTENTION_RE =
@@ -438,8 +474,8 @@ export function spawnHerdrConsole(
     ? "claude"
     : display.includes("codex")
       ? "codex"
-      : display.includes("gemini")
-        ? "gemini"
+      : display.includes("antigravity") || display.includes("agy") || display.includes("gemini")
+        ? "antigravity"
         : display.includes("opencode")
           ? "opencode"
           : "shell";

@@ -1,4 +1,4 @@
-export type AgentKind = "claude" | "codex" | "gemini" | "opencode" | "shell" | "app";
+export type AgentKind = "claude" | "codex" | "antigravity" | "opencode" | "shell" | "app";
 
 export type AgentUiVariant =
   | "approval-studio"
@@ -155,24 +155,24 @@ export const AGENT_PERSONAS: Record<AgentKind, AgentPersona> = {
     ],
     footPalette: (isDark) => buildFootPalette(isDark, "16382f", "10b981", "d2f2e5", "059669"),
   },
-  gemini: {
-    id: "gemini",
-    name: "Gemini CLI",
-    shortName: "Gemini",
+  antigravity: {
+    id: "antigravity",
+    name: "Antigravity",
+    shortName: "Antigravity",
     glyph: "✧",
-    tagline: "Long-context research & synthesis",
-    modeLabel: "Research Canvas",
+    tagline: "Agentic coding & multi-tool CLI",
+    modeLabel: "Antigravity CLI",
     uiVariant: "research-canvas",
     accent: "#7c8aff",
     accentSoft: "#7c8aff2c",
     accentBorder: "#7c8aff99",
     accentGlow: "#7c8aff24",
-    command: "/home/sho/.vite-plus/bin/gemini",
+    command: "/home/sho/.local/bin/agy",
     launchable: true,
-    promptPlaceholder: "Ask Gemini CLI...",
+    promptPlaceholder: "Ask Antigravity CLI...",
     quickActions: [
-      { label: "/stats", kind: "prompt", value: "/stats" },
-      { label: "/tools", kind: "prompt", value: "/tools" },
+      { label: "/plan", kind: "prompt", value: "/plan" },
+      { label: "/compact", kind: "prompt", value: "/compact" },
       { label: "/clear", kind: "prompt", value: "/clear" },
       { label: "Esc", kind: "key", value: "Escape" },
       { label: "^C", kind: "key", value: "C-c" },
@@ -249,7 +249,7 @@ export const AGENT_PERSONAS: Record<AgentKind, AgentPersona> = {
 export const LAUNCHABLE_PERSONAS: readonly AgentPersona[] = [
   AGENT_PERSONAS.claude,
   AGENT_PERSONAS.codex,
-  AGENT_PERSONAS.gemini,
+  AGENT_PERSONAS.antigravity,
   AGENT_PERSONAS.opencode,
   AGENT_PERSONAS.shell,
 ];
@@ -271,7 +271,8 @@ export function parseAgentAppId(appId: string, title = ""): {
   if (appId.startsWith(AGENT_PREFIX)) {
     const rest = appId.slice(AGENT_PREFIX.length);
     const slash = rest.indexOf("/");
-    const kindPart = slash >= 0 ? rest.slice(0, slash) : rest;
+    const rawKind = slash >= 0 ? rest.slice(0, slash) : rest;
+    const kindPart = rawKind === "gemini" ? "antigravity" : rawKind;
     const sessionPart = slash >= 0 ? rest.slice(slash + 1) : null;
     if (isAgentKind(kindPart)) {
       return { kind: kindPart, sessionId: sessionPart || null };
@@ -280,7 +281,9 @@ export function parseAgentAppId(appId: string, title = ""): {
   const lower = `${appId} ${title}`.toLowerCase();
   if (lower.includes("claude")) return { kind: "claude", sessionId: null };
   if (lower.includes("codex")) return { kind: "codex", sessionId: null };
-  if (lower.includes("gemini")) return { kind: "gemini", sessionId: null };
+  if (lower.includes("antigravity") || lower.includes("agy") || lower.includes("gemini")) {
+    return { kind: "antigravity", sessionId: null };
+  }
   if (lower.includes("opencode")) return { kind: "opencode", sessionId: null };
   if (appId === "foot" || appId.includes("terminal") || appId.includes("alacritty") || appId.includes("kitty")) {
     return { kind: "shell", sessionId: null };

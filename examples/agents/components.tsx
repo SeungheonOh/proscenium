@@ -199,7 +199,9 @@ export function herdrPaneAgentKind(
   const lower = (agent?.display_agent || agent?.agent || "").toLowerCase();
   if (lower.includes("claude")) return "claude";
   if (lower.includes("codex")) return "codex";
-  if (lower.includes("gemini")) return "gemini";
+  if (lower.includes("antigravity") || lower.includes("agy") || lower.includes("gemini")) {
+    return "antigravity";
+  }
   if (lower.includes("opencode")) return "opencode";
   return "shell";
 }
@@ -1144,6 +1146,8 @@ export interface StudioProps {
   windows: readonly WindowInfo[];
   apps: readonly ApplicationInfo[];
   onChangeWorkspacePath: (path: string) => void;
+  onAddWorkspace?: (path: string) => void;
+  onBrowseWorkspace?: () => void;
   onLaunchAgent: (kind: AgentKind, cwd: string) => void;
   onStartHerdrSession: (session: Session) => void;
   onNewHerdrWorkspace: (session: Session, cwd: string) => void;
@@ -1170,6 +1174,8 @@ function StudioInner({
   windows,
   apps,
   onChangeWorkspacePath,
+  onAddWorkspace,
+  onBrowseWorkspace,
   onLaunchAgent,
   onStartHerdrSession,
   onNewHerdrWorkspace,
@@ -1186,6 +1192,27 @@ function StudioInner({
   const p = getShellPalette(themePreset ?? isDark);
   const [tab, setTab] = useState<"studio" | "apps">(initialTab);
   const [appQuery, setAppQuery] = useState("");
+  const [wsDraft, setWsDraft] = useState(workspacePath);
+  const [agentGridWidth, setAgentGridWidth] = useState(0);
+
+  useEffect(() => {
+    setWsDraft(workspacePath);
+  }, [workspacePath]);
+
+  const submitWorkspaceDraft = () => {
+    const trimmed = wsDraft.trim();
+    if (!trimmed) return;
+    blurTextFields();
+    if (onAddWorkspace) onAddWorkspace(trimmed);
+    else onChangeWorkspacePath(trimmed);
+  };
+
+  const effectiveAgentW = agentGridWidth > 0 ? agentGridWidth : compact ? 340 : 660;
+  const agentCols = effectiveAgentW >= 600 ? 5 : effectiveAgentW >= 390 ? 3 : 2;
+  const agentRows: (typeof LAUNCHABLE_PERSONAS[number])[][] = [];
+  for (let i = 0; i < LAUNCHABLE_PERSONAS.length; i += agentCols) {
+    agentRows.push(LAUNCHABLE_PERSONAS.slice(i, i + agentCols));
+  }
 
   useEffect(() => {
     setTab(initialTab);
@@ -1254,7 +1281,7 @@ function StudioInner({
                 </Text>
               </Row>
               <Box flexDirection="row" flexWrap="wrap" gap={6} width="100%">
-                {workspaces.slice(0, 4).map((ws) => (
+                {workspaces.slice(0, 8).map((ws) => (
                   <Button
                     key={ws.path}
                     label={ws.label}
@@ -1264,12 +1291,33 @@ function StudioInner({
                   />
                 ))}
               </Box>
-              <TextField
-                value={workspacePath}
-                onChangeText={onChangeWorkspacePath}
-                placeholder="/home/sho/fun/proscenium"
-                width="100%"
-              />
+              <Row width="100%" gap={6} alignItems="center">
+                <TextField
+                  value={wsDraft}
+                  onChangeText={setWsDraft}
+                  onSubmit={submitWorkspaceDraft}
+                  placeholder="~/fun/my-project"
+                  flexGrow={1}
+                  flexShrink={1}
+                />
+                <Button
+                  label="Add"
+                  size="small"
+                  variant="filled"
+                  onPress={submitWorkspaceDraft}
+                />
+                {onBrowseWorkspace && (
+                  <Button
+                    label="Browse…"
+                    size="small"
+                    variant="secondary"
+                    onPress={() => {
+                      blurTextFields();
+                      onBrowseWorkspace();
+                    }}
+                  />
+                )}
+              </Row>
             </Column>
 
             {/* Launch Coding Agents */}
@@ -1285,46 +1333,66 @@ function StudioInner({
                   </Text>
                 )}
               </Row>
-              <Box flexDirection="row" flexWrap="wrap" gap={8} width="100%">
-                {LAUNCHABLE_PERSONAS.map((persona) => (
-                  <Pressable
-                    key={persona.id}
-                    onPress={() => {
-                      blurTextFields();
-                      onLaunchAgent(persona.id, workspacePath);
-                    }}
-                    style={{
-                      flexGrow: 1,
-                      flexBasis: compact ? 136 : 114,
-                      minWidth: compact ? 132 : 110,
-                    }}
-                  >
-                    {({ hovered, pressed }) => (
-                      <Column
-                        height={68}
-                        padding={12}
-                        gap={4}
-                        radius={8}
-                        fill={pressed ? persona.accentSoft : hovered ? p.elevated : p.bar}
-                        border={{
-                          width: 1,
-                          color: hovered || pressed ? persona.accentBorder : p.hairline,
+              <Column
+                width="100%"
+                gap={8}
+                onLayout={(box) =>
+                  setAgentGridWidth((prev) => (Math.abs(prev - box.width) >= 2 ? box.width : prev))
+                }
+              >
+                {agentRows.map((row, rowIdx) => (
+                  <Row key={rowIdx} width="100%" gap={8} alignItems="stretch">
+                    {row.map((persona) => (
+                      <Pressable
+                        key={persona.id}
+                        onPress={() => {
+                          blurTextFields();
+                          onLaunchAgent(persona.id, workspacePath);
                         }}
+                        style={({ hovered, pressed }) => ({
+                          flexGrow: 1,
+                          flexShrink: 1,
+                          flexBasis: 0,
+                          minWidth: 0,
+                          height: 76,
+                          flexDirection: "column",
+                          justifyContent: "center",
+                          paddingX: 11,
+                          paddingY: 10,
+                          gap: 4,
+                          radius: 8,
+                          clip: true,
+                          fill: pressed ? persona.accentSoft : hovered ? p.elevated : p.bar,
+                          border: {
+                            width: 1,
+                            color: hovered || pressed ? persona.accentBorder : p.hairline,
+                          },
+                        })}
                       >
-                        <Row gap={7} alignItems="center">
+                        <Row width="100%" minWidth={0} gap={7} alignItems="center">
                           <Icon src={PERSONA_ICONS[persona.id]} size={14} tint={persona.accent} />
-                          <Text size={12.5} weight="bold" color={p.ink} maxLines={1}>
+                          <Text size={12.5} weight="bold" color={p.ink} maxLines={1} flexShrink={1}>
                             {persona.name}
                           </Text>
                         </Row>
-                        <Text size={11} color={p.muted} maxLines={2}>
+                        <Text size={11} color={p.muted} maxLines={2} width="100%">
                           {persona.tagline}
                         </Text>
-                      </Column>
-                    )}
-                  </Pressable>
+                      </Pressable>
+                    ))}
+                    {Array.from({ length: agentCols - row.length }).map((_, padIdx) => (
+                      <Box
+                        key={`pad-${rowIdx}-${padIdx}`}
+                        flexGrow={1}
+                        flexShrink={1}
+                        flexBasis={0}
+                        minWidth={0}
+                        interactive={false}
+                      />
+                    ))}
+                  </Row>
                 ))}
-              </Box>
+              </Column>
             </Column>
 
             {/* Herdr Integration */}
@@ -1559,30 +1627,30 @@ function StudioInner({
                       blurTextFields();
                       onLaunchDesktopApp(app.id);
                     }}
+                    style={({ hovered, pressed }) => ({
+                      width: "100%",
+                      flexDirection: "row",
+                      alignItems: "center",
+                      paddingX: 10,
+                      paddingY: 8,
+                      gap: 10,
+                      radius: 7,
+                      fill: pressed || hovered ? p.hover : "#00000000",
+                    })}
                   >
-                    {({ hovered, pressed }) => (
-                      <Row
-                        paddingX={10}
-                        paddingY={8}
-                        gap={10}
-                        radius={7}
-                        fill={pressed || hovered ? p.hover : "#00000000"}
-                      >
-                        <Column flexGrow={1} flexShrink={1} minWidth={0} gap={1}>
-                          <Text size={12.5} weight="bold" color={p.ink} maxLines={1}>
-                            {app.name}
-                          </Text>
-                          {app.detail && (
-                            <Text size={11} color={p.muted} maxLines={1}>
-                              {app.detail}
-                            </Text>
-                          )}
-                        </Column>
-                        <Text size={11} weight="bold" color={theme.colors.accent}>
-                          Open
+                    <Column flexGrow={1} flexShrink={1} minWidth={0} gap={1}>
+                      <Text size={12.5} weight="bold" color={p.ink} maxLines={1}>
+                        {app.name}
+                      </Text>
+                      {app.detail && (
+                        <Text size={11} color={p.muted} maxLines={1}>
+                          {app.detail}
                         </Text>
-                      </Row>
-                    )}
+                      )}
+                    </Column>
+                    <Text size={11} weight="bold" color={theme.colors.accent} flexShrink={0}>
+                      Open
+                    </Text>
                   </Pressable>
                 ))}
               </ScrollView>
@@ -2182,7 +2250,7 @@ function DraggableAgentRow({
     icon,
     iconTint: accent,
     payload: { tabId: `win:${windowId}` },
-    threshold: compact ? 8 : 6,
+    threshold: 6,
     onPress: onSelect,
     onSecondaryPress,
   });
@@ -2309,7 +2377,7 @@ function DraggableHerdrRow({
     icon,
     iconTint: accent,
     payload: { tabId: `herdr:${tabKey}` },
-    threshold: compact ? 8 : 6,
+    threshold: 6,
     onPress: onSelect,
     onSecondaryPress,
   });

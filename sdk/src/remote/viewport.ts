@@ -209,3 +209,70 @@ export function computeViewportRequest(opts: {
     bitrate: cap.bitrate,
   };
 }
+
+export interface AdaptiveBitrateState {
+  scale: number;
+  healthySeconds: number;
+  cooldownSeconds: number;
+}
+
+export interface AdaptiveBitrateSample {
+  roundTripMs: number | null;
+  queueSize: number;
+  droppedDelta: number;
+  dtSeconds: number;
+}
+
+export const INITIAL_ADAPTIVE_BITRATE_STATE: AdaptiveBitrateState = {
+  scale: 1,
+  healthySeconds: 0,
+  cooldownSeconds: 2,
+};
+
+export function stepAdaptiveBitrate(
+  state: AdaptiveBitrateState,
+  sample: AdaptiveBitrateSample,
+): AdaptiveBitrateState {
+  const dt = Math.max(0, Number.isFinite(sample.dtSeconds) ? sample.dtSeconds : 1);
+  const cooldown = Math.max(0, state.cooldownSeconds - dt);
+  const rtt = sample.roundTripMs;
+  const severe =
+    sample.droppedDelta >= 2 || sample.queueSize >= 4 || (rtt !== null && rtt >= 220);
+  const mild =
+    sample.droppedDelta >= 1 || sample.queueSize >= 2 || (rtt !== null && rtt >= 140);
+
+  if (severe) {
+    if (cooldown <= 0) {
+      const nextScale = clamp(Math.round(state.scale * 0.72 * 100) / 100, 0.35, 1);
+      return { scale: nextScale, healthySeconds: 0, cooldownSeconds: 3 };
+    }
+    return { scale: state.scale, healthySeconds: 0, cooldownSeconds: cooldown };
+  }
+
+  if (mild) {
+    if (cooldown <= 0 && (sample.droppedDelta >= 1 || (rtt !== null && rtt >= 165))) {
+      const nextScale = clamp(Math.round(state.scale * 0.85 * 100) / 100, 0.45, 1);
+      return { scale: nextScale, healthySeconds: 0, cooldownSeconds: 4 };
+    }
+    return { scale: state.scale, healthySeconds: 0, cooldownSeconds: cooldown };
+  }
+
+  const healthy =
+    sample.droppedDelta === 0 && sample.queueSize <= 1 && (rtt === null || rtt < 85);
+  if (!healthy) {
+    return { scale: state.scale, healthySeconds: 0, cooldownSeconds: cooldown };
+  }
+
+  const nextHealthy = state.healthySeconds + dt;
+  if (state.scale < 1 && cooldown <= 0 && nextHealthy >= 6) {
+    const nextScale = clamp(Math.round((state.scale + 0.15) * 100) / 100, 0.35, 1);
+    return { scale: nextScale, healthySeconds: 0, cooldownSeconds: 3 };
+  }
+  return { scale: state.scale, healthySeconds: nextHealthy, cooldownSeconds: cooldown };
+}
+
+export function computeAdaptedBitrate(baseBitrateKbps: number, scale: number): number {
+  const raw = clamp(baseBitrateKbps, 500, 40000) * clamp(scale, 0.35, 1);
+  const quantized = Math.round(raw / 200) * 200;
+  return clamp(quantized, 800, 40000);
+}

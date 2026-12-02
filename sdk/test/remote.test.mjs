@@ -4,17 +4,22 @@ import {
   EVDEV_KEYS,
   GESTURE_PHASE,
   IME_SENTINEL,
+  INITIAL_ADAPTIVE_BITRATE_STATE,
   INPUT_OP,
   ImeTextBridge,
   MOUSE_BUTTONS,
   ModifierDeck,
   PointerInputController,
+  ProsceniumRemote,
   TOUCH_PHASE,
+  computeAdaptedBitrate,
   computeMenuPlacement,
   computeSoftKeyboardLayout,
   computeViewportRequest,
+  deriveConnectionUiView,
   detectPosture,
   diffTextDelta,
+  formatRetryDelay,
   resolveEffectivePosture,
   encodeButton,
   encodeMotion,
@@ -27,7 +32,9 @@ import {
   resolveQualityCap,
   resolveRemoteUrls,
   saveRemotePrefs,
+  shouldAutoOpenKeyboardOnTap,
   snapHudToEdge,
+  stepAdaptiveBitrate,
 } from "../dist/remote/index.js";
 
 test("resolveRemoteUrls handles remote HTTPS/HTTP hosts, WS subpaths, and tokens safely", () => {
@@ -674,4 +681,360 @@ test("ImeTextBridge sentinel diffing, composition commits, latched chords, and M
     [false, EVDEV_KEYS.KeyK],
     [false, EVDEV_KEYS.MetaLeft],
   ]);
+});
+
+test("ProsceniumRemote dispatches touch feedback events from server text frames", () => {
+  const remote = new ProsceniumRemote({ autoReconnect: false });
+  const received = [];
+  remote.addEventListener("touch", (e) => received.push(e.detail.kind));
+  remote.onTextMessage(JSON.stringify({ type: "touch", kind: "drag-start" }));
+  remote.onTextMessage(JSON.stringify({ type: "touch", kind: "drag-end" }));
+  assert.deepEqual(received, ["drag-start", "drag-end"]);
+});
+
+test("PointerInputController direct native-touch and trackpad double-tap-and-hold engage client BTN_LEFT drag", () => {
+  const directEvents = [];
+  const feedback = [];
+  const haptics = [];
+  const directCtrl = new PointerInputController({
+    mode: "direct",
+    getRect: () => ({ left: 0, top: 0, width: 400, height: 800 }),
+    getStreamSize: () => ({ width: 800, height: 1600 }),
+    transport: {
+      sendMotion: (x, y) => directEvents.push(["motion", Number(x.toFixed(2)), Number(y.toFixed(2))]),
+      sendButton: (pressed, code) => directEvents.push(["button", pressed, code]),
+      sendScroll: () => {},
+      sendTouch: (phase, id, x, y, dt) =>
+        directEvents.push(["touch", phase, id, Number(x.toFixed(2)), Number(y.toFixed(2)), dt]),
+      sendKey: () => {},
+      sendSwipe: () => {},
+      sendPinch: () => {},
+      sendRelease: () => directEvents.push(["release"]),
+      onHaptic: (kind) => haptics.push(kind),
+      onTouchFeedback: (kind, x, y) => feedback.push([kind, Number(x.toFixed(2)), Number(y.toFixed(2))]),
+    },
+  });
+
+  // Quick tap arms double-tap-and-hold; 2nd touch within 340ms emits BTN_LEFT drag instead of wl_touch
+  directCtrl.handlePointerDown({ pointerId: 1, pointerType: "touch", button: 0, clientX: 200, clientY: 400, now: 1000 });
+  directCtrl.handlePointerUp({ pointerId: 1, pointerType: "touch", button: 0, clientX: 202, clientY: 402, now: 1060 });
+  directEvents.length = 0;
+
+  directCtrl.handlePointerDown({ pointerId: 2, pointerType: "touch", button: 0, clientX: 204, clientY: 404, now: 1250 });
+  directCtrl.handlePointerMove({ pointerId: 2, pointerType: "touch", clientX: 280, clientY: 480, now: 1270 });
+  directCtrl.handlePointerUp({ pointerId: 2, pointerType: "touch", button: 0, clientX: 280, clientY: 480, now: 1320 });
+
+  assert.deepEqual(directEvents, [
+    ["motion", 0.51, 0.51],
+    ["button", true, MOUSE_BUTTONS[0]],
+    ["motion", 0.7, 0.6],
+    ["button", false, MOUSE_BUTTONS[0]],
+  ]);
+  assert.deepEqual(haptics, ["longpress"]);
+  assert.deepEqual(feedback, [
+    ["drag-start", 0.51, 0.51],
+    ["drag-move", 0.7, 0.6],
+    ["drag-end", 0.7, 0.6],
+  ]);
+
+  // A swipe (>12px) does NOT arm double-tap-and-hold; the next touch starts native wl_touch normally
+  directEvents.length = 0;
+  directCtrl.handlePointerDown({ pointerId: 3, pointerType: "touch", button: 0, clientX: 200, clientY: 400, now: 2000 });
+  directCtrl.handlePointerMove({ pointerId: 3, pointerType: "touch", clientX: 200, clientY: 360, now: 2020 });
+  directCtrl.handlePointerUp({ pointerId: 3, pointerType: "touch", button: 0, clientX: 200, clientY: 360, now: 2040 });
+  directEvents.length = 0;
+  directCtrl.handlePointerDown({ pointerId: 4, pointerType: "touch", button: 0, clientX: 200, clientY: 360, now: 2150 });
+  assert.deepEqual(directEvents, [["touch", TOUCH_PHASE.DOWN, 0, 0.5, 0.45, 0]]);
+  directCtrl.releaseAll();
+
+  // Trackpad mode allows 10px tap wobble and triggers drag feedback within 340ms
+  const tpEvents = [];
+  const tpFeedback = [];
+  const tpHaptics = [];
+  const tpCtrl = new PointerInputController({
+    mode: "trackpad",
+    getRect: () => ({ left: 0, top: 0, width: 400, height: 800 }),
+    getStreamSize: () => ({ width: 800, height: 1600 }),
+    transport: {
+      sendMotion: (x, y) => tpEvents.push(["motion", Number(x.toFixed(2)), Number(y.toFixed(2))]),
+      sendButton: (pressed, code) => tpEvents.push(["button", pressed, code]),
+      sendScroll: () => {},
+      sendKey: () => {},
+      sendSwipe: () => {},
+      sendPinch: () => {},
+      sendRelease: () => tpEvents.push(["release"]),
+      onHaptic: (kind) => tpHaptics.push(kind),
+      onTouchFeedback: (kind, x, y) => tpFeedback.push([kind, Number(x.toFixed(2)), Number(y.toFixed(2))]),
+    },
+  });
+
+  tpCtrl.handlePointerDown({ pointerId: 10, pointerType: "touch", button: 0, clientX: 100, clientY: 100, now: 1000 });
+  tpCtrl.handlePointerMove({ pointerId: 10, pointerType: "touch", clientX: 110, clientY: 100, now: 1020 });
+  tpCtrl.handlePointerUp({ pointerId: 10, pointerType: "touch", button: 0, clientX: 110, clientY: 100, now: 1060 });
+  tpEvents.length = 0;
+
+  tpCtrl.handlePointerDown({ pointerId: 11, pointerType: "touch", button: 0, clientX: 110, clientY: 100, now: 1360 });
+  tpCtrl.handlePointerMove({ pointerId: 11, pointerType: "touch", clientX: 160, clientY: 120, now: 1390 });
+  tpCtrl.handlePointerUp({ pointerId: 11, pointerType: "touch", button: 0, clientX: 160, clientY: 120, now: 1430 });
+
+  assert.equal(tpEvents[0][0], "motion");
+  assert.deepEqual(tpEvents[1], ["button", true, MOUSE_BUTTONS[0]]);
+  assert.equal(tpEvents[2][0], "motion");
+  assert.deepEqual(tpEvents[3], ["button", false, MOUSE_BUTTONS[0]]);
+  assert.deepEqual(tpHaptics, ["tap", "longpress"]);
+  assert.equal(tpFeedback[0][0], "drag-start");
+  assert.equal(tpFeedback[1][0], "drag-move");
+  assert.equal(tpFeedback[2][0], "drag-end");
+});
+
+test("deriveConnectionUiView models cold connect, live sync, connected bloom, and warm reconnect edge glow", () => {
+  assert.equal(formatRetryDelay(500), "0.5s");
+  assert.equal(formatRetryDelay(1600), "2s");
+  assert.equal(formatRetryDelay(0), "");
+
+  // 1. Cold connect: cool outer edge glow, canvas hidden
+  const coldConnecting = deriveConnectionUiView({
+    state: "connecting",
+    hasRenderedFrame: false,
+    frameReadyThisConnection: false,
+    celebratingConnected: false,
+    warmSession: false,
+  });
+  assert.equal(coldConnecting.phase, "connecting");
+  assert.equal(coldConnecting.edgeGlow, "cool");
+  assert.equal(coldConnecting.edgeVisible, true);
+  assert.equal(coldConnecting.canvasVisible, false);
+  assert.equal(coldConnecting.dotState, "connecting");
+
+  // 2. Socket open, waiting for first decoded video frame -> syncing
+  const coldSyncing = deriveConnectionUiView({
+    state: "live",
+    hasRenderedFrame: false,
+    frameReadyThisConnection: false,
+    celebratingConnected: false,
+    warmSession: false,
+  });
+  assert.equal(coldSyncing.phase, "syncing");
+  assert.equal(coldSyncing.edgeGlow, "cool");
+  assert.equal(coldSyncing.edgeVisible, true);
+  assert.equal(coldSyncing.dotState, "syncing");
+
+  // 3. First frame arrives -> brief emerald edge bloom, canvas visible
+  const coldConnected = deriveConnectionUiView({
+    state: "live",
+    hasRenderedFrame: true,
+    frameReadyThisConnection: true,
+    celebratingConnected: true,
+    warmSession: false,
+  });
+  assert.equal(coldConnected.phase, "connected");
+  assert.equal(coldConnected.edgeGlow, "emerald");
+  assert.equal(coldConnected.edgeVisible, true);
+  assert.equal(coldConnected.canvasVisible, true);
+  assert.equal(coldConnected.canvasStale, false);
+  assert.equal(coldConnected.dotState, "live");
+
+  // 4. Settled live -> edge glow fades out completely
+  const settledLive = deriveConnectionUiView({
+    state: "live",
+    hasRenderedFrame: true,
+    frameReadyThisConnection: true,
+    celebratingConnected: false,
+    warmSession: true,
+  });
+  assert.equal(settledLive.phase, "live");
+  assert.equal(settledLive.edgeGlow, "none");
+  assert.equal(settledLive.edgeVisible, false);
+  assert.equal(settledLive.canvasVisible, true);
+  assert.equal(settledLive.canvasStale, false);
+
+  // 5. Server drops / restarts -> warm amber-coral edge glow, stale dim canvas, retry chip
+  const warmDisconnected = deriveConnectionUiView({
+    state: "disconnected",
+    hasRenderedFrame: true,
+    frameReadyThisConnection: false,
+    celebratingConnected: false,
+    warmSession: true,
+    attempt: 2,
+    retryInMs: 1280,
+  });
+  assert.equal(warmDisconnected.phase, "reconnecting");
+  assert.equal(warmDisconnected.edgeGlow, "warm");
+  assert.equal(warmDisconnected.edgeVisible, true);
+  assert.equal(warmDisconnected.canvasVisible, true);
+  assert.equal(warmDisconnected.canvasStale, true);
+  assert.equal(warmDisconnected.showRetry, true);
+  assert.match(warmDisconnected.hudText, /2s/);
+
+  // 6. Dialing during reconnect cycle stays cohesive in warm reconnecting glow
+  const warmDialing = deriveConnectionUiView({
+    state: "connecting",
+    hasRenderedFrame: true,
+    frameReadyThisConnection: false,
+    celebratingConnected: false,
+    warmSession: true,
+    attempt: 2,
+  });
+  assert.equal(warmDialing.phase, "reconnecting");
+  assert.equal(warmDialing.edgeGlow, "warm");
+  assert.equal(warmDialing.canvasStale, true);
+  assert.equal(warmDialing.showRetry, false);
+
+  // 7. Auth / unsupported hides edge glow
+  const auth = deriveConnectionUiView({
+    state: "auth_required",
+    hasRenderedFrame: false,
+    frameReadyThisConnection: false,
+    celebratingConnected: false,
+    warmSession: false,
+  });
+  assert.equal(auth.phase, "hidden");
+  assert.equal(auth.edgeVisible, false);
+  assert.equal(auth.dotState, "down");
+});
+
+test("3-finger quick tap toggles keyboard, smart tap-to-type distinguishes text fields vs terminals, and input events dispatch", () => {
+  // 1. Server input hint dispatch
+  const remote = new ProsceniumRemote({ autoReconnect: false });
+  const kinds = [];
+  remote.addEventListener("input", (e) => kinds.push(e.detail.kind));
+  remote.onTextMessage(JSON.stringify({ type: "input", kind: "terminal" }));
+  remote.onTextMessage(JSON.stringify({ type: "input", kind: "text" }));
+  remote.onTextMessage(JSON.stringify({ type: "input", kind: "none" }));
+  assert.deepEqual(kinds, ["terminal", "text", "none"]);
+  assert.equal(remote.getInputKind(), "none");
+
+  // 2. Smart tap-to-type decision rules
+  assert.equal(
+    shouldAutoOpenKeyboardOnTap({ enabled: true, keyboardAlreadyOpen: false, inputKind: "text", cursor: "default", tapCount: 1 }),
+    true,
+  );
+  assert.equal(
+    shouldAutoOpenKeyboardOnTap({ enabled: true, keyboardAlreadyOpen: false, inputKind: "none", cursor: "text", tapCount: 1 }),
+    true,
+  );
+  assert.equal(
+    shouldAutoOpenKeyboardOnTap({ enabled: true, keyboardAlreadyOpen: false, inputKind: "terminal", cursor: "text", tapCount: 1 }),
+    false,
+  );
+  assert.equal(
+    shouldAutoOpenKeyboardOnTap({ enabled: true, keyboardAlreadyOpen: false, inputKind: "terminal", cursor: "text", tapCount: 2 }),
+    true,
+  );
+  assert.equal(
+    shouldAutoOpenKeyboardOnTap({ enabled: false, keyboardAlreadyOpen: false, inputKind: "text", cursor: "text", tapCount: 2 }),
+    false,
+  );
+  assert.equal(
+    shouldAutoOpenKeyboardOnTap({ enabled: true, keyboardAlreadyOpen: true, inputKind: "text", cursor: "text", tapCount: 1 }),
+    false,
+  );
+
+  // 3. 3-finger quick tap in direct native-touch mode fires onThreeFingerTap with zero stray clicks
+  const events = [];
+  let threeFingerTaps = 0;
+  const taps = [];
+  const ctrl = new PointerInputController({
+    mode: "direct",
+    getRect: () => ({ left: 0, top: 0, width: 400, height: 800 }),
+    getStreamSize: () => ({ width: 800, height: 1600 }),
+    transport: {
+      sendMotion: () => {},
+      sendButton: (pressed, code) => events.push(["button", pressed, code]),
+      sendScroll: () => {},
+      sendTouch: (phase, id) => events.push(["touch", phase, id]),
+      sendKey: () => {},
+      sendSwipe: (phase, fingers) => events.push(["swipe", phase, fingers]),
+      sendPinch: () => {},
+      sendRelease: () => {},
+      onThreeFingerTap: () => { threeFingerTaps++; },
+      onTouchTap: (_x, _y, info) => taps.push(info.tapCount),
+    },
+  });
+
+  ctrl.handlePointerDown({ pointerId: 1, pointerType: "touch", button: 0, clientX: 100, clientY: 400, now: 1000 });
+  ctrl.handlePointerDown({ pointerId: 2, pointerType: "touch", button: 0, clientX: 200, clientY: 400, now: 1010 });
+  ctrl.handlePointerDown({ pointerId: 3, pointerType: "touch", button: 0, clientX: 300, clientY: 400, now: 1020 });
+  // Small finger landing wobble (< 18px) should still count as a 3-finger tap
+  ctrl.handlePointerMove({ pointerId: 2, pointerType: "touch", clientX: 205, clientY: 404, now: 1050 });
+  ctrl.handlePointerUp({ pointerId: 3, pointerType: "touch", button: 0, clientX: 300, clientY: 400, now: 1090 });
+  ctrl.handlePointerUp({ pointerId: 2, pointerType: "touch", button: 0, clientX: 205, clientY: 404, now: 1100 });
+  ctrl.handlePointerUp({ pointerId: 1, pointerType: "touch", button: 0, clientX: 100, clientY: 400, now: 1110 });
+
+  assert.equal(threeFingerTaps, 1);
+  assert.equal(events.filter((e) => e[0] === "button").length, 0);
+  assert.equal(taps.length, 0);
+
+  // 4. 3-finger swipe (>= 18px travel) does NOT fire onThreeFingerTap
+  ctrl.handlePointerDown({ pointerId: 11, pointerType: "touch", button: 0, clientX: 100, clientY: 400, now: 2000 });
+  ctrl.handlePointerDown({ pointerId: 12, pointerType: "touch", button: 0, clientX: 200, clientY: 400, now: 2010 });
+  ctrl.handlePointerDown({ pointerId: 13, pointerType: "touch", button: 0, clientX: 300, clientY: 400, now: 2020 });
+  ctrl.handlePointerMove({ pointerId: 11, pointerType: "touch", clientX: 140, clientY: 400, now: 2050 });
+  ctrl.handlePointerUp({ pointerId: 13, pointerType: "touch", button: 0, clientX: 300, clientY: 400, now: 2090 });
+  ctrl.handlePointerUp({ pointerId: 12, pointerType: "touch", button: 0, clientX: 200, clientY: 400, now: 2100 });
+  ctrl.handlePointerUp({ pointerId: 11, pointerType: "touch", button: 0, clientX: 140, clientY: 400, now: 2110 });
+  assert.equal(threeFingerTaps, 1);
+
+  // 5. Crisp single tap + quick double-tap fire tapCount 1 and 2 respectively
+  ctrl.handlePointerDown({ pointerId: 21, pointerType: "touch", button: 0, clientX: 200, clientY: 400, now: 3000 });
+  ctrl.handlePointerUp({ pointerId: 21, pointerType: "touch", button: 0, clientX: 200, clientY: 400, now: 3050 });
+  ctrl.handlePointerDown({ pointerId: 22, pointerType: "touch", button: 0, clientX: 202, clientY: 402, now: 3200 });
+  ctrl.handlePointerUp({ pointerId: 22, pointerType: "touch", button: 0, clientX: 202, clientY: 402, now: 3260 });
+  assert.deepEqual(taps, [1, 2]);
+  ctrl.releaseAll();
+});
+
+test("stepAdaptiveBitrate backs off on congestion, respects cooldown, and recovers cleanly", () => {
+  let st = { ...INITIAL_ADAPTIVE_BITRATE_STATE, cooldownSeconds: 0 };
+
+  // Severe congestion (high RTT / drops) cuts bitrate multiplicatively and starts cooldown
+  st = stepAdaptiveBitrate(st, { roundTripMs: 260, queueSize: 0, droppedDelta: 2, dtSeconds: 1 });
+  assert.equal(st.scale, 0.72);
+  assert.equal(st.cooldownSeconds, 3);
+  assert.equal(computeAdaptedBitrate(4500, st.scale), 3200);
+
+  // During cooldown, scale holds steady even if another spike hits
+  st = stepAdaptiveBitrate(st, { roundTripMs: 280, queueSize: 4, droppedDelta: 3, dtSeconds: 1 });
+  assert.equal(st.scale, 0.72);
+  assert.equal(st.cooldownSeconds, 2);
+
+  // Advance past cooldown under mild congestion -> gentle 0.85 step-down
+  st = stepAdaptiveBitrate(st, { roundTripMs: 170, queueSize: 1, droppedDelta: 0, dtSeconds: 2 });
+  assert.equal(st.scale, 0.61);
+
+  // Healthy ticks accumulate and step smoothly back up after 6s
+  st = { scale: 0.72, healthySeconds: 0, cooldownSeconds: 0 };
+  for (let i = 0; i < 5; i++) {
+    st = stepAdaptiveBitrate(st, { roundTripMs: 24, queueSize: 0, droppedDelta: 0, dtSeconds: 1 });
+    assert.equal(st.scale, 0.72);
+  }
+  st = stepAdaptiveBitrate(st, { roundTripMs: 22, queueSize: 0, droppedDelta: 0, dtSeconds: 1 });
+  assert.equal(st.scale, 0.87);
+
+  // Floor clamping keeps bitrate usable even on very slow links
+  assert.equal(computeAdaptedBitrate(1200, 0.35), 800);
+});
+
+test("ProsceniumRemote tracks multi-viewer session state and lockSize updates", () => {
+  const remote = new ProsceniumRemote({ autoReconnect: false });
+  const updates = [];
+  remote.addEventListener("session", (e) => updates.push(e.detail));
+  remote.onTextMessage(
+    JSON.stringify({
+      type: "session",
+      viewers: 2,
+      activeViewers: 2,
+      sizeLocked: true,
+      isController: false,
+    }),
+  );
+  assert.deepEqual(updates, [
+    { viewers: 2, activeViewers: 2, sizeLocked: true, isController: false },
+  ]);
+  assert.deepEqual(remote.getSession(), {
+    viewers: 2,
+    activeViewers: 2,
+    sizeLocked: true,
+    isController: false,
+  });
 });

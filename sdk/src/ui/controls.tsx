@@ -632,6 +632,7 @@ export const Slider = memo(function Slider({
       />
       <Group
         style={styles.hit}
+        scrollAxis="none"
         cursor={disabled ? undefined : "pointer"}
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}

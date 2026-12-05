@@ -29,7 +29,7 @@ export const DEFAULT_HUD_ANCHOR: HudAnchor = {
   hidden: false,
 };
 
-export const REMOTE_PREFS_STORAGE_KEY = "proscenium.remote.prefs.v1";
+const REMOTE_PREFS_STORAGE_KEY = "proscenium.remote.prefs.v1";
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
@@ -263,7 +263,55 @@ export function computeSoftKeyboardLayout(opts: {
   return { keyboardHeight, softKeyboardOpen, dismissedByUser, stripBottom };
 }
 
-export function isTextCursorName(cursor: string): boolean {
+/**
+ * Compute upward CSS pan offset (px) to keep the focused/tapped point visible above a mobile
+ * soft keyboard + accessory strip without resizing the compositor output.
+ */
+export function computeKeyboardPanOffset(opts: {
+  viewportHeight: number;
+  visibleHeight: number;
+  canvasHeight: number;
+  focusNormY: number;
+  margin?: number;
+}): number {
+  const { viewportHeight, visibleHeight, canvasHeight } = opts;
+  const margin = opts.margin ?? 64;
+  if (viewportHeight <= 0 || visibleHeight <= 0 || canvasHeight <= 0) return 0;
+  const canvasTop = Math.max(0, (viewportHeight - canvasHeight) / 2);
+  const canvasBottom = canvasTop + canvasHeight;
+  if (canvasBottom <= visibleHeight) return 0;
+  const maxPan = Math.max(0, canvasBottom - visibleHeight);
+  if (canvasHeight <= visibleHeight) {
+    return Math.round(maxPan);
+  }
+  const focusY = canvasTop + clamp(opts.focusNormY, 0, 1) * canvasHeight;
+  const targetBottom = Math.max(24, visibleHeight - margin);
+  if (focusY <= targetBottom) return 0;
+  return Math.round(clamp(focusY - targetBottom, 0, maxPan));
+}
+
+/**
+ * Convert the portion of the unpanned stream canvas obscured by the mobile soft keyboard + strip
+ * into logical output pixels for the React director.
+ */
+export function computeLogicalKeyboardHeight(opts: {
+  viewportHeight: number;
+  visibleHeight: number;
+  canvasHeight: number;
+  logicalHeight: number;
+}): number {
+  const { viewportHeight, visibleHeight, canvasHeight, logicalHeight } = opts;
+  if (viewportHeight <= 0 || visibleHeight <= 0 || canvasHeight <= 0 || logicalHeight <= 0) {
+    return 0;
+  }
+  const canvasTop = Math.max(0, (viewportHeight - canvasHeight) / 2);
+  const canvasBottom = canvasTop + canvasHeight;
+  const overlapCss = Math.max(0, canvasBottom - visibleHeight);
+  if (overlapCss <= 0) return 0;
+  return Math.min(logicalHeight, Math.round((overlapCss * logicalHeight) / canvasHeight));
+}
+
+function isTextCursorName(cursor: string): boolean {
   const c = cursor.trim().toLowerCase();
   return c === "text" || c === "vertical-text" || c === "xterm" || c === "ibeam";
 }

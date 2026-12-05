@@ -136,9 +136,9 @@ struct hit {
     /* Output-logical rectangle outside which clipping ancestors hide the node. */
     bool clipped;
     struct box clip;
-    bool round_clipped;
-    struct box round_clip;
-    double round_radius;
+    int round_clip_count;
+    struct box round_clip[2];
+    double round_radius[2];
 };
 
 /* A frame of an output built and not yet committed, drawing into BUFFER; FINISHED once the

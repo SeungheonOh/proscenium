@@ -98,11 +98,54 @@ export interface StreamConfigMessage {
   resizable?: boolean;
 }
 
+export type PeerPosture =
+  | "desktop"
+  | "mobile-cover"
+  | "mobile-unfolded"
+  | "fold-tabletop"
+  | "fold-book";
+
+export type PeerTouchMode = "direct" | "trackpad";
+
+export interface ViewerStatePayload {
+  posture?: PeerPosture;
+  touchMode?: PeerTouchMode;
+  compact?: boolean;
+  keyboardOpen?: boolean;
+  keyboardHeight?: number;
+  foldSplitY?: number;
+}
+
+export interface RemotePeerState {
+  id: number;
+  name: string;
+  color: string;
+  x: number;
+  y: number;
+  hasCursor: boolean;
+  pressing: boolean;
+  isController: boolean;
+  posture?: PeerPosture;
+  touchMode?: PeerTouchMode;
+  compact?: boolean;
+  keyboardOpen?: boolean;
+  keyboardHeight?: number;
+  foldSplitY?: number;
+}
+
+export interface PeersMessage {
+  type: "peers";
+  selfId: number;
+  peers: RemotePeerState[];
+}
+
 export interface SessionStateMessage {
   type: "session";
+  clientId?: number;
   viewers: number;
   activeViewers: number;
   sizeLocked: boolean;
+  sizeOwnerId?: number;
   isController: boolean;
 }
 
@@ -142,6 +185,7 @@ export interface PongMessage {
 export type ServerTextMessage =
   | StreamConfigMessage
   | SessionStateMessage
+  | PeersMessage
   | OutputsMessage
   | CursorMessage
   | InputHintMessage
@@ -167,11 +211,27 @@ export type ClientControlMessage =
       fps?: number;
       bitrate?: number;
     }
-  | { type: "lockSize"; locked: boolean }
+  | { type: "lockSize"; locked?: boolean; ownerId?: number }
   | { type: "text"; text: string }
   | { type: "output"; name: string }
   | { type: "clipboard"; text: string }
-  | { type: "pause"; paused: boolean };
+  | { type: "pause"; paused: boolean }
+  | { type: "presence"; name?: string; color?: string }
+  | ({ type: "viewer" } & ViewerStatePayload);
+
+/** True only when decoder-critical parameters changed (avoids tearing down VideoDecoder on bitrate/scale updates). */
+export function needsDecoderReconfigure(
+  prev: StreamConfigMessage | null,
+  next: StreamConfigMessage,
+  decoderState?: string,
+): boolean {
+  if (!prev || decoderState !== "configured") return true;
+  return (
+    prev.codec !== next.codec ||
+    prev.width !== next.width ||
+    prev.height !== next.height
+  );
+}
 
 export interface ParsedVideoFrame {
   key: boolean;
@@ -180,7 +240,7 @@ export interface ParsedVideoFrame {
   payload: Uint8Array;
 }
 
-export function encodePacket(
+function encodePacket(
   type: number,
   flag: boolean | number,
   a: number,

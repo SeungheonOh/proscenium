@@ -30,6 +30,7 @@ enum node_kind {
     KIND_WHEEL_BINDING,
     KIND_GESTURE_BINDING,
     KIND_MIRROR,
+    KIND_INSTANCES,
     KIND_COUNT,
 };
 
@@ -90,6 +91,9 @@ enum prop_key {
     PROP_LEFT,
     PROP_CURSOR,
     PROP_SCROLL_AXIS,
+    PROP_LOD_FADE,
+    PROP_CULL,
+    PROP_PULSE,
     PROP_COUNT,
 };
 

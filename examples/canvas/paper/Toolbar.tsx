@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Box, Image, Rect, rotate, Screen, Shortcut, translate } from "proscenium";
+import { Box, Image, Rect, rotate, scale, Screen, Shortcut, translate } from "proscenium";
 import { colors, motion } from "../../lib/theme.js";
 import arrow from "./icons/arrow.svg";
 import diamond from "./icons/diamond.svg";
@@ -30,6 +30,7 @@ const height = 52;
  */
 export function PaperToolbar() {
   const { output, out, setOut, tool, pickTool, style, pickStyle } = usePaper();
+  const fitScale = output ? Math.min(1, (output.width - 24) / 860) : 1;
   return (
     <>
       <Shortcut keys="Super+P" onPress={() => setOut(!out)} />
@@ -40,6 +41,7 @@ export function PaperToolbar() {
             y={output.height - height - 22}
             flexDirection="row"
             justifyContent="center"
+            interactive={false}
           >
             <Box
               height={height}
@@ -51,8 +53,10 @@ export function PaperToolbar() {
               fill="#ffffffe6"
               border={{ width: 1, color: "#00000018" }}
               shadow={{ color: "#0000001f", blur: 18, y: 6 }}
+              interactive={out}
+              scrollAxis="none"
               opacity={out ? 1 : 0}
-              transform={translate(0, out ? 0 : 16)}
+              transform={[translate(0, out ? 0 : 16), scale(fitScale)]}
               transition={motion.pop}
             >
               {tools.map((type) => (

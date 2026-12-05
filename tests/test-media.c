@@ -694,6 +694,33 @@ static void test_worker(char *png, char *svg) {
     for (int i = 0; i < 6; i++) free(results[i].error);
 }
 
+static void test_gpu_text_decorations(struct media *media) {
+    struct media_text_style style = style_of(
+        "Plain <span background=\"#1e293b\" foreground=\"#7dd3fc\">code</span> "
+        "<span underline=\"single\" foreground=\"#60a5fa\">link</span> "
+        "<s>removed</s>");
+    style.markup = true;
+    struct media_text_layout layout = {0};
+    media_text_layout_update(media, &layout, &style, 1);
+    size_t count = 0;
+    const struct media_glyph *glyphs = media_text_glyphs(media, &layout, &count);
+    CHECK(glyphs != NULL && count > 0, "markup with background/underline/strikethrough stays on GPU atlas");
+    size_t solid_count = 0, glyph_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (glyphs[i].solid) {
+            solid_count++;
+            CHECK(glyphs[i].width > 0 && glyphs[i].height > 0, "solid quad has positive size");
+        } else {
+            glyph_count++;
+        }
+    }
+    /* Expect at least 3 solid quads: 1 background + 1 underline + 1 strikethrough. */
+    CHECK(solid_count >= 3 && glyph_count > 10,
+          "expected >=3 solid decoration quads and >10 glyphs, got %zu solid / %zu glyphs",
+          solid_count, glyph_count);
+    media_text_layout_finish(&layout);
+}
+
 int main(void) {
     const char *png_patterns[] = {"/usr/share/icons/hicolor/48x48/apps/*.png",
                                   "/usr/share/icons/*/48x48/*/*.png", "/usr/share/pixmaps/*.png",
@@ -709,6 +736,7 @@ int main(void) {
     struct media *media = media_create(NULL, NULL);
     test_text(media);
     test_text_query(media);
+    test_gpu_text_decorations(media);
     media_destroy(media);
     test_shared_layouts();
     if (png && svg) {

@@ -2,7 +2,7 @@
 
 import { createElement, type FC } from "react";
 import type { BackgroundProps, BoxProps, CameraProps, GestureBindingProps, GroupProps, HostType,
-  ImageProps, MirrorProps, PointerBindingProps, RectProps, ReserveProps, ScreenProps,
+  ImageProps, InstancesProps, MirrorProps, PointerBindingProps, RectProps, ReserveProps, ScreenProps,
   ShortcutProps, TextProps, WheelBindingProps, WindowProps } from "./props.js";
 
 function host<P>(type: HostType): FC<P> {
@@ -31,6 +31,8 @@ export const Image = host<ImageProps>("image");
 export const Window = host<WindowProps>("window");
 /** A window drawn once more, live, at any size: a preview. It takes no input and configures nothing. */
 export const Mirror = host<MirrorProps>("mirror");
+/** Hardware-instanced GPU primitive layer with spatial frustum culling and O(1) hit-testing. */
+export const Instances = host<InstancesProps>("instances");
 /** Infinite plane with an optional dot or line grid; the natural target for canvas gestures. */
 export const Background = host<BackgroundProps>("background");
 /** Camera of one output, or of every output without its own. */

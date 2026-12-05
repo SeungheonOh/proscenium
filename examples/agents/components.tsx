@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import {
   Box,
-  Group,
   Mirror,
   Rect,
   Spacer,
@@ -19,15 +18,12 @@ import {
   SegmentedControl,
   Surface,
   TextField,
-  Tooltip,
   blurTextFields,
-  useDraggable,
   useTheme,
 } from "proscenium/ui";
 import { icons, PERSONA_ICONS } from "./icons.js";
-import { looks, paneName, type Session } from "../herdr/client.js";
-import type { GitDiffStat } from "../herdr/files.js";
-import { paneKey, panesOf, type TabKey } from "../herdr/Sidebar.js";
+import { paneName, type Session } from "../herdr/client.js";
+import type { TabKey } from "../herdr/Sidebar.js";
 import type { ApplicationInfo } from "../lib/system/applications.js";
 import {
   AGENT_PERSONAS,
@@ -39,7 +35,6 @@ import {
 import {
   compactPath,
   type AgentStatus,
-  type AgentTelemetry,
   type OrphanTmuxSession,
   type WorkspaceOption,
 } from "./runtime.js";
@@ -193,19 +188,6 @@ export function formatElapsed(ms: number): string {
   return `${hrs}h${String(mins % 60).padStart(2, "0")}m`;
 }
 
-export function herdrPaneAgentKind(
-  agent: { display_agent?: string | null; agent?: string | null } | undefined | null,
-): AgentKind {
-  const lower = (agent?.display_agent || agent?.agent || "").toLowerCase();
-  if (lower.includes("claude")) return "claude";
-  if (lower.includes("codex")) return "codex";
-  if (lower.includes("antigravity") || lower.includes("agy") || lower.includes("gemini")) {
-    return "antigravity";
-  }
-  if (lower.includes("opencode")) return "opencode";
-  return "shell";
-}
-
 export function formatHerdrPaneTitle(
   pane: Parameters<typeof paneName>[0],
   agent: Parameters<typeof paneName>[1],
@@ -261,74 +243,64 @@ export function ToolbarButton({
   isDark: boolean;
   themePreset?: ThemePresetId;
   active?: boolean;
-  tone?: "default" | "accent" | "urgent";
+  tone?: "default" | "urgent";
   onPress: () => void;
 }) {
   const p = getShellPalette(themePreset ?? isDark);
   const theme = useTheme();
-  const [hovered, setHovered] = useState(false);
-  const [pressed, setPressed] = useState(false);
-
-  useEffect(() => {
-    setHovered(false);
-    setPressed(false);
-  }, [active]);
-
-  const fill =
-    tone === "urgent"
-      ? pressed
-        ? "#d97706"
-        : "#f59e0b"
-      : active
-        ? theme.colors.accentSoft
-        : pressed
-          ? p.selected
-          : hovered
-            ? p.hover
-            : "#00000000";
-
-  const fg =
-    tone === "urgent"
-      ? "#090b10"
-      : active
-        ? theme.colors.accentLight
-        : hovered || pressed
-          ? p.ink
-          : p.soft;
+  const baseFg =
+    tone === "urgent" ? "#090b10" : active ? theme.colors.accentLight : p.soft;
 
   return (
-    <Box
-      height={28}
-      width={label ? undefined : 28}
-      paddingX={label ? 9 : 0}
-      gap={6}
-      radius={6}
-      flexDirection="row"
-      alignItems="center"
-      justifyContent="center"
-      flexShrink={0}
-      cursor="pointer"
-      fill={fill}
-      border={active && tone !== "urgent" ? { width: 1, color: theme.colors.accentLine } : undefined}
-      onPointerEnter={() => setHovered(true)}
-      onPointerLeave={() => {
-        setHovered(false);
-        setPressed(false);
-      }}
-      onPointerDown={() => setPressed(true)}
-      onPointerUp={() => {
-        setPressed(false);
-        setHovered(false);
-        onPress();
-      }}
+    <Pressable
+      clearHoverOnPress
+      onPress={onPress}
+      style={({ hovered, pressed }) => ({
+        height: 28,
+        width: label ? undefined : 28,
+        paddingX: label ? 9 : 0,
+        gap: 6,
+        radius: 6,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+        fill:
+          tone === "urgent"
+            ? pressed
+              ? "#d97706"
+              : "#f59e0b"
+            : active
+              ? theme.colors.accentSoft
+              : pressed
+                ? p.selected
+                : hovered
+                  ? p.hover
+                  : "#00000000",
+        border: active && tone !== "urgent" ? { width: 1, color: theme.colors.accentLine } : undefined,
+      })}
     >
-      <Icon src={icon} size={14} tint={fg} />
-      {label !== undefined && label !== "" && (
-        <Text size={12} weight={600} color={fg} maxLines={1} flexShrink={0}>
-          {label}
-        </Text>
-      )}
-    </Box>
+      {({ hovered, pressed }) => {
+        const fg =
+          tone === "urgent"
+            ? "#090b10"
+            : active
+              ? theme.colors.accentLight
+              : hovered || pressed
+                ? p.ink
+                : baseFg;
+        return (
+          <>
+            <Icon src={icon} size={14} tint={fg} />
+            {label !== undefined && label !== "" && (
+              <Text size={12} weight={600} color={fg} maxLines={1} flexShrink={0}>
+                {label}
+              </Text>
+            )}
+          </>
+        );
+      }}
+    </Pressable>
   );
 }
 
@@ -353,39 +325,28 @@ export function SmallIconButton({
 }) {
   const p = getShellPalette(themePreset ?? isDark);
   const theme = useTheme();
-  const [hovered, setHovered] = useState(false);
-  const [pressed, setPressed] = useState(false);
-
-  useEffect(() => {
-    setHovered(false);
-    setPressed(false);
-  }, [active]);
-
-  const fg = tint ?? (active ? theme.colors.accentLight : hovered || pressed ? p.ink : p.muted);
   return (
-    <Box
-      width={size}
-      height={size}
-      radius={6}
-      alignItems="center"
-      justifyContent="center"
-      flexShrink={0}
-      cursor="pointer"
-      fill={active ? theme.colors.accentSoft : pressed ? p.selected : hovered ? p.hover : "#00000000"}
-      onPointerEnter={() => setHovered(true)}
-      onPointerLeave={() => {
-        setHovered(false);
-        setPressed(false);
-      }}
-      onPointerDown={() => setPressed(true)}
-      onPointerUp={() => {
-        setPressed(false);
-        setHovered(false);
-        onPress();
-      }}
+    <Pressable
+      clearHoverOnPress
+      onPress={onPress}
+      style={({ hovered, pressed }) => ({
+        width: size,
+        height: size,
+        radius: 6,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+        fill: active ? theme.colors.accentSoft : pressed ? p.selected : hovered ? p.hover : "#00000000",
+      })}
     >
-      <Icon src={icon} size={iconSize} tint={fg} />
-    </Box>
+      {({ hovered, pressed }) => (
+        <Icon
+          src={icon}
+          size={iconSize}
+          tint={tint ?? (active ? theme.colors.accentLight : hovered || pressed ? p.ink : p.muted)}
+        />
+      )}
+    </Pressable>
   );
 }
 
@@ -393,6 +354,7 @@ export function AttentionBanner({
   line,
   busy,
   compact,
+  isDark = true,
   onApprove,
   onDeny,
   onStop,
@@ -400,6 +362,7 @@ export function AttentionBanner({
   line: string;
   busy: boolean;
   compact: boolean;
+  isDark?: boolean;
   onApprove: () => void;
   onDeny: () => void;
   onStop: () => void;
@@ -409,14 +372,14 @@ export function AttentionBanner({
       width="100%"
       height={40}
       flexDirection="column"
-      fill="#f59e0b1e"
+      fill={isDark ? "#f59e0b1e" : "#fef3c7"}
     >
       <Row flexGrow={1} paddingX={12} gap={8} alignItems="center">
         <StatusDot color="#f59e0b" pulse size={8} />
-        <Text size={11.5} weight="bold" color="#fbbf24" flexShrink={0}>
+        <Text size={11.5} weight="bold" color={isDark ? "#fbbf24" : "#b45309"} flexShrink={0}>
           Waiting:
         </Text>
-        <Text size={11.5} color="#fde68a" flexGrow={1} flexShrink={1} maxLines={1}>
+        <Text size={11.5} color={isDark ? "#fde68a" : "#78350f"} flexGrow={1} flexShrink={1} maxLines={1}>
           {line}
         </Text>
         <Button icon={icons.check} label="Yes" size="small" variant="filled" disabled={busy} onPress={onApprove} />
@@ -571,554 +534,6 @@ export function AgentActionStrip({
         </Pressable>
       </Row>
     </Column>
-  );
-}
-
-export function SidebarRail({
-  isDark,
-  themePreset,
-  headerHeight = 37,
-  sessions,
-  agentWindows,
-  otherWindows,
-  selection,
-  telemetries,
-  onExpand,
-  onSelect,
-  onOpenStudio,
-}: {
-  isDark: boolean;
-  themePreset?: ThemePresetId;
-  headerHeight?: number;
-  sessions: readonly Session[];
-  agentWindows: readonly WindowInfo[];
-  otherWindows: readonly WindowInfo[];
-  selection: WorkbenchSelection | null;
-  telemetries: Record<string, AgentTelemetry>;
-  onExpand: () => void;
-  onSelect: (sel: WorkbenchSelection) => void;
-  onOpenStudio: () => void;
-}) {
-  const p = getShellPalette(themePreset ?? isDark);
-  return (
-    <Row width={44} height="100%" fill={p.sidebar}>
-      <Column flexGrow={1} height="100%" alignItems="center">
-        <Box height={headerHeight} width="100%" alignItems="center" justifyContent="center">
-          <Tooltip label="Expand Sidebar" shortcut="Super+B" align="left">
-            <SmallIconButton icon={icons.chevRight} isDark={isDark} themePreset={themePreset} onPress={onExpand} />
-          </Tooltip>
-        </Box>
-        <Rect width="100%" height={1} fill={p.hairline} />
-
-        <ScrollView
-          flexGrow={1}
-          minHeight={0}
-          width="100%"
-          showsIndicator={false}
-          contentStyle={{ flexDirection: "column", alignItems: "center", paddingY: 8, gap: 6 }}
-        >
-          {sessions.flatMap((s) =>
-            (s.snapshot?.panes ?? []).map((pane) => {
-              const key = paneKey(s.name, pane.pane_id);
-              const active = selection?.kind === "herdr" && selection.key === key;
-              const ag = s.snapshot?.agents.find((a) => a.pane_id === pane.pane_id);
-              const hKind = herdrPaneAgentKind(ag);
-              const persona = AGENT_PERSONAS[hKind];
-              const st = pane.agent_status;
-              return (
-                <Pressable
-                  key={key}
-                  onPress={() =>
-                    onSelect({ kind: "herdr", key, sessionName: s.name, paneId: pane.pane_id })
-                  }
-                  style={({ hovered }) => ({
-                    width: 30,
-                    height: 30,
-                    radius: 7,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fill: active ? persona.accentSoft : hovered ? p.hover : "#00000000",
-                    border: active ? { width: 1, color: persona.accentBorder } : undefined,
-                  })}
-                >
-                  <Icon
-                    src={PERSONA_ICONS[hKind]}
-                    size={15}
-                    tint={hKind === "shell" && !ag ? (active ? persona.accent : p.muted) : persona.accent}
-                  />
-                  <Box position="absolute" x={21} y={21}>
-                    <StatusDot
-                      color={statusColor(st)}
-                      pulse={st === "working" || st === "blocked"}
-                      size={6}
-                    />
-                  </Box>
-                </Pressable>
-              );
-            }),
-          )}
-
-          {agentWindows.map((w) => {
-            const parsed = parseAgentAppId(w.appId, w.title);
-            const persona = AGENT_PERSONAS[parsed.kind];
-            const tel = parsed.sessionId ? telemetries[parsed.sessionId] : undefined;
-            const active = selection?.kind === "window" && selection.windowId === w.id;
-            return (
-              <Pressable
-                key={w.id}
-                onPress={() => onSelect({ kind: "window", windowId: w.id })}
-                style={({ hovered }) => ({
-                  width: 30,
-                  height: 30,
-                  radius: 7,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  fill: active ? persona.accentSoft : hovered ? p.hover : "#00000000",
-                  border: active ? { width: 1, color: persona.accentBorder } : undefined,
-                })}
-              >
-                <Icon src={PERSONA_ICONS[parsed.kind]} size={15} tint={persona.accent} />
-                {tel && (
-                  <Box position="absolute" x={21} y={21}>
-                    <StatusDot
-                      color={statusColor(tel.status)}
-                      pulse={tel.status === "working" || tel.status === "needs_input"}
-                      size={6}
-                    />
-                  </Box>
-                )}
-              </Pressable>
-            );
-          })}
-
-          {otherWindows.map((w) => {
-            const active = selection?.kind === "window" && selection.windowId === w.id;
-            return (
-              <Pressable
-                key={w.id}
-                onPress={() => onSelect({ kind: "window", windowId: w.id })}
-                style={({ hovered }) => ({
-                  width: 30,
-                  height: 30,
-                  radius: 7,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  fill: active ? p.selected : hovered ? p.hover : "#00000000",
-                })}
-              >
-                <Icon src={icons.app} size={14} tint={p.muted} />
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-
-        <Rect width="100%" height={1} fill={p.hairline} />
-        <Box height={39} width="100%" alignItems="center" justifyContent="center">
-          <Tooltip label="New Session" shortcut="Super+Space" placement="top" align="left">
-            <SmallIconButton icon={icons.plus} isDark={isDark} themePreset={themePreset} onPress={onOpenStudio} />
-          </Tooltip>
-        </Box>
-      </Column>
-      <Rect width={1} height="100%" fill={p.hairline} />
-    </Row>
-  );
-}
-
-export function SidebarTree({
-  width,
-  headerHeight = 37,
-  compact = false,
-  isDark,
-  themePreset,
-  sessions,
-  herdrLoaded,
-  herdrError,
-  agentWindows,
-  otherWindows,
-  selection,
-  telemetries,
-  sessionDirs,
-  repoDiffStats,
-  workingSince,
-  nowTick,
-  collapsedSessions,
-  onToggleCollapseSession,
-  onFold,
-  onSelect,
-  onQuickLaunchAgent,
-  onStartSession,
-  onNewHerdrTab,
-  onCloseHerdrPane,
-  onCloseWindow,
-  onContextMenuWindow,
-  onContextMenuHerdr,
-  onOpenBroadcast,
-  onOpenStudio,
-  onOpenApps,
-}: {
-  width: number;
-  headerHeight?: number;
-  compact?: boolean;
-  isDark: boolean;
-  themePreset?: ThemePresetId;
-  sessions: readonly Session[];
-  herdrLoaded: boolean;
-  herdrError: string | null;
-  agentWindows: readonly WindowInfo[];
-  otherWindows: readonly WindowInfo[];
-  selection: WorkbenchSelection | null;
-  telemetries: Record<string, AgentTelemetry>;
-  sessionDirs: Record<string, string>;
-  repoDiffStats?: Record<string, GitDiffStat>;
-  workingSince?: Record<string, number>;
-  nowTick?: number;
-  collapsedSessions: Record<string, boolean>;
-  onToggleCollapseSession: (name: string) => void;
-  onFold: () => void;
-  onSelect: (sel: WorkbenchSelection) => void;
-  onQuickLaunchAgent?: (kind: AgentKind) => void;
-  onStartSession: (session: Session) => void;
-  onNewHerdrTab: (session: Session, workspaceId: string, cwd: string | null) => void;
-  onCloseHerdrPane: (session: Session, paneId: string) => void;
-  onCloseWindow: (windowId: number) => void;
-  onContextMenuWindow?: (windowId: number, x: number, y: number) => void;
-  onContextMenuHerdr?: (session: Session, paneId: string, x: number, y: number) => void;
-  onOpenBroadcast?: () => void;
-  onOpenStudio: () => void;
-  onOpenApps?: () => void;
-}) {
-  void onQuickLaunchAgent;
-  void onOpenBroadcast;
-  void onOpenApps;
-  void onOpenStudio;
-  const p = getShellPalette(themePreset ?? isDark);
-  const herdrPaneCount = sessions.reduce((n, s) => n + (s.snapshot?.panes.length ?? 0), 0);
-  const totalOpen = agentWindows.length + otherWindows.length + herdrPaneCount;
-
-  return (
-    <Row width={width} height="100%" fill={p.sidebar}>
-      <Column flexGrow={1} minWidth={0} height="100%">
-        {/* Quiet Sidebar Header */}
-        <Row height={headerHeight} paddingX={10} gap={6} alignItems="center">
-          <Text size={12} weight="bold" color={p.ink} maxLines={1}>
-            Sessions
-          </Text>
-          {totalOpen > 0 && (
-            <Text size={11} color={p.faint} maxLines={1}>
-              {String(totalOpen)}
-            </Text>
-          )}
-          <Spacer />
-          <SmallIconButton
-            icon={icons.chevLeft}
-            isDark={isDark}
-            themePreset={themePreset}
-            size={compact ? 32 : 26}
-            onPress={onFold}
-          />
-        </Row>
-
-        <Rect width="100%" height={1} fill={p.hairline} />
-
-        {/* Scrollable Session Tree */}
-        <ScrollView
-          flexGrow={1}
-          minHeight={0}
-          width="100%"
-          contentStyle={{ flexDirection: "column", paddingX: 10, paddingY: 10, gap: 16 }}
-        >
-          {/* Active Agents / Terminals */}
-          <Column gap={4} width="100%">
-            <Row paddingX={4} gap={4} alignItems="center" width="100%">
-              <Text size={10.5} weight="bold" color={p.faint} maxLines={1}>
-                AGENTS
-              </Text>
-            </Row>
-
-            {agentWindows.length === 0 ? (
-              <Box paddingX={8} paddingY={7} radius={6} fill={p.elevated} width="100%">
-                <Text size={11.5} color={p.muted} maxLines={1}>
-                  No active sessions
-                </Text>
-              </Box>
-            ) : (
-              agentWindows.map((w) => {
-                const parsed = parseAgentAppId(w.appId, w.title);
-                const persona = AGENT_PERSONAS[parsed.kind];
-                const sid = parsed.sessionId;
-                const tel = sid ? telemetries[sid] : undefined;
-                const cwd = tel?.cwd || (sid ? sessionDirs[sid] : undefined);
-                const active = selection?.kind === "window" && selection.windowId === w.id;
-                const st = tel?.status ?? "ready";
-                const col = statusColor(st);
-                const startedAt = sid ? workingSince?.[sid] : undefined;
-                const elapsed =
-                  st === "working" && startedAt && nowTick
-                    ? formatElapsed(nowTick - startedAt)
-                    : null;
-                const stat = cwd ? repoDiffStats?.[cwd] : undefined;
-                const hasDiff = stat && (stat.insertions > 0 || stat.deletions > 0);
-                const sub = tel?.attentionLine
-                  ? `! ${tel.attentionLine}`
-                  : cwd
-                    ? compactPath(cwd)
-                    : shortText(w.title || persona.tagline, 24);
-
-                return (
-                  <DraggableAgentRow
-                    key={w.id}
-                    windowId={w.id}
-                    compact={compact}
-                    label={persona.shortName}
-                    icon={PERSONA_ICONS[parsed.kind]}
-                    accent={persona.accent}
-                    sub={sub}
-                    attention={Boolean(tel?.attentionLine)}
-                    elapsed={elapsed}
-                    stat={hasDiff ? stat : undefined}
-                    statusCol={col}
-                    pulse={st === "working" || st === "needs_input"}
-                    active={active}
-                    p={p}
-                    onSelect={() => onSelect({ kind: "window", windowId: w.id })}
-                    onSecondaryPress={
-                      onContextMenuWindow
-                        ? (e) => onContextMenuWindow(w.id, e.screenX, e.screenY)
-                        : undefined
-                    }
-                    onClose={() => onCloseWindow(w.id)}
-                  />
-                );
-              })
-            )}
-          </Column>
-
-          {/* Herdr Sessions (hidden when empty) */}
-          {(sessions.length > 0 || herdrError) && (
-            <Column gap={4} width="100%">
-              <Row paddingX={4} alignItems="center" width="100%">
-                <Text size={10.5} weight="bold" color={p.faint} maxLines={1}>
-                  HERDR
-                </Text>
-                <Spacer />
-                {!herdrLoaded && (
-                  <Text size={10.5} color={p.faint}>
-                    …
-                  </Text>
-                )}
-              </Row>
-
-              {herdrError && (
-                <Box paddingX={8} paddingY={6} radius={6} fill="#ef44441a" width="100%">
-                  <Text size={11} color="#f87171" maxLines={2}>
-                    {herdrError}
-                  </Text>
-                </Box>
-              )}
-
-              {sessions.map((session) => {
-                const collapsed = Boolean(collapsedSessions[session.name]);
-                const snap = session.snapshot;
-                return (
-                  <Column key={session.name} gap={2} width="100%">
-                    <Row
-                      width="100%"
-                      height={compact ? 34 : 28}
-                      paddingX={4}
-                      gap={4}
-                      radius={6}
-                      alignItems="center"
-                    >
-                      <Pressable
-                        onPress={() => onToggleCollapseSession(session.name)}
-                        style={({ hovered }) => ({
-                          flexGrow: 1,
-                          flexShrink: 1,
-                          minWidth: 0,
-                          height: compact ? 34 : 28,
-                          paddingX: 4,
-                          gap: 6,
-                          radius: 5,
-                          flexDirection: "row",
-                          alignItems: "center",
-                          fill: hovered ? p.hover : "#00000000",
-                        })}
-                      >
-                        {({ hovered }) => (
-                          <>
-                            <Icon
-                              src={collapsed ? icons.chevRight : icons.chevDown}
-                              size={11}
-                              tint={hovered ? p.ink : p.muted}
-                            />
-                            <StatusDot color={session.running ? "#10b981" : "#64748b"} size={6} />
-                            <Text size={11.5} weight={600} color={hovered ? p.ink : p.soft} maxLines={1} flexShrink={1}>
-                              {session.name}
-                            </Text>
-                          </>
-                        )}
-                      </Pressable>
-                      {!session.running && (
-                        <Pressable
-                          onPress={() => onStartSession(session)}
-                          style={({ hovered }) => ({
-                            height: compact ? 28 : 22,
-                            paddingX: 6,
-                            radius: 4,
-                            alignItems: "center",
-                            justifyContent: "center",
-                            flexShrink: 0,
-                            fill: hovered ? p.hover : "#00000000",
-                          })}
-                        >
-                          {({ hovered }) => (
-                            <Text size={10.5} weight={600} color={hovered ? p.ink : p.muted} maxLines={1} flexShrink={0}>
-                              Start
-                            </Text>
-                          )}
-                        </Pressable>
-                      )}
-                    </Row>
-
-                    {!collapsed &&
-                      session.running &&
-                      snap &&
-                      snap.workspaces.map((ws) => {
-                        const tabs = snap.tabs.filter((t) => t.workspace_id === ws.workspace_id);
-                        const firstPane = snap.panes.find((pane) => pane.workspace_id === ws.workspace_id);
-                        const wsDir = firstPane?.foreground_cwd || firstPane?.cwd || null;
-                        return (
-                          <Column key={ws.workspace_id} gap={2} paddingLeft={8} width="100%">
-                            <Row paddingX={4} paddingY={2} alignItems="center" width="100%">
-                              <Text size={10.5} weight="bold" color={p.muted} maxLines={1} flexGrow={1} flexShrink={1}>
-                                {ws.label}
-                              </Text>
-                              <Pressable
-                                onPress={() => onNewHerdrTab(session, ws.workspace_id, wsDir)}
-                                style={{ flexShrink: 0 }}
-                              >
-                                {({ hovered }) => (
-                                  <Text size={10.5} color={hovered ? p.ink : p.faint} maxLines={1}>
-                                    + Tab
-                                  </Text>
-                                )}
-                              </Pressable>
-                            </Row>
-
-                            {tabs.flatMap((tab) =>
-                              panesOf(snap, tab.tab_id).map((pane) => {
-                                const agent = snap.agents.find((a) => a.pane_id === pane.pane_id);
-                                const key = paneKey(session.name, pane.pane_id);
-                                const active = selection?.kind === "herdr" && selection.key === key;
-                                const look = looks(pane.agent_status);
-                                const hKind = herdrPaneAgentKind(agent);
-                                return (
-                                  <DraggableHerdrRow
-                                    key={key}
-                                    tabKey={key}
-                                    compact={compact}
-                                    title={formatHerdrPaneTitle(pane, agent)}
-                                    statusText={look.label}
-                                    statusCol={statusColor(pane.agent_status)}
-                                    pulse={pane.agent_status === "working" || pane.agent_status === "blocked"}
-                                    icon={PERSONA_ICONS[hKind]}
-                                    accent={AGENT_PERSONAS[hKind].accent}
-                                    active={active}
-                                    p={p}
-                                    onSelect={() =>
-                                      onSelect({
-                                        kind: "herdr",
-                                        key,
-                                        sessionName: session.name,
-                                        paneId: pane.pane_id,
-                                      })
-                                    }
-                                    onSecondaryPress={
-                                      onContextMenuHerdr
-                                        ? (e) => onContextMenuHerdr(session, pane.pane_id, e.screenX, e.screenY)
-                                        : undefined
-                                    }
-                                    onClose={() => onCloseHerdrPane(session, pane.pane_id)}
-                                  />
-                                );
-                              }),
-                            )}
-                          </Column>
-                        );
-                      })}
-                  </Column>
-                );
-              })}
-            </Column>
-          )}
-
-          {/* Other Windows */}
-          {otherWindows.length > 0 && (
-            <Column gap={4} width="100%">
-              <Box paddingX={4}>
-                <Text size={10.5} weight="bold" color={p.faint}>
-                  WINDOWS
-                </Text>
-              </Box>
-              {otherWindows.map((w) => {
-                const active = selection?.kind === "window" && selection.windowId === w.id;
-                const rowH = compact ? 42 : 30;
-                return (
-                  <Row
-                    key={w.id}
-                    width="100%"
-                    height={rowH}
-                    radius={6}
-                    alignItems="center"
-                    fill={active ? p.selected : "#00000000"}
-                  >
-                    <Pressable
-                      onPress={() => onSelect({ kind: "window", windowId: w.id })}
-                      onSecondaryPress={
-                        onContextMenuWindow
-                          ? (e) => onContextMenuWindow(w.id, e.screenX, e.screenY)
-                          : undefined
-                      }
-                      style={({ hovered }) => ({
-                        flexGrow: 1,
-                        flexShrink: 1,
-                        minWidth: 0,
-                        height: rowH,
-                        paddingX: 8,
-                        gap: 7,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        fill: !active && hovered ? p.hover : "#00000000",
-                      })}
-                    >
-                      <Icon src={icons.app} size={13} tint={p.muted} />
-                      <Text size={compact ? 12.5 : 11.5} color={p.ink} maxLines={1} flexShrink={1}>
-                        {shortText(w.title || w.appId || "Window", 20)}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={() => onCloseWindow(w.id)}
-                      style={{
-                        width: compact ? 34 : 24,
-                        height: rowH,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {({ hovered }) => (
-                        <Icon src={icons.close} size={compact ? 12 : 10} tint={hovered ? "#f87171" : p.faint} />
-                      )}
-                    </Pressable>
-                  </Row>
-                );
-              })}
-            </Column>
-          )}
-        </ScrollView>
-      </Column>
-      <Rect width={1} height="100%" fill={p.hairline} />
-    </Row>
   );
 }
 
@@ -1297,8 +712,7 @@ function StudioInner({
                   onChangeText={setWsDraft}
                   onSubmit={submitWorkspaceDraft}
                   placeholder="~/fun/my-project"
-                  flexGrow={1}
-                  flexShrink={1}
+                  style={{ flexGrow: 1, flexShrink: 1 }}
                 />
                 <Button
                   label="Add"
@@ -1668,129 +1082,6 @@ export interface LeftTabOption {
   accent: string;
 }
 
-export function LeftPaneTabBar({
-  isDark,
-  themePreset,
-  selectedWindowId,
-  compareTabs,
-  onSelectCode,
-  onSelectWindow,
-  onCloseWindow,
-  onContextMenuWindow,
-}: {
-  isDark: boolean;
-  themePreset?: ThemePresetId;
-  selectedWindowId: number | null;
-  compareTabs: readonly LeftTabOption[];
-  onSelectCode: () => void;
-  onSelectWindow: (id: number) => void;
-  onCloseWindow: (id: number) => void;
-  onContextMenuWindow?: (id: number, x: number, y: number) => void;
-}) {
-  const theme = useTheme();
-  const p = getShellPalette(themePreset ?? isDark);
-  const codeChosen = selectedWindowId === null;
-
-  return (
-    <Column width="100%" height={30} fill={p.bar}>
-      <Box flexGrow={1} width="100%" height={29} minWidth={0}>
-        <ScrollView
-          horizontal
-          showsIndicator={false}
-          width="100%"
-          height={29}
-          contentStyle={{ flexDirection: "row", alignItems: "center", gap: 4, paddingX: 8 }}
-        >
-          <Pressable
-            onPress={onSelectCode}
-            style={({ hovered }) => ({
-              flexDirection: "row",
-              flexShrink: 0,
-              height: 22,
-              paddingX: 8,
-              gap: 6,
-              radius: 5,
-              alignItems: "center",
-              fill: codeChosen ? p.selected : hovered ? p.hover : "#00000000",
-            })}
-          >
-            <Icon src={icons.code} size={12} tint={codeChosen ? theme.colors.accent : p.muted} />
-            <Text
-              size={11.5}
-              weight={codeChosen ? "bold" : 500}
-              color={codeChosen ? p.ink : p.muted}
-              maxLines={1}
-              flexShrink={0}
-            >
-              Code
-            </Text>
-          </Pressable>
-
-          {compareTabs.map((tab) => {
-            const chosen = selectedWindowId === tab.id;
-            return (
-              <Row
-                key={tab.id}
-                height={22}
-                radius={5}
-                flexShrink={0}
-                alignItems="center"
-                fill={chosen ? p.selected : "#00000000"}
-              >
-                <Pressable
-                  onPress={() => onSelectWindow(tab.id)}
-                  onSecondaryPress={
-                    onContextMenuWindow
-                      ? (e) => onContextMenuWindow(tab.id, e.screenX, e.screenY)
-                      : undefined
-                  }
-                  style={({ hovered }) => ({
-                    flexDirection: "row",
-                    flexShrink: 0,
-                    height: 22,
-                    paddingLeft: 8,
-                    paddingRight: 4,
-                    gap: 5,
-                    radius: 5,
-                    alignItems: "center",
-                    fill: !chosen && hovered ? p.hover : "#00000000",
-                  })}
-                >
-                  <Icon src={tab.icon} size={12} tint={tab.accent} />
-                  <Text
-                    size={11.5}
-                    weight={chosen ? "bold" : 500}
-                    color={chosen ? p.ink : p.muted}
-                    maxLines={1}
-                    flexShrink={0}
-                  >
-                    {tab.label}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => onCloseWindow(tab.id)}
-                  style={{
-                    width: 18,
-                    height: 22,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                  }}
-                >
-                  {({ hovered }) => (
-                    <Icon src={icons.close} size={10} tint={hovered ? "#f87171" : p.faint} />
-                  )}
-                </Pressable>
-              </Row>
-            );
-          })}
-        </ScrollView>
-      </Box>
-      <Rect width="100%" height={1} fill={p.hairline} />
-    </Column>
-  );
-}
-
 export function BottomDrawerBar({
   isDark,
   themePreset,
@@ -2053,90 +1344,6 @@ export function InboxDrawer({
 }
 
 /**
- * Thumb-reachable bottom navigation dock shown on compact mobile / cover screens (<720px).
- */
-export function MobileBottomDock({
-  isDark,
-  themePreset,
-  sidebarOpen,
-  splitMode,
-  overlay,
-  paletteOpen,
-  urgentCount,
-  onToggleSidebar,
-  onSelectCode,
-  onSelectConsole,
-  onToggleMission,
-  onTogglePalette,
-}: {
-  isDark: boolean;
-  themePreset?: ThemePresetId;
-  sidebarOpen: boolean;
-  splitMode: "code" | "split" | "console";
-  overlay: string;
-  paletteOpen: boolean;
-  urgentCount: number;
-  onToggleSidebar: () => void;
-  onSelectCode: () => void;
-  onSelectConsole: () => void;
-  onToggleMission: () => void;
-  onTogglePalette: () => void;
-}) {
-  const theme = useTheme();
-  const p = getShellPalette(themePreset ?? isDark);
-  const idle = !sidebarOpen && overlay === "none" && !paletteOpen;
-
-  const tabs = [
-    { id: "spaces", label: "Spaces", icon: icons.menu, active: sidebarOpen, onPress: onToggleSidebar, badge: 0 },
-    { id: "code", label: "Code", icon: icons.code, active: idle && splitMode === "code", onPress: onSelectCode, badge: 0 },
-    { id: "console", label: "Console", icon: icons.shell, active: idle && splitMode !== "code", onPress: onSelectConsole, badge: 0 },
-    { id: "grid", label: "Grid", icon: icons.grid, active: overlay === "mission", onPress: onToggleMission, badge: urgentCount },
-    { id: "cmd", label: "Cmd", icon: icons.command, active: paletteOpen, onPress: onTogglePalette, badge: 0 },
-  ] as const;
-
-  return (
-    <Column width="100%" height={48} fill={p.bar}>
-      <Rect width="100%" height={1} fill={p.hairline} />
-      <Row flexGrow={1} width="100%" paddingX={4} gap={2} alignItems="center">
-        {tabs.map((tab) => {
-          const fg = tab.active ? theme.colors.accent : p.muted;
-          return (
-            <Pressable
-              key={tab.id}
-              clearHoverOnPress
-              onPress={tab.onPress}
-              style={({ pressed }) => ({
-                flexGrow: 1,
-                flexBasis: 0,
-                height: 44,
-                radius: 7,
-                flexDirection: "column",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 3,
-                fill: tab.active ? theme.colors.accentSoft : pressed ? p.hover : "#00000000",
-              })}
-            >
-              <Box alignItems="center" justifyContent="center">
-                <Icon src={tab.icon} size={15} tint={fg} />
-                {tab.badge > 0 && (
-                  <Box position="absolute" x={11} y={-2}>
-                    <StatusDot color="#f59e0b" pulse size={6} />
-                  </Box>
-                )}
-              </Box>
-              <Text size={10} weight={tab.active ? "bold" : 500} color={fg} maxLines={1}>
-                {tab.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </Row>
-    </Column>
-  );
-}
-
-/**
  * Floating cross-agent approval notification card so background agents awaiting permission
  * can be approved, denied, or jumped to without leaving the active workspace.
  */
@@ -2195,7 +1402,7 @@ export function GlobalApprovalBanner({
         />
       </Row>
       {detail && (
-        <Text size={11} color="#fde68a" maxLines={2}>
+        <Text size={11} color={isDark ? "#fde68a" : "#92400e"} maxLines={2}>
           {detail}
         </Text>
       )}
@@ -2210,239 +1417,5 @@ export function GlobalApprovalBanner({
         <Button label="Jump" size="small" variant="tinted" onPress={onJump} />
       </Row>
     </Column>
-  );
-}
-
-function DraggableAgentRow({
-  windowId,
-  compact = false,
-  label,
-  icon,
-  accent,
-  sub,
-  attention,
-  elapsed,
-  stat,
-  statusCol,
-  pulse,
-  active,
-  p,
-  onSelect,
-  onSecondaryPress,
-  onClose,
-}: {
-  windowId: number;
-  compact?: boolean;
-  label: string;
-  icon: string;
-  accent: string;
-  sub: string;
-  attention: boolean;
-  elapsed: string | null;
-  stat?: GitDiffStat;
-  statusCol: string;
-  pulse: boolean;
-  active: boolean;
-  p: ShellPalette;
-  onSelect: () => void;
-  onSecondaryPress?: (e: Parameters<NonNullable<Parameters<typeof Group>[0]["onPointerDown"]>>[0]) => void;
-  onClose: () => void;
-}) {
-  const [hovered, setHovered] = useState(false);
-  const rowH = compact ? 48 : 42;
-  const { dragging, handlers } = useDraggable<{ tabId: string }>({
-    kind: "sidebar-tab",
-    id: `sidebar:win:${windowId}`,
-    label,
-    icon,
-    iconTint: accent,
-    payload: { tabId: `win:${windowId}` },
-    threshold: 6,
-    onPress: onSelect,
-    onSecondaryPress,
-  });
-
-  return (
-    <Row
-      width="100%"
-      height={rowH}
-      radius={7}
-      alignItems="center"
-      fill={active ? p.selected : "#00000000"}
-      opacity={dragging ? 0.45 : 1}
-      clip
-    >
-      <Rect width={2} height={rowH} fill={active ? accent : "#00000000"} flexShrink={0} />
-      <Box
-        flexGrow={1}
-        flexShrink={1}
-        minWidth={0}
-        height={rowH}
-        paddingX={compact ? 10 : 8}
-        gap={8}
-        flexDirection="row"
-        alignItems="center"
-        fill={!active && hovered ? p.hover : "#00000000"}
-      >
-        <Icon src={icon} size={compact ? 16 : 14} tint={accent} />
-        <Column flexGrow={1} flexShrink={1} minWidth={0} gap={1}>
-          <Row gap={5} alignItems="center" minWidth={0}>
-            <Text size={compact ? 13 : 12} weight={active ? "bold" : 500} color={p.ink} maxLines={1} flexShrink={1}>
-              {label}
-            </Text>
-            {elapsed && (
-              <Text size={10} weight={600} color="#34d399" maxLines={1} flexShrink={0}>
-                {elapsed}
-              </Text>
-            )}
-          </Row>
-          <Row gap={5} alignItems="center" minWidth={0}>
-            <Text size={compact ? 11 : 10.5} color={attention ? "#fbbf24" : p.muted} maxLines={1} flexShrink={1}>
-              {sub}
-            </Text>
-            {!attention && stat && (
-              <Row gap={3} alignItems="center" flexShrink={0}>
-                {stat.insertions > 0 && (
-                  <Text size={9.5} weight={600} color="#34d399" maxLines={1}>
-                    {`+${stat.insertions}`}
-                  </Text>
-                )}
-                {stat.deletions > 0 && (
-                  <Text size={9.5} weight={600} color="#f87171" maxLines={1}>
-                    {`-${stat.deletions}`}
-                  </Text>
-                )}
-              </Row>
-            )}
-          </Row>
-        </Column>
-        <StatusDot color={statusCol} pulse={pulse} size={7} />
-        <Group
-          position="absolute"
-          x={0}
-          y={0}
-          width="100%"
-          height="100%"
-          cursor="pointer"
-          onPointerEnter={() => setHovered(true)}
-          onPointerLeave={() => setHovered(false)}
-          {...handlers}
-        />
-      </Box>
-      <Pressable
-        clearHoverOnPress
-        onPress={onClose}
-        style={{
-          width: compact ? 34 : 24,
-          height: rowH,
-          alignItems: "center",
-          justifyContent: "center",
-          flexShrink: 0,
-        }}
-      >
-        {({ hovered: ch }) => <Icon src={icons.close} size={compact ? 12 : 10} tint={ch ? "#f87171" : p.faint} />}
-      </Pressable>
-    </Row>
-  );
-}
-
-function DraggableHerdrRow({
-  tabKey,
-  compact = false,
-  title,
-  statusText,
-  statusCol,
-  pulse,
-  icon,
-  accent,
-  active,
-  p,
-  onSelect,
-  onSecondaryPress,
-  onClose,
-}: {
-  tabKey: TabKey;
-  compact?: boolean;
-  title: string;
-  statusText: string;
-  statusCol: string;
-  pulse: boolean;
-  icon: string;
-  accent: string;
-  active: boolean;
-  p: ShellPalette;
-  onSelect: () => void;
-  onSecondaryPress?: (e: Parameters<NonNullable<Parameters<typeof Group>[0]["onPointerDown"]>>[0]) => void;
-  onClose: () => void;
-}) {
-  const [hovered, setHovered] = useState(false);
-  const rowH = compact ? 44 : 36;
-  const { dragging, handlers } = useDraggable<{ tabId: string }>({
-    kind: "sidebar-tab",
-    id: `sidebar:herdr:${tabKey}`,
-    label: title,
-    icon,
-    iconTint: accent,
-    payload: { tabId: `herdr:${tabKey}` },
-    threshold: 6,
-    onPress: onSelect,
-    onSecondaryPress,
-  });
-
-  return (
-    <Row
-      width="100%"
-      height={rowH}
-      radius={6}
-      alignItems="center"
-      fill={active ? p.selected : "#00000000"}
-      opacity={dragging ? 0.45 : 1}
-    >
-      <Box
-        flexGrow={1}
-        flexShrink={1}
-        minWidth={0}
-        height={rowH}
-        paddingX={compact ? 8 : 6}
-        gap={7}
-        flexDirection="row"
-        alignItems="center"
-        fill={!active && hovered ? p.hover : "#00000000"}
-      >
-        <StatusDot color={statusCol} pulse={pulse} size={6} />
-        <Column flexGrow={1} minWidth={0} gap={1}>
-          <Text size={compact ? 12.5 : 11.5} weight={active ? "bold" : 500} color={p.ink} maxLines={1}>
-            {title}
-          </Text>
-          <Text size={10} color={p.faint} maxLines={1}>
-            {statusText}
-          </Text>
-        </Column>
-        <Group
-          position="absolute"
-          x={0}
-          y={0}
-          width="100%"
-          height="100%"
-          cursor="pointer"
-          onPointerEnter={() => setHovered(true)}
-          onPointerLeave={() => setHovered(false)}
-          {...handlers}
-        />
-      </Box>
-      <Pressable
-        clearHoverOnPress
-        onPress={onClose}
-        style={{
-          width: compact ? 34 : 22,
-          height: rowH,
-          alignItems: "center",
-          justifyContent: "center",
-          flexShrink: 0,
-        }}
-      >
-        {({ hovered: ch }) => <Icon src={icons.close} size={compact ? 12 : 10} tint={ch ? "#f87171" : p.faint} />}
-      </Pressable>
-    </Row>
   );
 }

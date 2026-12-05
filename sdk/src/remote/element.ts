@@ -29,7 +29,13 @@ import {
   type ModifierName,
   type TouchMode,
 } from "./input.js";
-import { EVDEV_KEYS, MOUSE_BUTTONS, type RemoteInputKind, type RemoteOutputInfo } from "./protocol.js";
+import {
+  EVDEV_KEYS,
+  MOUSE_BUTTONS,
+  type RemoteInputKind,
+  type RemoteOutputInfo,
+  type RemotePeerState,
+} from "./protocol.js";
 import {
   detectPosture,
   resolveEffectivePosture,
@@ -84,6 +90,10 @@ const STYLES = `
   align-items: center;
   justify-content: center;
   transform-origin: center center;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.viewport.zoom-active .stage {
+  transition: none;
 }
 canvas {
   display: block;
@@ -152,6 +162,96 @@ canvas:focus, canvas:focus-visible { outline: none; }
   100% { opacity: 0; transform: scale(1.25); }
 }
 
+/* Multiplayer collaborative cursors & presence badge */
+.peer-cursors {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 6;
+}
+.peer-cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 32ms linear, opacity 140ms ease;
+}
+.peer-cursor svg {
+  display: block;
+  margin-left: -3px;
+  margin-top: -2px;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.55));
+  transition: transform 110ms ease;
+}
+.peer-cursor.pressing svg {
+  transform: scale(0.88);
+}
+.peer-ripple {
+  position: absolute;
+  left: -13px;
+  top: -13px;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid var(--peer-col, #0ea5e9);
+  background: color-mix(in srgb, var(--peer-col, #0ea5e9) 24%, transparent);
+  opacity: 0;
+  transform: scale(0.45);
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease;
+}
+.peer-cursor.pressing .peer-ripple {
+  opacity: 0.9;
+  transform: scale(1.45);
+}
+.peer-tag {
+  position: absolute;
+  left: 14px;
+  top: 15px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font: 700 11px/1.25 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #ffffff;
+  background: var(--peer-col, #0ea5e9);
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+  white-space: nowrap;
+}
+.peers-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 4px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+  color: #e8eef9;
+  font: 700 10.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.peers-chip:hover {
+  background: rgba(16, 185, 129, 0.26);
+}
+.peers-chip.hidden { display: none; }
+.peers-avatars {
+  display: inline-flex;
+  align-items: center;
+}
+.peer-dot {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  border: 1.5px solid #12151d;
+  color: #fff;
+  font: 700 9px/15px -apple-system, BlinkMacSystemFont, sans-serif;
+  text-align: center;
+  margin-left: -5px;
+}
+.peer-dot:first-child { margin-left: 0; }
+
 /* Draggable, edge-snapping, hideable floating glass pill HUD */
 .bar {
   position: absolute;
@@ -164,19 +264,28 @@ canvas:focus, canvas:focus-visible { outline: none; }
   padding: 4px 6px 4px 8px;
   max-width: calc(100% - 20px);
   border-radius: 999px;
-  background: rgba(18, 21, 29, 0.84);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+  background: rgba(16, 19, 27, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(24px) saturate(165%);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 10px 30px rgba(0, 0, 0, 0.44);
   z-index: 12;
   touch-action: none;
   cursor: grab;
   transition:
-    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.18s ease,
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.28s ease,
     border-color 0.28s ease,
     box-shadow 0.32s ease;
+}
+.bar.dimmed {
+  opacity: 0.46;
+}
+.bar.dimmed:hover,
+.bar.dimmed:focus-within {
+  opacity: 1;
 }
 .bar[data-conn="connecting"] {
   border-color: rgba(122, 162, 255, 0.34);
@@ -271,6 +380,14 @@ canvas:focus, canvas:focus-visible { outline: none; }
 .dot.live {
   background: #4cd995;
   box-shadow: 0 0 8px rgba(76, 217, 149, 0.72);
+}
+.dot.live.warn {
+  background: #f5b942;
+  box-shadow: 0 0 8px rgba(245, 185, 66, 0.72);
+}
+.dot.live.poor {
+  background: #ff7e5f;
+  box-shadow: 0 0 8px rgba(255, 126, 95, 0.72);
 }
 .dot.connecting {
   background: #7aa2ff;
@@ -545,10 +662,11 @@ button.icon-btn {
   color: #edf0f7;
   cursor: pointer;
   flex: none;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease;
 }
 .root.mobile button.icon-btn { width: 34px; height: 34px; }
 button.icon-btn:hover { background: rgba(255, 255, 255, 0.1); }
+button.icon-btn:active { transform: scale(0.92); }
 button.icon-btn[aria-pressed="true"] { background: #7aa2ff; color: #090b10; }
 button.icon-btn svg { width: 15px; height: 15px; }
 
@@ -557,23 +675,41 @@ button.icon-btn svg { width: 15px; height: 15px; }
   position: absolute;
   left: 0;
   top: 0;
-  transform: translate3d(var(--menu-x, 0px), var(--menu-y, 0px), 0);
+  transform: translate3d(var(--menu-x, 0px), var(--menu-y, 0px), 0) scale(0.96);
   width: min(306px, calc(100% - 20px));
   max-height: calc(100% - 20px);
   overflow-y: auto;
-  padding: 12px;
-  border-radius: 14px;
-  background: rgba(18, 21, 29, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
-  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55);
+  padding: 13px;
+  border-radius: 16px;
+  background: rgba(16, 19, 27, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  backdrop-filter: blur(26px) saturate(165%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 20px 52px rgba(0, 0, 0, 0.58);
   z-index: 15;
-  display: none;
+  display: flex;
   flex-direction: column;
   gap: 10px;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 180ms;
 }
-.menu.open { display: flex; }
+.menu.open {
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+  transform: translate3d(var(--menu-x, 0px), var(--menu-y, 0px), 0) scale(1);
+  transition:
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
+}
 .menu-head {
   display: flex;
   align-items: center;
@@ -653,12 +789,15 @@ button.icon-btn svg { width: 15px; height: 15px; }
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease, box-shadow 0.14s ease;
 }
+.seg button:hover { color: #ffffff; background: rgba(255, 255, 255, 0.05); }
+.seg button:active, .pill-btn:active { transform: scale(0.96); }
 .seg button[aria-selected="true"],
 .pill-btn[aria-pressed="true"] {
   background: rgba(122, 162, 255, 0.24);
   color: #ffffff;
-  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.45);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.48);
 }
 .menu-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .pill-btn {
@@ -674,13 +813,33 @@ button.icon-btn svg { width: 15px; height: 15px; }
   box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.42);
 }
 select.field {
+  appearance: none;
+  -webkit-appearance: none;
   width: 100%;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.06);
+  padding: 7px 30px 7px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background-color: rgba(255, 255, 255, 0.06);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%239aa3b8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5l3 3 3-3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
   color: #edf0f7;
   font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+select.field:hover {
+  border-color: rgba(255, 255, 255, 0.22);
+  background-color: rgba(255, 255, 255, 0.09);
+}
+select.field:focus {
+  border-color: rgba(122, 162, 255, 0.65);
+}
+select.field option {
+  background: #141822;
+  color: #edf0f7;
 }
 .menu-hint {
   font-size: 11px;
@@ -733,7 +892,7 @@ select.field {
 
 /* Mobile Keyboard & Modifier Accessory Strip */
 .kbd-strip {
-  display: none;
+  display: flex;
   flex-direction: column;
   position: fixed;
   left: 0;
@@ -741,13 +900,31 @@ select.field {
   bottom: 0;
   z-index: 30;
   padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
-  background: rgba(16, 19, 27, 0.96);
+  background: rgba(14, 17, 25, 0.94);
   border-top: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 -10px 28px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
   gap: 6px;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transform: translate3d(0, 18px, 0);
+  transition:
+    opacity 150ms ease,
+    transform 190ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 190ms;
 }
-.kbd-strip.open { display: flex; }
+.kbd-strip.open {
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 150ms ease,
+    transform 190ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
+}
 .kbd-compose {
   display: none;
   align-items: center;
@@ -793,8 +970,11 @@ select.field {
   gap: 5px;
   flex: 1 1 auto;
   min-width: 0;
+  padding: 0 4px 0 2px;
   overflow-x: auto;
   scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 8px, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 8px, #000 calc(100% - 14px), transparent 100%);
 }
 .kbd-strip-keys::-webkit-scrollbar { display: none; }
 .kbd-sep {
@@ -817,9 +997,11 @@ select.field {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  transition: background 0.12s ease, transform 0.08s ease, border-color 0.12s ease;
 }
 .kbd-strip button:active {
   background: rgba(255, 255, 255, 0.18);
+  transform: scale(0.94);
 }
 .kbd-strip button[aria-pressed="true"] {
   background: rgba(122, 162, 255, 0.24);
@@ -863,24 +1045,109 @@ select.field {
   z-index: -1;
 }
 
+/* Floating micro-toast & zoom reset chip */
+.toast {
+  position: absolute;
+  top: max(14px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translate3d(-50%, -8px, 0) scale(0.96);
+  z-index: 22;
+  pointer-events: none;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(16, 19, 27, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 10px 28px rgba(0, 0, 0, 0.45);
+  color: #edf0f7;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.toast.open {
+  opacity: 1;
+  transform: translate3d(-50%, 0, 0) scale(1);
+}
+.zoom-chip {
+  appearance: none;
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  z-index: 13;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(122, 162, 255, 0.42);
+  background: rgba(16, 19, 27, 0.86);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 8px 24px rgba(0, 0, 0, 0.42);
+  color: #dbe6ff;
+  font: 600 11.5px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.1s ease;
+}
+.zoom-chip.shown { display: inline-flex; }
+.zoom-chip:hover { background: rgba(122, 162, 255, 0.22); }
+.zoom-chip:active { transform: scale(0.95); }
+.safe-probe {
+  position: fixed;
+  top: env(safe-area-inset-top, 0px);
+  right: env(safe-area-inset-right, 0px);
+  bottom: env(safe-area-inset-bottom, 0px);
+  left: env(safe-area-inset-left, 0px);
+  pointer-events: none;
+  visibility: hidden;
+  z-index: -1;
+}
+
 /* Stats for nerds */
 .stats {
   position: absolute;
   top: max(10px, env(safe-area-inset-top));
   left: max(10px, env(safe-area-inset-left));
   z-index: 14;
-  padding: 8px 28px 8px 10px;
+  padding: 10px 30px 10px 12px;
   max-width: calc(100% - 20px);
-  background: rgba(14, 15, 20, 0.84);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  backdrop-filter: blur(12px);
+  background: rgba(14, 16, 23, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 14px 36px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(20px) saturate(155%);
+  -webkit-backdrop-filter: blur(20px) saturate(155%);
   color: #f1f1f1;
   font: 11px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  border-radius: 8px;
+  border-radius: 12px;
   font-variant-numeric: tabular-nums;
-  display: none;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transform: translate3d(0, -4px, 0);
+  transition:
+    opacity 160ms ease,
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 180ms;
 }
-.stats.open { display: block; }
+.stats.open {
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 160ms ease,
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
+}
 .stats .row { display: grid; grid-template-columns: 142px auto; column-gap: 8px; white-space: nowrap; }
 .root.compact .stats .row { grid-template-columns: 108px auto; }
 .stats .row > b { font-weight: 700; text-align: right; color: #fff; }
@@ -907,45 +1174,81 @@ select.field {
   position: absolute;
   inset: 0;
   z-index: 20;
-  display: none;
+  display: grid;
   place-items: center;
   padding: 20px;
-  background: rgba(9, 11, 16, 0.88);
-  backdrop-filter: blur(18px);
+  background: radial-gradient(circle at 50% 35%, rgba(28, 38, 62, 0.52), rgba(9, 11, 16, 0.92) 72%);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 200ms ease, visibility 0s linear 200ms;
 }
-.overlay.open { display: grid; }
+.overlay.open {
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+  transition: opacity 200ms ease, visibility 0s linear 0s;
+}
 .card {
   width: min(400px, 100%);
-  padding: 20px;
-  border-radius: 16px;
-  background: rgba(22, 26, 36, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
+  padding: 22px;
+  border-radius: 18px;
+  background: rgba(18, 22, 32, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 24px 60px rgba(0, 0, 0, 0.6);
 }
-.card h2 { margin: 0 0 6px; font-size: 16px; font-weight: 600; color: #fff; }
-.card p { margin: 0 0 14px; color: #a7aec0; font-size: 13px; }
+.card-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(122, 162, 255, 0.14);
+  border: 1px solid rgba(122, 162, 255, 0.3);
+  color: #b5ccff;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.card h2 { margin: 0 0 6px; font-size: 17px; font-weight: 600; color: #fff; letter-spacing: -0.01em; }
+.card p { margin: 0 0 15px; color: #a7aec0; font-size: 13px; line-height: 1.5; }
+.card .auth-err { margin: -6px 0 12px; color: #ff8a80; font-size: 12px; }
 .card a { color: #7aa2ff; }
 .card form { display: flex; gap: 8px; }
 .card input {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 9px 12px;
+  padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   background: rgba(0, 0, 0, 0.35);
   color: #fff;
   font: inherit;
+  outline: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.card input:focus {
+  border-color: rgba(122, 162, 255, 0.7);
+  background: rgba(0, 0, 0, 0.45);
 }
 .card button.primary {
   border: 0;
-  padding: 9px 16px;
+  padding: 10px 16px;
   border-radius: 10px;
   background: #7aa2ff;
   color: #090b10;
   font: inherit;
   font-weight: 600;
   cursor: pointer;
+  transition: filter 0.14s ease, transform 0.1s ease;
 }
+.card button.primary:hover { filter: brightness(1.08); }
+.card button.primary:active { transform: scale(0.96); }
 `;
 
 const PROFILES: Record<number, string> = {
@@ -1023,6 +1326,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     "fit",
     "toolbar",
     "autoconnect",
+    "name",
+    "color",
   ];
 
   private client!: ProsceniumRemote;
@@ -1036,6 +1341,14 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   private canvasEl!: HTMLCanvasElement;
   private cursorEl!: HTMLDivElement;
   private touchRingEl!: HTMLDivElement;
+  private peerCursorsEl!: HTMLDivElement;
+  private peersChipEl!: HTMLButtonElement;
+  private sizeOwnerSelectEl!: HTMLSelectElement;
+  private peerNodes = new Map<
+    number,
+    { el: HTMLDivElement; path: SVGPathElement; tag: HTMLSpanElement; color: string; name: string }
+  >();
+  private peersState: { selfId: number; peers: RemotePeerState[] } = { selfId: 0, peers: [] };
   private touchRingTimer: ReturnType<typeof setTimeout> | null = null;
   private nativeTouchDragging = false;
   private barEl!: HTMLDivElement;
@@ -1056,6 +1369,9 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   private outputSelectEl!: HTMLSelectElement;
   private edgeGlowEl!: HTMLDivElement;
   private retryChipEl!: HTMLButtonElement;
+  private toastEl!: HTMLDivElement;
+  private zoomChipEl!: HTMLButtonElement;
+  private safeProbeEl!: HTMLDivElement;
 
   private quality: QualityPreset = "auto";
   private fit: FitMode = "match";
@@ -1077,7 +1393,11 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   private softKeyboardOpen = false;
   private wasSoftKeyboardOpen = false;
   private keyboardRequested = false;
+  private lastKeyboardCssHeight = 0;
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private authAttempted = false;
+  private linkHealth: "good" | "warn" | "poor" = "good";
   private resizeObserver: ResizeObserver | null = null;
   private barResizeObserver: ResizeObserver | null = null;
   private dragCleanup: (() => void) | null = null;
@@ -1095,6 +1415,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     viewers: 1,
     activeViewers: 1,
     sizeLocked: false,
+    sizeOwnerId: 0,
     isController: true,
   };
 
@@ -1133,6 +1454,14 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.barResizeObserver?.disconnect();
     this.barResizeObserver = null;
     this.clearConnectionTimers();
+    if (this.hideTimer !== null) {
+      clearTimeout(this.hideTimer);
+      this.hideTimer = null;
+    }
+    if (this.toastTimer !== null) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
     this.dragCleanup?.();
     this.dragCleanup = null;
     this.kbdRepeatCleanup?.();
@@ -1171,6 +1500,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       const m: TouchMode = value === "direct" ? "direct" : "trackpad";
       this.input.setMode(m);
       this.updateControlsUI();
+      this.syncViewerState();
     } else if (name === "fit") {
       this.fit = (value as FitMode) || "match";
       this.input.setLocalZoomActive(this.fit === "zoom");
@@ -1181,6 +1511,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     } else if (name === "toolbar") {
       this.toolbarMode = (value as "auto" | "always" | "hidden") || "auto";
       this.applyHudVisibility();
+    } else if (name === "name" || name === "color") {
+      this.syncPresence();
     }
   }
 
@@ -1199,6 +1531,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
               </svg>
             </div>
             <div class="touch-ring"></div>
+            <div class="peer-cursors" aria-hidden="true"></div>
           </div>
           <div class="edge-glow" data-phase="idle" data-tone="none" aria-hidden="true">
             <div class="edge-tone tone-cool">
@@ -1226,6 +1559,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
               <span class="dot"></span>
               <span class="status">Connecting…</span>
             </button>
+            <button class="peers-chip hidden" data-act="menu" title="Multiplayer viewers · click to lock viewport size to a guest"></button>
             <button class="retry-chip hidden" data-act="retry" title="Reconnect now">Retry</button>
             <button class="icon-btn" data-act="kbd" data-hide-collapsed title="Toggle Keyboard / IME">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
@@ -1250,6 +1584,9 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
           <div class="hud-tab" data-edge="bottom" title="Show HUD">
             <span class="hud-tab-pill"></span>
           </div>
+          <div class="toast" role="status" aria-live="polite"></div>
+          <button class="zoom-chip" data-act="reset-zoom" title="Reset zoom to 100%">1.0× · Reset</button>
+          <div class="safe-probe" aria-hidden="true"></div>
           <div class="menu">
             <div class="menu-head">
               <div class="menu-title">
@@ -1281,7 +1618,11 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
               </div>
               <div class="menu-row" data-row="outputs">
                 <div class="menu-label">Output</div>
-                <select class="field"></select>
+                <select class="field" data-field="output"></select>
+              </div>
+              <div class="menu-row" data-row="size-owner">
+                <div class="menu-label">Size Lock</div>
+                <select class="field" data-field="size-owner" title="Lock viewport size to one guest so it stops resizing back and forth"></select>
               </div>
             </div>
             <div class="menu-sec">
@@ -1385,6 +1726,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.canvasEl = shadow.querySelector("canvas")!;
     this.cursorEl = shadow.querySelector(".cursor")!;
     this.touchRingEl = shadow.querySelector(".touch-ring")!;
+    this.peerCursorsEl = shadow.querySelector(".peer-cursors")!;
+    this.peersChipEl = shadow.querySelector(".peers-chip")!;
     this.barEl = shadow.querySelector(".bar")!;
     this.dotEl = shadow.querySelector(".dot")!;
     this.statusEl = shadow.querySelector(".status")!;
@@ -1400,9 +1743,13 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.imeEl = shadow.querySelector(".kbd-ime")!;
     this.statsEl = shadow.querySelector(".stats")!;
     this.overlayEl = shadow.querySelector(".overlay")!;
-    this.outputSelectEl = shadow.querySelector("select.field")!;
+    this.outputSelectEl = shadow.querySelector('select[data-field="output"]')!;
+    this.sizeOwnerSelectEl = shadow.querySelector('select[data-field="size-owner"]')!;
     this.edgeGlowEl = shadow.querySelector(".edge-glow")!;
     this.retryChipEl = shadow.querySelector(".retry-chip")!;
+    this.toastEl = shadow.querySelector(".toast")!;
+    this.zoomChipEl = shadow.querySelector(".zoom-chip")!;
+    this.safeProbeEl = shadow.querySelector(".safe-probe")!;
 
     this.client = new ProsceniumRemote({ canvas: this.canvasEl });
     this.mods = new ModifierDeck(
@@ -1596,9 +1943,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.layoutStream();
     this.positionHud();
     this.positionMenu();
-    if (!this.softKeyboardOpen) {
-      this.syncViewport(false);
-    }
+    this.syncViewport(false);
+    this.syncViewerState();
   }
 
   private onVisualViewportResize = (): void => {
@@ -1611,7 +1957,10 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
 
   private updateVisualViewport(isResize: boolean): void {
     const vv = window.visualViewport;
-    if (!vv) return;
+    if (!vv) {
+      this.syncViewerState();
+      return;
+    }
     const layout = computeSoftKeyboardLayout({
       innerHeight: window.innerHeight,
       vvHeight: vv.height,
@@ -1638,15 +1987,18 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       const stripH = this.kbdStripEl.offsetHeight || 46;
       const availH = Math.max(180, Math.floor(vv.height - stripH));
       this.rootEl.style.height = `${availH}px`;
+      this.lastKeyboardCssHeight = Math.max(0, Math.round(window.innerHeight - availH));
     } else {
+      this.rootEl.style.height = "";
       this.kbdStripEl.style.height = "";
       this.kbdStripEl.style.bottom = "0px";
-      this.rootEl.style.height = "";
+      this.lastKeyboardCssHeight = 0;
     }
     this.layoutStream();
     this.positionHud();
     this.positionMenu();
     this.syncViewport(true);
+    this.syncViewerState();
   }
 
   private syncViewport(immediate: boolean): void {
@@ -1663,6 +2015,34 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     });
   }
 
+  private syncViewerState(): void {
+    const vr = this.viewportEl.getBoundingClientRect();
+    const vpH = vr.height || this.clientHeight || 0;
+    const canvasH = this.stageEl.clientHeight || 0;
+    const logicalH = this.logicalSize.height || this.streamSize.height || 0;
+    const keyboardOpen = this.softKeyboardOpen || this.keyboardRequested;
+    const keyboardHeight = keyboardOpen ? this.lastKeyboardCssHeight : 0;
+    let foldSplitY = 0;
+    if (
+      this.postureState.posture === "fold-tabletop" &&
+      this.postureState.foldSplitY &&
+      canvasH > 0 &&
+      logicalH > 0
+    ) {
+      const canvasTop = Math.max(0, (vpH - canvasH) / 2);
+      const localSplit = this.postureState.foldSplitY - vr.top - canvasTop;
+      foldSplitY = Math.max(0, Math.min(logicalH, Math.round((localSplit * logicalH) / canvasH)));
+    }
+    this.client.setViewerState({
+      posture: this.postureState.posture,
+      touchMode: this.input.getMode(),
+      compact: this.postureState.compact,
+      keyboardOpen,
+      keyboardHeight,
+      foldSplitY,
+    });
+  }
+
   private layoutStream(): void {
     if (!this.streamSize.width || !this.streamSize.height) return;
     const vr = this.viewportEl.getBoundingClientRect();
@@ -1675,13 +2055,154 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.canvasEl.style.height = `${cssH}px`;
     this.stageEl.style.width = `${cssW}px`;
     this.stageEl.style.height = `${cssH}px`;
-    if (this.fit === "zoom" && this.zoomState.scale > 1) {
+    const isZoomed = this.fit === "zoom" && this.zoomState.scale > 1.02;
+    this.viewportEl.classList.toggle("zoom-active", isZoomed);
+    if (isZoomed) {
       this.stageEl.style.transform = `translate3d(${this.zoomState.panX}px, ${this.zoomState.panY}px, 0) scale(${this.zoomState.scale})`;
+      this.zoomChipEl.textContent = `${this.zoomState.scale.toFixed(1)}× · Reset`;
+      this.zoomChipEl.classList.add("shown");
     } else {
       this.stageEl.style.transform = "";
+      this.zoomChipEl.classList.remove("shown");
     }
     const pos = this.input.getVirtualCursor();
     this.drawVirtualCursor(pos.x, pos.y, this.input.getMode() === "trackpad");
+    this.renderPeers();
+  }
+
+  private syncPresence(): void {
+    const name = this.getAttribute("name")?.trim();
+    const color = this.getAttribute("color")?.trim();
+    if (name || color) {
+      this.client.setPresence({
+        ...(name ? { name } : {}),
+        ...(color ? { color } : {}),
+      });
+    }
+  }
+
+  private renderPeers(): void {
+    const { selfId, peers } = this.peersState;
+    const w = this.stageEl?.clientWidth || 1;
+    const h = this.stageEl?.clientHeight || 1;
+    const liveIds = new Set<number>();
+
+    for (const p of peers) {
+      if (p.id === selfId || !p.hasCursor) continue;
+      liveIds.add(p.id);
+      let entry = this.peerNodes.get(p.id);
+      if (!entry) {
+        const el = document.createElement("div");
+        el.className = "peer-cursor";
+        el.innerHTML =
+          `<div class="peer-ripple"></div>` +
+          `<svg viewBox="0 0 24 24" width="22" height="22">` +
+          `<path d="M4 2l14 10-6.2 1.2L15 20l-2.8 1.2L9 14.3 4 18V2z" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>` +
+          `</svg>` +
+          `<span class="peer-tag"></span>`;
+        this.peerCursorsEl.appendChild(el);
+        entry = {
+          el,
+          path: el.querySelector("path")!,
+          tag: el.querySelector(".peer-tag")!,
+          color: "",
+          name: "",
+        };
+        this.peerNodes.set(p.id, entry);
+      }
+      const col = p.color || "#0ea5e9";
+      if (entry.color !== col) {
+        entry.color = col;
+        entry.el.style.setProperty("--peer-col", col);
+        entry.path.setAttribute("fill", col);
+      }
+      if (entry.name !== p.name) {
+        entry.name = p.name;
+        entry.tag.textContent = p.name;
+      }
+      entry.el.classList.toggle("pressing", p.pressing);
+      entry.el.style.transform = `translate3d(${(p.x * w).toFixed(1)}px, ${(p.y * h).toFixed(1)}px, 0)`;
+    }
+
+    for (const [id, entry] of this.peerNodes) {
+      if (!liveIds.has(id)) {
+        entry.el.remove();
+        this.peerNodes.delete(id);
+      }
+    }
+
+    const ownerId = this.sessionState.sizeOwnerId || 0;
+    const ownerPeer = ownerId ? peers.find((p) => p.id === ownerId) : undefined;
+    if (peers.length > 1 || ownerId > 0 || this.sessionState.sizeLocked) {
+      this.peersChipEl.classList.remove("hidden");
+      const chipKey =
+        `${peers.length}|${ownerId}|${this.sessionState.sizeLocked ? 1 : 0}|` +
+        peers.slice(0, 4).map((p) => `${p.id}:${p.name}:${p.color}`).join(",");
+      if (this.peersChipEl.dataset.chipKey !== chipKey) {
+        this.peersChipEl.dataset.chipKey = chipKey;
+        this.peersChipEl.textContent = "";
+        if (peers.length > 0) {
+          const avatars = document.createElement("span");
+          avatars.className = "peers-avatars";
+          for (const p of peers.slice(0, 4)) {
+            const dot = document.createElement("span");
+            dot.className = "peer-dot";
+            dot.style.background = /^#[0-9a-fA-F]{3,8}$/.test(p.color) ? p.color : "#0ea5e9";
+            dot.textContent = (p.name?.[0] || "G").toUpperCase();
+            avatars.appendChild(dot);
+          }
+          this.peersChipEl.appendChild(avatars);
+        }
+        const lockSuffix = ownerPeer
+          ? ` · 🔒 ${ownerPeer.name}`
+          : this.sessionState.sizeLocked
+            ? " · 🔒 Fixed"
+            : "";
+        const liveText = peers.length > 1 ? `${peers.length} LIVE` : "SIZE";
+        const label = document.createElement("span");
+        label.textContent = `${liveText}${lockSuffix}`;
+        this.peersChipEl.appendChild(label);
+      }
+    } else {
+      this.peersChipEl.classList.add("hidden");
+    }
+    this.updateSizeOwnerDropdown();
+  }
+
+  private updateSizeOwnerDropdown(): void {
+    const sel = this.sizeOwnerSelectEl;
+    if (!sel) return;
+    const { selfId, peers } = this.peersState;
+    const ownerId = this.sessionState.sizeOwnerId || 0;
+    const desiredVal = this.sessionState.sizeLocked
+      ? "freeze"
+      : ownerId > 0
+        ? `peer:${ownerId}`
+        : "auto";
+
+    const opts: Array<{ val: string; label: string }> = [
+      { val: "auto", label: "Auto (follow active)" },
+      { val: "freeze", label: "Freeze current size" },
+    ];
+    for (const p of peers) {
+      const me = p.id === selfId ? " (You)" : "";
+      opts.push({ val: `peer:${p.id}`, label: `Lock to ${p.name}${me}` });
+    }
+
+    const key = opts.map((o) => `${o.val}=${o.label}`).join("|");
+    if (sel.dataset.optsKey !== key) {
+      sel.dataset.optsKey = key;
+      sel.innerHTML = "";
+      for (const o of opts) {
+        const opt = document.createElement("option");
+        opt.value = o.val;
+        opt.textContent = o.label;
+        sel.appendChild(opt);
+      }
+    }
+    if (sel.value !== desiredVal) {
+      sel.value = desiredVal;
+    }
   }
 
   private drawVirtualCursor(x: number, y: number, active: boolean): void {
@@ -1724,12 +2245,51 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     }, 250);
   }
 
-  private showBar(): void {
-    this.applyHudVisibility();
+  private showToast(message: string, durationMs = 1650): void {
+    if (!this.toastEl) return;
+    this.toastEl.textContent = message;
+    this.toastEl.classList.add("open");
+    if (this.toastTimer !== null) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      this.toastTimer = null;
+      this.toastEl.classList.remove("open");
+    }, durationMs);
+  }
+
+  private scheduleHudDim(): void {
     if (this.hideTimer !== null) {
       clearTimeout(this.hideTimer);
       this.hideTimer = null;
     }
+    const shouldDim =
+      this.connState === "live" &&
+      this.frameReadyThisConnection &&
+      !this.celebratingConnected &&
+      this.barCollapsed &&
+      !this.hudAnchor.hidden &&
+      !this.isDraggingHud &&
+      !this.menuEl.classList.contains("open");
+    if (!shouldDim) {
+      this.barEl.classList.remove("dimmed");
+      return;
+    }
+    this.hideTimer = setTimeout(() => {
+      this.hideTimer = null;
+      if (
+        this.connState === "live" &&
+        this.barCollapsed &&
+        !this.isDraggingHud &&
+        !this.menuEl.classList.contains("open")
+      ) {
+        this.barEl.classList.add("dimmed");
+      }
+    }, 3400);
+  }
+
+  private showBar(): void {
+    this.barEl.classList.remove("dimmed");
+    this.applyHudVisibility();
+    this.scheduleHudDim();
   }
 
   private applyHudVisibility(): void {
@@ -1753,12 +2313,38 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.hudAnchor = { ...this.hudAnchor, hidden };
     this.applyHudVisibility();
     this.savePrefs();
+    if (hidden) {
+      this.showToast(
+        this.isCoarsePointer()
+          ? "HUD hidden · tap edge bar to restore"
+          : "HUD hidden · Ctrl+Alt+Shift+H to restore",
+        2200,
+      );
+    } else {
+      this.showBar();
+    }
     this.focusInputTarget();
   }
 
   private toggleHudHidden(): void {
     if (this.toolbarMode === "hidden") return;
     this.setHudHidden(!this.hudAnchor.hidden);
+  }
+
+  private getSafeInsets(): { top: number; right: number; bottom: number; left: number } {
+    if (!this.safeProbeEl || typeof window === "undefined") {
+      return { top: 0, right: 0, bottom: 0, left: 0 };
+    }
+    const r = this.safeProbeEl.getBoundingClientRect();
+    const w = window.innerWidth || 0;
+    const h = window.innerHeight || 0;
+    if (w <= 0 || h <= 0) return { top: 0, right: 0, bottom: 0, left: 0 };
+    return {
+      top: Math.max(0, Math.round(r.top)),
+      left: Math.max(0, Math.round(r.left)),
+      right: Math.max(0, Math.round(w - r.right)),
+      bottom: Math.max(0, Math.round(h - r.bottom)),
+    };
   }
 
   private positionHud(): void {
@@ -1768,9 +2354,11 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     const vpH = vr.height || this.clientHeight || (typeof window !== "undefined" ? window.innerHeight : 0);
     if (vpW <= 0 || vpH <= 0) return;
 
+    const safe = this.getSafeInsets();
+    const margin = Math.max(10, Math.min(28, Math.max(safe.top, safe.bottom, safe.left, safe.right) + 8));
     const barW = this.barEl.offsetWidth || 120;
     const barH = this.barEl.offsetHeight || 38;
-    const pos = resolveHudRect(this.hudAnchor, barW, barH, vpW, vpH, 10);
+    const pos = resolveHudRect(this.hudAnchor, barW, barH, vpW, vpH, margin);
     this.hudRect = pos;
     this.barEl.style.setProperty("--hud-x", `${pos.left}px`);
     this.barEl.style.setProperty("--hud-y", `${pos.top}px`);
@@ -1780,19 +2368,19 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     const vertical = edge === "left" || edge === "right";
     const tabW = vertical ? 22 : 56;
     const tabH = vertical ? 56 : 22;
-    const margin = 12;
+    const tabMargin = 12;
     const tabX =
       edge === "left"
-        ? 0
+        ? safe.left
         : edge === "right"
-          ? Math.max(0, vpW - tabW)
-          : Math.round(margin + ratio * Math.max(0, vpW - tabW - 2 * margin));
+          ? Math.max(0, vpW - tabW - safe.right)
+          : Math.round(tabMargin + ratio * Math.max(0, vpW - tabW - 2 * tabMargin));
     const tabY =
       edge === "top"
-        ? 0
+        ? safe.top
         : edge === "bottom"
-          ? Math.max(0, vpH - tabH)
-          : Math.round(margin + ratio * Math.max(0, vpH - tabH - 2 * margin));
+          ? Math.max(0, vpH - tabH - safe.bottom)
+          : Math.round(tabMargin + ratio * Math.max(0, vpH - tabH - 2 * tabMargin));
 
     this.hudTabEl.dataset.edge = edge;
     this.hudTabEl.style.setProperty("--tab-x", `${tabX}px`);
@@ -1873,6 +2461,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       e.preventDefault();
       if (this.menuEl.classList.contains("open")) {
         this.menuEl.classList.remove("open");
+        this.scheduleHudDim();
       }
       this.input.handlePointerDown({
         pointerId: e.pointerId,
@@ -2179,10 +2768,24 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       this.setHudHidden(false);
     });
 
+    this.zoomChipEl.addEventListener("click", () => {
+      this.zoomState = { scale: 1, panX: 0, panY: 0 };
+      this.layoutStream();
+      this.focusInputTarget();
+    });
+
+    this.barEl.addEventListener("pointerenter", () => {
+      this.barEl.classList.remove("dimmed");
+    });
+    this.barEl.addEventListener("pointerleave", () => {
+      this.scheduleHudDim();
+    });
+
     this.barEl.addEventListener("click", (e) => {
       if (performance.now() < this.suppressBarClickUntil) return;
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-act]");
       if (!btn) return;
+      this.barEl.classList.remove("dimmed");
       const act = btn.dataset.act;
       if (act === "kbd") {
         this.toggleSoftKeyboard();
@@ -2196,6 +2799,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         this.updateControlsUI();
         this.positionHud();
         this.positionMenu();
+        this.scheduleHudDim();
         this.focusInputTarget();
       } else if (act === "menu") {
         const opening = !this.menuEl.classList.contains("open");
@@ -2219,13 +2823,18 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
           if (this.fit !== "zoom") this.zoomState = { scale: 1, panX: 0, panY: 0 };
           this.layoutStream();
           this.syncViewport(true);
+          this.showToast(`Viewport: ${segBtn.textContent}`);
         } else if (group === "touch") {
           this.input.setMode(val as TouchMode);
+          this.syncViewerState();
+          this.showToast(`Touch: ${segBtn.textContent}`);
         } else if (group === "quality") {
           this.quality = val as QualityPreset;
           this.syncViewport(true);
+          this.showToast(`Quality: ${segBtn.textContent}`);
         } else if (group === "kbd-mode") {
           this.kbdMode = val === "ime" ? "ime" : "direct";
+          this.showToast(`Keyboard: ${segBtn.textContent}`);
         }
         this.updateControlsUI();
         this.savePrefs();
@@ -2238,30 +2847,46 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       const act = actBtn.dataset.act;
       if (act === "close-menu") {
         this.menuEl.classList.remove("open");
+        this.scheduleHudDim();
         this.focusInputTarget();
       } else if (act === "hide") {
         this.setHudHidden(true);
       } else if (act === "stats") {
-        this.statsEl.classList.toggle("open");
+        const open = this.statsEl.classList.toggle("open");
         this.menuEl.classList.remove("open");
         this.updateControlsUI();
+        this.scheduleHudDim();
+        this.showToast(open ? "Stats overlay on" : "Stats overlay off");
         this.focusInputTarget();
       } else if (act === "swipe-wheel") {
         this.swipeWheel = !this.swipeWheel;
         this.input.setSwipeWheelMode(this.swipeWheel);
         this.updateControlsUI();
         this.savePrefs();
+        this.showToast(this.swipeWheel ? "3-finger wheel enabled" : "3-finger gestures enabled");
         this.focusInputTarget();
       } else if (act === "smart-kbd") {
         this.smartKbd = !this.smartKbd;
         this.updateControlsUI();
         this.savePrefs();
+        this.showToast(this.smartKbd ? "Smart tap keyboard on" : "Smart tap keyboard off");
         this.focusInputTarget();
       } else if (act === "lock-size") {
-        this.client.setSizeLocked(!this.sessionState.sizeLocked);
+        const hasLock = this.sessionState.sizeLocked || (this.sessionState.sizeOwnerId || 0) > 0;
+        if (hasLock) {
+          this.client.setSizeLocked(false);
+          this.showToast("Viewport size unlocked");
+        } else if (this.peersState.selfId > 0 && this.peersState.peers.length > 1) {
+          this.client.setSizeOwner(this.peersState.selfId);
+          this.showToast("Viewport size locked to you");
+        } else {
+          this.client.setSizeLocked(true);
+          this.showToast("Viewport size frozen");
+        }
         this.focusInputTarget();
       } else if (act === "full") {
         this.menuEl.classList.remove("open");
+        this.scheduleHudDim();
         if (document.fullscreenElement) await document.exitFullscreen();
         else {
           await this.requestFullscreen();
@@ -2274,6 +2899,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       } else if (act === "paste") {
         await this.pasteClipboard(false);
         this.menuEl.classList.remove("open");
+        this.scheduleHudDim();
         this.focusInputTarget();
       } else if (act === "install") {
         const promptEvent = this.installPrompt;
@@ -2299,6 +2925,19 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       this.focusInputTarget();
     });
 
+    this.sizeOwnerSelectEl.addEventListener("change", () => {
+      const val = this.sizeOwnerSelectEl.value;
+      if (val === "auto") {
+        this.client.setSizeLocked(false);
+      } else if (val === "freeze") {
+        this.client.setSizeLocked(true);
+      } else if (val.startsWith("peer:")) {
+        const id = Number(val.slice(5));
+        if (Number.isFinite(id) && id > 0) this.client.setSizeOwner(id);
+      }
+      this.focusInputTarget();
+    });
+
     this.statsEl.querySelector(".close")!.addEventListener("click", () => {
       this.statsEl.classList.remove("open");
       this.updateControlsUI();
@@ -2309,14 +2948,21 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   private async pasteClipboard(typeDirectly: boolean): Promise<void> {
     try {
       const text = await navigator.clipboard.readText();
-      if (!text) return;
+      if (!text) {
+        this.showToast("Clipboard is empty");
+        return;
+      }
       if (typeDirectly) {
         this.client.sendText(text);
         this.mods.consumeOneshot();
+        this.showToast("Pasted into host");
       } else {
         this.client.sendClipboard(text);
+        this.showToast("Clipboard sent to host");
       }
-    } catch {}
+    } catch {
+      this.showToast("Clipboard access blocked by browser");
+    }
   }
 
   private toggleSoftKeyboard(force?: boolean): void {
@@ -2485,6 +3131,9 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         return;
       }
       this.suppressStripClick = false;
+      try {
+        navigator.vibrate?.(6);
+      } catch {}
       if (btn.dataset.mod) {
         this.mods.cycle(btn.dataset.mod as ModifierName);
       } else if (btn.dataset.combo) {
@@ -2553,12 +3202,23 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         return true;
       }
     }
-    if ((e.code === "Escape" || e.key === "Escape") && this.menuEl.classList.contains("open")) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      this.menuEl.classList.remove("open");
-      this.focusInputTarget();
-      return true;
+    if (e.code === "Escape" || e.key === "Escape") {
+      if (this.menuEl.classList.contains("open")) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.menuEl.classList.remove("open");
+        this.scheduleHudDim();
+        this.focusInputTarget();
+        return true;
+      }
+      if (this.statsEl.classList.contains("open")) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.statsEl.classList.remove("open");
+        this.updateControlsUI();
+        this.focusInputTarget();
+        return true;
+      }
     }
     return false;
   }
@@ -2669,7 +3329,19 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     const smartKbdBtn = this.menuEl.querySelector<HTMLButtonElement>('button[data-act="smart-kbd"]');
     if (smartKbdBtn) smartKbdBtn.setAttribute("aria-pressed", String(this.smartKbd));
     const lockSizeBtn = this.menuEl.querySelector<HTMLButtonElement>('button[data-act="lock-size"]');
-    if (lockSizeBtn) lockSizeBtn.setAttribute("aria-pressed", String(this.sessionState.sizeLocked));
+    if (lockSizeBtn) {
+      const lockedAny = this.sessionState.sizeLocked || (this.sessionState.sizeOwnerId || 0) > 0;
+      lockSizeBtn.setAttribute("aria-pressed", String(lockedAny));
+      const ownerPeer = this.sessionState.sizeOwnerId
+        ? this.peersState.peers.find((p) => p.id === this.sessionState.sizeOwnerId)
+        : undefined;
+      lockSizeBtn.textContent = ownerPeer
+        ? `Locked: ${ownerPeer.name}`
+        : this.sessionState.sizeLocked
+          ? "Size Frozen"
+          : "Lock Size";
+    }
+    this.renderPeers();
     const statsBtn = this.menuEl.querySelector<HTMLButtonElement>('button[data-act="stats"]');
     if (statsBtn) statsBtn.setAttribute("aria-pressed", String(this.statsEl.classList.contains("open")));
     const fullBtn = this.menuEl.querySelector<HTMLButtonElement>('button[data-act="full"]');
@@ -2768,8 +3440,9 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     if (view.phase !== "live") {
       this.setStatusText(view.hudText, view.dotState);
     } else {
-      this.dotEl.className = `dot ${view.dotState}`;
-      this.menuDotEl.className = `dot menu-dot ${view.dotState}`;
+      const healthCls = this.linkHealth === "good" ? "" : ` ${this.linkHealth}`;
+      this.dotEl.className = `dot ${view.dotState}${healthCls}`;
+      this.menuDotEl.className = `dot menu-dot ${view.dotState}${healthCls}`;
     }
   }
 
@@ -2791,9 +3464,13 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         this.startRetryCountdown(undefined);
         this.overlayEl.classList.remove("open");
       } else if (state === "live") {
+        this.authAttempted = false;
+        this.linkHealth = "good";
         this.startRetryCountdown(undefined);
         this.overlayEl.classList.remove("open");
         this.menuEl.classList.remove("open");
+        this.syncPresence();
+        this.syncViewerState();
         this.updateControlsUI();
         this.showBar();
         if (!this.isCoarsePointer()) this.focusInputTarget();
@@ -2815,7 +3492,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
           typeof location !== "undefined"
             ? `https://${location.hostname}:${location.port || 443}/`
             : "";
-        this.overlayEl.innerHTML = `<div class="card"><h2>${
+        this.overlayEl.innerHTML = `<div class="card"><div class="card-badge">Proscenium Remote</div><h2>${
           reason === "insecure-context" ? "Open the secure address" : "Unsupported Browser"
         }</h2><p>${
           reason === "insecure-context"
@@ -2837,6 +3514,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       this.hasRenderedFrame = true;
       this.frameReadyThisConnection = true;
       this.celebratingConnected = true;
+      this.syncPresence();
       this.updateConnectionUI();
 
       if (this.celebrateTimer !== null) {
@@ -2850,22 +3528,40 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         this.barEl.classList.add("collapsed");
         this.updateControlsUI();
         this.updateConnectionUI();
+        this.scheduleHudDim();
       }, 720);
     });
 
     this.client.addEventListener("config", (e) => {
       const cfg = e.detail;
-      this.streamSize = { width: cfg.width, height: cfg.height };
       this.logicalSize = {
         width: cfg.logicalWidth ?? cfg.width,
         height: cfg.logicalHeight ?? cfg.height,
       };
+      if (
+        !this.hasRenderedFrame ||
+        (this.canvasEl.width === cfg.width && this.canvasEl.height === cfg.height)
+      ) {
+        this.streamSize = { width: cfg.width, height: cfg.height };
+        this.layoutStream();
+      }
+      this.syncViewerState();
+    });
+
+    this.client.addEventListener("frame-size", (e) => {
+      this.streamSize = { width: e.detail.width, height: e.detail.height };
       this.layoutStream();
+      this.syncViewerState();
     });
 
     this.client.addEventListener("session", (e) => {
       this.sessionState = e.detail;
       this.updateControlsUI();
+    });
+
+    this.client.addEventListener("peers", (e) => {
+      this.peersState = e.detail;
+      this.renderPeers();
     });
 
     this.client.addEventListener("outputs", (e) => {
@@ -2898,7 +3594,11 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
 
     this.client.addEventListener("clipboard", async (e) => {
       try {
-        if (document.hasFocus()) await navigator.clipboard.writeText(e.detail.text);
+        if (document.hasFocus()) {
+          await navigator.clipboard.writeText(e.detail.text);
+          this.lastSyncedClip = e.detail.text;
+          this.showToast("Copied from host");
+        }
       } catch {}
     });
 
@@ -2906,10 +3606,13 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
   }
 
   private showAuthPrompt(): void {
+    const rejected = this.authAttempted;
     this.overlayEl.innerHTML = `
       <div class="card">
+        <div class="card-badge">Proscenium Remote</div>
         <h2>Authentication Required</h2>
-        <p>Enter the Proscenium remote access token for this compositor session.</p>
+        <p>Enter the remote access token for this compositor session.</p>
+        ${rejected ? '<div class="auth-err">Token was rejected. Please check and try again.</div>' : ""}
         <form>
           <input type="password" placeholder="Access token" autocomplete="off" required />
           <button class="primary" type="submit">Connect</button>
@@ -2924,6 +3627,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       ev.preventDefault();
       const tok = inp.value.trim();
       if (!tok) return;
+      this.authAttempted = true;
       this.setAttribute("token", tok);
       this.client.configureSource({ token: tok });
       this.client.connect();
@@ -2953,6 +3657,16 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       const cfg = sample.config;
       const lat = sample.latencyMs !== null ? ` · ~${Math.round(sample.latencyMs)} ms` : "";
       this.setStatusText(`${cfg.logicalWidth ?? cfg.width}×${cfg.logicalHeight ?? cfg.height} · ${sample.fps} fps${lat}`);
+      const nextHealth: "good" | "warn" | "poor" =
+        sample.latencyMs !== null && sample.latencyMs > 150
+          ? "poor"
+          : sample.latencyMs !== null && sample.latencyMs > 65
+            ? "warn"
+            : "good";
+      if (nextHealth !== this.linkHealth) {
+        this.linkHealth = nextHealth;
+        this.updateConnectionUI();
+      }
     }
 
     const sessionParts: string[] = [sample.state];

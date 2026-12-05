@@ -92,7 +92,7 @@
  * window glides to its new place.
  */
 
-import { useRef } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   Background,
   Camera,
@@ -103,6 +103,7 @@ import {
   instant,
   launch,
   type ModifierName,
+  type OutputInfo,
   type Rectangle,
   PointerBinding,
   Shortcut,
@@ -126,7 +127,7 @@ import { arrangements, presetKeys, titles, type Preset } from "./canvas/tiling.j
 import { Toast, useToast, type ToastMessage } from "proscenium/ui";
 import { RoomFrames, RoomHeaders, SelectionMenu } from "./canvas/RoomFrames.js";
 import { NiriRoomKeys } from "./canvas/NiriRoomKeys.js";
-import { RoomGestures } from "./canvas/RoomGestures.js";
+import { RoomGestures, RoomTouchBar, useNiriBackgroundSwipe } from "./canvas/RoomGestures.js";
 import { RoomStrip } from "./canvas/RoomStrip.js";
 import { boundsOf, kindNames, useRooms } from "./canvas/useRooms.js";
 import { useArrange, useArrangeSettings, type ArrangeEvent, type ArrangeSettings, type Links } from "./canvas/useArrange.js";
@@ -167,6 +168,23 @@ export default function Canvas() {
   const { flyTo, toggleOverview } = useCameraActions(places, output, focused);
   const [settings, setArrangement] = useArrangeSettings();
   const [toast, say] = useToast();
+  const [launcherOpen, setLauncherOpen] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const overviewRef = useRef(toggleOverview);
+  overviewRef.current = toggleOverview;
+  const toggleSelectRef = useRef<() => void>(() => {});
+  const barStart = useCallback(
+    ({ output: barOutput }: { output: OutputInfo }) => (
+      <ZoomLabel
+        output={barOutput}
+        selectMode={selectMode}
+        onToggleSelect={() => toggleSelectRef.current()}
+        onOverview={() => overviewRef.current()}
+        onToggleLauncher={() => setLauncherOpen((open) => !open)}
+      />
+    ),
+    [selectMode],
+  );
   const selection = useSelection(places, () => getCamera(output?.name)?.zoom ?? 1);
   const selected = (id: number) => (selection.has(id) ? [...selection.ids] : []);
   // What moves with a window: its stack, and the selection it is in.
@@ -189,15 +207,18 @@ export default function Canvas() {
   const history = useHistory(places, placeWindows);
   const arrange = useArrange(places, placeWindows, output, history, links, stacks, onArranged);
   const rooms = useRooms(places, placeWindows, output);
+  const enteredRoom = rooms.rooms.find((room) => room.id === rooms.entered);
+  const inNiriRoom = enteredRoom?.world.kind === "niri";
+  const niriBgSwipe = useNiriBackgroundSwipe(rooms);
   // The niri room whose keys are niri's: the one the camera is in, or else the focused window's.
-  const keyRoom = rooms.rooms.find((room) => room.id === rooms.entered) ?? (focused === null ? undefined : rooms.roomOf(focused));
+  const keyRoom = enteredRoom ?? (focused === null ? undefined : rooms.roomOf(focused));
   const niriRoom = keyRoom?.world.kind === "niri" ? keyRoom : undefined;
   const placement = usePlacement(places, placeWindows, output, focused ?? stacked.at(-1), history, stacks, links);
   // Windows being dragged or pushed show where they are now, on the canvas and the minimap.
   const shown = arrange.shown;
   // Alt+Tab fans the focused window's stack out to pick from; a quick tap shuffles it.
   const { swing, shuffle } = useShuffle(raise, focus);
-  const fan = useFan(shown, bringToFront, reorder);
+  const fan = useFan(shown, bringToFront, reorder, pullFromDeck);
   const poses = fan.poses;
   const boxes = new Map(shown);
   if (swing) boxes.set(swing.window, swing.rect);
@@ -304,26 +325,50 @@ export default function Canvas() {
     focus(turned.at(-1)!);
   }
 
-  /** Super+S: spread out the focused window's stack, or pile the selection into one. */
-  function stackOrSpread() {
-    if (focused !== null && stacks.of(focused).length > 1) {
-      const n = placement.expand(focused);
-      say({ label: "Spread out", detail: `${n} windows`, dot: "off" });
-      return;
-    }
-    // Bottom to top as they are now, the focused one on top if it is selected.
+  /** A card dragged vertically out of a fanned deck leaves the stack where it was dropped. */
+  function pullFromDeck(window: number, rect: Rectangle) {
+    const remaining = stacks.of(window).filter((id) => id !== window);
+    stacks.leave(window);
+    if (remaining.length >= 2) placement.restack(remaining);
+    placeWindows(new Map([[window, rect]]));
+    raise([window]);
+    focus(window);
+    say({ label: "Out of the deck", dot: "off" });
+  }
+
+  /** Stack the currently selected windows into a deck. */
+  function stackSelection() {
     const ids = stacked.filter((id) => selection.has(id) && id !== focused);
     if (focused !== null && selection.has(focused)) ids.push(focused);
     if (ids.length < 2) {
-      say({ label: "Select windows to stack", detail: "Super+drag a box over empty canvas", dot: "off" });
+      say({ label: "Select windows to stack", detail: "Tap Select or Super+drag a box", dot: "off" });
       return;
     }
     placement.stack(ids);
     raise(ids);
     focus(ids.at(-1)!);
     selection.clear();
-    say({ label: "Stacked", detail: `${ids.length} windows · Super+S spreads them out`, dot: "on" });
+    setSelectMode(false);
+    say({ label: "Deck created", detail: `${ids.length} windows · tap Deck pill to fan out`, dot: "on" });
   }
+
+  /** Super+S: spread out the focused window's stack, or pile the selection into one. */
+  function stackOrSpread() {
+    if (focused !== null && stacks.of(focused).length > 1) {
+      spreadStack(focused);
+      return;
+    }
+    stackSelection();
+  }
+
+  toggleSelectRef.current = () => {
+    setSelectMode((on) => {
+      const next = !on;
+      if (!next) selection.clear();
+      else say({ label: "Select mode", detail: "Tap windows or drag a box to group into a deck or room", dot: "on" });
+      return next;
+    });
+  };
 
   function tile(preset: Preset) {
     const placed = placement.tile(preset);
@@ -414,7 +459,7 @@ export default function Canvas() {
 
   /** Super+T / Super+F in a room: its world's layout key. */
   function roomKey(key: "T" | "F") {
-    const room = focused === null ? undefined : rooms.roomOf(focused);
+    const room = enteredRoom ?? (focused === null ? undefined : rooms.roomOf(focused));
     if (!room) return;
     if (key === "T" && room.world.kind === "hypr") {
       rooms.act(room.id, { kind: "hypr", action: { type: "toggleLayout", workspace: hyprWorkspace } });
@@ -447,12 +492,26 @@ export default function Canvas() {
     if (!bounds) return;
     rooms.create(kind, ids, bounds);
     selection.clear();
-    say({ label: kindNames[kind], detail: `${ids.length} windows · Super+Escape leaves`, dot: "on" });
+    setSelectMode(false);
+    say({ label: kindNames[kind], detail: `${ids.length} windows · pinch out or tap Leave`, dot: "on" });
   }
 
   /** The pill clicked: the stack whose top window is TOP fans out, left to right from the front. */
   function openStack(top: number) {
     fan.open([...stacks.of(top)].reverse(), 0, "pill");
+  }
+
+  /** Quick-cycle the deck whose top window is TOP to the next card. */
+  function cycleStack(top: number) {
+    const ids = stacks.of(top);
+    if (ids.length < 2) return;
+    bringToFront(ids.at(-2)!, true);
+  }
+
+  /** Spread the deck whose top window is TOP back out onto the canvas. */
+  function spreadStack(top: number) {
+    const n = placement.expand(top);
+    say({ label: "Spread out", detail: `${n} windows`, dot: "off" });
   }
 
   /** How window ID moves to its box. */
@@ -490,6 +549,7 @@ export default function Canvas() {
         onPress={fanned ? fan.press : undefined}
         onHover={fanned ? fan.hover : undefined}
         onRelease={fanned ? fan.release : undefined}
+        onSelectTap={selectMode ? selection.toggle : undefined}
         opening={opening.has(id)}
         opacity={rooms.opacityOf(id)}
         // A window in a room moves within it, to another room, or out; its world sizes it.
@@ -551,9 +611,30 @@ export default function Canvas() {
         <Background
           fill={colors.paper}
           grid={{ kind: "dots", color: "#00000033", spacing: 28, size: 1.1 }}
-          // In a room the camera stays put: scrolling the gaps between its windows doesn't drift out of it.
-          pan={rooms.entered === null}
-          cursor={rooms.entered === null ? "grab" : "default"}
+          // In a room or Select mode the camera stays put so dragging draws a selection box or scrolls niri.
+          pan={rooms.entered === null && !selectMode}
+          cursor={selectMode ? "crosshair" : rooms.entered === null ? "grab" : inNiriRoom ? "grab" : "default"}
+          onPointerDown={
+            selectMode
+              ? (event) => selection.begin(event.worldX, event.worldY)
+              : inNiriRoom
+                ? niriBgSwipe.onPointerDown
+                : undefined
+          }
+          onPointerMove={
+            selectMode
+              ? (event) => { selection.move(event.worldX, event.worldY); }
+              : inNiriRoom
+                ? niriBgSwipe.onPointerMove
+                : undefined
+          }
+          onPointerUp={
+            selectMode
+              ? () => { selection.end(); }
+              : inNiriRoom
+                ? niriBgSwipe.onPointerUp
+                : undefined
+          }
         />
         <PaperLayer />
         <RoomFrames rooms={rooms} />
@@ -576,6 +657,8 @@ export default function Canvas() {
           motionOf={arrange.motionOf}
           onPickUpStack={arrange.startDrag}
           onOpenStack={openStack}
+          onCycleStack={cycleStack}
+          onSpreadStack={spreadStack}
           onCarry={arrange.moveDrag}
           onLetGo={arrange.endDrag}
         />
@@ -584,14 +667,24 @@ export default function Canvas() {
         {selection.ids.size > 0 && !selection.box && (() => {
           const bounds = boundsOf(selection.ids, shown);
           return bounds && (
-            <SelectionMenu windows={[...selection.ids]} bounds={bounds} onPick={makeRoom} onDismiss={selection.clear} />
+            <SelectionMenu
+              windows={[...selection.ids]}
+              bounds={bounds}
+              onStack={stackSelection}
+              onPick={makeRoom}
+              onDismiss={() => {
+                selection.clear();
+                setSelectMode(false);
+              }}
+            />
           );
         })()}
 
-        <Desktop barStart={ZoomLabel}
+        <Desktop barStart={barStart}
                  chrome={output && <Minimap output={output} places={boxes} focused={focused} />} />
         <PaperToolbar />
-        <Launcher output={output} />
+        <RoomTouchBar rooms={rooms} output={output} onToggleHyprLayout={() => roomKey("T")} />
+        <Launcher output={output} open={launcherOpen} onOpenChange={setLauncherOpen} />
         <Toast message={toast} />
 
         {/* Super+drag picks a window up anywhere in it, with Alt too freely; on empty canvas it draws a selection box. */}

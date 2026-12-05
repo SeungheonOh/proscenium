@@ -6,11 +6,11 @@ import type { Rectangle } from "../store.js";
 import { scale } from "../transform.js";
 import { FocusScope } from "./focus.js";
 import { Pressable } from "./Pressable.js";
-import { ScrollView, type ScrollViewHandle } from "./ScrollView.js";
 import { StyleSheet } from "./styles.js";
 import { TextField } from "./TextField.js";
 import { makeStyles, useTheme } from "./theme.js";
 import { Column, Divider, Icon, Kbd, Label, Row, Surface } from "./views.js";
+import { VirtualList, type VirtualListHandle } from "./VirtualList.js";
 
 export interface CommandItem {
   id: string;
@@ -161,7 +161,7 @@ export function CommandPalette({
   const styles = useStyles();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
-  const scrollRef = useRef<ScrollViewHandle>(null);
+  const listRef = useRef<VirtualListHandle>(null);
 
   useEffect(() => {
     if (open) {
@@ -185,7 +185,7 @@ export function CommandPalette({
 
   useEffect(() => {
     setActiveIndex(0);
-    scrollRef.current?.scrollTo(0, { animated: false });
+    listRef.current?.scrollToOffset(0, { animated: false });
   }, [query]);
 
   const clampedIndex = filtered.length === 0 ? -1 : Math.min(Math.max(0, activeIndex), filtered.length - 1);
@@ -206,13 +206,8 @@ export function CommandPalette({
   const listH = Math.min(maxListH, naturalListH);
 
   const ensureVisible = (idx: number) => {
-    if (idx < 0 || !scrollRef.current) return;
-    const itemTop = LIST_PAD_Y + idx * (ROW_H + ROW_GAP);
-    const itemBottom = itemTop + ROW_H;
-    // Scroll near the middle/edge cleanly when navigating via keyboard.
-    const centerTarget = Math.max(0, itemBottom - listH + LIST_PAD_Y);
-    if (idx === 0) scrollRef.current.scrollTo(0, { animated: true });
-    else scrollRef.current.scrollTo(Math.max(0, Math.min(itemTop - LIST_PAD_Y, centerTarget)), { animated: true });
+    if (idx < 0 || !listRef.current) return;
+    listRef.current.scrollToIndex(idx, { align: "auto", animated: true });
   };
 
   const move = (delta: number) => {
@@ -313,81 +308,78 @@ export function CommandPalette({
 
           <Divider style={{ marginY: 0 }} />
 
-          <ScrollView
-            ref={scrollRef}
+          <VirtualList
+            ref={listRef}
             width="100%"
             height={listH}
-            contentStyle={{
-              flexDirection: "column",
-              paddingX: 6,
-              paddingY: LIST_PAD_Y,
-              gap: ROW_GAP,
-            }}
-          >
-            {filtered.length === 0 ? (
+            items={filtered}
+            itemHeight={ROW_H}
+            gap={ROW_GAP}
+            paddingX={6}
+            paddingY={LIST_PAD_Y}
+            getKey={(item) => item.id}
+            empty={
               <Box style={styles.empty}>
                 <Label tone="muted">{emptyText}</Label>
               </Box>
-            ) : (
-              filtered.map((item, idx) => {
-                const active = idx === clampedIndex;
-                return (
-                  <Pressable
-                    key={item.id}
-                    clearHoverOnPress
-                    onHoverChange={(hovered) => {
-                      if (hovered) setActiveIndex(idx);
-                    }}
-                    onPress={() => runSelected(idx)}
-                    style={({ hovered }) => [
-                      styles.row,
-                      active ? styles.rowActive : hovered ? styles.rowHover : undefined,
-                    ]}
-                  >
-                    {item.icon && (
-                      <Icon
-                        src={item.icon}
-                        size={14}
-                        tint={item.iconTint ?? (active ? theme.colors.accent : theme.colors.muted)}
-                      />
-                    )}
-                    <Column flexGrow={1} flexShrink={1} minWidth={0} gap={1}>
-                      <Row gap={6} alignItems="center">
-                        <Label
-                          variant="strong"
-                          tone={item.danger ? "danger" : active ? "ink" : "soft"}
-                          maxLines={1}
-                        >
-                          {item.title}
-                        </Label>
-                        {item.category && (
-                          <Label variant="caption" tone="faint" maxLines={1}>
-                            {item.category}
-                          </Label>
-                        )}
-                      </Row>
-                      {item.subtitle && (
-                        <Label variant="caption" tone="muted" maxLines={1}>
-                          {item.subtitle}
+            }
+            renderItem={(item, idx) => {
+              const active = idx === clampedIndex;
+              return (
+                <Pressable
+                  clearHoverOnPress
+                  onHoverChange={(hovered) => {
+                    if (hovered) setActiveIndex(idx);
+                  }}
+                  onPress={() => runSelected(idx)}
+                  style={({ hovered }) => [
+                    styles.row,
+                    active ? styles.rowActive : hovered ? styles.rowHover : undefined,
+                  ]}
+                >
+                  {item.icon && (
+                    <Icon
+                      src={item.icon}
+                      size={14}
+                      tint={item.iconTint ?? (active ? theme.colors.accent : theme.colors.muted)}
+                    />
+                  )}
+                  <Column flexGrow={1} flexShrink={1} minWidth={0} gap={1}>
+                    <Row gap={6} alignItems="center">
+                      <Label
+                        variant="strong"
+                        tone={item.danger ? "danger" : active ? "ink" : "soft"}
+                        maxLines={1}
+                      >
+                        {item.title}
+                      </Label>
+                      {item.category && (
+                        <Label variant="caption" tone="faint" maxLines={1}>
+                          {item.category}
                         </Label>
                       )}
-                    </Column>
-                    {item.badge && (
-                      <Box style={styles.badge}>
-                        <Label
-                          variant="caption"
-                          style={{ size: 10.5, color: item.badgeColor ?? theme.colors.muted }}
-                        >
-                          {item.badge}
-                        </Label>
-                      </Box>
+                    </Row>
+                    {item.subtitle && (
+                      <Label variant="caption" tone="muted" maxLines={1}>
+                        {item.subtitle}
+                      </Label>
                     )}
-                    {showRowShortcuts && item.shortcut && <Kbd keys={item.shortcut} />}
-                  </Pressable>
-                );
-              })
-            )}
-          </ScrollView>
+                  </Column>
+                  {item.badge && (
+                    <Box style={styles.badge}>
+                      <Label
+                        variant="caption"
+                        style={{ size: 10.5, color: item.badgeColor ?? theme.colors.muted }}
+                      >
+                        {item.badge}
+                      </Label>
+                    </Box>
+                  )}
+                  {showRowShortcuts && item.shortcut && <Kbd keys={item.shortcut} />}
+                </Pressable>
+              );
+            }}
+          />
 
           {showFooterHints && (
             <>

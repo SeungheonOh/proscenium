@@ -1,19 +1,22 @@
 import { Box, Group, Rect, scale, type BoxProps, type Rectangle, type StagePointerEvent, type Transition } from "proscenium";
-import { Label, Pill, StyleSheet } from "proscenium/ui";
+import { IconButton, Label, Pill, StyleSheet } from "proscenium/ui";
 import { useRef } from "react";
 import { colors, motion } from "../lib/theme.js";
+import swapIcon from "./icons/swap.svg";
+import ungroupIcon from "./icons/ungroup.svg";
 import { bounds } from "./magnetism.js";
 import { ScreenSized, useScreenPixel } from "./ScreenSized.js";
 
 const styles = StyleSheet.create({
   // A row as wide as the stack, its pill at the right end and sitting just above it.
-  stackRow: { height: 0, flexDirection: "row", justifyContent: "flex-end", alignItems: "flex-end" },
+  stackRow: { height: 0, flexDirection: "row", justifyContent: "flex-end", alignItems: "flex-end", gap: 4 },
   // The pill is the stack's handle.
   stackPill: { marginBottom: 8, cursor: "grab" },
+  stackAction: { marginBottom: 8, radius: 13, fill: "#17171ad9" },
 });
 
 /** How far, in screen pixels, the pointer may move between pressing the pill and letting go for it to be a click. */
-const clickSlop = 4;
+const clickSlop = 10;
 
 interface SelectionProps {
   /** Where each window shows now. */
@@ -34,6 +37,10 @@ interface SelectionProps {
   onPickUpStack: (top: number, event: StagePointerEvent) => void;
   /** The pill clicked without moving: the stack whose top window is TOP fans out. */
   onOpenStack: (top: number) => void;
+  /** Cycle to the next card in the stack without opening the fan. */
+  onCycleStack: (top: number) => void;
+  /** Spread the stack back out onto the canvas. */
+  onSpreadStack: (top: number) => void;
   onCarry: (event: StagePointerEvent) => void;
   onLetGo: (event: StagePointerEvent) => void;
 }
@@ -56,6 +63,8 @@ export function Selection({
   motionOf,
   onPickUpStack,
   onOpenStack,
+  onCycleStack,
+  onSpreadStack,
   onCarry,
   onLetGo,
 }: SelectionProps) {
@@ -77,7 +86,10 @@ export function Selection({
         pile={bounds(rects)}
         label={pillLabel(staying.length, target, startsStack, dropping)}
         target={target}
+        canAct={!target && staying.length >= 2}
         transition={motionOf(top)}
+        onCycle={() => onCycleStack(top)}
+        onSpread={() => onSpreadStack(top)}
         onPointerDown={(event) => {
           pressedAt.current = { x: event.screenX, y: event.screenY };
           onPickUpStack(top, event);
@@ -100,7 +112,7 @@ export function Selection({
       {stacks.map((ids) => marker(ids, isTarget(ids)))}
       {startsStack && marker(dropTarget, true)}
       {box && (
-        <Rect {...box} radius={3 * pixel} fill={`${colors.accent}1f`} border={{ width: 1.5 * pixel, color: colors.accent }} />
+        <Rect {...box} radius={3 * pixel} fill={`${colors.accent}1f`} border={{ width: 1.5 * pixel, color: colors.accent }} interactive={false} />
       )}
     </Group>
   );
@@ -111,10 +123,10 @@ export function Selection({
  * DROPPING windows going in, or with STARTSSTACK a lone window and the one in hand starting a stack.
  */
 function pillLabel(count: number, target: boolean, startsStack: boolean, dropping: number): string {
-  if (!target) return `Stack · ${count}`;
-  if (startsStack) return "New stack · 2";
+  if (!target) return `Deck · ${count}`;
+  if (startsStack) return "New deck · 2";
   const total = count + dropping;
-  return dropping > 1 ? `Merge stacks · ${total}` : `Add to stack · ${total}`;
+  return dropping > 1 ? `Merge decks · ${total}` : `Add to deck · ${total}`;
 }
 
 interface StackMarkerProps extends Pick<BoxProps, "onPointerDown" | "onPointerMove" | "onPointerUp"> {
@@ -123,11 +135,15 @@ interface StackMarkerProps extends Pick<BoxProps, "onPointerDown" | "onPointerMo
   label: string;
   /** A window is about to drop in: it lights up. */
   target: boolean;
+  /** Show quick touch buttons to cycle or spread the deck. */
+  canAct: boolean;
+  onCycle: () => void;
+  onSpread: () => void;
   transition: Transition;
 }
 
 /** A stack's pill, the handle that moves it, at the top right just above it; lit with a ring around it while a window is about to drop in. */
-function StackMarker({ pile, label, target, transition, ...handlers }: StackMarkerProps) {
+function StackMarker({ pile, label, target, canAct, onCycle, onSpread, transition, ...handlers }: StackMarkerProps) {
   const pixel = useScreenPixel();
   return (
     <Group>
@@ -136,14 +152,35 @@ function StackMarker({ pile, label, target, transition, ...handlers }: StackMark
         <Box style={styles.stackRow} width={pile.width / pixel}>
           <Pill
             variant={target ? "accent" : "ink"}
-            height={24}
+            height={26}
             style={styles.stackPill}
+            scrollAxis="none"
             transition={motion.pop}
             initial={{ opacity: 0, transform: scale(0.8) }}
             {...handlers}
           >
             <Label variant="caption" tone="inverse">{label}</Label>
           </Pill>
+          {canAct && (
+            <>
+              <IconButton
+                icon={swapIcon}
+                size={26}
+                iconSize={13}
+                iconTint="#ffffff"
+                style={styles.stackAction}
+                onPress={onCycle}
+              />
+              <IconButton
+                icon={ungroupIcon}
+                size={26}
+                iconSize={13}
+                iconTint="#ffffff"
+                style={styles.stackAction}
+                onPress={onSpread}
+              />
+            </>
+          )}
         </Box>
       </ScreenSized>
     </Group>
@@ -162,6 +199,7 @@ function DropRing({ rect, transition }: { rect: Rectangle; transition: Transitio
       height={rect.height + 2 * gap}
       radius={18 * pixel}
       border={{ width: 3 * pixel, color: colors.accent }}
+      interactive={false}
       initial={{ opacity: 0 }}
       exit={{ opacity: 0 }}
       transition={transition}
@@ -182,6 +220,7 @@ function SelectedRing({ rect, transition }: { rect: Rectangle; transition: Trans
       radius={14 * pixel}
       fill={`${colors.accent}14`}
       border={{ width: 2.5 * pixel, color: colors.accent }}
+      interactive={false}
       transition={transition}
     />
   );

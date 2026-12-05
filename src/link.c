@@ -257,6 +257,8 @@ static void send_welcome(struct director *director) {
     json_array_end(w);
     json_key(w, "shares");
     shares_describe(server, w);
+    json_key(w, "peers");
+    remote_peers_describe(server, w);
     json_key(w, "windows");
     json_array_begin(w);
     windows_describe(server, w);

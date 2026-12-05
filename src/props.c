@@ -117,11 +117,14 @@ const struct prop_spec PROP_SPECS[PROP_COUNT] = {
     /* No default: a node without a cursor shows its parent's. */
     [PROP_CURSOR] = {"cursor", TYPE_CHOICE, .choices = CURSORS},
     [PROP_SCROLL_AXIS] = {"scrollAxis", TYPE_CHOICE, .choices = SCROLL_AXES},
+    [PROP_LOD_FADE] = {"lodFade", TYPE_NUMBER, NUMBER(0.25)},
+    [PROP_CULL] = {"cull", TYPE_BOOLEAN, BOOLEAN(false)},
+    [PROP_PULSE] = {"pulse", TYPE_NUMBER, NUMBER(0)},
 };
 
 #define TRANSFORM_PROPS                                                                            \
     PROP_X, PROP_Y, PROP_TRANSFORM, PROP_OPACITY, PROP_ORIGIN_X, PROP_ORIGIN_Y, PROP_VISIBLE,      \
-        PROP_BACKFACE
+        PROP_BACKFACE, PROP_MIN_ZOOM, PROP_MAX_ZOOM, PROP_LOD_FADE, PROP_CULL
 #define BOX_PROPS PROP_WIDTH, PROP_HEIGHT, PROP_RADIUS
 #define END PROP_COUNT
 
@@ -144,11 +147,12 @@ static const struct kind_row KINDS[KIND_COUNT] = {
                      PROP_INTERACTIVE, PROP_CURSOR, END}},
     [KIND_WEB] = {"web",
                   {TRANSFORM_PROPS, BOX_PROPS, PROP_SRC, PROP_DATA, PROP_REVISION, PROP_FOCUSABLE,
-                   PROP_INTERACTIVE, PROP_AUTO_FOCUS, PROP_FRAME_TAG, PROP_CURSOR, END}},
+                   PROP_INTERACTIVE, PROP_AUTO_FOCUS, PROP_FRAME_TAG, PROP_CURSOR,
+                   PROP_SCROLL_AXIS, END}},
     [KIND_WINDOW] = {"window",
                      {TRANSFORM_PROPS, BOX_PROPS, PROP_WINDOW, PROP_FULLSCREEN, PROP_MAXIMIZED,
                       PROP_TILED, PROP_FOCUSABLE, PROP_INTERACTIVE, PROP_MOVABLE, PROP_RESIZABLE,
-                      END}},
+                      PROP_SCROLL_AXIS, END}},
     [KIND_BACKGROUND] = {"background",
                          {PROP_X, PROP_Y, PROP_TRANSFORM, PROP_OPACITY, PROP_VISIBLE, PROP_BACKFACE,
                           PROP_PAN, PROP_CURSOR, END}},
@@ -165,6 +169,9 @@ static const struct kind_row KINDS[KIND_COUNT] = {
     [KIND_GESTURE_BINDING] = {"gesture-binding",
                               {PROP_GESTURE, PROP_FINGERS, PROP_MODIFIERS, PROP_ACTION, END}},
     [KIND_MIRROR] = {"mirror", {TRANSFORM_PROPS, BOX_PROPS, PROP_WINDOW, END}},
+    [KIND_INSTANCES] = {"instances",
+                        {TRANSFORM_PROPS, BOX_PROPS, PROP_DATA, PROP_COLOR, PROP_PULSE,
+                         PROP_INTERACTIVE, PROP_CURSOR, END}},
 };
 
 static bool kind_props[KIND_COUNT][PROP_COUNT];

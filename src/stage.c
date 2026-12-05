@@ -2,12 +2,14 @@
  * The scene as the compositor sees it: indexes rebuilt after each commit, the
  * fallback layout, motion on the frame clock, node sizes.
  */
+#include <math.h>
 #include <stdio.h>
 #include <wlr/util/log.h>
 
 #include "content.h"
 #include "display.h"
 #include "input.h"
+#include "instances.h"
 #include "link.h"
 #include "stage.h"
 #include "webnode.h"
@@ -58,6 +60,14 @@ void node_size(struct server *server, const struct node *node, double *width, do
         return;
     case KIND_TEXT:
     case KIND_IMAGE: content_node_size(server, mutable, width, height); return;
+    case KIND_INSTANCES: {
+        struct instance_buffer *buf = instances_node_buffer(mutable);
+        double nat_w = buf ? buf->bounds.x + buf->bounds.width : 0;
+        double nat_h = buf ? buf->bounds.y + buf->bounds.height : 0;
+        *width = node_number(node, PROP_WIDTH, fmax(0, nat_w));
+        *height = node_number(node, PROP_HEIGHT, fmax(0, nat_h));
+        return;
+    }
     default: *width = *height = 0; return;
     }
 }

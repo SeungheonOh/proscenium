@@ -342,6 +342,15 @@ static const struct atlas_glyph *atlas_glyph(struct server *server, const struct
 static bool place_glyph(struct server *server, const struct media_glyph *glyph, double scale,
                         bool rasterize, struct vec *uploads, bool *possible,
                         struct content_glyph *out) {
+    if (glyph->solid) {
+        *out = (struct content_glyph){
+            .solid = true,
+            .has_color = glyph->has_color,
+            .color = {glyph->color[0], glyph->color[1], glyph->color[2], glyph->color[3]},
+            .box = {glyph->x, glyph->y, glyph->width, glyph->height},
+        };
+        return true;
+    }
     /* Vertical stems are Cairo-hinted to integer rows, so snap Y to whole pixels (phase_y = 0);
      * horizontally keep 4-phase quarter-pixel positioning at every scale since metrics are unhinted. */
     double device_x = glyph->x * scale, device_y = glyph->y * scale;
@@ -360,6 +369,8 @@ static bool place_glyph(struct server *server, const struct media_glyph *glyph, 
         .width = entry->width,
         .height = entry->height,
         .colored = entry->colored,
+        .has_color = glyph->has_color,
+        .color = {glyph->color[0], glyph->color[1], glyph->color[2], glyph->color[3]},
         .box = {(x + entry->left) / scale, (y + entry->top) / scale, entry->width / scale,
                 entry->height / scale},
     };
@@ -395,7 +406,7 @@ bool content_text_prepare_glyphs(struct server *server, struct node *node, doubl
                     place_glyph(server, &list[i], before, false, uploads, &possible, &placed);
             if (!whole) break;
         }
-        if (placed.width) *(struct content_glyph *)vec_push(glyphs) = placed;
+        if (placed.width || placed.solid) *(struct content_glyph *)vec_push(glyphs) = placed;
     }
     /* Text short of a glyph waits whole; one whose glyphs cannot all be had is a raster. */
     if (!whole) glyphs->length = first;

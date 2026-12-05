@@ -317,6 +317,7 @@ export function PaperLayer() {
               frameTag={placement.tag}
               width={size.width}
               height={size.height}
+              scrollAxis="none"
               // Until it is ready the page is all but transparent rather than hidden, as a
               // hidden page stops drawing; the pictures stand in for it meanwhile.
               opacity={ready ? 1 : 0.001}

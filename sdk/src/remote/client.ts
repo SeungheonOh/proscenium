@@ -11,14 +11,17 @@ import {
   encodeRelease,
   encodeScroll,
   encodeTouch,
+  needsDecoderReconfigure,
   parseVideoFrame,
   resolveRemoteUrls,
   type ClientControlMessage,
   type RemoteInfoResponse,
   type RemoteInputKind,
   type RemoteOutputInfo,
+  type RemotePeerState,
   type ServerTextMessage,
   type StreamConfigMessage,
+  type ViewerStatePayload,
 } from "./protocol.js";
 import {
   INITIAL_ADAPTIVE_BITRATE_STATE,
@@ -42,9 +45,11 @@ export type ConnectionState =
   | "unsupported";
 
 export interface RemoteSessionState {
+  clientId?: number;
   viewers: number;
   activeViewers: number;
   sizeLocked: boolean;
+  sizeOwnerId: number;
   isController: boolean;
 }
 
@@ -96,7 +101,9 @@ export interface ProsceniumRemoteEventMap {
   }>;
   ready: CustomEvent<{ config: StreamConfigMessage | null; elapsedMs: number }>;
   config: CustomEvent<StreamConfigMessage>;
+  "frame-size": CustomEvent<{ width: number; height: number }>;
   session: CustomEvent<RemoteSessionState>;
+  peers: CustomEvent<{ selfId: number; peers: RemotePeerState[] }>;
   outputs: CustomEvent<{ activeOutput: string; outputs: RemoteOutputInfo[] }>;
   cursor: CustomEvent<{ name: string }>;
   input: CustomEvent<{ kind: RemoteInputKind }>;
@@ -149,8 +156,10 @@ export class ProsceniumRemote extends EventTarget {
     viewers: 1,
     activeViewers: 1,
     sizeLocked: false,
+    sizeOwnerId: 0,
     isController: true,
   };
+  private peerState: { selfId: number; peers: RemotePeerState[] } = { selfId: 0, peers: [] };
 
   // Viewport & quality debounced desired state.
   private desiredViewport: ViewportRequest | null = null;
@@ -158,6 +167,8 @@ export class ProsceniumRemote extends EventTarget {
   private adaptiveState: AdaptiveBitrateState = { ...INITIAL_ADAPTIVE_BITRATE_STATE };
   private prevDroppedTotal = 0;
   private lastSentViewportKey = "";
+  private desiredViewerState: ViewerStatePayload | null = null;
+  private lastSentViewerKey = "";
 
   // Telemetry & watchdog state.
   private pings = new Map<number, number>();
@@ -279,6 +290,26 @@ export class ProsceniumRemote extends EventTarget {
     return { ...this.sessionState };
   }
 
+  getPeers(): { selfId: number; peers: RemotePeerState[] } {
+    return { selfId: this.peerState.selfId, peers: this.peerState.peers.map((p) => ({ ...p })) };
+  }
+
+  setPresence(presence: { name?: string; color?: string }): void {
+    this.sendControl({ type: "presence", ...presence });
+  }
+
+  setViewerState(state: ViewerStatePayload): void {
+    this.desiredViewerState = { ...state };
+    const key = `${state.posture ?? ""}|${state.touchMode ?? ""}|${state.compact ? 1 : 0}|${
+      state.keyboardOpen ? 1 : 0
+    }|${state.keyboardHeight ?? 0}|${state.foldSplitY ?? 0}`;
+    if (key === this.lastSentViewerKey) return;
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.lastSentViewerKey = key;
+      this.sendControl({ type: "viewer", ...state });
+    }
+  }
+
   attachCanvas(canvas: HTMLCanvasElement): void {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d", { alpha: false });
@@ -353,6 +384,7 @@ export class ProsceniumRemote extends EventTarget {
       this.lastKeyframeAt = -Infinity;
       this.decoderPreferenceIndex = 0;
       this.lastSentViewportKey = "";
+      this.lastSentViewerKey = "";
       this.adaptiveState = { ...INITIAL_ADAPTIVE_BITRATE_STATE };
       this.prevDroppedTotal = 0;
       this.totals = { frames: 0, dropped: 0, keys: 0, bytes: 0, connectedAt: performance.now() };
@@ -373,6 +405,9 @@ export class ProsceniumRemote extends EventTarget {
       }
       if (this.desiredViewport) {
         this.flushViewportControl();
+      }
+      if (this.desiredViewerState) {
+        this.setViewerState(this.desiredViewerState);
       }
       if (typeof document !== "undefined" && document.hidden) {
         this.setPaused(true);
@@ -451,6 +486,10 @@ export class ProsceniumRemote extends EventTarget {
 
   private enterDisconnected(): void {
     this.hasFrameThisConnection = false;
+    if (this.peerState.peers.length > 0 || this.peerState.selfId !== 0) {
+      this.peerState = { selfId: 0, peers: [] };
+      this.emit("peers", this.getPeers());
+    }
     if (!this.autoReconnect || this.destroyed) {
       this.setState("disconnected");
       return;
@@ -696,10 +735,26 @@ export class ProsceniumRemote extends EventTarget {
       this.stats.decoded++;
       this.sentAt.delete(frame.timestamp);
     }
+    const frameW = frame.displayWidth || frame.codedWidth || this.config?.width || 0;
+    const frameH = frame.displayHeight || frame.codedHeight || this.config?.height || 0;
+    let resized = false;
+    if (
+      this.canvas &&
+      frameW > 0 &&
+      frameH > 0 &&
+      (this.canvas.width !== frameW || this.canvas.height !== frameH)
+    ) {
+      this.canvas.width = frameW;
+      this.canvas.height = frameH;
+      resized = true;
+    }
     if (this.ctx) {
       this.ctx.drawImage(frame, 0, 0);
     }
     frame.close();
+    if (resized) {
+      this.emit("frame-size", { width: frameW, height: frameH });
+    }
     this.stats.frames++;
     this.totals.frames++;
     const now = performance.now();
@@ -783,11 +838,8 @@ export class ProsceniumRemote extends EventTarget {
       dec.configure(fallback);
     }
     this.decoder = dec;
-
-    if (this.canvas && (this.canvas.width !== next.width || this.canvas.height !== next.height)) {
-      this.canvas.width = next.width;
-      this.canvas.height = next.height;
-    }
+    // Defer canvas width/height resize until onFrameDecoded so the previous frame stays painted
+    // with zero black flash during window resizes, phone rotations, or soft-keyboard transitions.
     this.waitingForKey = true;
     this.emit("config", next);
   }
@@ -843,15 +895,25 @@ export class ProsceniumRemote extends EventTarget {
       return;
     }
     if (msg.type === "config") {
-      this.configureDecoder(msg);
+      if (needsDecoderReconfigure(this.config, msg, this.decoder?.state)) {
+        this.configureDecoder(msg);
+      } else {
+        this.config = msg;
+        this.emit("config", msg);
+      }
     } else if (msg.type === "session") {
       this.sessionState = {
+        ...(typeof msg.clientId === "number" ? { clientId: msg.clientId } : {}),
         viewers: msg.viewers,
         activeViewers: msg.activeViewers,
         sizeLocked: Boolean(msg.sizeLocked),
+        sizeOwnerId: typeof msg.sizeOwnerId === "number" ? msg.sizeOwnerId : 0,
         isController: Boolean(msg.isController),
       };
       this.emit("session", { ...this.sessionState });
+    } else if (msg.type === "peers") {
+      this.peerState = { selfId: msg.selfId, peers: msg.peers ?? [] };
+      this.emit("peers", this.getPeers());
     } else if (msg.type === "outputs") {
       this.outputs = msg.outputs;
       this.activeOutput = msg.activeOutput;
@@ -936,6 +998,11 @@ export class ProsceniumRemote extends EventTarget {
 
   setSizeLocked(locked: boolean): void {
     this.sendControl({ type: "lockSize", locked });
+  }
+
+  /** Pin compositor viewport resizing exclusively to one guest (or 0/null for auto). */
+  setSizeOwner(ownerId: number | null): void {
+    this.sendControl({ type: "lockSize", ownerId: ownerId ?? 0 });
   }
 
   setViewport(opts: {

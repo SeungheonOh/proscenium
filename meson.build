@@ -116,6 +116,7 @@ sources = files(
   'src/geometry.c',
   'src/gl.c',
   'src/input.c',
+  'src/instances.c',
   'src/json.c',
   'src/link.c',
   'src/main.c',
@@ -175,7 +176,7 @@ gbm = dependency('gbm', required: false)
 
 test_render = executable(
   'test-render',
-  'tests/test-render.c', 'src/render.c', 'src/gl.c', 'src/geometry.c', 'src/util.c',
+  'tests/test-render.c', 'src/render.c', 'src/instances.c', 'src/gl.c', 'src/geometry.c', 'src/util.c',
   include_directories: test_include,
   dependencies: [wlroots, egl, glesv2, gbm, math],
   build_by_default: false,

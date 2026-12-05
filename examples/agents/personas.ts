@@ -256,6 +256,37 @@ export const LAUNCHABLE_PERSONAS: readonly AgentPersona[] = [
 
 const AGENT_PREFIX = "proscenium.agent/";
 
+const TERMINAL_APP_IDS = new Set([
+  "foot",
+  "footclient",
+  "alacritty",
+  "kitty",
+  "org.wezfurlong.wezterm",
+  "wezterm",
+  "com.mitchellh.ghostty",
+  "ghostty",
+  "org.gnome.terminal",
+  "gnome-terminal",
+  "org.kde.konsole",
+  "konsole",
+  "xterm",
+  "urxvt",
+  "st",
+  "rio",
+  "tilix",
+  "terminator",
+  "xfce4-terminal",
+]);
+
+/** Returns true only when `appId` belongs to a managed Proscenium agent terminal or terminal emulator. */
+export function isTerminalAppId(appId: string): boolean {
+  if (!appId) return false;
+  if (appId.startsWith(AGENT_PREFIX)) return true;
+  const lower = appId.trim().toLowerCase();
+  if (TERMINAL_APP_IDS.has(lower)) return true;
+  return lower.includes("terminal") || lower.endsWith(".foot") || lower.endsWith(".kitty") || lower.endsWith(".alacritty");
+}
+
 export function isAgentKind(value: string): value is AgentKind {
   return value in AGENT_PERSONAS;
 }
@@ -278,6 +309,10 @@ export function parseAgentAppId(appId: string, title = ""): {
       return { kind: kindPart, sessionId: sessionPart || null };
     }
   }
+  // Never misclassify non-terminal GUI apps (e.g. browsers titled "Claude") as terminal agents.
+  if (!isTerminalAppId(appId)) {
+    return { kind: "app", sessionId: null };
+  }
   const lower = `${appId} ${title}`.toLowerCase();
   if (lower.includes("claude")) return { kind: "claude", sessionId: null };
   if (lower.includes("codex")) return { kind: "codex", sessionId: null };
@@ -285,8 +320,69 @@ export function parseAgentAppId(appId: string, title = ""): {
     return { kind: "antigravity", sessionId: null };
   }
   if (lower.includes("opencode")) return { kind: "opencode", sessionId: null };
-  if (appId === "foot" || appId.includes("terminal") || appId.includes("alacritty") || appId.includes("kitty")) {
-    return { kind: "shell", sessionId: null };
+  return { kind: "shell", sessionId: null };
+}
+
+/**
+ * Pure detector that identifies which CLI agent harness and exact transcript/session UUID
+ * are running inside a terminal pane's process tree, from its command lines and open FDs.
+ */
+export function detectProcessAgentAndSession(
+  commands: readonly string[],
+  fdTargets: readonly string[],
+): { detectedAgentKind: AgentKind | null; pinnedTranscriptId: string | null } {
+  let detectedAgentKind: AgentKind | null = null;
+  let pinnedTranscriptId: string | null = null;
+
+  for (const rawCmd of commands) {
+    const cmd = rawCmd.trim();
+    if (!cmd) continue;
+    const rawFirst = cmd.split(/\s+/)[0] ?? "";
+    const firstTok = (rawFirst.split("/").pop() ?? rawFirst).toLowerCase();
+    const lower = cmd.toLowerCase();
+
+    if (firstTok === "agy" || firstTok === "antigravity" || lower.includes("antigravity-cli")) {
+      detectedAgentKind = "antigravity";
+    } else if (firstTok === "claude" || /(?:^|\/|\s)claude(?:\s|$)/.test(lower)) {
+      detectedAgentKind = "claude";
+    } else if (firstTok === "codex" || /(?:^|\/|\s)codex(?:\s|$)/.test(lower)) {
+      detectedAgentKind = "codex";
+    } else if (firstTok === "opencode" || /(?:^|\/|\s)opencode(?:\s|$)/.test(lower)) {
+      detectedAgentKind = "opencode";
+    }
+
+    if (!pinnedTranscriptId) {
+      const flagMatch = /(?:--resume|--session|-r|-s)\s+([a-zA-Z0-9_-]{8,64})\b/.exec(cmd);
+      if (flagMatch?.[1]) pinnedTranscriptId = flagMatch[1];
+    }
   }
-  return { kind: "app", sessionId: null };
+
+  for (const target of fdTargets) {
+    const agyConv = /antigravity-cli\/conversations\/([0-9a-f-]{8,64})\.db(?:-wal|-shm)?$/i.exec(target);
+    if (agyConv?.[1]) {
+      detectedAgentKind = "antigravity";
+      pinnedTranscriptId = agyConv[1];
+      break;
+    }
+    const agyBrain = /antigravity-cli\/brain\/([0-9a-f-]{8,64})\//i.exec(target);
+    if (agyBrain?.[1]) {
+      detectedAgentKind = "antigravity";
+      pinnedTranscriptId = agyBrain[1];
+      break;
+    }
+    const claudeFile = /\.claude\/projects\/[^/]+\/([0-9a-f-]{8,64})\.jsonl$/i.exec(target);
+    if (claudeFile?.[1]) {
+      detectedAgentKind = "claude";
+      pinnedTranscriptId = claudeFile[1];
+      break;
+    }
+    const codexFile = /\.codex\/sessions\/.*?(?:rollout-[^/]*?-)?([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$/i.exec(target);
+    if (codexFile?.[1]) {
+      detectedAgentKind = "codex";
+      pinnedTranscriptId = codexFile[1];
+      break;
+    }
+  }
+
+  return { detectedAgentKind, pinnedTranscriptId };
 }

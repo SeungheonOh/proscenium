@@ -192,6 +192,99 @@ function toWireTextProps(text: string, merged: Partial<TextProps>, wrapWidth?: n
   return props;
 }
 
+/** Proportional fallback character width when a glyph hasn't been measured yet. */
+function estimateCharWidth(ch: string, fontSize: number, learned?: Map<string, number>): number {
+  const cached = learned?.get(ch);
+  if (cached !== undefined) return cached;
+  if (ch === " ") return fontSize * 0.28;
+  if (ch === "\t") return fontSize * 1.4;
+  if ("ilI!|'.,:;tfjr".includes(ch)) return fontSize * 0.31;
+  if ("mwMW@%".includes(ch)) return fontSize * 0.84;
+  if (ch >= "A" && ch <= "Z") return fontSize * 0.66;
+  return fontSize * 0.54;
+}
+
+function estimateStringWidth(s: string, fontSize: number, learned?: Map<string, number>): number {
+  let w = 0;
+  for (let i = 0; i < s.length; i++) w += estimateCharWidth(s[i]!, fontSize, learned);
+  return w;
+}
+
+interface QueriedSnapshot {
+  value: string;
+  caret: number;
+  geom: TextGeometry;
+}
+
+/**
+ * Predicts instantaneous caret geometry between async Pango `queryText` round-trips so fast
+ * typing never leaves the cursor lagging behind newly rendered characters.
+ */
+function predictGeometry(
+  snap: QueriedSnapshot | null,
+  value: string,
+  caret: number,
+  selection: readonly [number, number] | null,
+  fontSize: number,
+  linePitch: number,
+  multiline: boolean,
+  learned: Map<string, number>,
+): TextGeometry {
+  if (value === "") {
+    return {
+      width: 0,
+      height: linePitch,
+      caret: { x: 0, y: 0, height: linePitch, line: 0 },
+      rects: [],
+      lines: [{ start: 0, end: 0, y: 0, height: linePitch }],
+    };
+  }
+  if (!snap) {
+    return fallbackGeometry(value, fontSize, linePitch, caret, selection);
+  }
+  if (snap.value === value && snap.caret === caret && selection !== null) {
+    return snap.geom;
+  }
+  if (snap.value === value && snap.caret === caret && selection === null) {
+    return snap.geom.rects.length === 0 ? snap.geom : { ...snap.geom, rects: [] };
+  }
+
+  // Same-line fast path (covers single-line typing/backspace/arrows and multiline within one line):
+  const prevPrefix = snap.value.slice(0, snap.caret);
+  const curPrefix = value.slice(0, caret);
+  const prevLineStart = prevPrefix.lastIndexOf("\n") + 1;
+  const curLineStart = curPrefix.lastIndexOf("\n") + 1;
+  const sameLine =
+    !multiline ||
+    (prevPrefix.slice(0, prevLineStart) === curPrefix.slice(0, curLineStart) &&
+      !curPrefix.slice(curLineStart).includes("\n"));
+
+  if (sameLine) {
+    const prevLineBefore = prevPrefix.slice(prevLineStart);
+    const curLineBefore = curPrefix.slice(curLineStart);
+    let predictedX = snap.geom.caret.x;
+    if (curLineBefore.startsWith(prevLineBefore)) {
+      predictedX += estimateStringWidth(curLineBefore.slice(prevLineBefore.length), fontSize, learned);
+    } else if (prevLineBefore.startsWith(curLineBefore)) {
+      predictedX = Math.max(
+        0,
+        predictedX - estimateStringWidth(prevLineBefore.slice(curLineBefore.length), fontSize, learned),
+      );
+    } else {
+      predictedX = estimateStringWidth(curLineBefore, fontSize, learned);
+    }
+    const predictedW = Math.max(predictedX, snap.geom.width + (predictedX - snap.geom.caret.x));
+    return {
+      ...snap.geom,
+      width: Math.max(0, predictedW),
+      caret: { ...snap.geom.caret, x: predictedX },
+      rects: selection ? snap.geom.rects : [],
+    };
+  }
+
+  return fallbackGeometry(value, fontSize, linePitch, caret, selection);
+}
+
 /** Synchronous fallback geometry when running outside a live compositor (e.g. unit tests). */
 function fallbackGeometry(
   text: string,
@@ -258,11 +351,11 @@ const useStyles = makeStyles(({ colors, type, radii, motion }) => ({
   field: variants({
     base: {
       flexDirection: "column",
-      paddingX: 10,
+      paddingX: 11,
       paddingY: 7,
       radius: radii.md,
       fill: colors.hover,
-      border: { width: 1.5, color: colors.line },
+      border: { width: 1, color: colors.line },
       transition: motion.pop,
       clip: true,
     },
@@ -273,13 +366,15 @@ const useStyles = makeStyles(({ colors, type, radii, motion }) => ({
       disabled: { true: { opacity: 0.4 }, false: {} },
     },
     defaults: { focused: false, focusVisible: false, hovered: false, disabled: false },
-    compound: [{ when: { focused: false, hovered: true }, style: { fill: colors.press, border: { width: 1.5, color: colors.controlHover } } }],
+    compound: [{ when: { focused: false, hovered: true }, style: { fill: colors.press, border: { width: 1, color: colors.controlHover } } }],
   }),
   ...StyleSheet.create({
-    viewport: { clip: true, flexDirection: "column", flexGrow: 1, minHeight: 18 },
-    singleViewport: { alignItems: "flex-start" },
-    scroller: { flexDirection: "column", alignSelf: "stretch" },
-    singleScroller: { flexDirection: "column", alignSelf: "flex-start", alignItems: "flex-start" },
+    viewport: { clip: true, flexDirection: "column", flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: 18 },
+    singleViewport: { flexDirection: "row", alignItems: "flex-start" },
+    scroller: { flexDirection: "column", alignSelf: "stretch", flexShrink: 0 },
+    // Position absolute without width/right so Yoga measures single-line <Text> with
+    // MeasureMode.Undefined (full unconstrained natural width) instead of wrapping at viewportWidth.
+    singleScroller: { position: "absolute", flexDirection: "row", alignItems: "flex-start" },
     text: { ...type.body, color: colors.ink },
     placeholder: { ...type.body, color: colors.faint },
     selection: { position: "absolute", radius: 2, fill: colors.selection },
@@ -323,12 +418,15 @@ export const TextField = memo(function TextField({
   const [scrollX, setScrollX] = useState(0);
   const [scrollY, setScrollY] = useState(0);
   const [solidCaret, setSolidCaret] = useState(true);
-  const [queried, setQueried] = useState<TextGeometry | null>(null);
+  const [queried, setQueried] = useState<QueriedSnapshot | null>(null);
 
   const known = useRef(value);
   const preferredX = useRef<number | null>(null);
   const dragAnchor = useRef<number | null>(null);
   const querySeq = useRef(0);
+  const appliedSeq = useRef(0);
+  const charWidths = useRef(new Map<string, number>());
+  const prevMeasured = useRef<QueriedSnapshot | null>(null);
   const hitSeq = useRef(0);
   const blinkTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const undoStack = useRef<UndoEntry[]>([]);
@@ -442,7 +540,7 @@ export const TextField = memo(function TextField({
   const moveVertical = (down: boolean, select: boolean) => {
     const cur = latest.current;
     const text = cur.value;
-    const geom = cur.queried;
+    const geom = cur.queried?.geom ?? null;
     if (geom && geom.lines.length > 0) {
       const targetLineIdx = geom.caret.line + (down ? 1 : -1);
       if (targetLineIdx < 0) {
@@ -615,6 +713,10 @@ export const TextField = memo(function TextField({
     [focus],
   );
 
+  useEffect(() => {
+    charWidths.current.clear();
+  }, [fontSize, mergedText.font, mergedText.weight]);
+
   // Query compositor for exact Pango caret/selection/line geometry whenever content or selection changes.
   useEffect(() => {
     const req = queryText(wireProps, {
@@ -627,40 +729,79 @@ export const TextField = memo(function TextField({
       return;
     }
     const seq = ++querySeq.current;
+    const reqValue = value;
+    const reqCaret = clampedCaret;
     void req.then((res) => {
-      if (seq !== querySeq.current) return;
-      setQueried({
+      // Never drop newer intermediate responses while typing fast — only ignore out-of-order older ones.
+      if (seq < appliedSeq.current) return;
+      appliedSeq.current = seq;
+      const nextGeom: TextGeometry = {
         width: res.width,
         height: res.height,
         caret: res.caret ?? { x: 0, y: 0, height: linePitch, line: 0 },
         rects: res.rects ?? [],
         lines: res.lines ?? [],
-      });
+      };
+      // Learn exact Pango glyph advance from single-character edits on the same line.
+      const prev = prevMeasured.current;
+      if (
+        prev &&
+        prev.geom.caret.line === nextGeom.caret.line &&
+        reqCaret === prev.caret + 1 &&
+        reqValue.length === prev.value.length + 1 &&
+        reqValue.slice(0, prev.caret) === prev.value.slice(0, prev.caret)
+      ) {
+        const ch = reqValue[prev.caret]!;
+        const delta = nextGeom.caret.x - prev.geom.caret.x;
+        if (delta > 0.5 && delta < fontSize * 1.8) {
+          charWidths.current.set(ch, delta);
+        }
+      }
+      const nextSnap: QueriedSnapshot = { value: reqValue, caret: reqCaret, geom: nextGeom };
+      prevMeasured.current = nextSnap;
+      setQueried(nextSnap);
     }).catch(() => undefined);
-  }, [wireProps, clampedCaret, selection?.[0], selection?.[1], linePitch]);
+  }, [wireProps, clampedCaret, selection?.[0], selection?.[1], linePitch, value, fontSize]);
 
   const geom = useMemo(
-    () => queried ?? fallbackGeometry(value, fontSize, linePitch, clampedCaret, selection),
-    [queried, value, fontSize, linePitch, clampedCaret, selection],
+    () =>
+      predictGeometry(
+        queried,
+        value,
+        clampedCaret,
+        selection,
+        fontSize,
+        linePitch,
+        multiline,
+        charWidths.current,
+      ),
+    [queried, value, clampedCaret, selection, fontSize, linePitch, multiline],
   );
 
-  // Keep caret inside viewport when editing or moving.
-  useEffect(() => {
-    if (!focus.focused || viewportWidth <= 0 || viewportHeight <= 0) return;
+  // Keep caret inside viewport synchronously during render (no 1-frame lag at the right/bottom edge)
+  // and persist the settled offset into state for subsequent pointer hits and navigation.
+  let effectiveScrollX = scrollX;
+  let effectiveScrollY = scrollY;
+  if (focus.focused && viewportWidth > 0 && viewportHeight > 0) {
     if (!multiline) {
       const margin = 4;
       const cx = geom.caret.x;
-      if (cx < scrollX) setScrollX(Math.max(0, Math.floor(cx - margin)));
-      else if (cx + 2 > scrollX + viewportWidth) setScrollX(Math.ceil(cx + 2 - viewportWidth + margin));
-      else if (geom.width <= viewportWidth && scrollX !== 0) setScrollX(0);
+      if (cx < effectiveScrollX) effectiveScrollX = Math.max(0, Math.floor(cx - margin));
+      else if (cx + 2 > effectiveScrollX + viewportWidth) effectiveScrollX = Math.ceil(cx + 2 - viewportWidth + margin);
+      else if (geom.width <= viewportWidth) effectiveScrollX = 0;
     } else {
       const cy = geom.caret.y;
       const ch = geom.caret.height;
-      if (cy < scrollY) setScrollY(Math.max(0, Math.floor(cy)));
-      else if (cy + ch > scrollY + viewportHeight) setScrollY(Math.ceil(cy + ch - viewportHeight));
-      else if (geom.height <= viewportHeight && scrollY !== 0) setScrollY(0);
+      if (cy < effectiveScrollY) effectiveScrollY = Math.max(0, Math.floor(cy));
+      else if (cy + ch > effectiveScrollY + viewportHeight) effectiveScrollY = Math.ceil(cy + ch - viewportHeight);
+      else if (geom.height <= viewportHeight) effectiveScrollY = 0;
     }
-  }, [focus.focused, geom.caret.x, geom.caret.y, geom.caret.height, geom.width, geom.height, viewportWidth, viewportHeight, multiline]);
+  }
+
+  useEffect(() => {
+    if (effectiveScrollX !== scrollX) setScrollX(effectiveScrollX);
+    if (effectiveScrollY !== scrollY) setScrollY(effectiveScrollY);
+  }, [effectiveScrollX, effectiveScrollY, scrollX, scrollY]);
 
   const resolveHit = (localX: number, localY: number, apply: (index: number) => void) => {
     const vp = latest.current.viewport;
@@ -689,7 +830,7 @@ export const TextField = memo(function TextField({
     resolveHit(event.localX, event.localY, (hit) => {
       const cur = latest.current;
       if (clicks >= 3) {
-        const line = cur.queried?.lines.find((l) => hit >= l.start && hit <= l.end);
+        const line = cur.queried?.geom.lines.find((l) => hit >= l.start && hit <= l.end);
         const start = line ? line.start : lineStart(cur.value, hit);
         const end = line ? line.end : lineEnd(cur.value, hit);
         dragAnchor.current = null;
@@ -728,7 +869,7 @@ export const TextField = memo(function TextField({
     if (maxY <= 0) return;
     event.stopPropagation();
     const step = event.source === "wheel" || event.source === "wheel-tilt"
-      ? (event.discrete || Math.sign(event.delta)) * 36
+      ? (event.discrete ? event.discrete / 120 : event.delta / 15) * 36
       : event.delta;
     setScrollY((y) => Math.round(Math.min(Math.max(y + step, 0), maxY)));
   };
@@ -751,8 +892,8 @@ export const TextField = memo(function TextField({
       <Box style={[styles.viewport, !multiline && styles.singleViewport]} height={multiline ? undefined : linePitch} onLayout={setViewport}>
         <Box
           style={multiline ? styles.scroller : styles.singleScroller}
-          x={multiline ? 0 : -scrollX}
-          y={multiline ? -scrollY : 0}
+          x={multiline ? 0 : -effectiveScrollX}
+          y={multiline ? -effectiveScrollY : 0}
           transition={instant}
         >
           {focus.focused && geom.rects.map((rect, index) => (
@@ -772,6 +913,7 @@ export const TextField = memo(function TextField({
           ) : (
             <Text
               style={[styles.text, textStyle]}
+              flexShrink={multiline ? 1 : 0}
               width={multiline && viewportWidth > 0 ? viewportWidth : undefined}
             >
               {value || " "}
@@ -784,6 +926,7 @@ export const TextField = memo(function TextField({
               y={Math.round(geom.caret.y)}
               height={Math.max(12, Math.round(geom.caret.height))}
               opacity={1}
+              transition={instant}
               animate={solidCaret ? undefined : caretBlink}
             />
           )}

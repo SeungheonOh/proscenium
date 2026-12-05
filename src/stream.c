@@ -89,6 +89,10 @@
 #define KEY_INTERVAL 0.5
 /* Seconds of video a viewer may have queued before it skips to the next keyframe. */
 #define BACKLOG_SECONDS 0.15
+/* Progressive idle refinement: re-encode the held static frame so CBR residuals sharpen text. */
+#define SHARP_REFRESH_MAX 2
+#define SHARP_REFRESH_FIRST_DELAY 0.16
+#define SHARP_REFRESH_STEP_DELAY 0.18
 
 static const char manifest_json[] =
     "{\"id\":\"./\",\"name\":\"Proscenium Remote\",\"short_name\":\"Proscenium\","
@@ -170,6 +174,18 @@ struct client {
     bool wants_resize;
     double last_input_at;
     double last_rx;
+    /* Multiplayer presence & viewer posture/keyboard state. */
+    char name[32];
+    char color[16];
+    char posture[20];
+    char touch_mode[12];
+    double cursor_x, cursor_y;
+    bool has_cursor;
+    bool pressing;
+    bool compact;
+    bool keyboard_open;
+    int keyboard_height;
+    int fold_split_y;
 };
 
 struct hw_pool {
@@ -256,8 +272,11 @@ struct stream {
     int effective_max_w, effective_max_h, effective_fps, effective_bitrate;
     uint32_t next_client_id;
     uint32_t controller_id;
+    uint32_t size_owner_id;
     bool size_locked;
     int last_resized_w, last_resized_h;
+    double last_peers_broadcast;
+    bool peers_dirty;
     double last_resized_scale;
     double adaptive_scale;
     double last_congestion_at;
@@ -280,9 +299,15 @@ struct stream {
     uint32_t failed;
     int generation;
     char config[512];
+    char decoder_sig[96];
     /* A keyframe is wanted, and when the last forced one was. */
     bool key_wanted;
     double key_at;
+    /* Idle sharp-refresh state for static-frame text clarity. */
+    bool sharp_refresh_enabled;
+    double last_frame_at;
+    double last_sharp_at;
+    int sharp_passes;
     char cursor_shown[32];
     char input_kind_shown[16];
     double started_at;
@@ -715,16 +740,128 @@ static void send_outputs(struct stream *stream, struct client *c) {
     strbuf_finish(&out);
 }
 
+static const char *const PEER_PALETTE[8] = {
+    "#ff4f00", "#0ea5e9", "#10b981", "#a855f7", "#f59e0b", "#ec4899", "#14b8a6", "#6366f1",
+};
+
+static int collect_peers(const struct stream *stream, struct stream_peer out[STREAM_MAX_PEERS]) {
+    int count = 0;
+    for (int i = 0; i < stream->client_count && count < STREAM_MAX_PEERS; i++) {
+        const struct client *c = &stream->clients[i];
+        if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush || c->paused) continue;
+        struct stream_peer *p = &out[count++];
+        p->id = c->id;
+        snprintf(p->name, sizeof p->name, "%s", c->name);
+        snprintf(p->color, sizeof p->color, "%s", c->color);
+        snprintf(p->posture, sizeof p->posture, "%s", c->posture[0] ? c->posture : "desktop");
+        snprintf(p->touch_mode, sizeof p->touch_mode, "%s",
+                 c->touch_mode[0] ? c->touch_mode : "direct");
+        p->x = c->cursor_x;
+        p->y = c->cursor_y;
+        p->has_cursor = c->has_cursor;
+        p->pressing = c->pressing;
+        p->is_controller = c->id != 0 && c->id == stream->controller_id;
+        p->compact = c->compact;
+        p->keyboard_open = c->keyboard_open;
+        p->keyboard_height = c->keyboard_height;
+        p->fold_split_y = c->fold_split_y;
+    }
+    return count;
+}
+
+static void broadcast_peers(struct stream *stream, bool force) {
+    struct stream_peer peers[STREAM_MAX_PEERS];
+    int count = collect_peers(stream, peers);
+    /* Skip high-frequency cursor-move broadcasts when only a single unnamed viewer is connected. */
+    if (!force && count <= 1 && (count == 0 || strncmp(peers[0].name, "Guest ", 6) == 0)) {
+        stream->peers_dirty = false;
+        return;
+    }
+    double now = now_seconds();
+    if (!force && now - stream->last_peers_broadcast < 0.008) {
+        stream->peers_dirty = true;
+        return;
+    }
+    stream->last_peers_broadcast = now;
+    stream->peers_dirty = false;
+
+    /* 1. Notify the compositor / React Director so GPU cursors & presence hooks update live. */
+    struct stream_peer *copy = NULL;
+    if (count > 0) {
+        copy = xmalloc((size_t)count * sizeof *copy);
+        memcpy(copy, peers, (size_t)count * sizeof *copy);
+    }
+    post(stream, &(struct stream_event){
+                     .type = STREAM_EVENT_PEERS,
+                     .peers = copy,
+                     .peer_count = count,
+                 });
+
+    /* 2. Serialize the peers array once, then wrap with each connected viewer's selfId. */
+    struct strbuf peers_json;
+    strbuf_init(&peers_json);
+    struct json_writer pw;
+    json_writer_init(&pw, &peers_json);
+    json_array_begin(&pw);
+    for (int k = 0; k < count; k++) {
+        const struct stream_peer *p = &peers[k];
+        json_object_begin(&pw);
+        json_key(&pw, "id");
+        json_int(&pw, (int64_t)p->id);
+        json_key(&pw, "name");
+        json_string(&pw, p->name);
+        json_key(&pw, "color");
+        json_string(&pw, p->color);
+        json_key(&pw, "x");
+        json_number(&pw, p->x);
+        json_key(&pw, "y");
+        json_number(&pw, p->y);
+        json_key(&pw, "hasCursor");
+        json_bool(&pw, p->has_cursor);
+        json_key(&pw, "pressing");
+        json_bool(&pw, p->pressing);
+        json_key(&pw, "isController");
+        json_bool(&pw, p->is_controller);
+        json_key(&pw, "posture");
+        json_string(&pw, p->posture);
+        json_key(&pw, "touchMode");
+        json_string(&pw, p->touch_mode);
+        json_key(&pw, "compact");
+        json_bool(&pw, p->compact);
+        json_key(&pw, "keyboardOpen");
+        json_bool(&pw, p->keyboard_open);
+        json_key(&pw, "keyboardHeight");
+        json_int(&pw, p->keyboard_height);
+        json_key(&pw, "foldSplitY");
+        json_int(&pw, p->fold_split_y);
+        json_object_end(&pw);
+    }
+    json_array_end(&pw);
+
+    for (int i = 0; i < stream->client_count; i++) {
+        struct client *c = &stream->clients[i];
+        if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush) continue;
+        struct strbuf out;
+        strbuf_init(&out);
+        strbuf_printf(&out, "{\"type\":\"peers\",\"selfId\":%u,\"peers\":%s}", c->id,
+                      peers_json.data ? peers_json.data : "[]");
+        send_text(c, out.data);
+        strbuf_finish(&out);
+    }
+    strbuf_finish(&peers_json);
+}
+
 static void send_session(struct stream *stream, struct client *single) {
     for (int i = 0; i < stream->client_count; i++) {
         struct client *c = &stream->clients[i];
         if (single && c != single) continue;
         if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush) continue;
-        char text[160];
+        char text[256];
         snprintf(text, sizeof text,
-                 "{\"type\":\"session\",\"viewers\":%d,\"activeViewers\":%d,"
-                 "\"sizeLocked\":%s,\"isController\":%s}",
-                 stream->viewers, stream->active_viewers, stream->size_locked ? "true" : "false",
+                 "{\"type\":\"session\",\"clientId\":%u,\"viewers\":%d,\"activeViewers\":%d,"
+                 "\"sizeLocked\":%s,\"sizeOwnerId\":%u,\"isController\":%s}",
+                 c->id, stream->viewers, stream->active_viewers,
+                 stream->size_locked ? "true" : "false", stream->size_owner_id,
                  (c->id != 0 && c->id == stream->controller_id) ? "true" : "false");
         send_text(c, text);
     }
@@ -741,6 +878,7 @@ static struct client *find_client_by_id(struct stream *stream, uint32_t id) {
 
 static void maybe_apply_resize(struct stream *stream, const struct client *c) {
     if (stream->size_locked || !c || !c->wants_resize) return;
+    if (stream->size_owner_id != 0 && c->id != stream->size_owner_id) return;
     if (c->wanted_width < 320 || c->wanted_height < 320) return;
     if (c->wanted_width == stream->last_resized_w && c->wanted_height == stream->last_resized_h &&
         fabs(c->wanted_scale - stream->last_resized_scale) < 0.01)
@@ -799,6 +937,13 @@ static void recompute_viewers_and_quality(struct stream *stream) {
         bitrate = bitrate > 0 ? CLAMP(bitrate, 500, 40000) : stream->bitrate;
         if (max_w != stream->effective_max_w || max_h != stream->effective_max_h ||
             fps != stream->effective_fps || bitrate != stream->effective_bitrate) {
+            int prev_bitrate = stream->effective_bitrate;
+            /* Avoid double-penalizing when the client's own adaptive bitrate already stepped down. */
+            if (prev_bitrate > 0 && bitrate > 0 && bitrate < prev_bitrate &&
+                stream->adaptive_scale < 0.999) {
+                stream->adaptive_scale =
+                    MIN(1.0, stream->adaptive_scale * ((double)prev_bitrate / (double)bitrate));
+            }
             stream->effective_max_w = max_w;
             stream->effective_max_h = max_h;
             stream->effective_fps = fps;
@@ -822,8 +967,18 @@ static void recompute_viewers_and_quality(struct stream *stream) {
         stream->active_viewers = active;
         post(stream, &(struct stream_event){.type = STREAM_EVENT_VIEWERS, .viewers = active});
     }
+    bool owner_dropped = false;
+    if (stream->size_owner_id != 0 && !find_client_by_id(stream, stream->size_owner_id)) {
+        stream->size_owner_id = 0;
+        owner_dropped = true;
+    }
     ensure_controller(stream);
+    if (owner_dropped) {
+        struct client *ctrl = find_client_by_id(stream, stream->controller_id);
+        if (ctrl) maybe_apply_resize(stream, ctrl);
+    }
     send_session(stream, NULL);
+    broadcast_peers(stream, true);
 }
 
 /* Ask for a keyframe: at once for a viewer that just joined, else no sooner than KEY_INTERVAL
@@ -844,6 +999,18 @@ static void upgraded(struct stream *stream, struct client *c) {
     c->paused = false;
     c->max_width = c->max_height = c->fps = c->bitrate = 0;
     c->id = ++stream->next_client_id;
+    snprintf(c->name, sizeof c->name, "Guest %u", c->id);
+    snprintf(c->color, sizeof c->color, "%s", PEER_PALETTE[(c->id - 1) % 8]);
+    snprintf(c->posture, sizeof c->posture, "desktop");
+    snprintf(c->touch_mode, sizeof c->touch_mode, "direct");
+    c->cursor_x = 0.5;
+    c->cursor_y = 0.5;
+    c->has_cursor = false;
+    c->pressing = false;
+    c->compact = false;
+    c->keyboard_open = false;
+    c->keyboard_height = 0;
+    c->fold_split_y = 0;
     c->wanted_width = c->wanted_height = 0;
     c->wanted_scale = 1.0;
     c->wants_resize = false;
@@ -918,6 +1085,8 @@ static void handle_info(struct stream *stream, struct client *c, const char *ori
         json_key(&w, "outputs");
         json_bool(&w, true);
         json_key(&w, "quality");
+        json_bool(&w, true);
+        json_key(&w, "multiplayer");
         json_bool(&w, true);
         json_object_end(&w);
     }
@@ -1053,11 +1222,28 @@ static void handle_input(struct stream *stream, struct client *c, const uint8_t 
     if (length < 12) return;
     struct stream_event event = {0};
     bool intentional = false;
+    bool peer_changed = false;
+    bool peer_immediate = false;
+    /* Check whether another peer currently owns an active button/touch drag before mutating
+     * this client's pressing state so a blocked click never stalls the active dragger. */
+    bool other_pressing = false;
+    for (int i = 0; i < stream->client_count; i++) {
+        const struct client *o = &stream->clients[i];
+        if (o != c && o->state == CLIENT_SOCKET && !o->dead && o->pressing) {
+            other_pressing = true;
+            break;
+        }
+    }
+
     switch (m[0]) {
     case INPUT_MOTION:
         event.type = STREAM_EVENT_MOTION;
         event.x = CLAMP(read_float(m + 4), 0, 1);
         event.y = CLAMP(read_float(m + 8), 0, 1);
+        c->cursor_x = event.x;
+        c->cursor_y = event.y;
+        c->has_cursor = true;
+        peer_changed = true;
         break;
     case INPUT_BUTTON:
         event.type = STREAM_EVENT_BUTTON;
@@ -1066,6 +1252,11 @@ static void handle_input(struct stream *stream, struct client *c, const uint8_t 
         /* BTN_MOUSE to BTN_TASK. */
         if (event.code < 0x110 || event.code > 0x117) return;
         intentional = event.pressed;
+        if (event.code == 0x110 && (!other_pressing || !event.pressed)) {
+            c->pressing = event.pressed;
+            peer_changed = true;
+            peer_immediate = true;
+        }
         break;
     case INPUT_SCROLL:
         event.type = STREAM_EVENT_SCROLL;
@@ -1083,6 +1274,14 @@ static void handle_input(struct stream *stream, struct client *c, const uint8_t 
         event.dt_ms = m[3];
         event.x = CLAMP(read_float(m + 4), 0, 1);
         event.y = CLAMP(read_float(m + 8), 0, 1);
+        c->cursor_x = event.x;
+        c->cursor_y = event.y;
+        c->has_cursor = true;
+        if (!other_pressing || (event.phase != STREAM_BEGIN && event.phase != STREAM_UPDATE)) {
+            c->pressing = event.phase == STREAM_BEGIN || event.phase == STREAM_UPDATE;
+        }
+        peer_changed = true;
+        peer_immediate = event.phase != STREAM_UPDATE;
         intentional = event.phase == STREAM_BEGIN;
         break;
     case INPUT_KEY:
@@ -1094,7 +1293,14 @@ static void handle_input(struct stream *stream, struct client *c, const uint8_t 
             return;
         intentional = event.pressed;
         break;
-    case INPUT_RELEASE: event.type = STREAM_EVENT_RELEASE; break;
+    case INPUT_RELEASE:
+        event.type = STREAM_EVENT_RELEASE;
+        if (c->pressing) {
+            c->pressing = false;
+            peer_changed = true;
+            peer_immediate = true;
+        }
+        break;
     case INPUT_SWIPE:
     case INPUT_PINCH:
         if (m[1] > STREAM_CANCEL || m[2] < 2 || m[2] > 5) return;
@@ -1118,6 +1324,18 @@ static void handle_input(struct stream *stream, struct client *c, const uint8_t 
     default: return;
     }
     if (intentional) note_client_activity(stream, c);
+    if (peer_changed) broadcast_peers(stream, peer_immediate);
+
+    if (other_pressing && (event.type == STREAM_EVENT_MOTION || event.type == STREAM_EVENT_BUTTON ||
+                           event.type == STREAM_EVENT_TOUCH))
+        return;
+    if (event.type == STREAM_EVENT_BUTTON && event.pressed && c->has_cursor) {
+        post(stream, &(struct stream_event){
+                         .type = STREAM_EVENT_MOTION,
+                         .x = c->cursor_x,
+                         .y = c->cursor_y,
+                     });
+    }
     post(stream, &event);
 }
 
@@ -1156,7 +1374,11 @@ static void handle_control(struct stream *stream, struct client *c, const uint8_
             c->wanted_scale = CLAMP(scale, 1.0, 3.0);
             c->wants_resize = true;
             ensure_controller(stream);
-            if (c->id == stream->controller_id) maybe_apply_resize(stream, c);
+            if (stream->size_owner_id != 0) {
+                if (c->id == stream->size_owner_id) maybe_apply_resize(stream, c);
+            } else if (c->id == stream->controller_id) {
+                maybe_apply_resize(stream, c);
+            }
         } else {
             c->wants_resize = false;
         }
@@ -1164,15 +1386,33 @@ static void handle_control(struct stream *stream, struct client *c, const uint8_
     } else if (json_is_string(type, "quality")) {
         apply_client_quality(stream, c, doc.root);
     } else if (json_is_string(type, "lockSize")) {
-        const struct json_value *lv = json_given(doc.root, "locked");
-        bool locked = lv && lv->type == JSON_TRUE;
-        if (locked != stream->size_locked) {
-            stream->size_locked = locked;
-            if (!locked) {
+        const struct json_value *ov = json_given(doc.root, "ownerId");
+        int64_t owner_val = 0;
+        if (ov && json_integer(ov, 0, UINT32_MAX, &owner_val)) {
+            uint32_t next_owner = (uint32_t)owner_val;
+            struct client *owner = next_owner ? find_client_by_id(stream, next_owner) : NULL;
+            if (next_owner && !owner) next_owner = 0;
+            stream->size_owner_id = next_owner;
+            stream->size_locked = false;
+            if (owner) {
+                maybe_apply_resize(stream, owner);
+            } else {
                 struct client *ctrl = find_client_by_id(stream, stream->controller_id);
                 if (ctrl) maybe_apply_resize(stream, ctrl);
             }
             send_session(stream, NULL);
+        } else {
+            const struct json_value *lv = json_given(doc.root, "locked");
+            bool locked = lv && lv->type == JSON_TRUE;
+            if (locked != stream->size_locked || stream->size_owner_id != 0) {
+                stream->size_locked = locked;
+                stream->size_owner_id = 0;
+                if (!locked) {
+                    struct client *ctrl = find_client_by_id(stream, stream->controller_id);
+                    if (ctrl) maybe_apply_resize(stream, ctrl);
+                }
+                send_session(stream, NULL);
+            }
         }
     } else if (json_is_string(type, "text")) {
         const struct json_value *tv = json_given(doc.root, "text");
@@ -1215,6 +1455,75 @@ static void handle_control(struct stream *stream, struct client *c, const uint8_
             }
             recompute_viewers_and_quality(stream);
         }
+    } else if (json_is_string(type, "presence")) {
+        const struct json_value *nv = json_given(doc.root, "name");
+        if (nv && nv->type == JSON_STRING && nv->string.length > 0) {
+            size_t len = MIN(nv->string.length, sizeof c->name - 1);
+            memcpy(c->name, nv->string.chars, len);
+            c->name[len] = '\0';
+        }
+        const struct json_value *cv = json_given(doc.root, "color");
+        if (cv && cv->type == JSON_STRING && cv->string.length >= 4 &&
+            cv->string.length < sizeof c->color && cv->string.chars[0] == '#') {
+            memcpy(c->color, cv->string.chars, cv->string.length);
+            c->color[cv->string.length] = '\0';
+        }
+        broadcast_peers(stream, true);
+    } else if (json_is_string(type, "viewer")) {
+        bool changed = false;
+        const struct json_value *pv = json_given(doc.root, "posture");
+        if (pv && pv->type == JSON_STRING) {
+            const char *valid = NULL;
+            if (json_is_string(pv, "desktop")) valid = "desktop";
+            else if (json_is_string(pv, "mobile-cover")) valid = "mobile-cover";
+            else if (json_is_string(pv, "mobile-unfolded")) valid = "mobile-unfolded";
+            else if (json_is_string(pv, "fold-tabletop")) valid = "fold-tabletop";
+            else if (json_is_string(pv, "fold-book")) valid = "fold-book";
+            if (valid && strcmp(c->posture, valid)) {
+                snprintf(c->posture, sizeof c->posture, "%s", valid);
+                changed = true;
+            }
+        }
+        const struct json_value *tm = json_given(doc.root, "touchMode");
+        if (tm && tm->type == JSON_STRING) {
+            const char *valid = NULL;
+            if (json_is_string(tm, "direct")) valid = "direct";
+            else if (json_is_string(tm, "trackpad")) valid = "trackpad";
+            if (valid && strcmp(c->touch_mode, valid)) {
+                snprintf(c->touch_mode, sizeof c->touch_mode, "%s", valid);
+                changed = true;
+            }
+        }
+        const struct json_value *cv = json_given(doc.root, "compact");
+        if (cv && (cv->type == JSON_TRUE || cv->type == JSON_FALSE)) {
+            bool val = cv->type == JSON_TRUE;
+            if (c->compact != val) {
+                c->compact = val;
+                changed = true;
+            }
+        }
+        const struct json_value *ko = json_given(doc.root, "keyboardOpen");
+        if (ko && (ko->type == JSON_TRUE || ko->type == JSON_FALSE)) {
+            bool val = ko->type == JSON_TRUE;
+            if (c->keyboard_open != val) {
+                c->keyboard_open = val;
+                changed = true;
+            }
+        }
+        int64_t iv = 0;
+        if (json_integer(json_given(doc.root, "keyboardHeight"), 0, 4096, &iv)) {
+            if (c->keyboard_height != (int)iv) {
+                c->keyboard_height = (int)iv;
+                changed = true;
+            }
+        }
+        if (json_integer(json_given(doc.root, "foldSplitY"), 0, 4096, &iv)) {
+            if (c->fold_split_y != (int)iv) {
+                c->fold_split_y = (int)iv;
+                changed = true;
+            }
+        }
+        if (changed) broadcast_peers(stream, true);
     }
     json_document_finish(&doc);
 }
@@ -1685,8 +1994,24 @@ static void deliver(struct stream *stream, struct encoder *e, const AVPacket *pa
         }
         json_object_end(&w);
         if (strcmp(cfg.data, stream->config)) {
-            stream->generation++;
+            char sig[96];
+            snprintf(sig, sizeof sig, "%s:%dx%d", e->codec, e->width, e->height);
+            bool decoder_changed = strcmp(sig, stream->decoder_sig) != 0;
             snprintf(stream->config, sizeof stream->config, "%s", cfg.data);
+            if (decoder_changed) {
+                snprintf(stream->decoder_sig, sizeof stream->decoder_sig, "%s", sig);
+                stream->generation++;
+            } else {
+                /* Metadata-only change (e.g. bitrate/fps/scale): update live viewers without
+                 * bumping decoder generation or dropping delta frames. */
+                for (int i = 0; i < stream->client_count; i++) {
+                    struct client *c = &stream->clients[i];
+                    if (c->state == CLIENT_SOCKET && !c->dead && !c->close_after_flush &&
+                        !c->paused && c->generation == stream->generation) {
+                        send_text(c, stream->config);
+                    }
+                }
+            }
             pthread_mutex_lock(&stream->lock);
             snprintf(stream->info_encoder, sizeof stream->info_encoder, "%s", e->name);
             snprintf(stream->info_codec, sizeof stream->info_codec, "%s", e->codec);
@@ -1979,7 +2304,33 @@ static bool take_frame(struct stream *stream) {
     }
     pthread_mutex_unlock(&stream->lock);
     hw_pool_destroy(dead);
+    if (taken) {
+        stream->last_frame_at = now_seconds();
+        stream->last_sharp_at = 0;
+        stream->sharp_passes = 0;
+    }
     return taken;
+}
+
+static double sharp_refresh_due_at(const struct stream *stream) {
+    if (!stream->sharp_refresh_enabled || !stream->have_frame || stream->active_viewers == 0 ||
+        !stream->encoder || stream->sharp_passes >= SHARP_REFRESH_MAX || stream->last_frame_at <= 0)
+        return 0;
+    return stream->sharp_passes == 0 ? stream->last_frame_at + SHARP_REFRESH_FIRST_DELAY
+                                     : stream->last_sharp_at + SHARP_REFRESH_STEP_DELAY;
+}
+
+static bool clients_uncongested(const struct stream *stream) {
+    if (!stream->encoder || !stream->encoder->context) return false;
+    size_t backlog =
+        MAX((size_t)32768, (size_t)(BACKLOG_SECONDS * stream->encoder->context->bit_rate / 8));
+    size_t limit = backlog / 4;
+    for (int i = 0; i < stream->client_count; i++) {
+        const struct client *c = &stream->clients[i];
+        if (c->state != CLIENT_SOCKET || c->dead || c->close_after_flush || c->paused) continue;
+        if (c->needs_key || client_queued_bytes(c) > limit) return false;
+    }
+    return true;
 }
 
 static void update_cursor(struct stream *stream) {
@@ -2095,6 +2446,12 @@ static void *run(void *data) {
             int key_wait = MAX(0, (int)ceil(1000 * (stream->key_at + KEY_INTERVAL - now_seconds())));
             timeout = timeout < 0 ? key_wait : MIN(timeout, key_wait);
         }
+        double sharp_at = sharp_refresh_due_at(stream);
+        if (sharp_at > 0) {
+            int sharp_wait = MAX(0, (int)ceil(1000 * (sharp_at - now_seconds())));
+            timeout = timeout < 0 ? sharp_wait : MIN(timeout, sharp_wait);
+        }
+        if (stream->peers_dirty) timeout = timeout < 0 ? 16 : MIN(timeout, 16);
         if (poll(fds, (nfds_t)count, timeout) < 0 && errno != EINTR) break;
         if (fds[0].revents & POLLIN) {
             uint64_t value;
@@ -2122,12 +2479,25 @@ static void *run(void *data) {
         update_input_kind(stream);
         update_touch_feedback(stream);
         update_shared_state(stream);
-        /* A new frame, or the last again as the keyframe a viewer waits for on a still screen. */
+        if (stream->peers_dirty && now_seconds() - stream->last_peers_broadcast >= 0.004)
+            broadcast_peers(stream, true);
+        /* A new frame, or the last again as a keyframe / idle sharp-refresh on a still screen. */
         if (take_frame(stream)) {
             encode_current(stream);
         } else if (key_due(stream) && stream->have_frame) {
             stream->work_at = 0;
             encode_current(stream);
+        } else {
+            double sharp_due = sharp_refresh_due_at(stream);
+            double now_s = now_seconds();
+            if (sharp_due > 0 && now_s >= sharp_due) {
+                if (clients_uncongested(stream)) {
+                    stream->work_at = 0;
+                    encode_current(stream);
+                }
+                stream->sharp_passes++;
+                stream->last_sharp_at = now_s;
+            }
         }
         double now = now_seconds();
         for (int i = 0; i < stream->client_count; i++) {
@@ -2150,6 +2520,10 @@ static void *run(void *data) {
             if (stream->work_is_hw) stream->have_frame = false;
             release_work_hw(stream);
             stream->config[0] = '\0';
+            stream->decoder_sig[0] = '\0';
+            stream->last_frame_at = 0;
+            stream->last_sharp_at = 0;
+            stream->sharp_passes = 0;
             pthread_mutex_lock(&stream->lock);
             stream->info_encoder[0] = '\0';
             stream->info_codec[0] = '\0';
@@ -2229,6 +2603,8 @@ struct stream *stream_create(const struct stream_options *options) {
     stream->effective_fps = stream->fps;
     stream->effective_bitrate = stream->bitrate;
     stream->adaptive_scale = 1.0;
+    const char *sr_env = getenv("PROSCENIUM_REMOTE_SHARP_REFRESH");
+    stream->sharp_refresh_enabled = !(sr_env && !strcmp(sr_env, "0"));
     stream->pending_hw_slot = -1;
     stream->work_hw_slot = -1;
     if (options->token && *options->token)
@@ -2272,6 +2648,9 @@ void stream_event_finish(struct stream_event *event) {
     free(event->text);
     event->text = NULL;
     event->text_length = 0;
+    free(event->peers);
+    event->peers = NULL;
+    event->peer_count = 0;
 }
 
 void stream_destroy(struct stream *stream) {

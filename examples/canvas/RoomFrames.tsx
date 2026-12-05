@@ -128,7 +128,7 @@ function RoomHeader({ room, rooms }: { room: CanvasRoom; rooms: Rooms }) {
     <ScreenSized x={rect.x} y={rect.y - framePadding * pixel}
                  transition={rooms.dragging === room.id || moving ? { default: motion.pop, x: instant, y: instant }
                    : chromeMotion(room)}>
-      <Surface variant="glass" style={styles.bar} x={0} y={-barHeight - barGap}
+      <Surface variant="glass" style={styles.bar} x={0} y={-barHeight - barGap} scrollAxis="none"
                initial={{ opacity: 0, transform: scale(0.9) }} transition={motion.pop}>
           {/* The room's handle: drag its mark and name to move the room whole. */}
           <Box style={styles.grip} cursor="grab"
@@ -164,26 +164,29 @@ interface SelectionMenuProps {
   /** The selected windows, and where they lie together. */
   windows: readonly number[];
   bounds: Rectangle;
+  onStack: () => void;
   onPick: (kind: RoomKind) => void;
   onDismiss: () => void;
 }
 
-/** Over a selection: make a room of it, run by one world or the other. */
-export function SelectionMenu({ windows, bounds, onPick, onDismiss }: SelectionMenuProps) {
+/** Over a selection: stack into a deck, or make a room run by Hyprland or niri. */
+export function SelectionMenu({ windows, bounds, onStack, onPick, onDismiss }: SelectionMenuProps) {
   // Centred over the selection once its width is known; until then it waits unseen.
   const [width, setWidth] = useState<number | null>(null);
   return (
     <ScreenSized x={bounds.x + bounds.width / 2} y={bounds.y}>
       <Surface variant="glass" style={styles.bar} x={-Math.round((width ?? 0) / 2)} y={-barHeight - barGap}
-               opacity={width === null ? 0 : 1} onLayout={(layout) => setWidth(layout.width)}
+               scrollAxis="none" opacity={width === null ? 0 : 1} onLayout={(layout) => setWidth(layout.width)}
                initial={{ opacity: 0, transform: scale(0.9) }} exit={{ opacity: 0 }} transition={motion.pop}>
           <Box style={styles.grip}>
-            <Label variant="strong">Room</Label>
             <Box style={styles.count}>
               <Label variant="caption" tone="accent">{`${windows.length}`}</Label>
             </Box>
           </Box>
           <Box style={styles.rule} />
+          {windows.length >= 2 && (
+            <Button size="small" variant="tinted" label="Deck" style={styles.round} onPress={onStack} />
+          )}
           {roomKinds.map((kind) => (
             <Button key={kind} size="small" variant="tinted" icon={kindIcons[kind]} label={kindTitles[kind]}
                     style={styles.round} onPress={() => onPick(kind)} />

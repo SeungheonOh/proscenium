@@ -19,8 +19,8 @@ import { createContext, version } from "react";
 import type { Node as YogaNode } from "yoga-layout";
 import { toStageEvent, type StageElement } from "./events.js";
 import {
-  applyLayoutStyle, calculateLayout, createLayoutNode, leading, textKeys, textMeasure, TextMetrics,
-  type LayoutBox, type MeasureRequest,
+  applyLayoutStyle, calculateLayout, createLayoutNode, isRelativeVisualOffset, leading, textKeys,
+  textMeasure, TextMetrics, type LayoutBox, type MeasureRequest,
 } from "./layout.js";
 import {
   type EventHandler, type HostType, type SpanFont, diffKeys, diffWire, escapeMarkup, isTextContent,
@@ -117,6 +117,9 @@ export class Container {
   /** Texts whose inline content changed in this commit. */
   private readonly texts = new Set<Instance>();
   private readonly awaiting = new Map<number, MeasureRequest>();
+  /** Exact <Text> instances awaiting each measurement key, so relayoutText only dirties affected leaves. */
+  private readonly pendingTextByKey = new Map<number, Set<Instance>>();
+  private readonly resolvedDirtyKeys = new Set<number>();
   private measureTimer: NodeJS.Timeout | null = null;
   private measureRounds = 0;
   private nextId = 1;
@@ -228,9 +231,11 @@ export class Container {
   }
 
   /** Lays a child of a block out as a block does: it keeps its height however full the block is. */
-  private applyStyle(instance: Instance): void {
-    applyLayoutStyle(instance.yoga!, instance.style, instance.type === "box");
-    if (instance.parent?.html?.block && instance.style.flexShrink === undefined) instance.yoga!.setFlexShrink(0);
+  private applyStyle(instance: Instance, prevStyle?: Record<string, unknown>): void {
+    applyLayoutStyle(instance.yoga!, instance.style, instance.type === "box", prevStyle);
+    if (instance.parent?.html?.block && instance.style.flexShrink === undefined) {
+      if (!prevStyle || prevStyle.flexShrink !== undefined) instance.yoga!.setFlexShrink(0);
+    }
   }
 
   createText(text: string): Instance {
@@ -339,7 +344,10 @@ export class Container {
 
   receiveMeasurements(results: readonly { key: number; width: number; height: number }[]): void {
     this.textMetrics.resolve(results);
-    for (const { key } of results) this.awaiting.delete(key);
+    for (const { key } of results) {
+      this.awaiting.delete(key);
+      this.resolvedDirtyKeys.add(key);
+    }
     if (this.awaiting.size === 0) this.measured();
   }
 
@@ -473,10 +481,42 @@ export class Container {
       instance.onLayout = normalized.onLayout;
     }
     instance.props = props;
+    // Fast-path no-op prop updates (e.g. parent re-renders where child props/style/handlers are unchanged):
+    // skips compose(), geometry(), textChanged(), and diffKeys() completely.
+    if (
+      patched !== null &&
+      patched.length === 0 &&
+      instance.style === style &&
+      !this.texts.has(instance) &&
+      !layoutHoldsNaN(instance)
+    ) {
+      return;
+    }
+    // Fast-path pure visual x/y shifts on relative-positioned nodes (e.g. ScrollView content)
+    // without dirtying Yoga or walking the layout tree.
+    if (
+      instance.yoga &&
+      instance.layout &&
+      instance.style !== style &&
+      isRelativeVisualOffset(style) &&
+      isRelativeVisualOffset(instance.style)
+    ) {
+      const dx = num(instance.style.x) - num(style.x);
+      const dy = num(instance.style.y) - num(style.y);
+      if (dx !== 0 || dy !== 0) {
+        instance.layout = {
+          x: instance.layout.x + dx,
+          y: instance.layout.y + dy,
+          width: instance.layout.width,
+          height: instance.layout.height,
+        };
+        if (instance.onLayout) this.laidOut.add(instance);
+      }
+    }
     instance.wire = this.compose(instance);
     if (instance.yoga) {
       if (instance.style !== style && !sameStyle(style, instance.style)) {
-        this.applyStyle(instance);
+        this.applyStyle(instance, style);
       }
       if (instance.type === "text" && textChanged(previous, instance.wire)) instance.yoga.markDirty();
     }
@@ -532,9 +572,9 @@ export class Container {
     instance.attached = true;
     this.instances.set(instance.id, instance);
     if (!instance.yoga) this.placeInLayout(instance);
-    // Layout writes into these props until they are sent, so they are never the declared ones.
-    const wire = sent(instance);
-    const props = wire === instance.declared ? { ...wire } : wire;
+    // Layout writes into these props until they are sent, and future layout frames
+    // mutate instance.wire in place, so create ops always own a detached copy.
+    const props = { ...sent(instance) };
     this.unsent.set(instance, props);
     this.ops.push({ op: "create", id: instance.id, type: wireType(instance.type), props });
     for (const child of instance.children) {
@@ -557,7 +597,21 @@ export class Container {
     instance.yoga = yoga;
     this.applyStyle(instance);
     if (instance.type === "text") {
-      yoga.setMeasureFunc(textMeasure(this.textMetrics, () => instance.wire, instance.html !== null));
+      yoga.setMeasureFunc(
+        textMeasure(
+          this.textMetrics,
+          () => instance.wire,
+          instance.html !== null,
+          (key) => {
+            let set = this.pendingTextByKey.get(key);
+            if (!set) {
+              set = new Set();
+              this.pendingTextByKey.set(key, set);
+            }
+            set.add(instance);
+          },
+        ),
+      );
     }
     return yoga;
   }
@@ -598,10 +652,22 @@ export class Container {
   }
 
   private layout(): void {
+    let ranLayout = false;
     for (const root of this.layoutRoots) {
       if (!root.yoga!.isDirty()) continue;
       calculateLayout(root.yoga!);
-      this.applyLayout(root);
+      ranLayout = true;
+    }
+    // When real compositor text measurements are pending and we will relayout once they arrive,
+    // defer applying estimate geometry so we don't walk & mutate the entire tree twice per resize.
+    const willDefer =
+      Boolean(this.measure) &&
+      this.measureRounds < maxMeasureRounds &&
+      this.textMetrics.hasPending();
+    if (!willDefer) {
+      for (const root of this.layoutRoots) {
+        if (ranLayout || root.yoga!.hasNewLayout()) this.applyLayout(root);
+      }
     }
     this.requestMeasurements();
   }
@@ -609,13 +675,24 @@ export class Container {
   private applyLayout(instance: Instance): void {
     // A hidden node keeps its last box, to reappear from where it was.
     if (instance.style.display === "none") return;
-    const computed = instance.yoga!.getComputedLayout();
-    const box = this.isLayoutRoot(instance)
-      ? { x: num(instance.style.x), y: num(instance.style.y), width: computed.width, height: computed.height }
-      : { x: computed.left, y: computed.top, width: computed.width, height: computed.height };
-    if (!sameBox(instance.layout, box)) {
+    const yoga = instance.yoga!;
+    if (!yoga.hasNewLayout()) return;
+    yoga.markLayoutSeen();
+    const isRoot = this.isLayoutRoot(instance);
+    const relOffset = !isRoot && isRelativeVisualOffset(instance.style);
+    const x = isRoot
+      ? num(instance.style.x)
+      : yoga.getComputedLeft() + (relOffset ? num(instance.style.x) : 0);
+    const y = isRoot
+      ? num(instance.style.y)
+      : yoga.getComputedTop() + (relOffset ? num(instance.style.y) : 0);
+    const width = yoga.getComputedWidth();
+    const height = yoga.getComputedHeight();
+    const prev = instance.layout;
+    if (!prev || prev.x !== x || prev.y !== y || prev.width !== width || prev.height !== height) {
+      const box = { x, y, width, height };
       instance.layout = box;
-      this.place(instance, this.geometry(instance, box));
+      this.placeBox(instance, box, isRoot);
       if (instance.onLayout) this.laidOut.add(instance);
     }
     if (instance.type !== "box") return;
@@ -639,12 +716,31 @@ export class Container {
     return values;
   }
 
-  private place(instance: Instance, values: WireProps): void {
-    const previous = sent(instance);
-    instance.wire = { ...instance.wire, ...values };
+  private placeBox(instance: Instance, box: LayoutBox, isRoot: boolean): void {
+    let wire = instance.wire;
     const pending = this.unsent.get(instance);
-    if (pending) Object.assign(pending, values);
-    else this.sendChanges(instance, previous);
+    let changes: WireProps | null = null;
+    const setField = (key: "x" | "y" | "width" | "height", val: number) => {
+      if (wire[key] === val) return;
+      if (wire === instance.declared) {
+        wire = { ...wire };
+        instance.wire = wire;
+      }
+      wire[key] = val;
+      if (pending) pending[key] = val;
+      else (changes ??= {})[key] = val;
+    };
+    if (!isRoot) {
+      setField("x", box.x);
+      const y =
+        instance.html && instance.type === "text"
+          ? box.y + leading(this.textMetrics, wire) / 2
+          : box.y;
+      setField("y", y);
+    }
+    setField("width", box.width);
+    if (instance.type !== "text") setField("height", box.height);
+    if (changes && instance.attached) this.queueSet(instance, changes);
   }
 
   private requestMeasurements(): void {
@@ -653,6 +749,7 @@ export class Container {
     if (!this.measure) {
       // Without a compositor to ask, estimates stand.
       this.textMetrics.settle(requests);
+      for (const req of requests) this.resolvedDirtyKeys.add(req.key);
       this.relayoutText();
       return;
     }
@@ -666,6 +763,7 @@ export class Container {
     for (const request of requests) this.awaiting.set(request.key, request);
     this.measureTimer ??= setTimeout(() => {
       // A slow compositor: go on with estimates, and lay out again when its answers come.
+      for (const key of this.awaiting.keys()) this.resolvedDirtyKeys.add(key);
       this.awaiting.clear();
       this.measured();
     }, measureTimeoutMs);
@@ -681,13 +779,19 @@ export class Container {
     }
   }
 
-  /** Lays out again with the sizes the measurements brought. */
+  /** Lays out again, dirtying ONLY the exact <Text> nodes whose measurements resolved. */
   private relayoutText(): void {
-    const markText = (node: Instance) => {
-      if (node.type === "text" && node.yoga) node.yoga.markDirty();
-      for (const child of node.children) markText(child);
-    };
-    for (const root of this.layoutRoots) markText(root);
+    if (this.resolvedDirtyKeys.size > 0) {
+      for (const key of this.resolvedDirtyKeys) {
+        const nodes = this.pendingTextByKey.get(key);
+        if (!nodes) continue;
+        this.pendingTextByKey.delete(key);
+        for (const node of nodes) {
+          if (node.attached && node.yoga) node.yoga.markDirty();
+        }
+      }
+      this.resolvedDirtyKeys.clear();
+    }
     this.layout();
   }
 }
@@ -729,14 +833,15 @@ function num(value: unknown): number {
   return typeof value === "number" ? value : 0;
 }
 
-function sameBox(left: LayoutBox | null, right: LayoutBox): boolean {
-  return left !== null && left.x === right.x && left.y === right.y && left.width === right.width
-    && left.height === right.height;
-}
-
 function sameStyle(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
-  const keys = Object.keys(left);
-  return keys.length === Object.keys(right).length && keys.every((key) => left[key] === right[key]);
+  let count = 0;
+  for (const key in left) {
+    if (left[key] !== right[key]) return false;
+    count++;
+  }
+  let rightCount = 0;
+  for (const _ in right) rightCount++;
+  return count === rightCount;
 }
 
 function textChanged(previous: WireProps, next: WireProps): boolean {

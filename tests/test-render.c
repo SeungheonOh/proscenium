@@ -13,6 +13,7 @@
 
 #include "geometry.h"
 #include "gl.h"
+#include "instances.h"
 #include "render.h"
 #include "shader.h"
 #include "util.h"
@@ -503,6 +504,146 @@ static void test_effect(struct renderer *renderer) {
     render_shader_destroy(failing);
 }
 
+static void test_instancing(struct renderer *renderer) {
+    CHECK(render_supports_instancing(renderer), "hardware GLES instancing unavailable");
+
+    /* 1. Pixel-exact rendering of 3 distinct instanced quads (rounded + bordered + transparent gap). */
+    struct gpu_instance small[3] = {
+        {16, 16, 64, 64, 1.0f, 0.2f, 0.1f, 1.0f, 12.0f, 0.0f, 0.0f, 0.0f},
+        {110, 16, 64, 64, 0.1f, 0.8f, 0.4f, 1.0f, 0.0f, 4.0f, 1.0f, 0.5f},
+        {16, 110, 80, 40, 0.2f, 0.4f, 1.0f, 0.5f, 6.0f, 0.0f, 2.0f, 1.0f},
+    };
+    struct instance_buffer *sbuf = instance_buffer_create_raw(777, 1, small, 3);
+    CHECK(sbuf && sbuf->count == 3, "small instance buffer failed");
+
+    struct instance_range ranges[INSTANCE_CELL_COUNT];
+    uint32_t vis = 0;
+    int rc = instance_buffer_cull(sbuf, (struct box){0, 0, SIZE, SIZE}, ranges, &vis);
+    CHECK(rc == 1 && vis == 3, "expected 1 coalesced range for 3 visible instances, got %d (%u)",
+          rc, vis);
+
+    struct render_instances_draw draw = {
+        .transform = MAT3_IDENTITY,
+        .opacity = 1.0,
+        .time = 0.0,
+        .pulse = 0.0,
+        .border_color = {1.0f, 1.0f, 1.0f, 1.0f},
+    };
+    begin(renderer);
+    render_draw_instances(renderer, sbuf, &draw, ranges, rc);
+    finish(renderer);
+
+    /* Center of quad 0 (red/orange), rounded corner outside quad 0, border & interior of quad 1, gap. */
+    CHECK(near(at(48, 48), 255, 51, 26, 255, 24), "quad 0 fill %d %d %d %d", at(48, 48)[0],
+          at(48, 48)[1], at(48, 48)[2], at(48, 48)[3]);
+    CHECK(at(16, 16)[3] < 20, "quad 0 rounded corner not clipped (alpha=%d)", at(16, 16)[3]);
+    CHECK(near(at(111, 48), 255, 255, 255, 255, 6), "quad 1 white border %d %d %d %d",
+          at(111, 48)[0], at(111, 48)[1], at(111, 48)[2], at(111, 48)[3]);
+    CHECK(near(at(142, 48), 26, 204, 102, 255, 24), "quad 1 interior %d %d %d %d", at(142, 48)[0],
+          at(142, 48)[1], at(142, 48)[2], at(142, 48)[3]);
+    CHECK(at(95, 48)[3] == 0, "gap between quads not empty (alpha=%d)", at(95, 48)[3]);
+    CHECK(near(at(56, 130), 26, 51, 128, 128, 16), "quad 2 premultiplied alpha %d %d %d %d",
+          at(56, 130)[0], at(56, 130)[1], at(56, 130)[2], at(56, 130)[3]);
+
+    /* 2. Spatial hit-testing accuracy. */
+    CHECK(instance_buffer_hit(sbuf, 48, 48) == 0, "hit quad 0 failed");
+    CHECK(instance_buffer_hit(sbuf, 142, 48) == 1, "hit quad 1 failed");
+    CHECK(instance_buffer_hit(sbuf, 56, 130) == 2, "hit quad 2 failed");
+    CHECK(instance_buffer_hit(sbuf, 95, 48) == -1, "gap hit should be -1");
+
+    /* 3. Verify normal paint shader renders cleanly right after instancing (GL divisor cleanup). */
+    struct shader solid = define(STAGE_PAINT, solid_source, 1, solid_names, solid_counts);
+    struct render_shader *solid_s = render_shader_create(&solid);
+    const float blue[4] = {0, 0, 1, 1};
+    begin(renderer);
+    render_draw_instances(renderer, sbuf, &draw, ranges, rc);
+    CHECK(paint_box(renderer, solid_s, 180, 180, 40, 40, blue, 1), "paint after instancing failed");
+    finish(renderer);
+    CHECK(near(at(200, 200), 0, 0, 255, 255, 2), "post-instancing paint corrupted: %d %d %d %d",
+          at(200, 200)[0], at(200, 200)[1], at(200, 200)[2], at(200, 200)[3]);
+    render_shader_destroy(solid_s);
+    instance_buffer_unref(sbuf);
+
+    /* 4. 10,000-node spatial chunk culling + GPU instanced throughput benchmark! */
+    const uint32_t N = 10000;
+    struct gpu_instance *grid = xmalloc((size_t)N * sizeof *grid);
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t col = i % 100;
+        uint32_t row = i / 100;
+        grid[i] = (struct gpu_instance){
+            .x = (float)(col * 120),
+            .y = (float)(row * 90),
+            .width = 100.0f,
+            .height = 72.0f,
+            .r = (float)(col) / 100.0f,
+            .g = (float)(row) / 100.0f,
+            .b = 0.65f,
+            .a = 1.0f,
+            .radius = 8.0f,
+            .border_width = 1.0f,
+            .phase = (float)(i % 64) * 0.1f,
+            .meta = (float)(col % 8) / 8.0f,
+        };
+    }
+    double t_build0 = now_seconds();
+    struct instance_buffer *big = instance_buffer_create_raw(888, 1, grid, N);
+    double build_ms = (now_seconds() - t_build0) * 1000.0;
+    free(grid);
+    CHECK(big && big->count == N, "10,000 instance buffer creation failed");
+
+    /* Full frustum -> 1 single coalesced GPU draw call. */
+    rc = instance_buffer_cull(big, (struct box){-100, -100, 13000, 10000}, ranges, &vis);
+    CHECK(rc == 1 && vis == N, "full frustum should coalesce to 1 range of %u, got %d (%u)", N, rc,
+          vis);
+
+    /* Zoomed-in 10% frustum -> >85% culled! */
+    uint32_t vis_zoom = 0;
+    int rc_zoom = instance_buffer_cull(big, (struct box){2400, 1800, 1800, 1200}, ranges, &vis_zoom);
+    CHECK(rc_zoom > 0 && vis_zoom > 100 && vis_zoom < 1800,
+          "zoomed frustum culling unexpected: ranges=%d visible=%u", rc_zoom, vis_zoom);
+
+    /* Completely offscreen -> 0 ranges, 0 visible! */
+    uint32_t vis_off = 999;
+    int rc_off = instance_buffer_cull(big, (struct box){-5000, -5000, 1000, 1000}, ranges, &vis_off);
+    CHECK(rc_off == 0 && vis_off == 0, "offscreen frustum should cull 100%%, got %d (%u)", rc_off,
+          vis_off);
+
+    /* O(1) hit-test on specific node #5432 (col=32, row=54 -> x=3840, y=4860). */
+    CHECK(instance_buffer_hit(big, 3890.0, 4896.0) == 5432, "10k hit test failed (got %d)",
+          instance_buffer_hit(big, 3890.0, 4896.0));
+
+    /* GPU draw benchmark: 10,000 animated rounded SDF instances drawn into 256x256 target over 60 frames. */
+    rc = instance_buffer_cull(big, (struct box){-100, -100, 13000, 10000}, ranges, &vis);
+    struct render_instances_draw big_draw = {
+        .transform = {SIZE / 12000.0, 0, 0, SIZE / 9000.0, 0, 0, 0, 0, 1},
+        .opacity = 1.0,
+        .time = 1.0,
+        .pulse = 1.6,
+        .border_color = {1.0f, 1.0f, 1.0f, 0.25f},
+    };
+    /* Warmup VBO upload on frame 0. */
+    begin(renderer);
+    render_draw_instances(renderer, big, &big_draw, ranges, rc);
+    render_finish_frame(renderer);
+    glFinish();
+
+    const int bench_frames = 60;
+    double t0 = now_seconds();
+    for (int f = 0; f < bench_frames; f++) {
+        big_draw.time = 1.0 + f * 0.016;
+        render_begin_frame(renderer, SIZE, SIZE);
+        render_clear(renderer, 0, 0, 0, 1);
+        render_draw_instances(renderer, big, &big_draw, ranges, rc);
+        render_finish_frame(renderer);
+    }
+    glFinish();
+    double ms_per_frame = ((now_seconds() - t0) * 1000.0) / bench_frames;
+    printf("instancing: 10,000 nodes built in %.2fms, culled zoom=%u/%u, GPU draw=%.3fms/frame (%.0f FPS)\n",
+           build_ms, vis_zoom, N, ms_per_frame, 1000.0 / fmax(ms_per_frame, 1e-4));
+    CHECK(ms_per_frame < 8.0, "10,000 instanced draw too slow: %.3fms/frame", ms_per_frame);
+    instance_buffer_unref(big);
+}
+
 int main(void) {
     if (!make_context()) {
         fprintf(stderr, "No headless EGL context\n");
@@ -526,6 +667,7 @@ int main(void) {
     test_backdrop(renderer);
     test_filter(renderer);
     test_effect(renderer);
+    test_instancing(renderer);
     CHECK(glGetError() == GL_NO_ERROR, "GL error");
     gl_restore_binding(&binding);
     render_target_destroy(target);

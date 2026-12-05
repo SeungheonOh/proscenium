@@ -6,7 +6,7 @@ export type TouchMode = "trackpad" | "direct";
 export type ModifierName = "ctrl" | "alt" | "super" | "shift";
 export type ModifierLatch = "off" | "oneshot" | "locked";
 
-export const MODIFIER_KEYCODES: Record<ModifierName, number> = {
+const MODIFIER_KEYCODES: Record<ModifierName, number> = {
   ctrl: EVDEV_KEYS.ControlLeft!,
   alt: EVDEV_KEYS.AltLeft!,
   super: EVDEV_KEYS.MetaLeft!,

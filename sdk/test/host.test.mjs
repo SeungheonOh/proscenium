@@ -2,10 +2,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement as h } from "react";
-import { Background, Box, Group, Image, Mirror, Rect, Shortcut, Text, Window } from "../dist/components.js";
+import { Background, Box, Group, Image, Instances, Mirror, Rect, Shortcut, Text, Window } from "../dist/components.js";
 import { Session } from "../dist/session.js";
 import { Container, createRoot, reconciler } from "../dist/host.js";
-import { normalizeProps } from "../dist/props.js";
+import { encodeInstances, normalizeProps, packInstances } from "../dist/props.js";
 import { ease, spring, tween } from "../dist/motion.js";
 import { backdropBlur, boxPaint, boxShadow, dimFilter, effectShader, filterShader, paintShader, planePaint } from "../dist/shader.js";
 import { perspective, rotate, rotateY, scale, translate } from "../dist/transform.js";
@@ -336,4 +336,146 @@ test("scrollAxis normalizes onto group, box, and rect wire props", () => {
   assert.equal(normalizeProps("group", { scrollAxis: "none" }).wire.scrollAxis, "none");
   assert.equal(normalizeProps("rect", { scrollAxis: "both" }).wire.scrollAxis, "both");
   assert.equal(normalizeProps("box", {}).wire.scrollAxis, undefined);
+});
+
+test("Instances packs Float32Array to wire base64 and visual nodes support Semantic Zoom LOD + cull", () => {
+  const packed = packInstances([
+    { x: 10, y: 20, width: 100, height: 60, fill: "#ff0000", radius: 8, borderWidth: 1, phase: 1.5, meta: 0.5 },
+    { x: 130, y: 20, width: 100, height: 60, fill: "#00ff8880" },
+  ]);
+  assert.equal(packed.length, 24);
+  assert.equal(packed[0], 10);
+  assert.equal(packed[4], 1);
+  assert.equal(packed[8], 8);
+  const b64 = encodeInstances(packed);
+  assert.equal(Buffer.from(b64, "base64").byteLength, 24 * 4);
+
+  const { render } = mount();
+  const ops = render(h(Group, { minZoom: 0.4, maxZoom: 2.5, lodFade: 0.3, cull: true, width: 800, height: 600 },
+    h(Instances, { data: b64, width: 800, height: 600, borderColor: "#ffffff44", pulse: 1.4 }),
+  ));
+  const grp = ops.find((op) => op.op === "create" && op.type === "group");
+  assert.equal(grp.props.minZoom, 0.4);
+  assert.equal(grp.props.maxZoom, 2.5);
+  assert.equal(grp.props.lodFade, 0.3);
+  assert.equal(grp.props.cull, true);
+  const inst = ops.find((op) => op.op === "create" && op.type === "instances");
+  assert.equal(inst.props.data, b64);
+  assert.equal(inst.props.pulse, 1.4);
+  assert.equal(inst.props.color[0], 1);
+});
+
+test("multiplayer remote peers mirror cleanly into Store for usePeers() and useRemote()", () => {
+  const session = new Session("/nonexistent", () => {});
+  assert.equal(session.store.remote().connected, false);
+  assert.equal(session.store.remote().posture, "desktop");
+
+  session.receive({
+    type: "peers",
+    peers: [
+      {
+        id: 1,
+        name: "Sho",
+        color: "#ff4f00",
+        x: 960,
+        y: 540,
+        normX: 0.5,
+        normY: 0.5,
+        hasCursor: true,
+        pressing: false,
+        isController: true,
+        posture: "mobile-cover",
+        touchMode: "direct",
+        compact: true,
+        keyboardOpen: true,
+        keyboardHeight: 380,
+        foldSplitY: 0,
+      },
+      {
+        id: 2,
+        name: "Maya",
+        color: "#0ea5e9",
+        x: 480,
+        y: 270,
+        normX: 0.25,
+        normY: 0.25,
+        hasCursor: true,
+        pressing: true,
+        isController: false,
+        posture: "desktop",
+        touchMode: "trackpad",
+        compact: false,
+        keyboardOpen: false,
+        keyboardHeight: 0,
+        foldSplitY: 0,
+      },
+    ],
+  });
+  const peers = session.store.peers();
+  assert.equal(peers.length, 2);
+  assert.equal(peers[0].name, "Sho");
+  assert.equal(peers[0].posture, "mobile-cover");
+  assert.equal(peers[0].keyboardOpen, true);
+  assert.equal(peers[0].keyboardHeight, 380);
+  assert.equal(peers[1].pressing, true);
+  assert.equal(peers[1].color, "#0ea5e9");
+
+  const r1 = session.store.remote();
+  assert.equal(r1.connected, true);
+  assert.equal(r1.viewers, 2);
+  assert.equal(r1.controllerId, 1);
+  assert.equal(r1.posture, "mobile-cover");
+  assert.equal(r1.compact, true);
+  assert.equal(r1.keyboardOpen, true);
+  assert.equal(r1.keyboardHeight, 380);
+  assert.equal(r1.foldSplitY, null);
+
+  // Pointer-only cursor moves preserve remote() identity so useRemote() readers skip re-renders
+  session.receive({
+    type: "peers",
+    peers: [
+      { ...peers[0], x: 100, y: 200, normX: 0.1, normY: 0.2 },
+      peers[1],
+    ],
+  });
+  assert.strictEqual(session.store.remote(), r1);
+
+  // Welcome snapshot restores peers/remote state immediately on director hot-reload
+  session.receive({
+    type: "welcome",
+    protocol: 3,
+    instance: "inst-1",
+    display: "wayland-0",
+    outputs: [],
+    windows: [],
+    cameras: [],
+    focus: [],
+    shares: [],
+    modifiers: [],
+    peers: [
+      {
+        id: 3,
+        name: "Fold",
+        color: "#10b981",
+        x: 0,
+        y: 0,
+        normX: 0,
+        normY: 0,
+        hasCursor: false,
+        pressing: false,
+        isController: true,
+        posture: "fold-tabletop",
+        touchMode: "trackpad",
+        compact: false,
+        keyboardOpen: false,
+        keyboardHeight: 0,
+        foldSplitY: 430,
+      },
+    ],
+  });
+  const r2 = session.store.remote();
+  assert.equal(r2.posture, "fold-tabletop");
+  assert.equal(r2.touchMode, "trackpad");
+  assert.equal(r2.foldSplitY, 430);
+  session.stop();
 });

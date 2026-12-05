@@ -205,14 +205,18 @@ static void add_surface(struct wlr_surface *surface, int x, int y, void *data) {
     draw->transform = surface->current.transform;
     draw->buffer = surface->buffer ? &surface->buffer->base : NULL;
     draw->opaque_whole = surface->buffer && wlr_buffer_is_opaque(&surface->buffer->base);
-    pixman_region32_t *opaque = &surface->current.opaque;
+    pixman_region32_t opaque;
+    pixman_region32_init(&opaque);
+    pixman_region32_intersect_rect(&opaque, &surface->current.opaque, 0, 0,
+                                   surface->current.width, surface->current.height);
     int count;
-    pixman_box32_t *boxes = pixman_region32_rectangles(opaque, &count);
+    pixman_box32_t *boxes = pixman_region32_rectangles(&opaque, &count);
     if (count == 1) {
         draw->opaque_box_valid = true;
         draw->opaque_box = (struct wlr_box){boxes[0].x1, boxes[0].y1, boxes[0].x2 - boxes[0].x1,
                                             boxes[0].y2 - boxes[0].y1};
     }
+    pixman_region32_fini(&opaque);
 }
 
 void window_surfaces(struct window *window, struct vec *out) {

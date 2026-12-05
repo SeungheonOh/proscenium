@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
+import { memo, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { Box, Group, Rect } from "../components.js";
 import type { StagePointerEvent, StageWheelEvent } from "../events.js";
 import type { LayoutBox } from "../layout.js";
@@ -32,19 +32,32 @@ export interface ScrollViewProps extends Omit<BoxProps, "children" | "onWheel" |
   stickToEnd?: boolean;
   /** Called when the target scroll offset changes. */
   onScroll?: (offset: number) => void;
+  /** Called only when the viewport transitions between being at the end vs scrolled away. */
+  onAtEndChange?: (atEnd: boolean) => void;
   /** The Box holding the content. */
   contentStyle?: Style<BoxProps>;
   ref?: Ref<ScrollViewHandle>;
 }
 
-/** Base pixels per mouse wheel notch; rapid ticks accelerate up to 2.4x. */
-const notch = 56;
+/** Base pixels per mouse wheel notch (120 Wayland value120 units); rapid clicks accelerate up to 2.4x. */
+const notch = 72;
+/** Pixels per full notch for high-res smooth-scroll mice (fractional value120 ticks). */
+const highResNotch = 96;
+/** Snappy critically-damped wheel scroll curve (crisp, never mushy). */
+const wheelMotion = spring({ duration: 0.12, bounce: 0 });
+/** Ultra-short smoothing for high-res smooth-scroll mouse ticks. */
+const highResMotion = spring({ duration: 0.06, bounce: 0 });
 /** Momentum time constant (seconds), matching the compositor's fling physics. */
-const decayTau = 0.325;
+const decayTau = 0.28;
 const velocityWindowSec = 0.1;
-const releaseSilenceMs = 35;
-const flingMinVelocity = 120;
-const flingMaxVelocity = 4800;
+const releaseSilenceMs = 90;
+const flingMinVelocity = 110;
+const flingMaxVelocity = 5200;
+
+/** Memoized child slot so updating scroll offset never re-reconciles scrolled content. */
+const ScrollChildren = memo(function ScrollChildren({ children }: { children?: ReactNode }) {
+  return <>{children}</>;
+});
 
 /** UIKit rubber-band curve: pulls back firmly with diminishing stretch past edges. */
 function rubberBand(overscroll: number, dimension: number): number {
@@ -79,10 +92,12 @@ export function ScrollView({
   focusable = false,
   stickToEnd = false,
   onScroll,
+  onAtEndChange,
   contentStyle,
   style,
   ref,
   onLayout,
+  onPointerDown,
   ...box
 }: ScrollViewProps) {
   const styles = useStyles();
@@ -95,6 +110,10 @@ export function ScrollView({
   const [draggingBar, setDraggingBar] = useState(false);
 
   const atEnd = useRef(true);
+  const reportedAtEndRef = useRef(true);
+  const liveOffsetRef = useRef(0);
+  const prevLayoutRef = useRef({ viewExtent: 0, viewCross: 0, contentExtent: 0 });
+  const activeFlingRef = useRef<{ from: number; to: number; startedAt: number; tau: number } | null>(null);
   const rawOverscroll = useRef(0);
   const samples = useRef<{ time: number; delta: number }[]>([]);
   const lastWheelAt = useRef(0);
@@ -109,8 +128,16 @@ export function ScrollView({
   const max = Math.max(0, Math.round(contentExtent - viewExtent));
   const clamped = clamp(offset, 0, max);
 
-  const latest = useRef({ offset, clamped, max, viewExtent, bounces, onScroll });
-  latest.current = { offset, clamped, max, viewExtent, bounces, onScroll };
+  const latest = useRef({ offset, clamped, max, viewExtent, bounces, onScroll, onAtEndChange });
+  latest.current = { offset, clamped, max, viewExtent, bounces, onScroll, onAtEndChange };
+
+  const syncReportedAtEnd = (pos: number, curMax: number) => {
+    const nearEnd = curMax <= 4 || pos >= curMax - 24;
+    if (nearEnd !== reportedAtEndRef.current) {
+      reportedAtEndRef.current = nearEnd;
+      latest.current.onAtEndChange?.(nearEnd);
+    }
+  };
 
   const wakeIndicator = () => {
     setMoving(true);
@@ -118,19 +145,58 @@ export function ScrollView({
     idleTimer.current = setTimeout(() => setMoving(false), 900);
   };
 
-  const commitOffset = (next: number, motion: Motion) => {
-    atEnd.current = next >= latest.current.max - 2;
+  /** Estimates current visual scroll offset if a compositor decay fling is still in flight. */
+  const visualOffsetNow = (): number => {
+    const f = activeFlingRef.current;
+    if (!f) return liveOffsetRef.current;
+    const elapsed = Math.max(0, performance.now() / 1000 - f.startedAt);
+    const factor = Math.exp(-elapsed / f.tau);
+    if (Math.abs((f.to - f.from) * factor) < 1) {
+      activeFlingRef.current = null;
+      return f.to;
+    }
+    return f.to - (f.to - f.from) * factor;
+  };
+
+  const commitOffset = (
+    next: number,
+    motion: Motion,
+    fling?: { from: number; to: number; tau: number } | null,
+  ) => {
+    activeFlingRef.current = fling
+      ? { ...fling, startedAt: performance.now() / 1000 }
+      : null;
+    liveOffsetRef.current = next;
+    atEnd.current = next >= latest.current.max - 6;
+    syncReportedAtEnd(next, latest.current.max);
     setAxisMotion(motion);
     setOffset(next);
     latest.current.onScroll?.(next);
   };
 
   useEffect(() => {
+    const prev = prevLayoutRef.current;
+    const resized = prev.viewExtent !== viewExtent || prev.viewCross !== viewCross;
+    const initial = prev.contentExtent === 0 || prev.viewExtent === 0;
+    prevLayoutRef.current = { viewExtent, viewCross, contentExtent };
+
     if (stickToEnd && atEnd.current && clamped !== max) {
       rawOverscroll.current = 0;
-      commitOffset(max, styles.motion.layout);
+      commitOffset(
+        max,
+        resized || initial ? instant : spring({ duration: 0.14, bounce: 0 }),
+      );
+      return;
     }
-  }, [contentExtent, viewExtent]);
+
+    if (liveOffsetRef.current > max) {
+      rawOverscroll.current = 0;
+      commitOffset(max, instant);
+      return;
+    }
+
+    syncReportedAtEnd(liveOffsetRef.current, max);
+  }, [contentExtent, viewExtent, viewCross]);
 
   useEffect(() => () => {
     clearTimeout(idleTimer.current);
@@ -172,18 +238,23 @@ export function ScrollView({
 
   const finishContinuous = () => {
     clearTimeout(releaseTimer.current);
-    const { offset: cur, max: curMax, bounces: canBounce } = latest.current;
+    const cur = liveOffsetRef.current;
+    const { max: curMax, bounces: canBounce } = latest.current;
     const now = performance.now() / 1000;
-    const recent = samples.current.filter((s) => now - s.time <= velocityWindowSec);
+    const all = samples.current;
     samples.current = [];
     rawOverscroll.current = 0;
 
     let velocity = 0;
-    if (recent.length >= 2) {
-      const span = now - recent[0]!.time;
-      if (span >= 0.008 && now - recent[recent.length - 1]!.time <= 0.06) {
-        const sum = recent.reduce((acc, item) => acc + item.delta, 0);
-        velocity = clamp(sum / span, -flingMaxVelocity, flingMaxVelocity);
+    if (all.length >= 2) {
+      const last = all[all.length - 1]!;
+      const recent = all.filter((s) => last.time - s.time <= velocityWindowSec);
+      if (recent.length >= 2 && now - last.time <= 0.14) {
+        const span = last.time - recent[0]!.time;
+        if (span >= 0.008) {
+          const sum = recent.reduce((acc, item) => acc + item.delta, 0);
+          velocity = clamp(sum / span, -flingMaxVelocity, flingMaxVelocity);
+        }
       }
     }
 
@@ -198,7 +269,8 @@ export function ScrollView({
 
     const projected = cur + velocity * decayTau;
     if (projected >= 0 && projected <= curMax) {
-      commitOffset(Math.round(projected), decay(decayTau, { rest: 0.5 }));
+      const target = Math.round(projected);
+      commitOffset(target, decay(decayTau, { rest: 0.5 }), { from: cur, to: target, tau: decayTau });
     } else {
       const edge = projected < 0 ? 0 : curMax;
       commitOffset(edge, spring({ duration: 0.22, bounce: canBounce ? 0.04 : 0, velocity: clamp(-velocity, -1200, 1200) }));
@@ -215,17 +287,32 @@ export function ScrollView({
     const notched = event.source === "wheel" || event.source === "wheel-tilt";
     if (notched) {
       clearTimeout(releaseTimer.current);
-      const now = performance.now();
-      if (lastWheelAt.current > 0 && now - lastWheelAt.current < 130) {
-        wheelAccel.current = Math.min(2.4, wheelAccel.current + 0.3);
-      } else {
+      // Wayland wl_pointer.axis_value120 reports 120 units per wheel detent (15/30 for hi-res wheels).
+      const notches = event.discrete
+        ? event.discrete / 120
+        : event.delta
+          ? event.delta / 15
+          : 0;
+      if (notches === 0) return;
+      const highRes = Math.abs(notches) < 0.85;
+      let rawStep: number;
+      if (highRes) {
         wheelAccel.current = 1;
+        rawStep = notches * highResNotch;
+      } else {
+        const now = performance.now();
+        if (lastWheelAt.current > 0 && now - lastWheelAt.current < 160) {
+          wheelAccel.current = Math.min(2.4, wheelAccel.current + 0.25);
+        } else {
+          wheelAccel.current = 1;
+        }
+        lastWheelAt.current = now;
+        rawStep = notches * notch * wheelAccel.current;
       }
-      lastWheelAt.current = now;
-      const rawStep = (event.discrete || Math.sign(event.delta)) * notch * wheelAccel.current;
-      const to = Math.round(clamp(clamped + rawStep, 0, max));
+      const base = clamp(visualOffsetNow(), 0, max);
+      const to = Math.round(clamp(base + rawStep, 0, max));
       rawOverscroll.current = 0;
-      commitOffset(to, styles.motion.scroll);
+      commitOffset(to, highRes ? highResMotion : wheelMotion);
       return;
     }
 
@@ -243,7 +330,7 @@ export function ScrollView({
     clearTimeout(releaseTimer.current);
     releaseTimer.current = setTimeout(finishContinuous, releaseSilenceMs);
 
-    const cur = rawOverscroll.current !== 0 ? rawOverscroll.current : offset;
+    const cur = rawOverscroll.current !== 0 ? rawOverscroll.current : visualOffsetNow();
     const rawNext = cur + event.delta;
     const maxRaw = Math.max(viewExtent, 200);
     if (rawNext < 0) {
@@ -302,10 +389,13 @@ export function ScrollView({
     wakeIndicator();
   };
 
-  const contentTransition = {
-    default: styles.motion.layout,
-    ...(horizontal ? { x: axisMotion } : { y: axisMotion }),
-  };
+  const contentTransition = useMemo(
+    () => ({
+      default: instant,
+      ...(horizontal ? { x: axisMotion } : { y: axisMotion }),
+    }),
+    [horizontal, axisMotion],
+  );
 
   return (
     <Box
@@ -316,12 +406,17 @@ export function ScrollView({
         setViewport(boxLayout);
         onLayout?.(boxLayout);
       }}
-      onPointerDown={focusable
-        ? () => {
-            focus.markPressed();
-            focus.focus("pointer");
-          }
-        : undefined}
+      onPointerDown={
+        focusable || onPointerDown
+          ? (event) => {
+              if (focusable) {
+                focus.markPressed();
+                focus.focus("pointer");
+              }
+              onPointerDown?.(event);
+            }
+          : undefined
+      }
       onWheel={wheel}
     >
       <Box
@@ -331,7 +426,7 @@ export function ScrollView({
         transition={contentTransition}
         onLayout={(layout) => setContentSize({ width: layout.width, height: layout.height })}
       >
-        {children}
+        <ScrollChildren>{children}</ScrollChildren>
       </Box>
       {showsIndicator && thumbSpan > 0 && (
         <>

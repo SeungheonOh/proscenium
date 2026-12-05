@@ -42,6 +42,10 @@ A multi-architecture Linux desktop showcase built on Proscenium's Wayland compos
 - `examples/omarchy/showpieceShaders.ts` — Interactive 3D Latency Ridgeline GLSL shader.
 - `examples/omarchy/system.ts` — `/proc` metrics sampler and frameless (`csd.preferred=none`) `foot` / `htop` / scratchpad launchers.
 
+## Next / Planned Cleanup
+
+- **Unify Hyprland & Niri windowing engines:** Consolidate the standalone tiled/Niri layout logic (`examples/omarchy/niriLayout.ts` + `examples/omarchy.tsx`) with the shared `examples/hypr/` and `examples/niri/` engines already used inside Canvas Rooms so there is a single windowing implementation both inside and outside Canvas mode.
+
 ## Running
 
 ```bash

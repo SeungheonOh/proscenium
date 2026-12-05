@@ -6,7 +6,9 @@ import { fanAt, fanLayers } from "./stacks.js";
 const openDelay = 150;
 
 /** How far, in screen pixels, a press moves before it is a drag rather than a click. */
-const dragAfter = 4;
+const dragAfter = 12;
+/** Vertical screen travel to pull a fanned card completely out of its deck. */
+const pullOutAfter = 96;
 
 /** A card being dragged along the fan to a new place in it. */
 interface FanDrag {
@@ -20,6 +22,8 @@ interface FanDrag {
   /** Where it was pressed, on the screen. */
   pressedAt: { x: number; y: number };
   moved: boolean;
+  /** Dragged decisively out of the fan vertically: releasing pulls the card out of the stack. */
+  pulledOut: boolean;
   /** The order before the drag. */
   before: readonly number[];
 }
@@ -49,6 +53,7 @@ export function useFan(
   places: ReadonlyMap<number, Rectangle>,
   onPick: (window: number, quick: boolean) => void,
   onReorder: (order: readonly number[]) => void,
+  onPullOut?: (window: number, rect: Rectangle) => void,
 ) {
   const [fan, setDrawn] = useState<Fan | null>(null);
   // The fan as it is now: a press, a move and a release can all come before React draws again.
@@ -132,6 +137,7 @@ export function useFan(
         dy: event.worldY - (y + height / 2),
         pressedAt: { x: event.screenX, y: event.screenY },
         moved: false,
+        pulledOut: false,
         before: fan.order,
       },
     });
@@ -151,23 +157,37 @@ export function useFan(
     }
     if (event.worldX === undefined || event.worldY === undefined) return;
     const moved = drag.moved || Math.hypot(event.screenX - drag.pressedAt.x, event.screenY - drag.pressedAt.y) >= dragAfter;
+    const pulledOut = Boolean(onPullOut) && Math.abs(event.screenY - drag.pressedAt.y) >= pullOutAfter;
     // It goes to the slot its middle is nearest.
     const middle = event.worldX - drag.dx;
     const slots = [...fanAt(fan.order, places, -1).values()].map((p) => p.rect.x + p.rect.width / 2);
     const nearest = slots.reduce((best, x, i) => (Math.abs(x - middle) < Math.abs(slots[best]! - middle) ? i : best), 0);
-    const to = moved ? nearest : fan.at;
+    const to = moved && !pulledOut ? nearest : fan.at;
     const order = fan.order.filter((id) => id !== drag.window);
     order.splice(to, 0, drag.window);
-    setFan({ ...fan, order, at: to, drag: { ...drag, x: event.worldX, y: event.worldY, moved } });
+    setFan({ ...fan, order, at: to, drag: { ...drag, x: event.worldX, y: event.worldY, moved, pulledOut } });
   };
 
-  /** Let go of a card: dragged, it keeps its new place and the fan stays open; clicked, it is picked. */
+  /** Let go of a card: pulled far out, it leaves the stack; dragged sideways, it reorders; tapped, it comes to front. */
   const release = () => {
     const fan = now.current;
     const drag = fan?.drag;
     if (!fan || !drag) return;
     if (!drag.moved) {
       pick(fan.order.indexOf(drag.window));
+      return;
+    }
+    if (drag.pulledOut && onPullOut) {
+      const place = places.get(drag.window);
+      setFan(null);
+      if (place) {
+        onPullOut(drag.window, {
+          x: drag.x - drag.dx - place.width / 2,
+          y: drag.y - drag.dy - place.height / 2,
+          width: place.width,
+          height: place.height,
+        });
+      }
       return;
     }
     setFan({ ...fan, drag: undefined });

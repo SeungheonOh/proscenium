@@ -86,6 +86,35 @@ export interface WireShare {
   output: string | null;
 }
 
+export type RemotePosture =
+  | "desktop"
+  | "mobile-cover"
+  | "mobile-unfolded"
+  | "fold-tabletop"
+  | "fold-book";
+
+export type RemoteTouchMode = "direct" | "trackpad";
+
+/** A live collaborative remote viewer connected over Proscenium's remote server. */
+export interface WirePeer {
+  id: number;
+  name: string;
+  color: string;
+  x: number;
+  y: number;
+  normX: number;
+  normY: number;
+  hasCursor: boolean;
+  pressing: boolean;
+  isController: boolean;
+  posture?: RemotePosture;
+  touchMode?: RemoteTouchMode;
+  compact?: boolean;
+  keyboardOpen?: boolean;
+  keyboardHeight?: number;
+  foldSplitY?: number;
+}
+
 /** Event fields arrive in kebab-case, e.g. `screen-x`. */
 export interface WireEvent {
   type: "event";
@@ -136,6 +165,7 @@ export type ServerMessage =
       cameras: WireCamera[];
       focus: WireFocus[];
       shares: WireShare[];
+      peers?: WirePeer[];
       modifiers: WireModifiers[];
     }
   | { type: "window"; window: WireWindow }
@@ -148,6 +178,7 @@ export type ServerMessage =
   | ({ type: "camera" } & WireCamera)
   | { type: "clipboard"; text: string }
   | { type: "shares"; shares: WireShare[] }
+  | { type: "peers"; peers: WirePeer[] }
   /** A screenshot's raw RGBA pixels, in a file the director now owns. */
   | { type: "captured"; id: number; path?: string; width?: number; height?: number; error?: string }
   /** Text sizes for a `measure` request, by its keys. */

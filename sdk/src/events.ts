@@ -45,6 +45,8 @@ export interface StagePointerEvent extends StageBubblingEvent {
   window?: number | null;
   /** For pointerenter and pointerleave: the node the pointer came from or went to. */
   relatedTarget?: StageElement | null;
+  /** For <Instances>: index of the hit instance under the pointer, or -1 if in a gap. */
+  instance?: number;
 }
 
 export interface StageWheelEvent extends StagePointerEvent {

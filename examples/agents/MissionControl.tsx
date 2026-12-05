@@ -25,10 +25,8 @@ export interface MissionControlProps {
   telemetries: Record<string, AgentTelemetry>;
   sessionDirs: Record<string, string>;
   activeWindowId: number | null;
-  leftCompareWindowId: number | null;
   bottomWindowId: number | null;
   onFocusWindow: (windowId: number) => void;
-  onCompareWindow: (windowId: number) => void;
   onDockBottomWindow: (windowId: number) => void;
   onCloseWindow: (windowId: number) => void;
   onApproveSession: (sessionId: string) => void;
@@ -51,10 +49,8 @@ export function MissionControlOverlay({
   telemetries,
   sessionDirs,
   activeWindowId,
-  leftCompareWindowId,
   bottomWindowId,
   onFocusWindow,
-  onCompareWindow,
   onDockBottomWindow,
   onCloseWindow,
   onApproveSession,
@@ -174,7 +170,6 @@ export function MissionControlOverlay({
                     const st = tel?.status ?? "ready";
                     const cwd = tel?.cwd || (sid ? sessionDirs[sid] : undefined);
                     const isActive = activeWindowId === w.id;
-                    const isLeft = leftCompareWindowId === w.id;
                     const isBottom = bottomWindowId === w.id;
                     return (
                       <Column
@@ -242,7 +237,7 @@ export function MissionControlOverlay({
                             fill="#f59e0b1a"
                             border={{ width: 1, color: "#f59e0b55" }}
                           >
-                            <Text size={10.5} color="#fbbf24" flexGrow={1} flexShrink={1} maxLines={1}>
+                            <Text size={10.5} color={isDark ? "#fbbf24" : "#92400e"} flexGrow={1} flexShrink={1} maxLines={1}>
                               {tel?.attentionLine || "Waiting for confirmation"}
                             </Text>
                             <Button
@@ -270,20 +265,12 @@ export function MissionControlOverlay({
                             onPress={() => onFocusWindow(w.id)}
                           />
                           {!compact && (
-                            <>
-                              <Button
-                                label={isLeft ? "Comparing" : "Compare"}
-                                size="small"
-                                variant={isLeft ? "tinted" : "plain"}
-                                onPress={() => onCompareWindow(w.id)}
-                              />
-                              <Button
-                                label={isBottom ? "In Drawer" : "Drawer"}
-                                size="small"
-                                variant={isBottom ? "tinted" : "plain"}
-                                onPress={() => onDockBottomWindow(w.id)}
-                              />
-                            </>
+                            <Button
+                              label={isBottom ? "In Drawer" : "Drawer"}
+                              size="small"
+                              variant={isBottom ? "tinted" : "plain"}
+                              onPress={() => onDockBottomWindow(w.id)}
+                            />
                           )}
                           <Spacer />
                           <Text size={10.5} color={p.faint} maxLines={1}>

@@ -2,6 +2,7 @@
  * Entry point: options, the Wayland globals, the director process, the loop.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <getopt.h>
 #include <pthread.h>
@@ -312,6 +313,58 @@ static void stop_render_thread(struct server *server) {
     server->render_thread = NULL;
 }
 
+/* Read an unsigned 64-bit integer from a sysfs file, or 0 on failure. */
+static uint64_t read_sysfs_u64(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    unsigned long long val = 0;
+    if (fscanf(f, "%llu", &val) != 1) val = 0;
+    fclose(f);
+    return (uint64_t)val;
+}
+
+/*
+ * In headless mode without an explicit WLR_RENDER_DRM_DEVICE, prefer the discrete GPU
+ * (largest dedicated VRAM, breaking ties by boot_vga) so multi-GPU desktops don't
+ * accidentally fall onto a tiny integrated GPU render node.
+ */
+static void prefer_discrete_render_node(void) {
+    if (getenv("WLR_RENDER_DRM_DEVICE")) return;
+    DIR *dir = opendir("/sys/class/drm");
+    if (!dir) return;
+    char best_dev[320] = "";
+    uint64_t best_vram = 0;
+    int best_boot = -1;
+    struct dirent *ent;
+    while ((ent = readdir(dir))) {
+        if (strncmp(ent->d_name, "renderD", 7) != 0) continue;
+        char dev[320];
+        snprintf(dev, sizeof dev, "/dev/dri/%s", ent->d_name);
+        if (access(dev, R_OK | W_OK) != 0) continue;
+        char sys[320];
+        snprintf(sys, sizeof sys, "/sys/class/drm/%s/device/mem_info_vram_total", ent->d_name);
+        uint64_t vram = read_sysfs_u64(sys);
+        snprintf(sys, sizeof sys, "/sys/class/drm/%s/device/boot_vga", ent->d_name);
+        int boot = (int)read_sysfs_u64(sys);
+        if (!best_dev[0] || vram > best_vram || (vram == best_vram && boot > best_boot)) {
+            snprintf(best_dev, sizeof best_dev, "%s", dev);
+            best_vram = vram;
+            best_boot = boot;
+        }
+    }
+    closedir(dir);
+    if (best_dev[0]) {
+        setenv("WLR_RENDER_DRM_DEVICE", best_dev, 0);
+        wlr_log(WLR_INFO, "headless: auto-selected DRM render node %s (VRAM %.1f GiB)",
+                best_dev, best_vram / (1024.0 * 1024.0 * 1024.0));
+    }
+}
+
+static void sync_web_render_node(void) {
+    const char *render_dev = getenv("WLR_RENDER_DRM_DEVICE");
+    if (render_dev && *render_dev) setenv("PROSCENIUM_WEB_RENDER_NODE", render_dev, 0);
+}
+
 static bool server_start(struct server *server, const struct options *options) {
     server->wl_display = wl_display_create();
     server->loop = wl_display_get_event_loop(server->wl_display);
@@ -328,10 +381,12 @@ static bool server_start(struct server *server, const struct options *options) {
              (unsigned)(now_nanoseconds() ^ getpid()) & 0xffffff);
 
     if (options->headless) {
+        prefer_discrete_render_node();
         server->backend = wlr_headless_backend_create(server->loop);
     } else {
         server->backend = wlr_backend_autocreate(server->loop, &server->session);
     }
+    sync_web_render_node();
     if (!server->backend) {
         wlr_log(WLR_ERROR, "no backend");
         return false;

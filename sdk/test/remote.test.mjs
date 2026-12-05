@@ -13,6 +13,8 @@ import {
   ProsceniumRemote,
   TOUCH_PHASE,
   computeAdaptedBitrate,
+  computeKeyboardPanOffset,
+  computeLogicalKeyboardHeight,
   computeMenuPlacement,
   computeSoftKeyboardLayout,
   computeViewportRequest,
@@ -20,6 +22,7 @@ import {
   detectPosture,
   diffTextDelta,
   formatRetryDelay,
+  needsDecoderReconfigure,
   resolveEffectivePosture,
   encodeButton,
   encodeMotion,
@@ -1029,12 +1032,216 @@ test("ProsceniumRemote tracks multi-viewer session state and lockSize updates", 
     }),
   );
   assert.deepEqual(updates, [
-    { viewers: 2, activeViewers: 2, sizeLocked: true, isController: false },
+    { viewers: 2, activeViewers: 2, sizeLocked: true, sizeOwnerId: 0, isController: false },
   ]);
   assert.deepEqual(remote.getSession(), {
     viewers: 2,
     activeViewers: 2,
     sizeLocked: true,
+    sizeOwnerId: 0,
     isController: false,
   });
+
+  // Per-guest viewport owner lock
+  const sent = [];
+  remote.sendControl = (msg) => sent.push(msg);
+  remote.setSizeOwner(2);
+  assert.deepEqual(sent, [{ type: "lockSize", ownerId: 2 }]);
+  remote.onTextMessage(
+    JSON.stringify({
+      type: "session",
+      clientId: 1,
+      viewers: 2,
+      activeViewers: 2,
+      sizeLocked: false,
+      sizeOwnerId: 2,
+      isController: true,
+    }),
+  );
+  assert.deepEqual(remote.getSession(), {
+    clientId: 1,
+    viewers: 2,
+    activeViewers: 2,
+    sizeLocked: false,
+    sizeOwnerId: 2,
+    isController: true,
+  });
+});
+
+test("needsDecoderReconfigure skips VideoDecoder resets on bitrate/metadata config updates", () => {
+  const base = {
+    type: "config",
+    codec: "avc1.42e02a",
+    width: 1280,
+    height: 720,
+    encoder: "h264_vaapi",
+    fps: 60,
+    bitrate: 8000,
+    logicalWidth: 1280,
+    logicalHeight: 720,
+    scale: 1,
+  };
+  assert.equal(needsDecoderReconfigure(null, base, "configured"), true);
+  assert.equal(needsDecoderReconfigure(base, { ...base, bitrate: 4800, fps: 30 }, "configured"), false);
+  assert.equal(needsDecoderReconfigure(base, { ...base, scale: 1.5 }, "configured"), false);
+  assert.equal(needsDecoderReconfigure(base, { ...base, width: 1920, height: 1080 }, "configured"), true);
+  assert.equal(needsDecoderReconfigure(base, { ...base, codec: "avc1.64002a" }, "configured"), true);
+  assert.equal(needsDecoderReconfigure(base, base, "closed"), true);
+
+  // ProsceniumRemote keeps an active configured VideoDecoder alive on bitrate-only config updates
+  const remote = new ProsceniumRemote({ autoReconnect: false });
+  let closed = 0;
+  remote.config = base;
+  remote.decoder = { state: "configured", close: () => { closed++; } };
+  const received = [];
+  remote.addEventListener("config", (e) => received.push(e.detail));
+  remote.onTextMessage(JSON.stringify({ ...base, bitrate: 3200 }));
+  assert.equal(closed, 0);
+  assert.equal(remote.getConfig().bitrate, 3200);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].bitrate, 3200);
+});
+
+test("mobile soft-keyboard pan keeps focused input visible without resizing output, and viewer state deduplicates", () => {
+  // Portrait match mode (412x915 canvas, 464px visible above keyboard + strip)
+  assert.equal(
+    computeKeyboardPanOffset({
+      viewportHeight: 915,
+      visibleHeight: 464,
+      canvasHeight: 915,
+      focusNormY: 0.2,
+    }),
+    0,
+  );
+  assert.equal(
+    computeKeyboardPanOffset({
+      viewportHeight: 915,
+      visibleHeight: 464,
+      canvasHeight: 915,
+      focusNormY: 0.85,
+    }),
+    378,
+  );
+  // Clamped so bottom of canvas sits flush above the keyboard strip
+  assert.equal(
+    computeKeyboardPanOffset({
+      viewportHeight: 915,
+      visibleHeight: 464,
+      canvasHeight: 915,
+      focusNormY: 0.99,
+    }),
+    451,
+  );
+  // Landscape contain stream centered in portrait viewport shifts up just enough to clear keyboard
+  assert.equal(
+    computeKeyboardPanOffset({
+      viewportHeight: 915,
+      visibleHeight: 464,
+      canvasHeight: 232,
+      focusNormY: 0.5,
+    }),
+    110,
+  );
+  // Keyboard closed -> zero pan and zero logical inset
+  assert.equal(
+    computeKeyboardPanOffset({
+      viewportHeight: 915,
+      visibleHeight: 915,
+      canvasHeight: 915,
+      focusNormY: 0.9,
+    }),
+    0,
+  );
+  assert.equal(
+    computeLogicalKeyboardHeight({
+      viewportHeight: 915,
+      visibleHeight: 464,
+      canvasHeight: 915,
+      logicalHeight: 915,
+    }),
+    451,
+  );
+  assert.equal(
+    computeLogicalKeyboardHeight({
+      viewportHeight: 915,
+      visibleHeight: 915,
+      canvasHeight: 915,
+      logicalHeight: 915,
+    }),
+    0,
+  );
+
+  // Viewer state control message deduplicates identical snapshots
+  const remote = new ProsceniumRemote({ autoReconnect: false });
+  const sent = [];
+  remote.socket = { readyState: 1, send: () => {} };
+  remote.sendControl = (msg) => sent.push(msg);
+  const state = {
+    posture: "mobile-cover",
+    touchMode: "direct",
+    compact: true,
+    keyboardOpen: true,
+    keyboardHeight: 380,
+    foldSplitY: 0,
+  };
+  remote.setViewerState(state);
+  remote.setViewerState({ ...state });
+  assert.deepEqual(sent, [{ type: "viewer", ...state }]);
+  remote.setViewerState({ ...state, keyboardOpen: false, keyboardHeight: 0 });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].keyboardOpen, false);
+});
+
+test("ProsceniumRemote defers canvas resize until decoded frame arrives to avoid black flash", () => {
+  const draws = [];
+  const fakeCanvas = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({
+      drawImage: (frame, x, y) => {
+        draws.push({ canvasW: fakeCanvas.width, canvasH: fakeCanvas.height, frameW: frame.displayWidth, frameH: frame.displayHeight, x, y });
+      },
+    }),
+  };
+  const remote = new ProsceniumRemote({ canvas: fakeCanvas, autoReconnect: false });
+  const frameSizes = [];
+  remote.addEventListener("frame-size", (e) => frameSizes.push(e.detail));
+
+  const prevDecoder = globalThis.VideoDecoder;
+  globalThis.VideoDecoder = class {
+    constructor() { this.state = "unconfigured"; this.decodeQueueSize = 0; }
+    configure() { this.state = "configured"; }
+    close() { this.state = "closed"; }
+  };
+  try {
+    remote.onTextMessage(JSON.stringify({
+      type: "config",
+      codec: "avc1.42402a",
+      width: 416,
+      height: 896,
+      encoder: "h264_vaapi",
+    }));
+    // Canvas must NOT be resized (wiped to black) before the first decoded frame of the new size arrives.
+    assert.equal(fakeCanvas.width, 1280);
+    assert.equal(fakeCanvas.height, 720);
+    assert.equal(frameSizes.length, 0);
+
+    let closed = false;
+    remote.onFrameDecoded({
+      displayWidth: 416,
+      displayHeight: 896,
+      codedWidth: 416,
+      codedHeight: 896,
+      timestamp: 1000,
+      close() { closed = true; },
+    });
+    assert.equal(fakeCanvas.width, 416);
+    assert.equal(fakeCanvas.height, 896);
+    assert.equal(closed, true);
+    assert.deepEqual(draws, [{ canvasW: 416, canvasH: 896, frameW: 416, frameH: 896, x: 0, y: 0 }]);
+    assert.deepEqual(frameSizes, [{ width: 416, height: 896 }]);
+  } finally {
+    if (prevDecoder === undefined) delete globalThis.VideoDecoder;
+    else globalThis.VideoDecoder = prevDecoder;
+  }
 });

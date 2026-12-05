@@ -71,10 +71,19 @@ void render_destroy(struct renderer *renderer);
  * viewport, blending, scissor (to the whole buffer) and the frame's spare time.
  */
 void render_begin_frame(struct renderer *renderer, int width, int height);
+#define RENDER_ROUND_CLIP_MAX 2
+
+/* Up to RENDER_ROUND_CLIP_MAX nested rounded buffer-space clip masks. */
+struct render_round_clips {
+    int count;
+    struct box box[RENDER_ROUND_CLIP_MAX];
+    double radius[RENDER_ROUND_CLIP_MAX];
+};
+
 /* Limit drawing to buffer pixels (X, Y, WIDTH, HEIGHT) of the bound target. */
 void render_set_scissor(struct renderer *renderer, int x, int y, int width, int height);
-/* Limit drawing to a rounded buffer-space BOX with corner RADIUS; inactive disables it. */
-void render_set_clip_round(struct renderer *renderer, bool active, struct box box, double radius);
+/* Limit drawing to nested rounded buffer-space masks; NULL or count == 0 disables them. */
+void render_set_clip_rounds(struct renderer *renderer, const struct render_round_clips *clips);
 /* Fill the scissor rectangle with a premultiplied color. */
 void render_clear(struct renderer *renderer, double red, double green, double blue, double alpha);
 /*
@@ -218,6 +227,10 @@ void render_atlas_clear(struct renderer *renderer);
  * premultiplied COLOR, or in its own colors when COLORED. */
 void render_draw_glyph(struct renderer *renderer, int page, int x, int y, int width, int height,
                        bool colored, struct mat3 transform, struct box box, const float color[4]);
+/* Queue a GPU-native solid text decoration quad (background, underline, strikethrough) inside
+ * the active glyph batch so rich markup draws in the same GPU draw call without Cairo fallback. */
+void render_draw_glyph_solid(struct renderer *renderer, struct mat3 transform, struct box box,
+                             const float color[4]);
 
 /* How far beyond what it blurs a backdrop blur of RADIUS output pixels samples; a blur of
  * under a pixel reads the backdrop as it is. */
@@ -273,9 +286,7 @@ struct render_effect_scope {
     struct gl_binding binding;
     int depth, origin_x, origin_y;
     int scissor[4];
-    bool clip_round;
-    struct box clip_box;
-    double clip_radius;
+    struct render_round_clips round_clips;
 };
 
 /*
@@ -307,3 +318,27 @@ void render_draw_effect(struct renderer *renderer, const struct render_shading *
                         const struct render_effect_draw *draw, const struct render_target *content,
                         const struct render_target *backdrop, struct pixel_box area, int origin_x,
                         int origin_y, struct render_report *report);
+
+struct instance_buffer;
+struct instance_range;
+
+/* Parameters for drawing a frustum-culled GPU-instanced primitive layer. */
+struct render_instances_draw {
+    struct mat3 transform;
+    double opacity;
+    double time;
+    double pulse;
+    float border_color[4]; /* straight RGBA */
+};
+
+/* Whether the current GLES context supports hardware instanced rendering. */
+bool render_supports_instancing(const struct renderer *renderer);
+
+/*
+ * Draw RANGES[0..RANGE_COUNT) from BUF using hardware GPU instancing
+ * (glDrawElementsInstanced + persistent per-slot VBO). Falls back to indexed
+ * quads if instancing procs are unavailable.
+ */
+void render_draw_instances(struct renderer *renderer, const struct instance_buffer *buf,
+                           const struct render_instances_draw *draw,
+                           const struct instance_range *ranges, int range_count);

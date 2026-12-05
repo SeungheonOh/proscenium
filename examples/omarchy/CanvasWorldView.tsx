@@ -18,6 +18,7 @@ import {
   Box,
   Camera,
   GestureBinding,
+  Group,
   Image,
   PointerBinding,
   Rect,
@@ -38,6 +39,7 @@ import {
   type ModifierName,
   type OutputInfo,
   type Rectangle,
+  type StageDragEvent,
   type StagePointerEvent,
   type StageRequestEvent,
   type StageResizeEvent,
@@ -48,7 +50,7 @@ import { Guides } from "../canvas/Guides.js";
 import { strengths } from "../canvas/magnetism.js";
 import { NiriRoomKeys } from "../canvas/NiriRoomKeys.js";
 import { RoomFrames, RoomHeaders, SelectionMenu } from "../canvas/RoomFrames.js";
-import { RoomGestures, RoomTouchBar, useNiriBackgroundSwipe } from "../canvas/RoomGestures.js";
+import { RoomGestures, useNiriBackgroundSwipe } from "../canvas/RoomGestures.js";
 import { RoomStrip } from "../canvas/RoomStrip.js";
 import { Selection } from "../canvas/Selection.js";
 import { closure, type FanPose } from "../canvas/stacks.js";
@@ -72,10 +74,11 @@ import { useStackingOrder } from "../canvas/useStackingOrder.js";
 import { useStacks } from "../canvas/useStacks.js";
 import { directions, neighbour } from "../lib/geometry.js";
 import { motion } from "../lib/theme.js";
-import { hyprWorkspace } from "../meta/worlds.js";
+import { hyprWorkspace, roomOutput } from "../meta/worlds.js";
+import type { NiriAction } from "../niri/state.js";
 import { buildSpawnEffectUse, type SpawnEffectId } from "../spawn_effects.js";
 import type { ShellInsets } from "./Bars.js";
-import { CanvasHudPill, CanvasMinimap, fitCameraToBoxes } from "./CanvasWidgets.js";
+import { CanvasHudPill, CanvasMinimap, CanvasRoomHudPill, fitCameraToBoxes } from "./CanvasWidgets.js";
 import type { SwayOsdState } from "./Overlays.js";
 import { latencyRidgelineShader } from "./showpieceShaders.js";
 import type { MaterialPalette, RiceArchitecture } from "./themes.js";
@@ -396,6 +399,25 @@ export function CanvasWorldView({
   const { flyTo } = useCameraActions(places, output, focused);
   const [settings, setArrangement] = useArrangeSettings();
   const [selectMode, setSelectMode] = useState(false);
+
+  // Zero-lag plain-mouse edge resize state for free Canvas windows & Room split dividers
+  const [edgeResizingWinId, setEdgeResizingWinId] = useState<number | null>(null);
+  const edgeResizeRef = useRef<{
+    winId: number;
+    edges: { l?: boolean; r?: boolean; t?: boolean; b?: boolean };
+    originX: number;
+    originY: number;
+    startBox: Rectangle;
+  } | null>(null);
+  const [hoveredDividerKey, setHoveredDividerKey] = useState<string | null>(null);
+  const [draggingDividerKey, setDraggingDividerKey] = useState<string | null>(null);
+  const roomDividerRef = useRef<{
+    winId: number;
+    axis: "x" | "y";
+    origin: number;
+    startBox: Rectangle;
+  } | null>(null);
+  const bootFramedRef = useRef(false);
 
   // Clean optional 3D Latency Ridgeline widget (parked cleanly below initial windows — never occluded!)
   const [latencyOn, setLatencyOn] = useState(true);
@@ -721,6 +743,38 @@ export function CanvasWorldView({
     [rooms, boxes, latencyOn, latencyBox, output.width, output.height, output.name, insets, onFlashOsd],
   );
 
+  // Inset-safe camera framing whenever a Room is entered (or shell insets change while inside a room!)
+  // Ensures top status bars, left rail, and bottom docks NEVER cover any room window or room header!
+  useEffect(() => {
+    if (!enteredRoom) return;
+    const roomRect = rooms.rectOf(enteredRoom);
+    const padL = insets.left + 16;
+    const padR = insets.right + 16;
+    const padT = insets.top + 48; // clears top bar + room header pill cleanly!
+    const padB = insets.bottom + 54; // clears bottom dock + themed room HUD pill!
+    const availW = Math.max(320, output.width - padL - padR);
+    const availH = Math.max(220, output.height - padT - padB);
+    const zoom = Math.max(0.25, Math.min(1.0, Math.min(availW / Math.max(1, roomRect.width), availH / Math.max(1, roomRect.height))));
+    const screenCx = padL + availW / 2;
+    const screenCy = padT + availH / 2;
+    const camX = roomRect.x + roomRect.width / 2 - (screenCx - output.width / 2) / zoom;
+    const camY = roomRect.y + roomRect.height / 2 - (screenCy - output.height / 2) / zoom;
+    const timer = setTimeout(() => {
+      moveCamera({ x: camX, y: camY, zoom }, { output: output.name, transition: cameraMotion });
+    }, 18);
+    return () => clearTimeout(timer);
+  }, [enteredRoom?.id, enteredRoom?.x, enteredRoom?.y, insets.left, insets.top, insets.right, insets.bottom, output.width, output.height, output.name]);
+
+  // On initial mount of Canvas mode, frame windows cleanly inside safe shell insets so top bar never overlaps!
+  useEffect(() => {
+    if (bootFramedRef.current || enteredRoom || boxes.size === 0) return;
+    const timer = setTimeout(() => {
+      bootFramedRef.current = true;
+      fitAll(true);
+    }, 320);
+    return () => clearTimeout(timer);
+  }, [enteredRoom, boxes.size, fitAll]);
+
   const tidyAll = useCallback(() => {
     placement.tidy();
     // Keep the optional Latency Ridgeline panel neatly parked underneath the tidied windows
@@ -794,6 +848,7 @@ export function CanvasWorldView({
   }
 
   function transitionOf(id: number): Transition {
+    if (edgeResizingWinId === id || draggingDividerKey !== null) return instant;
     const inRoom = rooms.motionOf(id);
     if (inRoom) return inRoom;
     if (fan.dragging === id) return instant;
@@ -806,48 +861,116 @@ export function CanvasWorldView({
     return rooms.held === id || arrange.held === id || swing?.window === id || (poses !== null && id === picked);
   }
 
+  // Invisible plain-mouse edge/corner resize helpers for free Canvas windows (native draggable pointer capture, 0ms instant tracking!)
+  function beginEdgeDrag(
+    id: number,
+    box: Rectangle,
+    edges: { l?: boolean; r?: boolean; t?: boolean; b?: boolean },
+    originX: number,
+    originY: number,
+  ) {
+    focus(id);
+    setEdgeResizingWinId(id);
+    edgeResizeRef.current = { winId: id, edges, originX, originY, startBox: box };
+  }
+
+  function applyEdgeDrag({ x: curX, y: curY }: StageDragEvent) {
+    const st = edgeResizeRef.current;
+    if (!st) return;
+    const dx = curX - st.originX;
+    const dy = curY - st.originY;
+    let { x, y, width, height } = st.startBox;
+    if (st.edges.r) width = Math.max(300, Math.round(st.startBox.width + dx));
+    if (st.edges.b) height = Math.max(200, Math.round(st.startBox.height + dy));
+    if (st.edges.l) {
+      const nextW = Math.max(300, Math.round(st.startBox.width - dx));
+      x = Math.round(st.startBox.x + (st.startBox.width - nextW));
+      width = nextW;
+    }
+    if (st.edges.t) {
+      const nextH = Math.max(200, Math.round(st.startBox.height - dy));
+      y = Math.round(st.startBox.y + (st.startBox.height - nextH));
+      height = nextH;
+    }
+    placeWindows(new Map([[st.winId, { x, y, width, height }]]));
+  }
+
+  function finishEdgeDrag(ev: StageDragEvent) {
+    applyEdgeDrag(ev);
+    edgeResizeRef.current = null;
+    setEdgeResizingWinId(null);
+  }
+
   function renderWindow(id: number, box: Rectangle) {
     const fanned = poses?.has(id) ?? false;
+    const inRoom = rooms.roomOf(id) !== undefined;
+    const showEdgeResize = !inRoom && !fanned && !selectMode;
+    const edgeHit = 8;
+    const cornerHit = 14;
     return (
-      <ThemedCanvasWindow
-        key={id}
-        id={id}
-        box={box}
-        tilt={poses?.get(id)}
-        transition={transitionOf(id)}
-        focused={poses ? id === picked : id === focused}
-        grabbed={arrange.grabbed === id || rooms.held === id}
-        lifted={isLifted(id)}
-        rice={rice}
-        pal={pal}
-        radius={radius}
-        dimInactive={dimInactive}
-        multiWindow={drawn.length > 1}
-        spawnEffect={closingFx[id] ?? spawnEffect}
-        opening={opening.has(id)}
-        closing={id in closingFx}
-        opacity={rooms.opacityOf(id)}
-        onPress={fanned ? fan.press : undefined}
-        onHover={fanned ? fan.hover : undefined}
-        onRelease={fanned ? fan.release : undefined}
-        onSelectTap={selectMode ? selection.toggle : undefined}
-        onPickUp={(window, event) => {
-          if (!rooms.grabWindow(window, event.worldX, event.worldY)) arrange.startDrag(window, event);
-        }}
-        onCarry={(event) => {
-          if (!rooms.carry(event.worldX, event.worldY)) arrange.moveDrag(event);
-        }}
-        onLetGo={(event) => {
-          if (!rooms.letGo(event.worldX, event.worldY)) arrange.endDrag(event);
-        }}
-        onResizeStart={rooms.roomOf(id) ? ignore : arrange.startResize}
-        onResize={(window, event) => {
-          if (!rooms.resize(window, event)) arrange.resize(window, event);
-        }}
-        onResizeEnd={(window, event) => {
-          if (!rooms.resize(window, event)) arrange.endResize(window, event);
-        }}
-      />
+      <Group key={id}>
+        <ThemedCanvasWindow
+          id={id}
+          box={box}
+          tilt={poses?.get(id)}
+          transition={transitionOf(id)}
+          focused={poses ? id === picked : id === focused}
+          grabbed={arrange.grabbed === id || rooms.held === id}
+          lifted={isLifted(id)}
+          rice={rice}
+          pal={pal}
+          radius={radius}
+          dimInactive={dimInactive}
+          multiWindow={drawn.length > 1}
+          spawnEffect={closingFx[id] ?? spawnEffect}
+          opening={opening.has(id)}
+          closing={id in closingFx}
+          opacity={rooms.opacityOf(id)}
+          onPress={fanned ? fan.press : undefined}
+          onHover={fanned ? fan.hover : undefined}
+          onRelease={fanned ? fan.release : undefined}
+          onSelectTap={selectMode ? selection.toggle : undefined}
+          onPickUp={(window, event) => {
+            if (!rooms.grabWindow(window, event.worldX, event.worldY)) arrange.startDrag(window, event);
+          }}
+          onCarry={(event) => {
+            if (!rooms.carry(event.worldX, event.worldY)) arrange.moveDrag(event);
+          }}
+          onLetGo={(event) => {
+            if (!rooms.letGo(event.worldX, event.worldY)) arrange.endDrag(event);
+          }}
+          onResizeStart={rooms.roomOf(id) ? ignore : arrange.startResize}
+          onResize={(window, event) => {
+            if (!rooms.resize(window, event)) arrange.resize(window, event);
+          }}
+          onResizeEnd={(window, event) => {
+            if (!rooms.resize(window, event)) arrange.endResize(window, event);
+          }}
+        />
+        {/* Completely invisible plain-mouse border & corner resize strips (native draggable capture, ZERO clutter!) */}
+        {showEdgeResize && (() => {
+          const rx = box.x + box.width - edgeHit / 2;
+          const lx = box.x - edgeHit / 2;
+          const by = box.y + box.height - edgeHit / 2;
+          const ty = box.y - edgeHit / 2;
+          const crx = box.x + box.width - cornerHit / 2;
+          const clx = box.x - cornerHit / 2;
+          const cby = box.y + box.height - cornerHit / 2;
+          const cty = box.y - cornerHit / 2;
+          return (
+            <>
+              <Rect x={rx} y={box.y + cornerHit} width={edgeHit} height={Math.max(16, box.height - cornerHit * 2)} fill="#ffffff01" cursor="ew-resize" draggable onDragStart={() => beginEdgeDrag(id, box, { r: true }, rx, box.y + cornerHit)} onDrag={applyEdgeDrag} onDragEnd={finishEdgeDrag} />
+              <Rect x={lx} y={box.y + cornerHit} width={edgeHit} height={Math.max(16, box.height - cornerHit * 2)} fill="#ffffff01" cursor="ew-resize" draggable onDragStart={() => beginEdgeDrag(id, box, { l: true }, lx, box.y + cornerHit)} onDrag={applyEdgeDrag} onDragEnd={finishEdgeDrag} />
+              <Rect x={box.x + cornerHit} y={by} width={Math.max(16, box.width - cornerHit * 2)} height={edgeHit} fill="#ffffff01" cursor="ns-resize" draggable onDragStart={() => beginEdgeDrag(id, box, { b: true }, box.x + cornerHit, by)} onDrag={applyEdgeDrag} onDragEnd={finishEdgeDrag} />
+              <Rect x={box.x + cornerHit} y={ty} width={Math.max(16, box.width - cornerHit * 2)} height={edgeHit} fill="#ffffff01" cursor="ns-resize" draggable onDragStart={() => beginEdgeDrag(id, box, { t: true }, box.x + cornerHit, ty)} onDrag={applyEdgeDrag} onDragEnd={finishEdgeDrag} />
+              <Rect x={crx} y={cby} width={cornerHit} height={cornerHit} fill="#ffffff01" cursor="nwse-resize" draggable onDragStart={() => beginEdgeDrag(id, box, { r: true, b: true }, crx, cby)} onDrag={applyEdgeDrag} onDragEnd={finishEdgeDrag} />
+              <Rect x={clx} y={cby} width={cornerHit} height={cornerHit} fill="#ffffff01" cursor="nesw-resize" draggable onDragStart={() => beginEdgeDrag(id, box, { l: true, b: true }, clx, cby)} onDrag={applyEdgeDrag} onDragEnd={finishEdgeDrag} />
+              <Rect x={crx} y={cty} width={cornerHit} height={cornerHit} fill="#ffffff01" cursor="nesw-resize" draggable onDragStart={() => beginEdgeDrag(id, box, { r: true, t: true }, crx, cty)} onDrag={applyEdgeDrag} onDragEnd={finishEdgeDrag} />
+              <Rect x={clx} y={cty} width={cornerHit} height={cornerHit} fill="#ffffff01" cursor="nwse-resize" draggable onDragStart={() => beginEdgeDrag(id, box, { l: true, t: true }, clx, cty)} onDrag={applyEdgeDrag} onDragEnd={finishEdgeDrag} />
+            </>
+          );
+        })()}
+      </Group>
     );
   }
 
@@ -943,6 +1066,163 @@ export function CanvasWorldView({
         return b ? renderWindow(id, b) : null;
       })}
 
+      {/* Plain-mouse zero-lag draggable Split & Column Resize Dividers inside Hyprland & Niri Rooms! */}
+      {rooms.rooms.map((room) => {
+        const strip = rooms.strips.find((s) => s.room.id === room.id);
+        const roomRect = rooms.rectOf(room);
+        const entries: [number, Rectangle][] = [];
+        for (const wid of room.members) {
+          const b = strip?.windows.get(wid) ?? boxes.get(wid);
+          if (b && b.width > 10 && b.height > 10) entries.push([wid, b]);
+        }
+        const sharp = rice.windowRadius === 0;
+        const handles: {
+          key: string;
+          axis: "x" | "y";
+          winId: number;
+          startBox: Rectangle;
+          hit: Rectangle;
+          bar: Rectangle;
+        }[] = [];
+
+        const seenV = new Set<string>();
+        const seenH = new Set<string>();
+        for (const [idA, a] of entries) {
+          for (const [idB, b] of entries) {
+            if (idA === idB) continue;
+            // Adjacent horizontal pair (vertical ew-resize divider between A's right & B's left)
+            const gapX = b.x - (a.x + a.width);
+            if (gapX >= -2 && gapX <= 32) {
+              const ovTop = Math.max(a.y, b.y);
+              const ovBot = Math.min(a.y + a.height, b.y + b.height);
+              if (ovBot - ovTop > 40) {
+                const cx = Math.round(a.x + a.width + gapX / 2);
+                const sig = `v-${room.id}-${Math.round(cx / 6)}-${Math.round(ovTop / 12)}`;
+                if (!seenV.has(sig)) {
+                  seenV.add(sig);
+                  const h = ovBot - ovTop;
+                  handles.push({
+                    key: `rdiv-v-${room.id}-${idA}-${idB}`,
+                    axis: "x",
+                    winId: idA,
+                    startBox: a,
+                    hit: { x: cx - 8, y: ovTop + 6, width: 16, height: Math.max(24, h - 12) },
+                    bar: { x: cx - 1, y: Math.round(ovTop + h / 2 - 26), width: 2, height: 52 },
+                  });
+                }
+              }
+            }
+            // Adjacent vertical pair (horizontal ns-resize divider between A's bottom & B's top)
+            const gapY = b.y - (a.y + a.height);
+            if (gapY >= -2 && gapY <= 32) {
+              const ovL = Math.max(a.x, b.x);
+              const ovR = Math.min(a.x + a.width, b.x + b.width);
+              if (ovR - ovL > 40) {
+                const cy = Math.round(a.y + a.height + gapY / 2);
+                const sig = `h-${room.id}-${Math.round(cy / 6)}-${Math.round(ovL / 12)}`;
+                if (!seenH.has(sig)) {
+                  seenH.add(sig);
+                  const w = ovR - ovL;
+                  handles.push({
+                    key: `rdiv-h-${room.id}-${idA}-${idB}`,
+                    axis: "y",
+                    winId: idA,
+                    startBox: a,
+                    hit: { x: ovL + 6, y: cy - 8, width: Math.max(24, w - 12), height: 16 },
+                    bar: { x: Math.round(ovL + w / 2 - 26), y: cy - 1, width: 52, height: 2 },
+                  });
+                }
+              }
+            }
+          }
+          // For Niri rooms: also allow dragging the right edge of the last column cleanly
+          if (room.world.kind === "niri" && a.x + a.width <= roomRect.x + roomRect.width + 20) {
+            const edgeX = Math.round(a.x + a.width + 4);
+            const sig = `v-${room.id}-${Math.round(edgeX / 6)}-${Math.round(a.y / 12)}`;
+            if (!seenV.has(sig)) {
+              seenV.add(sig);
+              handles.push({
+                key: `rdiv-niri-r-${room.id}-${idA}`,
+                axis: "x",
+                winId: idA,
+                startBox: a,
+                hit: { x: edgeX - 8, y: a.y + 8, width: 16, height: Math.max(24, a.height - 16) },
+                bar: { x: edgeX - 1, y: Math.round(a.y + a.height / 2 - 24), width: 2, height: 48 },
+              });
+            }
+          }
+        }
+
+        return (
+          <Group key={`room-divs-${room.id}`}>
+            {handles.map((h) => {
+              const active = hoveredDividerKey === h.key || draggingDividerKey === h.key;
+              return (
+                <Group key={h.key}>
+                  <Rect
+                    x={h.axis === "x" ? h.bar.x - (active ? 1 : 0) : h.bar.x - (active ? 12 : 0)}
+                    y={h.axis === "y" ? h.bar.y - (active ? 1 : 0) : h.bar.y - (active ? 12 : 0)}
+                    width={h.axis === "x" ? (active ? 4 : 2) : h.bar.width + (active ? 24 : 0)}
+                    height={h.axis === "y" ? (active ? 4 : 2) : h.bar.height + (active ? 24 : 0)}
+                    radius={sharp ? 0 : 2}
+                    fill={active ? pal.primary : `${pal.outline}80`}
+                    opacity={active ? 1 : 0.55}
+                    interactive={false}
+                    transition={draggingDividerKey !== null ? instant : rice.motion.snappy}
+                  />
+                  <Rect
+                    {...h.hit}
+                    fill="#ffffff01"
+                    cursor={h.axis === "x" ? "ew-resize" : "ns-resize"}
+                    draggable
+                    onPointerEnter={() => setHoveredDividerKey(h.key)}
+                    onPointerLeave={() => {
+                      if (draggingDividerKey !== h.key) setHoveredDividerKey((cur) => (cur === h.key ? null : cur));
+                    }}
+                    onDragStart={() => {
+                      focus(h.winId);
+                      setDraggingDividerKey(h.key);
+                      roomDividerRef.current = {
+                        winId: h.winId,
+                        axis: h.axis,
+                        origin: h.axis === "x" ? h.hit.x : h.hit.y,
+                        startBox: h.startBox,
+                      };
+                    }}
+                    onDrag={({ x, y }: StageDragEvent) => {
+                      const st = roomDividerRef.current;
+                      if (!st) return;
+                      if (st.axis === "x") {
+                        const nw = Math.max(220, Math.round(st.startBox.width + (x - st.origin)));
+                        rooms.resize(st.winId, { ...st.startBox, width: nw });
+                      } else {
+                        const nh = Math.max(160, Math.round(st.startBox.height + (y - st.origin)));
+                        rooms.resize(st.winId, { ...st.startBox, height: nh });
+                      }
+                    }}
+                    onDragEnd={({ x, y }: StageDragEvent) => {
+                      const st = roomDividerRef.current;
+                      if (st) {
+                        if (st.axis === "x") {
+                          const nw = Math.max(220, Math.round(st.startBox.width + (x - st.origin)));
+                          rooms.resize(st.winId, { ...st.startBox, width: nw });
+                        } else {
+                          const nh = Math.max(160, Math.round(st.startBox.height + (y - st.origin)));
+                          rooms.resize(st.winId, { ...st.startBox, height: nh });
+                        }
+                      }
+                      roomDividerRef.current = null;
+                      setDraggingDividerKey(null);
+                      setHoveredDividerKey(null);
+                    }}
+                  />
+                </Group>
+              );
+            })}
+          </Group>
+        );
+      })}
+
       {/* Selection Boxes, Selected Rings, Stack Pills & Drop Targets */}
       <Selection
         places={shown}
@@ -986,7 +1266,7 @@ export function CanvasWorldView({
         );
       })()}
 
-      {/* Screen-Pinned Minimap & Canvas HUD Pill (hides HUD pill when inside a room so RoomTouchBar shines!) */}
+      {/* Screen-Pinned Minimap & Themed Bottom HUD Pill (Canvas HUD or Entered-Room HUD — 100% shell-themed!) */}
       {!overviewOpen && (
         <Screen output={output.name}>
           <CanvasMinimap
@@ -998,7 +1278,42 @@ export function CanvasWorldView({
             showpiecePlaces={extraMinimap}
             focusedId={focused}
           />
-          {rooms.entered === null && (
+          {enteredRoom ? (() => {
+            const niriState = enteredRoom.world.kind === "niri" ? enteredRoom.world.state : undefined;
+            const mon = niriState?.monitors[roomOutput];
+            const activeWs = mon?.workspaces[mon.active];
+            const activeCol = activeWs?.columns[activeWs.active];
+            const stackedInCol = (activeCol?.tiles.length ?? 0) > 1;
+            const runNiri = (action: NiriAction) => {
+              const next = rooms.act(enteredRoom.id, { kind: "niri", action });
+              if (next !== null) focus(next);
+            };
+            return (
+              <CanvasRoomHudPill
+                output={output}
+                insets={insets}
+                rice={rice}
+                pal={pal}
+                kind={niriState ? "niri" : "hypr"}
+                colIndex={(activeWs?.active ?? 0) + 1}
+                colCount={Math.max(1, activeWs?.columns.length ?? 1)}
+                wsIndex={(mon?.active ?? 0) + 1}
+                wsCount={Math.max(1, mon?.workspaces.length ?? 1)}
+                stackedInCol={stackedInCol}
+                onToggleHyprLayout={() => roomKey("T")}
+                onNiriPrevCol={() => runNiri({ type: "focusColumn", to: "left" })}
+                onNiriNextCol={() => runNiri({ type: "focusColumn", to: "right" })}
+                onNiriPrevWs={() => runNiri({ type: "focusWorkspaceRelative", direction: -1, output: roomOutput })}
+                onNiriNextWs={() => runNiri({ type: "focusWorkspaceRelative", direction: 1, output: roomOutput })}
+                onNiriPresetWidth={() => runNiri({ type: "presetWidth", direction: 1 })}
+                onNiriToggleStack={() => runNiri(stackedInCol ? { type: "expel" } : { type: "consume" })}
+                onLeaveRoom={() => {
+                  rooms.leave();
+                  onSay({ label: "Back on Infinite Canvas", dot: "off" });
+                }}
+              />
+            );
+          })() : (
             <CanvasHudPill
               output={output}
               insets={insets}
@@ -1021,9 +1336,6 @@ export function CanvasWorldView({
           )}
         </Screen>
       )}
-
-      {/* Entered Room Touch/Action Dock (columns, workspaces, layout toggle, Leave!) */}
-      <RoomTouchBar rooms={rooms} output={output} onToggleHyprLayout={() => roomKey("T")} />
 
       {/* Native Pointer, Wheel & Touchpad Bindings */}
       {dragModifiers.map((modifiers) => (

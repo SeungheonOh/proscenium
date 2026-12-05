@@ -8,6 +8,7 @@
 #include <wlr/render/dmabuf.h>
 #include <wlr/util/log.h>
 
+#include "instances.h"
 #include "shader.h"
 #include "util.h"
 
@@ -31,18 +32,20 @@ static const char vertex_shader[] =
     "}\n";
 
 /*
- * Rounded clip mask evaluated in GL window pixels (buffer pixels offset by origin).
- * Matches boxPaint's continuous squircle corner blend so clipped children conform
- * smoothly to rounded parent containers.
+ * Nested rounded clip masks (up to 2 levels) evaluated in GL window pixels (buffer pixels
+ * offset by origin). Matches boxPaint's continuous squircle corner blend so nested clipped
+ * children conform smoothly to both outer and inner rounded containers.
  */
 #define ROUND_CLIP_GLSL                                                                            \
     "uniform vec4 u_clip_rect;\n"                                                                  \
     "uniform float u_clip_radius;\n"                                                               \
-    "float stage_round_clip() {\n"                                                                 \
-    "  if (u_clip_radius <= 0.0) return 1.0;\n"                                                    \
-    "  vec2 half_size = u_clip_rect.zw * 0.5;\n"                                                   \
-    "  vec2 p = gl_FragCoord.xy - (u_clip_rect.xy + half_size);\n"                                 \
-    "  float r = min(u_clip_radius, min(half_size.x, half_size.y));\n"                             \
+    "uniform vec4 u_clip_rect2;\n"                                                                 \
+    "uniform float u_clip_radius2;\n"                                                              \
+    "float stage_round_clip_one(vec4 rect, float rad) {\n"                                         \
+    "  if (rad <= 0.0) return 1.0;\n"                                                              \
+    "  vec2 half_size = rect.zw * 0.5;\n"                                                          \
+    "  vec2 p = gl_FragCoord.xy - (rect.xy + half_size);\n"                                        \
+    "  float r = min(rad, min(half_size.x, half_size.y));\n"                                       \
     "  float roundness = clamp(r / max(min(half_size.x, half_size.y), 1e-4), 0.0, 1.0);\n"         \
     "  float exp_p = mix(2.8, 2.0, smoothstep(0.65, 1.0, roundness));\n"                           \
     "  vec2 q = abs(p) - half_size + r;\n"                                                         \
@@ -52,6 +55,11 @@ static const char vertex_shader[] =
     "    : pow(pow(max(pos.x, 1e-6), exp_p) + pow(max(pos.y, 1e-6), exp_p), 1.0 / exp_p);\n"       \
     "  float d = min(max(q.x, q.y), 0.0) + corner_d - r;\n"                                        \
     "  return clamp(0.5 - d, 0.0, 1.0);\n"                                                         \
+    "}\n"                                                                                          \
+    "float stage_round_clip() {\n"                                                                 \
+    "  float c = stage_round_clip_one(u_clip_rect, u_clip_radius);\n"                              \
+    "  if (u_clip_radius2 > 0.0) c *= stage_round_clip_one(u_clip_rect2, u_clip_radius2);\n"       \
+    "  return c;\n"                                                                                \
     "}\n"
 
 /*
@@ -144,8 +152,12 @@ static const char glyph_fragment[] =
     "uniform sampler2D u_texture;\n"
     ROUND_CLIP_GLSL
     "void main() {\n"
-    "  vec4 texel = texture2D(u_texture, v_uv);\n"
     "  float clip = stage_round_clip();\n"
+    "  if (v_tint > 1.5) {\n"
+    "    gl_FragColor = v_color * clip;\n"
+    "    return;\n"
+    "  }\n"
+    "  vec4 texel = texture2D(u_texture, v_uv);\n"
     "  if (v_tint > 0.5) {\n"
     "    float alpha = max(v_color.a, 1e-4);\n"
     "    vec3 rgb = v_color.rgb / alpha;\n"
@@ -156,6 +168,84 @@ static const char glyph_fragment[] =
     "  } else {\n"
     "    gl_FragColor = texel * (v_color.a * clip);\n"
     "  }\n"
+    "}\n";
+
+/*
+ * Hardware-instanced rounded SDF quads: one unit quad + persistent per-instance VBO
+ * (a_rect, a_fill, a_style) drawn via glDrawElementsInstanced. Evaluates crisp
+ * zoom-invariant anti-aliased rounded corners, hairline borders, and optional
+ * GPU-side independent color breathing with zero CPU vertex writes per frame.
+ */
+static const char instanced_vertex_shader[] =
+    "attribute vec2 a_corner;\n"
+    "attribute vec4 a_rect;\n"
+    "attribute vec4 a_fill;\n"
+    "attribute vec4 a_style;\n"
+    "uniform vec2 u_viewport;\n"
+    "uniform vec4 u_row_x;\n"
+    "uniform vec4 u_row_y;\n"
+    "uniform vec4 u_row_w;\n"
+    "uniform float pixel;\n"
+    "uniform float time;\n"
+    "uniform float u_pulse;\n"
+    "varying vec2 v_local;\n"
+    "varying vec2 v_size;\n"
+    "varying vec4 v_fill;\n"
+    "varying vec2 v_style;\n"
+    "void main() {\n"
+    "  float pad = pixel;\n"
+    "  vec2 sz = max(a_rect.zw, vec2(0.0));\n"
+    "  vec2 loc = mix(vec2(-pad), sz + vec2(pad), a_corner);\n"
+    "  vec3 pt = vec3(a_rect.xy + loc, 1.0);\n"
+    "  vec3 pos = vec3(dot(u_row_x.xyz, pt), dot(u_row_y.xyz, pt), dot(u_row_w.xyz, pt));\n"
+    "  gl_Position = vec4(pos.xy / u_viewport * 2.0 - pos.z, 0.0, pos.z);\n"
+    "  v_local = loc;\n"
+    "  v_size = sz;\n"
+    "  vec3 rgb = a_fill.rgb;\n"
+    "  if (u_pulse > 0.0) {\n"
+    "    float breath = 0.5 + 0.5 * sin(time * u_pulse + a_style.z);\n"
+    "    float shift = 0.5 + 0.5 * sin(time * (u_pulse * 0.63) + a_style.z * 1.4 + a_style.w * 6.28318);\n"
+    "    vec3 alt = mix(rgb.bgr, vec3(rgb.g, rgb.b, rgb.r), 0.5) * 0.90 + vec3(0.06);\n"
+    "    rgb = clamp(mix(rgb, alt, shift * 0.24) * mix(0.84, 1.18, breath), 0.0, 1.0);\n"
+    "  }\n"
+    "  v_fill = vec4(rgb, a_fill.a);\n"
+    "  v_style = a_style.xy;\n"
+    "}\n";
+
+static const char instanced_fragment_shader[] =
+    "precision highp float;\n"
+    "varying vec2 v_local;\n"
+    "varying vec2 v_size;\n"
+    "varying vec4 v_fill;\n"
+    "varying vec2 v_style;\n"
+    "uniform float u_opacity;\n"
+    "uniform float pixel;\n"
+    "uniform vec4 u_border_color;\n"
+    ROUND_CLIP_GLSL
+    "void main() {\n"
+    "  vec2 hs = v_size * 0.5;\n"
+    "  vec2 p = v_local - hs;\n"
+    "  float r = min(v_style.x, min(hs.x, hs.y));\n"
+    "  vec2 q = abs(p) - hs + vec2(r);\n"
+    "  float d = min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;\n"
+    "  float aa = max(pixel, 1e-4);\n"
+    "  float cov = clamp(0.5 - d / aa, 0.0, 1.0);\n"
+    "  if (cov <= 0.0) discard;\n"
+    "  vec4 col = vec4(v_fill.rgb * v_fill.a, v_fill.a);\n"
+    "  float min_px = min(v_size.x, v_size.y) / aa;\n"
+    "  if (min_px > 12.0) {\n"
+    "    float sheen = clamp((0.5 - (v_local.y / max(v_size.y, 1.0))) * 0.14, 0.0, 0.08);\n"
+    "    col.rgb += sheen * col.a;\n"
+    "  }\n"
+    "  float bw = v_style.y;\n"
+    "  if (bw > 0.0 && u_border_color.a > 0.0 && min_px > 4.0) {\n"
+    "    float eff_bw = max(bw, aa * 0.9);\n"
+    "    float inner = clamp(0.5 - (d + eff_bw) / aa, 0.0, 1.0);\n"
+    "    float bmix = clamp(1.0 - inner, 0.0, 1.0);\n"
+    "    vec4 bpre = vec4(u_border_color.rgb * u_border_color.a, u_border_color.a);\n"
+    "    col = bpre * bmix + col * (1.0 - bmix * bpre.a);\n"
+    "  }\n"
+    "  gl_FragColor = col * (cov * u_opacity * stage_round_clip());\n"
     "}\n";
 
 /*
@@ -245,9 +335,12 @@ static const struct shader passthrough_effect = {
 #define GLYPH_STRIDE 10
 /* Floats a batch of paints holds before it is drawn: 4 MB. */
 #define BATCH_FLOATS (1 << 20)
-/* Buffer pixels a paint covers at most to be batched. Varyings cost the GPU per pixel what
- * uniforms do not, so a paint much bigger than this costs more batched than drawn alone. */
-#define BATCH_PIXELS (128 * 128)
+/* Max quads per single indexed glDrawElements call (65536 vertices fit in GL_UNSIGNED_SHORT). */
+#define BATCH_QUAD_INDEX_MAX 16384
+/* Buffer pixels a paint covers at most to be batched. Batching up to 2048x2048 keeps cards,
+ * tables, code blocks, panels, buttons, and borders inside one batched GPU shader program
+ * without glUseProgram / uniform-upload ping-pong. */
+#define BATCH_PIXELS (2048 * 2048)
 /* Floats of a batch above which it is drawn from a buffer rather than client memory: 32 KB. */
 #define BATCH_CLIENT_FLOATS 8192
 /* What a batched paint's vertex holds beyond its values: buffer position and local position. */
@@ -290,6 +383,10 @@ enum uniform {
     U_OUTPUT_SIZE,
     U_CLIP_RECT,
     U_CLIP_RADIUS,
+    U_CLIP_RECT2,
+    U_CLIP_RADIUS2,
+    U_PULSE,
+    U_BORDER_COLOR,
     UNIFORM_COUNT,
 };
 
@@ -326,6 +423,10 @@ static const char *const uniform_names[UNIFORM_COUNT] = {
     [U_OUTPUT_SIZE] = "output_size",
     [U_CLIP_RECT] = "u_clip_rect",
     [U_CLIP_RADIUS] = "u_clip_radius",
+    [U_CLIP_RECT2] = "u_clip_rect2",
+    [U_CLIP_RADIUS2] = "u_clip_radius2",
+    [U_PULSE] = "u_pulse",
+    [U_BORDER_COLOR] = "u_border_color",
 };
 
 /*
@@ -410,6 +511,17 @@ struct atlas_page {
     GLuint texture;
 };
 
+struct instance_vbo {
+    GLuint vbo;
+    uint64_t generation;
+    uint32_t count;
+    double used;
+};
+
+typedef void (*draw_elements_instanced_fn)(GLenum mode, GLsizei count, GLenum type,
+                                           const void *indices, GLsizei instancecount);
+typedef void (*vertex_attrib_divisor_fn)(GLuint index, GLuint divisor);
+
 enum batch_kind {
     BATCH_PAINTS,
     BATCH_GLYPHS,
@@ -447,9 +559,7 @@ struct renderer {
     int origin_x, origin_y;
     /* Buffer-space scissor of the damage rectangle being repainted. */
     int scissor[4];
-    bool clip_round;
-    struct box clip_box;
-    double clip_radius;
+    struct render_round_clips round_clips;
     int effect_depth;
     struct vec rasters, mipmaps; /* struct slot_entry */
     struct vec blur_chains;      /* struct blur_chain */
@@ -465,10 +575,14 @@ struct renderer {
     struct shaded *batch_shaded;
     int batch_page;
     int batch_vertices, batch_stride;
+    bool batch_indexed;
+    bool attrs_unbatched;
     float *batch;
     size_t batch_capacity;
     /* The buffer a batch is drawn from: one copy, where client arrays are copied per attribute. */
     GLuint batch_buffer;
+    /* Shared static GL_ELEMENT_ARRAY_BUFFER for 4-vertex indexed quads (cuts vertex bandwidth 33%). */
+    GLuint quad_ebo;
     /* The glScissor box last set, valid while SCISSOR_SET. */
     int gl_scissor[4];
     bool scissor_set;
@@ -478,6 +592,12 @@ struct renderer {
     struct program glyph_program;
     struct atlas_page pages[ATLAS_PAGES];
     int page_count;
+    /* Hardware-instanced quads: program, shared unit quad, and persistent per-slot VBOs. */
+    struct program instanced_program;
+    GLuint unit_quad_vbo;
+    struct vec instance_vbos; /* struct slot_entry -> struct instance_vbo * */
+    draw_elements_instanced_fn draw_elements_instanced;
+    vertex_attrib_divisor_fn vertex_attrib_divisor;
 };
 
 const double RENDER_FULL_UV[8] = {0, 0, 1, 0, 0, 1, 1, 1};
@@ -634,14 +754,23 @@ static void use(struct renderer *renderer, struct program *p) {
         renderer->current = p->handle;
     }
     set_2f(p, U_VIEWPORT, renderer->viewport_width, renderer->viewport_height);
-    if (renderer->clip_round) {
-        set_4f(p, U_CLIP_RECT, renderer->clip_box.x - renderer->origin_x,
-               renderer->clip_box.y - renderer->origin_y, renderer->clip_box.width,
-               renderer->clip_box.height);
-        set_1f(p, U_CLIP_RADIUS, renderer->clip_radius);
+    if (renderer->round_clips.count >= 1) {
+        const struct box *b0 = &renderer->round_clips.box[0];
+        set_4f(p, U_CLIP_RECT, b0->x - renderer->origin_x, b0->y - renderer->origin_y, b0->width,
+               b0->height);
+        set_1f(p, U_CLIP_RADIUS, renderer->round_clips.radius[0]);
     } else {
         set_4f(p, U_CLIP_RECT, 0, 0, 0, 0);
         set_1f(p, U_CLIP_RADIUS, 0);
+    }
+    if (renderer->round_clips.count >= 2) {
+        const struct box *b1 = &renderer->round_clips.box[1];
+        set_4f(p, U_CLIP_RECT2, b1->x - renderer->origin_x, b1->y - renderer->origin_y, b1->width,
+               b1->height);
+        set_1f(p, U_CLIP_RADIUS2, renderer->round_clips.radius[1]);
+    } else {
+        set_4f(p, U_CLIP_RECT2, 0, 0, 0, 0);
+        set_1f(p, U_CLIP_RADIUS2, 0);
     }
 }
 
@@ -982,6 +1111,23 @@ struct renderer *render_create(void) {
     vec_init(&renderer->blur_chains, sizeof(struct blur_chain));
     vec_init(&renderer->effect_targets, sizeof(struct effect_target));
     vec_init(&renderer->buffer_targets, sizeof(struct buffer_target));
+    vec_init(&renderer->instance_vbos, sizeof(struct slot_entry));
+    renderer->draw_elements_instanced =
+        (draw_elements_instanced_fn)eglGetProcAddress("glDrawElementsInstanced");
+    if (!renderer->draw_elements_instanced)
+        renderer->draw_elements_instanced =
+            (draw_elements_instanced_fn)eglGetProcAddress("glDrawElementsInstancedEXT");
+    if (!renderer->draw_elements_instanced)
+        renderer->draw_elements_instanced =
+            (draw_elements_instanced_fn)eglGetProcAddress("glDrawElementsInstancedANGLE");
+    renderer->vertex_attrib_divisor =
+        (vertex_attrib_divisor_fn)eglGetProcAddress("glVertexAttribDivisor");
+    if (!renderer->vertex_attrib_divisor)
+        renderer->vertex_attrib_divisor =
+            (vertex_attrib_divisor_fn)eglGetProcAddress("glVertexAttribDivisorEXT");
+    if (!renderer->vertex_attrib_divisor)
+        renderer->vertex_attrib_divisor =
+            (vertex_attrib_divisor_fn)eglGetProcAddress("glVertexAttribDivisorANGLE");
     renderer->viewport_width = renderer->viewport_height = 1;
     const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
     PFNGLMAXSHADERCOMPILERTHREADSKHRPROC compiler_threads =
@@ -1007,6 +1153,8 @@ struct renderer *render_create(void) {
                   texture_prelude, texture_main);
     static const char *const glyph_attributes[] = {"a_position", "a_uv", "a_color", "a_tint",
                                                    NULL};
+    static const char *const instanced_attributes[] = {"a_corner", "a_rect", "a_fill", "a_style",
+                                                       NULL};
     struct {
         struct program *program;
         const char *vertex, *fragment;
@@ -1016,6 +1164,8 @@ struct renderer *render_create(void) {
         {&renderer->blur_down, vertex_shader, blur_down_fragment, shared_attributes},
         {&renderer->blur_up, vertex_shader, blur_up_fragment, shared_attributes},
         {&renderer->glyph_program, glyph_vertex_shader, glyph_fragment, glyph_attributes},
+        {&renderer->instanced_program, instanced_vertex_shader, instanced_fragment_shader,
+         instanced_attributes},
     };
     /* Every program is started before any is waited for, so they build together. */
     struct build builds[ARRAY_LENGTH(programs) + 1];
@@ -1070,24 +1220,35 @@ static void destroy_blur_chain(struct blur_chain *chain) {
     for (int i = 0; i < chain->count; i++) render_target_destroy(chain->levels[i]);
 }
 
+static void destroy_instance_vbo(struct instance_vbo *ivbo) {
+    if (!ivbo) return;
+    if (ivbo->vbo) glDeleteBuffers(1, &ivbo->vbo);
+    free(ivbo);
+}
+
 void render_destroy(struct renderer *renderer) {
     if (!renderer) return;
     struct program *programs[] = {&renderer->texture, &renderer->external, &renderer->blur_down,
-                                  &renderer->blur_up, &renderer->glyph_program};
+                                  &renderer->blur_up, &renderer->glyph_program,
+                                  &renderer->instanced_program};
     for (size_t i = 0; i < ARRAY_LENGTH(programs); i++) destroy_program(programs[i]);
     destroy_shaded(renderer->passthrough);
     VEC_FOR(&renderer->rasters, struct slot_entry, entry) destroy_raster(entry->value);
     VEC_FOR(&renderer->mipmaps, struct slot_entry, entry) destroy_mipmap(entry->value);
+    VEC_FOR(&renderer->instance_vbos, struct slot_entry, entry) destroy_instance_vbo(entry->value);
     VEC_FOR(&renderer->blur_chains, struct blur_chain, chain) destroy_blur_chain(chain);
     VEC_FOR(&renderer->effect_targets, struct effect_target, target) {
         render_target_destroy(target->target);
     }
     vec_finish(&renderer->rasters);
     vec_finish(&renderer->mipmaps);
+    vec_finish(&renderer->instance_vbos);
     vec_finish(&renderer->blur_chains);
     vec_finish(&renderer->effect_targets);
     free(renderer->batch);
     if (renderer->batch_buffer) glDeleteBuffers(1, &renderer->batch_buffer);
+    if (renderer->quad_ebo) glDeleteBuffers(1, &renderer->quad_ebo);
+    if (renderer->unit_quad_vbo) glDeleteBuffers(1, &renderer->unit_quad_vbo);
     for (int i = 0; i < renderer->page_count; i++) gl_delete_texture(renderer->pages[i].texture);
     while (renderer->buffer_targets.length)
         render_forget_buffer(renderer,
@@ -1200,9 +1361,36 @@ static void point_attributes(struct renderer *renderer) {
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, renderer->vertices);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, renderer->vertices + 3);
     glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, renderer->vertices + 5);
+    renderer->attrs_unbatched = true;
 }
 
-/* Draw what is batched so far, as one draw, and point the attributes back. */
+static void ensure_unbatched_attributes(struct renderer *renderer) {
+    if (!renderer->attrs_unbatched) point_attributes(renderer);
+}
+
+static GLuint ensure_quad_ebo(struct renderer *renderer) {
+    if (renderer->quad_ebo) return renderer->quad_ebo;
+    uint16_t *indices = xmalloc((size_t)BATCH_QUAD_INDEX_MAX * 6 * sizeof(uint16_t));
+    for (int q = 0; q < BATCH_QUAD_INDEX_MAX; q++) {
+        uint16_t base = (uint16_t)(q * 4);
+        indices[q * 6 + 0] = (uint16_t)(base + 0);
+        indices[q * 6 + 1] = (uint16_t)(base + 1);
+        indices[q * 6 + 2] = (uint16_t)(base + 2);
+        indices[q * 6 + 3] = (uint16_t)(base + 1);
+        indices[q * 6 + 4] = (uint16_t)(base + 3);
+        indices[q * 6 + 5] = (uint16_t)(base + 2);
+    }
+    glGenBuffers(1, &renderer->quad_ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, renderer->quad_ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                 (GLsizeiptr)((size_t)BATCH_QUAD_INDEX_MAX * 6 * sizeof(uint16_t)), indices,
+                 GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    free(indices);
+    return renderer->quad_ebo;
+}
+
+/* Draw what is batched so far, as one draw; unbatched attributes are restored lazily. */
 static void flush_batch(struct renderer *renderer) {
     if (!renderer->batch_vertices) return;
     bool glyphs = renderer->batch_kind == BATCH_GLYPHS;
@@ -1218,6 +1406,7 @@ static void flush_batch(struct renderer *renderer) {
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(floats * sizeof(float)), renderer->batch,
                      GL_STREAM_DRAW);
     } else {
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
         base = (uintptr_t)renderer->batch;
     }
     /* Attributes point at offsets into the bound buffer, or into the batch itself. */
@@ -1229,7 +1418,10 @@ static void flush_batch(struct renderer *renderer) {
         glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, bytes, AT_FLOAT(5));
         glEnableVertexAttribArray(3);
         glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, bytes, AT_FLOAT(9));
-        glBindTexture(GL_TEXTURE_2D, renderer->pages[renderer->batch_page].texture);
+        GLuint tex = (renderer->batch_page >= 0 && renderer->batch_page < renderer->page_count)
+                         ? renderer->pages[renderer->batch_page].texture
+                         : 0;
+        glBindTexture(GL_TEXTURE_2D, tex);
         data = 2;
     }
     /* Values from attribute 2 on, which unbatched draws read as texture coordinates. */
@@ -1239,9 +1431,15 @@ static void flush_batch(struct renderer *renderer) {
                               AT_FLOAT(BATCH_GEOMETRY + 4 * k));
     }
 #undef AT_FLOAT
-    glDrawArrays(GL_TRIANGLES, 0, renderer->batch_vertices);
+    if (renderer->batch_indexed) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ensure_quad_ebo(renderer));
+        glDrawElements(GL_TRIANGLES, (renderer->batch_vertices / 4) * 6, GL_UNSIGNED_SHORT, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    } else {
+        glDrawArrays(GL_TRIANGLES, 0, renderer->batch_vertices);
+    }
     for (int k = 1; k < data; k++) glDisableVertexAttribArray((GLuint)(2 + k));
-    point_attributes(renderer);
+    renderer->attrs_unbatched = false;
     renderer->batch_vertices = 0;
 }
 
@@ -1270,10 +1468,12 @@ static void pack_batch_values(const struct render_shading *shading, double opaci
 /* Room for COUNT more vertices of STRIDE floats in a batch of KIND, of PROGRAM's paints
  * or of PAGE's glyphs; a batch of anything else is drawn first. */
 static float *batch_reserve(struct renderer *renderer, enum batch_kind kind, struct shaded *program,
-                            int page, int stride, int count) {
+                            int page, int stride, int count, bool indexed) {
     if (renderer->batch_vertices &&
         (renderer->batch_kind != kind || renderer->batch_shaded != program ||
          renderer->batch_page != page || renderer->batch_stride != stride ||
+         renderer->batch_indexed != indexed ||
+         (indexed && renderer->batch_vertices + count > BATCH_QUAD_INDEX_MAX * 4) ||
          (size_t)(renderer->batch_vertices + count) * stride > BATCH_FLOATS))
         flush_batch(renderer);
     size_t need = (size_t)(renderer->batch_vertices + count) * stride;
@@ -1287,17 +1487,35 @@ static float *batch_reserve(struct renderer *renderer, enum batch_kind kind, str
     renderer->batch_shaded = program;
     renderer->batch_page = page;
     renderer->batch_stride = stride;
+    renderer->batch_indexed = indexed;
     float *out = renderer->batch + (size_t)renderer->batch_vertices * stride;
     renderer->batch_vertices += count;
     return out;
 }
 
-/* Add the COUNT vertices just put in the renderer's vertices to the batch of SHADED's
- * paints, each followed by COMPONENTS VALUES; a batch of another program is drawn first. */
+/* Add a 4-vertex indexed quad of SHADED's paint directly into the batch without copying through
+ * renderer->vertices; cuts CPU vertex writes and GPU vertex shader work by 33%. */
+static void batch_paint_quad(struct renderer *renderer, struct shaded *shaded, struct mat3 t,
+                             struct box box, const float *values, int components) {
+    int stride = BATCH_GEOMETRY + components;
+    float *out = batch_reserve(renderer, BATCH_PAINTS, shaded, 0, stride, 4, true);
+    for (int corner = 0; corner < 4; corner++, out += stride) {
+        double x = corner & 1 ? box.x + box.width : box.x;
+        double y = corner >= 2 ? box.y + box.height : box.y;
+        out[0] = (float)(t.a * x + t.c * y + t.e);
+        out[1] = (float)(t.b * x + t.d * y + t.f);
+        out[2] = (float)(t.g * x + t.h * y + t.i);
+        out[3] = (float)x;
+        out[4] = (float)y;
+        memcpy(out + BATCH_GEOMETRY, values, components * sizeof(float));
+    }
+}
+
+/* Add the COUNT non-indexed vertices (e.g. holed rings) in renderer->vertices to SHADED's batch. */
 static void batch_paint(struct renderer *renderer, struct shaded *shaded, const float *values,
                         int components, int count) {
     int stride = BATCH_GEOMETRY + components;
-    float *out = batch_reserve(renderer, BATCH_PAINTS, shaded, 0, stride, count);
+    float *out = batch_reserve(renderer, BATCH_PAINTS, shaded, 0, stride, count, false);
     const float *in = renderer->vertices;
     for (int i = 0; i < count; i++, out += stride, in += 7) {
         memcpy(out, in, BATCH_GEOMETRY * sizeof(float));
@@ -1339,8 +1557,7 @@ void render_draw_glyph(struct renderer *renderer, int page, int gx, int gy, int 
                        bool colored, struct mat3 t, struct box box, const float color[4]) {
     /* A glyph's page was uploaded to before it is drawn from. */
     if (!width || !height || page < 0 || page >= renderer->page_count) return;
-    float *out = batch_reserve(renderer, BATCH_GLYPHS, NULL, page, GLYPH_STRIDE, 6);
-    static const int corners[6] = {0, 1, 2, 1, 3, 2};
+    float *out = batch_reserve(renderer, BATCH_GLYPHS, NULL, page, GLYPH_STRIDE, 4, true);
     /* One empty texel around the glyph: drawn scaled, its edge fades into it. */
     double texel_x = box.width / width, texel_y = box.height / height;
     box = (struct box){box.x - texel_x, box.y - texel_y, box.width + 2 * texel_x,
@@ -1348,9 +1565,8 @@ void render_draw_glyph(struct renderer *renderer, int page, int gx, int gy, int 
     float u0 = (float)(gx - 1) / ATLAS_SIZE, v0 = (float)(gy - 1) / ATLAS_SIZE;
     float u1 = (float)(gx + width + 1) / ATLAS_SIZE;
     float v1 = (float)(gy + height + 1) / ATLAS_SIZE;
-    float tint = colored ? 0 : 1;
-    for (int i = 0; i < 6; i++, out += GLYPH_STRIDE) {
-        int corner = corners[i];
+    float tint = colored ? 0.0f : 1.0f;
+    for (int corner = 0; corner < 4; corner++, out += GLYPH_STRIDE) {
         double x = corner & 1 ? box.x + box.width : box.x;
         double y = corner >= 2 ? box.y + box.height : box.y;
         out[0] = (float)(t.a * x + t.c * y + t.e);
@@ -1360,6 +1576,27 @@ void render_draw_glyph(struct renderer *renderer, int page, int gx, int gy, int 
         out[4] = corner >= 2 ? v1 : v0;
         memcpy(out + 5, color, 4 * sizeof(float));
         out[9] = tint;
+    }
+}
+
+void render_draw_glyph_solid(struct renderer *renderer, struct mat3 t, struct box box,
+                             const float color[4]) {
+    if (!(box.width > 0 && box.height > 0)) return;
+    /* Piggyback on the active glyph batch's page so solid decorations never trigger a flush. */
+    int page = (renderer->batch_vertices && renderer->batch_kind == BATCH_GLYPHS)
+                   ? renderer->batch_page
+                   : 0;
+    float *out = batch_reserve(renderer, BATCH_GLYPHS, NULL, page, GLYPH_STRIDE, 4, true);
+    for (int corner = 0; corner < 4; corner++, out += GLYPH_STRIDE) {
+        double x = corner & 1 ? box.x + box.width : box.x;
+        double y = corner >= 2 ? box.y + box.height : box.y;
+        out[0] = (float)(t.a * x + t.c * y + t.e);
+        out[1] = (float)(t.b * x + t.d * y + t.f);
+        out[2] = (float)(t.g * x + t.h * y + t.i);
+        out[3] = 0.0f;
+        out[4] = 0.0f;
+        memcpy(out + 5, color, 4 * sizeof(float));
+        out[9] = 2.0f;
     }
 }
 
@@ -1374,9 +1611,7 @@ void render_begin_frame(struct renderer *renderer, int width, int height) {
     renderer->viewport_height = height;
     renderer->origin_x = renderer->origin_y = 0;
     renderer->effect_depth = 0;
-    renderer->clip_round = false;
-    renderer->clip_box = (struct box){0};
-    renderer->clip_radius = 0;
+    renderer->round_clips = (struct render_round_clips){0};
     /* Without the render thread, wlroots draws with programs, and sets scissors, of its own
      * between frames in this context. */
     renderer->current = 0;
@@ -1415,16 +1650,26 @@ void render_set_scissor(struct renderer *renderer, int x, int y, int width, int 
     glScissor(box[0], box[1], box[2], box[3]);
 }
 
-void render_set_clip_round(struct renderer *renderer, bool active, struct box box, double radius) {
-    active = active && radius > 0.0 && box.width > 0.0 && box.height > 0.0;
-    if (active == renderer->clip_round &&
-        (!active || (renderer->clip_radius == radius &&
-                     !memcmp(&renderer->clip_box, &box, sizeof box))))
+void render_set_clip_rounds(struct renderer *renderer, const struct render_round_clips *clips) {
+    struct render_round_clips next = {0};
+    if (clips) {
+        int n = CLAMP(clips->count, 0, RENDER_ROUND_CLIP_MAX);
+        for (int i = 0; i < n; i++) {
+            if (clips->radius[i] > 0.0 && clips->box[i].width > 0.0 && clips->box[i].height > 0.0) {
+                next.box[next.count] = clips->box[i];
+                next.radius[next.count] = clips->radius[i];
+                next.count++;
+            }
+        }
+    }
+    if (next.count == renderer->round_clips.count &&
+        (next.count == 0 ||
+         (!memcmp(&next.box, &renderer->round_clips.box, (size_t)next.count * sizeof(struct box)) &&
+          !memcmp(&next.radius, &renderer->round_clips.radius,
+                  (size_t)next.count * sizeof(double)))))
         return;
     flush_batch(renderer);
-    renderer->clip_round = active;
-    renderer->clip_box = active ? box : (struct box){0};
-    renderer->clip_radius = active ? radius : 0.0;
+    renderer->round_clips = next;
 }
 
 void render_clear(struct renderer *renderer, double red, double green, double blue, double alpha) {
@@ -1448,10 +1693,13 @@ void render_submit(struct renderer *renderer) {
 
 void render_finish_frame(struct renderer *renderer) {
     flush_batch(renderer);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
     for (GLuint i = 0; i < 3; i++) glDisableVertexAttribArray(i);
     glFlush();
     renderer->current = 0;
+    renderer->attrs_unbatched = false;
     GLenum code = glGetError();
     if (code != GL_NO_ERROR) wlr_log(WLR_ERROR, "Frame drawing failed with GLES error 0x%x", code);
 }
@@ -1498,6 +1746,7 @@ static int quad_vertices(struct renderer *renderer, struct mat3 t, struct box bo
 }
 
 static void draw_quad(struct renderer *renderer, struct mat3 t, struct box box, const double *uv) {
+    ensure_unbatched_attributes(renderer);
     glDrawArrays(GL_TRIANGLES, 0, quad_vertices(renderer, t, box, uv));
 }
 
@@ -1689,8 +1938,8 @@ static void copy_into_mipmap(struct renderer *renderer, const struct render_surf
                              const struct render_target *target) {
     int viewport_width = renderer->viewport_width;
     int viewport_height = renderer->viewport_height;
-    bool clip_round = renderer->clip_round;
-    renderer->clip_round = false;
+    struct render_round_clips round_clips = renderer->round_clips;
+    renderer->round_clips = (struct render_round_clips){0};
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     struct gl_binding saved;
@@ -1705,7 +1954,7 @@ static void copy_into_mipmap(struct renderer *renderer, const struct render_surf
     gl_restore_binding(&saved);
     renderer->viewport_width = viewport_width;
     renderer->viewport_height = viewport_height;
-    renderer->clip_round = clip_round;
+    renderer->round_clips = round_clips;
     glEnable(GL_BLEND);
     glEnable(GL_SCISSOR_TEST);
     render_target_generate_mipmaps(target);
@@ -1809,6 +2058,16 @@ void render_sweep(struct renderer *renderer, double now) {
         }
     }
     renderer->mipmaps.length = kept;
+    size_t kept_vbos = 0;
+    VEC_FOR(&renderer->instance_vbos, struct slot_entry, entry) {
+        struct instance_vbo *ivbo = entry->value;
+        if (now - ivbo->used > 2) {
+            destroy_instance_vbo(ivbo);
+        } else {
+            ((struct slot_entry *)renderer->instance_vbos.data)[kept_vbos++] = *entry;
+        }
+    }
+    renderer->instance_vbos.length = kept_vbos;
 }
 
 void render_drop_raster(struct renderer *renderer, uint64_t slot) {
@@ -1962,11 +2221,15 @@ bool render_draw_paint(struct renderer *renderer, const struct render_shading *s
                                      : NULL;
         if (owner->batch_program->error) owner->batched = false;
         if (batched) {
-            int count = draw->holed ? ring_vertices(renderer, t, draw->quad, draw->hole)
-                                    : quad_vertices(renderer, t, draw->quad, NULL);
             float values[BATCH_COMPONENTS_MAX];
             pack_batch_values(shading, draw->opacity, pixel, values);
-            batch_paint(renderer, batched, values, owner->layout.components, count);
+            if (draw->holed) {
+                int count = ring_vertices(renderer, t, draw->quad, draw->hole);
+                batch_paint(renderer, batched, values, owner->layout.components, count);
+            } else {
+                batch_paint_quad(renderer, batched, t, draw->quad, values,
+                                 owner->layout.components);
+            }
             return true;
         }
     }
@@ -1986,6 +2249,7 @@ bool render_draw_paint(struct renderer *renderer, const struct render_shading *s
         set_area(p, U_READ_AREA, draw->area, 0, 0, width, height);
         glBindTexture(GL_TEXTURE_2D, backdrop);
     }
+    ensure_unbatched_attributes(renderer);
     int count = draw->plane   ? plane_vertices(renderer, t)
                 : draw->holed ? ring_vertices(renderer, t, draw->quad, draw->hole)
                               : quad_vertices(renderer, t, draw->quad, NULL);
@@ -2031,15 +2295,11 @@ void render_begin_effect(struct renderer *renderer, const struct render_target *
     scope->origin_x = renderer->origin_x;
     scope->origin_y = renderer->origin_y;
     memcpy(scope->scissor, renderer->scissor, sizeof(scope->scissor));
-    scope->clip_round = renderer->clip_round;
-    scope->clip_box = renderer->clip_box;
-    scope->clip_radius = renderer->clip_radius;
+    scope->round_clips = renderer->round_clips;
     renderer->effect_depth++;
     renderer->origin_x = origin_x;
     renderer->origin_y = origin_y;
-    renderer->clip_round = false;
-    renderer->clip_box = (struct box){0};
-    renderer->clip_radius = 0;
+    renderer->round_clips = (struct render_round_clips){0};
     render_target_bind_offset(content, origin_x, origin_y, renderer->viewport_width,
                               renderer->viewport_height, &scope->binding);
     render_set_scissor(renderer, area.x, area.y, area.width, area.height);
@@ -2052,9 +2312,7 @@ void render_end_effect(struct renderer *renderer, const struct render_effect_sco
     renderer->effect_depth = scope->depth;
     renderer->origin_x = scope->origin_x;
     renderer->origin_y = scope->origin_y;
-    renderer->clip_round = scope->clip_round;
-    renderer->clip_box = scope->clip_box;
-    renderer->clip_radius = scope->clip_radius;
+    renderer->round_clips = scope->round_clips;
     const int *s = scope->scissor;
     render_set_scissor(renderer, s[0], s[1], s[2], s[3]);
 }
@@ -2090,4 +2348,99 @@ void render_draw_effect(struct renderer *renderer, const struct render_shading *
         glBindTexture(GL_TEXTURE_2D, 0);
         glActiveTexture(GL_TEXTURE0);
     }
+}
+
+/* Hardware-instanced primitive rendering. */
+
+bool render_supports_instancing(const struct renderer *renderer) {
+    return renderer && renderer->instanced_program.handle && renderer->draw_elements_instanced &&
+           renderer->vertex_attrib_divisor;
+}
+
+static void ensure_unit_quad(struct renderer *renderer) {
+    if (renderer->unit_quad_vbo) return;
+    static const float corners[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+    glGenBuffers(1, &renderer->unit_quad_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, renderer->unit_quad_vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof corners, corners, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+static GLuint sync_instance_vbo(struct renderer *renderer, const struct instance_buffer *buf) {
+    struct instance_vbo *ivbo = slot_find(&renderer->instance_vbos, buf->slot);
+    if (!ivbo) {
+        ivbo = xcalloc(1, sizeof *ivbo);
+        glGenBuffers(1, &ivbo->vbo);
+        slot_insert(&renderer->instance_vbos, buf->slot, ivbo);
+    }
+    if (ivbo->generation != buf->generation || ivbo->count != buf->count) {
+        glBindBuffer(GL_ARRAY_BUFFER, ivbo->vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)buf->count * sizeof(struct gpu_instance)),
+                     buf->records, GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        ivbo->generation = buf->generation;
+        ivbo->count = buf->count;
+    }
+    ivbo->used = now_seconds();
+    return ivbo->vbo;
+}
+
+void render_draw_instances(struct renderer *renderer, const struct instance_buffer *buf,
+                           const struct render_instances_draw *draw,
+                           const struct instance_range *ranges, int range_count) {
+    if (!renderer || !buf || !buf->count || !ranges || range_count <= 0) return;
+    if (!renderer->instanced_program.handle) return;
+    flush_batch(renderer);
+
+    struct program *p = &renderer->instanced_program;
+    use(renderer, p);
+    set_rows(p, draw->transform);
+    double cx = buf->bounds.x + buf->bounds.width * 0.5;
+    double cy = buf->bounds.y + buf->bounds.height * 0.5;
+    double pixel = mat3_pixel_size(draw->transform, cx, cy);
+    set_1f(p, U_PIXEL, pixel);
+    set_1f(p, U_OPACITY, draw->opacity);
+    set_1f(p, U_TIME, draw->time);
+    set_1f(p, U_PULSE, draw->pulse);
+    set_4f(p, U_BORDER_COLOR, draw->border_color[0], draw->border_color[1], draw->border_color[2],
+           draw->border_color[3]);
+
+    if (!render_supports_instancing(renderer)) return;
+    ensure_unit_quad(renderer);
+    GLuint vbo = sync_instance_vbo(renderer, buf);
+    const GLsizei stride = (GLsizei)sizeof(struct gpu_instance);
+
+    glBindBuffer(GL_ARRAY_BUFFER, renderer->unit_quad_vbo);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * (GLsizei)sizeof(float), 0);
+    renderer->vertex_attrib_divisor(0, 0);
+
+    glEnableVertexAttribArray(3);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ensure_quad_ebo(renderer));
+    renderer->vertex_attrib_divisor(1, 1);
+    renderer->vertex_attrib_divisor(2, 1);
+    renderer->vertex_attrib_divisor(3, 1);
+
+    for (int r = 0; r < range_count; r++) {
+        uint32_t start = ranges[r].start;
+        uint32_t count = ranges[r].count;
+        if (!count || start >= buf->count) continue;
+        if (start + count > buf->count) count = buf->count - start;
+        uintptr_t base = (uintptr_t)((size_t)start * sizeof(struct gpu_instance));
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (const void *)(base + 0));
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride,
+                              (const void *)(base + 4 * sizeof(float)));
+        glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride,
+                              (const void *)(base + 8 * sizeof(float)));
+        renderer->draw_elements_instanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0,
+                                          (GLsizei)count);
+    }
+
+    renderer->vertex_attrib_divisor(1, 0);
+    renderer->vertex_attrib_divisor(2, 0);
+    renderer->vertex_attrib_divisor(3, 0);
+    glDisableVertexAttribArray(3);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    renderer->attrs_unbatched = false;
 }

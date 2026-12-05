@@ -105,6 +105,7 @@ void remote_cursor(struct server *server, const char *name);
 void remote_input_kind(struct server *server, const char *kind);
 void remote_touch_feedback(struct server *server, const char *kind);
 void remote_clipboard(struct server *server, const char *text, size_t length);
+void remote_peers_describe(struct server *server, struct json_writer *writer);
 bool remote_has_viewers(struct server *server);
 
 /* capture.c */

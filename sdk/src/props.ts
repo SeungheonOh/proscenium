@@ -74,6 +74,14 @@ export interface TransformProps {
    * of a cube or the back of a card.
    */
   backface?: "visible" | "hidden";
+  /** Semantic Zoom / LOD: hide & cull this subtree when camera/screen zoom is below `minZoom`. */
+  minZoom?: number;
+  /** Semantic Zoom / LOD: hide & cull this subtree when camera/screen zoom is above `maxZoom`. */
+  maxZoom?: number;
+  /** Relative smooth cross-fade margin at `minZoom`/`maxZoom` edges (default 0.25). */
+  lodFade?: number;
+  /** Explicitly frustum-cull this sized subtree in C when completely off-screen. */
+  cull?: boolean;
 }
 
 /** Props shared through objects, merged under the element's own; later entries win. */
@@ -293,8 +301,11 @@ export interface WindowProps extends ShapeProps, MotionProps, ShaderProps, Eleme
   tiled?: boolean;
   focusable?: boolean;
   interactive?: boolean;
+  /** Which axes consume touch scrolling on this window (`"none"` disables touch scroll hold). */
+  scrollAxis?: ScrollAxis;
   onPointerEnter?: (event: StagePointerEvent) => void;
   onPointerLeave?: (event: StagePointerEvent) => void;
+  onPointerDown?: (event: StagePointerEvent) => void;
   /** Client-side decorations asked to move or resize; the pointer is captured
    * by this node until release, delivering onPointerMove/onPointerUp. */
   onMoveRequest?: (event: StageRequestEvent) => void;
@@ -326,7 +337,7 @@ export interface MirrorProps extends ShapeProps, MotionProps, ShaderProps, Eleme
 }
 
 /** The plane its paints cover; `fill` and `grid` are those of `planePaint`. */
-export interface BackgroundProps extends Omit<TransformProps, "originX" | "originY">, MotionProps,
+export interface BackgroundProps extends Omit<TransformProps, "originX" | "originY" | "minZoom" | "maxZoom" | "lodFade" | "cull">, MotionProps,
   PointerHandlers, CursorProps, ShaderProps {
   fill?: Color;
   grid?: Grid;
@@ -355,7 +366,7 @@ export interface CameraProps {
   transition?: Motion;
 }
 
-export interface ScreenProps extends Omit<TransformProps, "originX" | "originY">, MotionProps {
+export interface ScreenProps extends Omit<TransformProps, "originX" | "originY" | "minZoom" | "maxZoom" | "lodFade" | "cull">, MotionProps {
   /** Output name; omit to show on every output. */
   output?: string;
   children?: ReactNode;
@@ -416,9 +427,72 @@ export interface GestureBindingProps {
   onEnd?: (event: StageGestureEvent) => void;
 }
 
+/** One GPU-instanced rounded rectangle record packed into a 48-byte Float32Array slice. */
+export interface InstanceItem {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fill: Color;
+  radius?: number;
+  borderWidth?: number;
+  /** Per-instance animation phase offset (radians) used when `pulse > 0`. */
+  phase?: number;
+  /** Per-instance normalized metadata / hue variation (0..1). */
+  meta?: number;
+}
+
+/**
+ * Hardware-instanced GPU primitive layer (`glDrawElementsInstanced` + 16×16 spatial
+ * chunk frustum culling + O(1) spatial hit-testing). Renders 10,000+ interactive
+ * rounded nodes from one persistent GPU VBO with zero per-frame JS work.
+ */
+export interface InstancesProps extends TransformProps, MotionProps, PointerHandlers,
+  PassThroughProps, CursorProps, ElementProps<InstancesProps> {
+  width?: Dimension;
+  height?: Dimension;
+  /** Declarative instance records, or pre-packed `Float32Array` / base64 via `data`. */
+  instances?: readonly InstanceItem[];
+  /** Pre-packed 12-float-per-instance `Float32Array` or base64 string from `encodeInstances()`. */
+  data?: Float32Array | string;
+  /** Shared hairline border color for instances with `borderWidth > 0`. */
+  borderColor?: Color;
+  /** GPU-driven per-instance color breathing speed (0 = static / 0% idle cost). */
+  pulse?: number;
+}
+
+/** Pack declarative instance items into a tight 12-float-per-instance GPU Float32Array. */
+export function packInstances(items: readonly InstanceItem[]): Float32Array {
+  const out = new Float32Array(items.length * 12);
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i]!;
+    const [r, g, b, a] = toWireColor(it.fill);
+    const o = i * 12;
+    out[o + 0] = it.x;
+    out[o + 1] = it.y;
+    out[o + 2] = it.width;
+    out[o + 3] = it.height;
+    out[o + 4] = r;
+    out[o + 5] = g;
+    out[o + 6] = b;
+    out[o + 7] = a;
+    out[o + 8] = it.radius ?? 0;
+    out[o + 9] = it.borderWidth ?? 0;
+    out[o + 10] = it.phase ?? 0;
+    out[o + 11] = it.meta ?? 0;
+  }
+  return out;
+}
+
+/** Encode a Float32Array or InstanceItem[] directly to wire base64 for `<Instances data={...}>`. */
+export function encodeInstances(input: Float32Array | readonly InstanceItem[]): string {
+  const arr = input instanceof Float32Array ? input : packInstances(input);
+  return Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength).toString("base64");
+}
+
 export type HostType =
-  | "group" | "rect" | "box" | "text" | "image" | "web" | "window" | "mirror" | "background" | "camera"
-  | "screen" | "reserve"
+  | "group" | "rect" | "box" | "text" | "image" | "web" | "window" | "mirror" | "instances"
+  | "background" | "camera" | "screen" | "reserve"
   | "shortcut" | "pointer-binding" | "wheel-binding" | "gesture-binding";
 
 type Props = Record<string, unknown>;
@@ -504,6 +578,8 @@ const placement: Record<string, Writer> = {
 };
 const transform: Record<string, Writer> = {
   ...placement, originX: number("originX"), originY: number("originY"),
+  minZoom: number("minZoom"), maxZoom: number("maxZoom"), lodFade: number("lodFade"),
+  cull: flag("cull"),
 };
 
 const box: Record<string, Writer> = {
@@ -608,15 +684,28 @@ const fields: Record<HostType, Record<string, Writer>> = {
   web: {
     ...box, src: text("src"), data: text("data"), revision: number("revision"),
     focusable: flag("focusable"), interactive: flag("interactive"), autoFocus: flag("autoFocus"),
-    frameTag: number("frameTag"), cursor,
+    frameTag: number("frameTag"), cursor, scrollAxis,
   },
   window: {
     ...box, window: number("window"),
     fullscreen: flag("fullscreen"), maximized: flag("maximized"),
     tiled: flag("tiled"), focusable: flag("focusable"), interactive: flag("interactive"),
-    movable: flag("movable"), resizable: flag("resizable"),
+    movable: flag("movable"), resizable: flag("resizable"), scrollAxis,
   },
   mirror: { ...box, window: number("window") },
+  instances: {
+    ...box,
+    data: (value: Float32Array | string, out) => {
+      out.data = typeof value === "string" ? value : encodeInstances(value);
+    },
+    instances: (value: readonly InstanceItem[], out) => {
+      out.data = encodeInstances(value);
+    },
+    borderColor: color("color"),
+    pulse: number("pulse"),
+    interactive: flag("interactive"),
+    cursor,
+  },
   background: { ...placement, pan: flag("pan"), cursor },
   camera: {
     output: text("output"), x: number("x"), y: number("y"), zoom: number("zoom"), rotation,

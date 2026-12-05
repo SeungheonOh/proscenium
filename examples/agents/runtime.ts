@@ -1,17 +1,18 @@
 import { execFile } from "node:child_process";
-import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, readlink, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { launch } from "proscenium";
 import {
   AGENT_PERSONAS,
   agentAppId,
   buildFootPalette,
+  detectProcessAgentAndSession,
   isAgentKind,
   type AgentKind,
 } from "./personas.js";
+export { detectProcessAgentAndSession };
 import { herdr, sessionArgs, type Agent, type Pane, type Session } from "../herdr/client.js";
-import { PLANNOTATOR_OPENER_BIN } from "./plannotator.js";
 
 export type AgentStatus = "working" | "needs_input" | "ready" | "exited";
 
@@ -28,6 +29,9 @@ export interface AgentTelemetry {
   preview: string;
   attentionLine: string | null;
   cwd: string | null;
+  foregroundCommand?: string | null;
+  detectedAgentKind?: AgentKind | null;
+  pinnedTranscriptId?: string | null;
   hash: string;
   updatedAt: number;
 }
@@ -41,18 +45,6 @@ export interface OrphanTmuxSession {
 export interface WorkspaceOption {
   path: string;
   label: string;
-}
-
-export interface GitChangedFile {
-  code: string;
-  path: string;
-}
-
-export interface WorkspaceGitInfo {
-  cwd: string;
-  branch: string | null;
-  files: GitChangedFile[];
-  isRepo: boolean;
 }
 
 let sessionSeq = 0;
@@ -100,7 +92,6 @@ export function spawnAgent(kind: AgentKind, cwd: string, isDark: boolean): Agent
   const extraPath = "/home/sho/.local/bin:/home/sho/.vite-plus/bin";
   const waylandEnv =
     `export XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 ELECTRON_OZONE_PLATFORM_HINT=auto` +
-    ` PLANNOTATOR_BROWSER=${shellQuote(PLANNOTATOR_OPENER_BIN)} PLANNOTATOR_GIT_REMOTE_CHECK=0` +
     ` PATH=${shellQuote(extraPath)}:"$PATH"`;
   const agentRun = persona.launchable
     ? `${waylandEnv}; cd ${shellQuote(targetDir)} && ${persona.command}; echo ""; echo "[Session ended — press Enter to restart or close window]"; read -r _; exec ${shellQuote("/bin/bash")} -l`
@@ -278,15 +269,85 @@ const WORKING_RE =
 const IDLE_RE =
   /^\s*(?:[❯›>$]|>\s+Try\b)|Try "|auto mode on|shift\+tab to cycle|Type a message|Ask anything|Press Enter to/i;
 
+async function inspectTmuxPaneProcess(
+  panePid: number | null,
+  paneCommand: string | null,
+): Promise<{ detectedAgentKind: AgentKind | null; pinnedTranscriptId: string | null }> {
+  const commands: string[] = [];
+  if (paneCommand) commands.push(paneCommand);
+  const fdTargets: string[] = [];
+
+  if (panePid && panePid > 1) {
+    const visited = new Set<number>();
+    const queue: number[] = [panePid];
+    const agentPids: number[] = [];
+
+    while (queue.length > 0 && visited.size < 24) {
+      const pid = queue.shift()!;
+      if (visited.has(pid)) continue;
+      visited.add(pid);
+
+      try {
+        const rawCmd = await readFile(`/proc/${pid}/cmdline`, "utf8");
+        const cmd = rawCmd.replace(/\0+/g, " ").trim();
+        if (cmd) {
+          commands.push(cmd);
+          if (/(?:agy|antigravity|claude|codex|opencode)/i.test(cmd)) {
+            agentPids.push(pid);
+          }
+        }
+      } catch {}
+
+      try {
+        const tasks = await readdir(`/proc/${pid}/task`);
+        for (const tid of tasks.slice(0, 4)) {
+          try {
+            const kids = (await readFile(`/proc/${pid}/task/${tid}/children`, "utf8")).trim();
+            if (!kids) continue;
+            for (const part of kids.split(/\s+/)) {
+              const child = Number.parseInt(part, 10);
+              if (Number.isFinite(child) && child > 1 && !visited.has(child)) queue.push(child);
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+
+    for (const pid of agentPids.slice(0, 6)) {
+      try {
+        const fds = await readdir(`/proc/${pid}/fd`);
+        for (const fd of fds.slice(0, 48)) {
+          try {
+            const target = await readlink(`/proc/${pid}/fd/${fd}`);
+            if (target.includes("antigravity-cli") || target.includes(".claude") || target.includes(".codex")) {
+              fdTargets.push(target);
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+  }
+
+  return detectProcessAgentAndSession(commands, fdTargets);
+}
+
 export async function captureAgentTelemetry(
   sessionId: string,
   prevHash?: string,
 ): Promise<AgentTelemetry> {
-  const [raw, panePath] = await Promise.all([
+  const [raw, paneMeta] = await Promise.all([
     runCmd("tmux", ["capture-pane", "-p", "-t", sessionId, "-S", "-20"], 2000),
-    runCmd("tmux", ["display-message", "-p", "-t", sessionId, "#{pane_current_path}"], 1500),
+    runCmd(
+      "tmux",
+      ["display-message", "-p", "-t", sessionId, "#{pane_current_path}\t#{pane_current_command}\t#{pane_pid}"],
+      1500,
+    ),
   ]);
-  const cwd = panePath?.trim() || null;
+  const [rawPath, rawCmd, rawPid] = (paneMeta ?? "").trim().split("\t");
+  const cwd = rawPath?.trim() || null;
+  const foregroundCommand = rawCmd?.trim() || null;
+  const parsedPid = rawPid ? Number.parseInt(rawPid, 10) : NaN;
+  const panePid = Number.isFinite(parsedPid) && parsedPid > 1 ? parsedPid : null;
   const now = Date.now();
   if (raw === null) {
     return {
@@ -294,10 +355,15 @@ export async function captureAgentTelemetry(
       preview: "Tmux session detached or ended",
       attentionLine: null,
       cwd,
+      foregroundCommand,
+      detectedAgentKind: null,
+      pinnedTranscriptId: null,
       hash: "exited",
       updatedAt: now,
     };
   }
+
+  const { detectedAgentKind, pinnedTranscriptId } = await inspectTmuxPaneProcess(panePid, foregroundCommand);
 
   const lines = raw
     .split("\n")
@@ -313,6 +379,9 @@ export async function captureAgentTelemetry(
       preview: "Session ended — press Enter in console to restart",
       attentionLine: null,
       cwd,
+      foregroundCommand,
+      detectedAgentKind,
+      pinnedTranscriptId,
       hash,
       updatedAt: now,
     };
@@ -325,6 +394,9 @@ export async function captureAgentTelemetry(
       preview,
       attentionLine: attentionMatch.trim().slice(0, 110),
       cwd,
+      foregroundCommand,
+      detectedAgentKind,
+      pinnedTranscriptId,
       hash,
       updatedAt: now,
     };
@@ -340,6 +412,9 @@ export async function captureAgentTelemetry(
       preview,
       attentionLine: null,
       cwd,
+      foregroundCommand,
+      detectedAgentKind,
+      pinnedTranscriptId,
       hash,
       updatedAt: now,
     };
@@ -350,6 +425,9 @@ export async function captureAgentTelemetry(
     preview,
     attentionLine: null,
     cwd,
+    foregroundCommand,
+    detectedAgentKind,
+    pinnedTranscriptId,
     hash,
     updatedAt: now,
   };
@@ -396,69 +474,6 @@ export async function discoverWorkspaces(): Promise<WorkspaceOption[]> {
   }
   await addIfDir(home, "~ Home");
   return candidates;
-}
-
-export async function inspectGitWorkspace(cwd: string): Promise<WorkspaceGitInfo> {
-  const branchRaw = await runCmd("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"]);
-  if (branchRaw === null) {
-    return { cwd, branch: null, files: [], isRepo: false };
-  }
-  const statusRaw = await runCmd("git", [
-    "-C",
-    cwd,
-    "status",
-    "--porcelain=v1",
-    "--untracked-files=all",
-  ]);
-  const files: GitChangedFile[] = [];
-  if (statusRaw) {
-    for (const line of statusRaw.split("\n")) {
-      if (line.length < 4) continue;
-      const rawCode = line.slice(0, 2);
-      const rawPath = line.slice(3).trim();
-      const path = rawPath.includes(" -> ") ? rawPath.split(" -> ").pop() ?? rawPath : rawPath;
-      const code = rawCode === "??" ? "?" : rawCode.trim().charAt(0) || "M";
-      files.push({ code, path });
-      if (files.length >= 40) break;
-    }
-  }
-  return {
-    cwd,
-    branch: branchRaw.trim() || "HEAD",
-    files,
-    isRepo: true,
-  };
-}
-
-export async function readWorkspaceFileDiff(
-  cwd: string,
-  relPath: string,
-  code: string,
-): Promise<string[]> {
-  if (code === "?") {
-    const absRoot = resolve(cwd);
-    const full = resolve(absRoot, relPath);
-    if (full !== absRoot && !full.startsWith(absRoot.endsWith(sep) ? absRoot : absRoot + sep)) {
-      return ["Path outside workspace"];
-    }
-    try {
-      const content = await readFile(full, "utf8");
-      const lines = content.split("\n").slice(0, 120).map((line) => `+ ${line}`);
-      return [`@@ untracked ${relPath} @@`, ...lines];
-    } catch (err) {
-      return [`Unable to read ${relPath}: ${String(err)}`];
-    }
-  }
-
-  let diff = await runCmd("git", ["-C", cwd, "diff", "--no-color", "--", relPath]);
-  if (!diff || !diff.trim()) {
-    diff = await runCmd("git", ["-C", cwd, "diff", "--cached", "--no-color", "--", relPath]);
-  }
-  if (!diff || !diff.trim()) {
-    return ["No textual diff available"];
-  }
-  const all = diff.split("\n");
-  return all.length > 140 ? [...all.slice(0, 140), "… (diff truncated)"] : all;
 }
 
 export function syncFootThemes(isDark: boolean): void {
@@ -514,59 +529,4 @@ export function spawnHerdrConsole(
     "-c",
     script,
   ]);
-}
-
-export async function listWorkspaceFiles(cwd: string): Promise<string[]> {
-  const tracked = await runCmd("git", [
-    "-C",
-    cwd,
-    "ls-files",
-    "--cached",
-    "--others",
-    "--exclude-standard",
-  ]);
-  if (tracked !== null) {
-    return tracked
-      .split("\n")
-      .map((f) => f.trim())
-      .filter(Boolean)
-      .slice(0, 250);
-  }
-  const out: string[] = [];
-  const skip = new Set(["node_modules", "target", "dist", "build"]);
-  const walk = async (dir: string, prefix = "") => {
-    if (out.length >= 250) return;
-    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      if (out.length >= 250) break;
-      if (entry.name.startsWith(".") || skip.has(entry.name)) continue;
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) await walk(join(dir, entry.name), rel);
-      else if (entry.isFile()) out.push(rel);
-    }
-  };
-  await walk(cwd);
-  return out.sort();
-}
-
-export async function readWorkspaceFileText(
-  cwd: string,
-  relPath: string,
-): Promise<{ lines: string[]; truncated: boolean; binary: boolean }> {
-  const absRoot = resolve(cwd);
-  const full = resolve(absRoot, relPath);
-  if (full !== absRoot && !full.startsWith(absRoot.endsWith(sep) ? absRoot : absRoot + sep)) {
-    return { lines: ["Path outside workspace"], truncated: false, binary: true };
-  }
-  try {
-    const raw = await readFile(full);
-    if (raw.subarray(0, 4096).includes(0)) {
-      return { lines: ["Binary file preview unavailable"], truncated: false, binary: true };
-    }
-    const all = raw.toString("utf8").split("\n");
-    const truncated = all.length > 200;
-    return { lines: truncated ? all.slice(0, 200) : all, truncated, binary: false };
-  } catch (err) {
-    return { lines: [`Unable to read ${relPath}: ${String(err)}`], truncated: false, binary: true };
-  }
 }

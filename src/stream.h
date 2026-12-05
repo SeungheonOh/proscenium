@@ -23,6 +23,23 @@
 
 #define STREAM_MAX_OUTPUTS 16
 #define STREAM_HW_SLOTS 4
+#define STREAM_MAX_PEERS 16
+
+struct stream_peer {
+    uint32_t id;
+    char name[32];
+    char color[16];
+    char posture[20];
+    char touch_mode[12];
+    double x, y; /* normalized 0..1 across streamed output */
+    bool has_cursor;
+    bool pressing;
+    bool is_controller;
+    bool compact;
+    bool keyboard_open;
+    int keyboard_height;
+    int fold_split_y;
+};
 
 struct stream_options {
     /* Address to listen on: NULL or "" for every interface. */
@@ -78,6 +95,8 @@ enum stream_event_type {
     STREAM_EVENT_CLIPBOARD,
     /* A viewer touched/moved/lifted touch contact `touch_id` at normalized (x, y). */
     STREAM_EVENT_TOUCH,
+    /* Connected multiplayer remote peers (presence, cursor, press state) changed; freed by stream_event_finish. */
+    STREAM_EVENT_PEERS,
 };
 
 enum stream_phase { STREAM_BEGIN, STREAM_UPDATE, STREAM_END, STREAM_CANCEL };
@@ -97,6 +116,8 @@ struct stream_event {
     char *text;
     size_t text_length;
     char name[64];
+    struct stream_peer *peers;
+    int peer_count;
 };
 
 enum stream_format {

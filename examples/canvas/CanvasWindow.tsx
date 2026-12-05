@@ -37,6 +37,8 @@ interface CanvasWindowProps {
   onHover?: ((window: number, event: StagePointerEvent) => void) | undefined;
   /** Fanned out: let go of it. */
   onRelease?: (() => void) | undefined;
+  /** In touch Select mode: tapping the window toggles it in/out of the selection. */
+  onSelectTap?: ((window: number) => void) | undefined;
   onPickUp: (window: number, event: StagePointerEvent) => void;
   onCarry: (event: StagePointerEvent) => void;
   onLetGo: (event: StagePointerEvent) => void;
@@ -71,6 +73,7 @@ export const CanvasWindow = memo(function CanvasWindow({
   onPress,
   onHover,
   onRelease,
+  onSelectTap,
   onPickUp,
   onCarry,
   onLetGo,
@@ -122,10 +125,22 @@ export const CanvasWindow = memo(function CanvasWindow({
           transform={transform}
           transition={transition}
           cursor="pointer"
+          scrollAxis="none"
           onPointerDown={(event) => onPress(id, event)}
           // Only a move counts: a card shifting under a still pointer leaves the pick to the keys.
           onPointerMove={onHover ? (event) => onHover(id, event) : undefined}
           onPointerUp={onRelease}
+        />
+      )}
+      {!onPress && onSelectTap && (
+        <Rect
+          {...box}
+          radius={10}
+          transform={transform}
+          transition={transition}
+          cursor="pointer"
+          scrollAxis="none"
+          onPointerDown={() => onSelectTap(id)}
         />
       )}
     </>

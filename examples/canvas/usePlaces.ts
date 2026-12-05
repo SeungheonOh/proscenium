@@ -48,9 +48,13 @@ export function usePlaces(
       windows.map((window) => {
         const known = stored[window.id];
         if (known) return [window.id, known];
+        const maxW = Math.max(280, Math.round(view.width - 36));
+        const maxH = Math.max(220, Math.round(view.height - 64));
+        const targetW = Math.min(minimumSize.width, maxW);
+        const targetH = Math.min(minimumSize.height, maxH);
         const size = {
-          width: Math.max(window.width, minimumSize.width),
-          height: Math.max(window.height, minimumSize.height),
+          width: Math.min(Math.max(window.width, targetW), maxW),
+          height: Math.min(Math.max(window.height, targetH), maxH),
         };
         // Each new one keeps clear of those opened before it, too.
         const opening = spot(size, taken, view, spacing);

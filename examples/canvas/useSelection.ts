@@ -18,6 +18,7 @@ export interface Selection {
   /** The box is let go: what it touches is selected. False when no box was being drawn. */
   end: () => boolean;
   clear: () => void;
+  toggle: (window: number) => void;
   remove: (window: number) => void;
 }
 
@@ -70,6 +71,13 @@ export function useSelection(places: ReadonlyMap<number, Rectangle>, zoom: () =>
       return true;
     },
     clear: () => setChosen(new Set()),
+    toggle: (window) =>
+      setChosen((s) => {
+        const next = new Set(s);
+        if (next.has(window)) next.delete(window);
+        else next.add(window);
+        return next;
+      }),
     remove: (window) => setChosen((s) => new Set([...s].filter((id) => id !== window))),
   };
 }

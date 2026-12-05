@@ -802,7 +802,6 @@ static uint32_t glyph_font_number(struct media *media, PangoFont *font) {
 
 /* LAID's glyphs, in the order Pango's renderer draws them; false when only Pango can. */
 static bool find_glyphs(struct media *media, struct media_laid_out *laid, struct vec *out) {
-    if (laid->style.markup) return false;
     PangoLayoutIter *iter = pango_layout_get_iter(laid->layout);
     PangoLayoutLine *line = NULL;
     int line_index = -1;
@@ -825,6 +824,108 @@ static bool find_glyphs(struct media *media, struct media_laid_out *laid, struct
             ok = false;
             break;
         }
+        bool has_fg = false, has_alpha = false;
+        float fg[4] = {0, 0, 0, 1};
+        bool has_bg = false, has_bg_alpha = false;
+        float bg[4] = {0, 0, 0, 1};
+        PangoUnderline underline = PANGO_UNDERLINE_NONE;
+        bool has_ucolor = false;
+        float ucolor[4] = {0, 0, 0, 1};
+        bool strikethrough = false;
+        bool has_scolor = false;
+        float scolor[4] = {0, 0, 0, 1};
+        int rise = 0;
+        for (GSList *a = run->item->analysis.extra_attrs; a; a = a->next) {
+            const PangoAttribute *attr = a->data;
+            switch (attr->klass->type) {
+            case PANGO_ATTR_FOREGROUND: {
+                const PangoColor *c = &((const PangoAttrColor *)attr)->color;
+                fg[0] = (float)(c->red / 65535.0);
+                fg[1] = (float)(c->green / 65535.0);
+                fg[2] = (float)(c->blue / 65535.0);
+                has_fg = true;
+                break;
+            }
+            case PANGO_ATTR_FOREGROUND_ALPHA:
+                fg[3] = (float)(((const PangoAttrInt *)attr)->value / 65535.0);
+                has_alpha = true;
+                break;
+            case PANGO_ATTR_BACKGROUND: {
+                const PangoColor *c = &((const PangoAttrColor *)attr)->color;
+                bg[0] = (float)(c->red / 65535.0);
+                bg[1] = (float)(c->green / 65535.0);
+                bg[2] = (float)(c->blue / 65535.0);
+                has_bg = true;
+                break;
+            }
+            case PANGO_ATTR_BACKGROUND_ALPHA:
+                bg[3] = (float)(((const PangoAttrInt *)attr)->value / 65535.0);
+                has_bg_alpha = true;
+                break;
+            case PANGO_ATTR_RISE:
+                rise = ((const PangoAttrInt *)attr)->value;
+                break;
+            case PANGO_ATTR_UNDERLINE: {
+                PangoUnderline u = (PangoUnderline)((const PangoAttrInt *)attr)->value;
+                if (u == PANGO_UNDERLINE_NONE || u == PANGO_UNDERLINE_SINGLE ||
+                    u == PANGO_UNDERLINE_DOUBLE || u == PANGO_UNDERLINE_LOW ||
+                    u == PANGO_UNDERLINE_SINGLE_LINE || u == PANGO_UNDERLINE_DOUBLE_LINE) {
+                    underline = u;
+                } else {
+                    ok = false;
+                }
+                break;
+            }
+            case PANGO_ATTR_UNDERLINE_COLOR: {
+                const PangoColor *c = &((const PangoAttrColor *)attr)->color;
+                ucolor[0] = (float)(c->red / 65535.0);
+                ucolor[1] = (float)(c->green / 65535.0);
+                ucolor[2] = (float)(c->blue / 65535.0);
+                has_ucolor = true;
+                break;
+            }
+            case PANGO_ATTR_STRIKETHROUGH:
+                strikethrough = ((const PangoAttrInt *)attr)->value != 0;
+                break;
+            case PANGO_ATTR_STRIKETHROUGH_COLOR: {
+                const PangoColor *c = &((const PangoAttrColor *)attr)->color;
+                scolor[0] = (float)(c->red / 65535.0);
+                scolor[1] = (float)(c->green / 65535.0);
+                scolor[2] = (float)(c->blue / 65535.0);
+                has_scolor = true;
+                break;
+            }
+            case PANGO_ATTR_SHAPE:
+            case PANGO_ATTR_OVERLINE:
+                ok = false;
+                break;
+            default:
+                break;
+            }
+            if (!ok) break;
+        }
+        if (!ok) break;
+        /* Alpha-only spans without an explicit foreground inherit the node's RGB; encode
+         * negative RGB sentinel. */
+        if (has_alpha && !has_fg) {
+            fg[0] = fg[1] = fg[2] = -1.0f;
+            has_fg = true;
+        }
+        if (has_bg && !has_bg_alpha) bg[3] = 1.0f;
+        /* Emit background fill quad before this run's glyphs so glyphs composite cleanly on top. */
+        if (has_bg && logical.width > 0 && logical.height > 0 && bg[3] > 0.0f) {
+            struct media_glyph *quad = vec_push(out);
+            *quad = (struct media_glyph){
+                .x = logical.x / (double)PANGO_SCALE,
+                .y = (logical.y + line_index * laid->spacing) / (double)PANGO_SCALE,
+                .width = logical.width / (double)PANGO_SCALE,
+                .height = logical.height / (double)PANGO_SCALE,
+                .solid = true,
+                .has_color = true,
+                .color = {bg[0], bg[1], bg[2], bg[3]},
+            };
+        }
+        int run_baseline = baseline - rise;
         uint32_t font = glyph_font_number(media, run->item->analysis.font);
         int x = logical.x;
         for (int i = 0; i < run->glyphs->num_glyphs; i++) {
@@ -839,10 +940,83 @@ static bool find_glyphs(struct media *media, struct media_laid_out *laid, struct
                     .font = font,
                     .glyph = info->glyph,
                     .x = (x + info->geometry.x_offset) / (double)PANGO_SCALE,
-                    .y = (baseline + info->geometry.y_offset) / (double)PANGO_SCALE,
+                    .y = (run_baseline + info->geometry.y_offset) / (double)PANGO_SCALE,
+                    .has_color = has_fg,
+                    .color = {fg[0], fg[1], fg[2], fg[3]},
                 };
             }
             x += info->geometry.width;
+        }
+        /* Emit GPU-native underline & strikethrough quads after this run's glyphs. */
+        if ((underline != PANGO_UNDERLINE_NONE || strikethrough) && logical.width > 0) {
+            PangoFontMetrics *fm =
+                pango_font_get_metrics(run->item->analysis.font, run->item->analysis.language);
+            double run_x = logical.x / (double)PANGO_SCALE;
+            double run_w = logical.width / (double)PANGO_SCALE;
+            double base_y = run_baseline / (double)PANGO_SCALE;
+            if (underline != PANGO_UNDERLINE_NONE) {
+                double u_pos = pango_font_metrics_get_underline_position(fm) / (double)PANGO_SCALE;
+                double u_thick =
+                    fmax(1.0, pango_font_metrics_get_underline_thickness(fm) / (double)PANGO_SCALE);
+                double u_y = underline == PANGO_UNDERLINE_LOW
+                                 ? (logical.y + logical.height + line_index * laid->spacing) /
+                                       (double)PANGO_SCALE
+                                 : base_y - u_pos;
+                bool use_col = has_ucolor || has_fg;
+                float col[4] = {
+                    has_ucolor ? ucolor[0] : fg[0],
+                    has_ucolor ? ucolor[1] : fg[1],
+                    has_ucolor ? ucolor[2] : fg[2],
+                    has_fg ? fg[3] : 1.0f,
+                };
+                struct media_glyph *u1 = vec_push(out);
+                *u1 = (struct media_glyph){
+                    .x = run_x,
+                    .y = u_y,
+                    .width = run_w,
+                    .height = u_thick,
+                    .solid = true,
+                    .has_color = use_col,
+                    .color = {col[0], col[1], col[2], col[3]},
+                };
+                if (underline == PANGO_UNDERLINE_DOUBLE ||
+                    underline == PANGO_UNDERLINE_DOUBLE_LINE) {
+                    struct media_glyph *u2 = vec_push(out);
+                    *u2 = (struct media_glyph){
+                        .x = run_x,
+                        .y = u_y + u_thick * 2.0,
+                        .width = run_w,
+                        .height = u_thick,
+                        .solid = true,
+                        .has_color = use_col,
+                        .color = {col[0], col[1], col[2], col[3]},
+                    };
+                }
+            }
+            if (strikethrough) {
+                double s_pos =
+                    pango_font_metrics_get_strikethrough_position(fm) / (double)PANGO_SCALE;
+                double s_thick = fmax(
+                    1.0, pango_font_metrics_get_strikethrough_thickness(fm) / (double)PANGO_SCALE);
+                bool use_col = has_scolor || has_fg;
+                float col[4] = {
+                    has_scolor ? scolor[0] : fg[0],
+                    has_scolor ? scolor[1] : fg[1],
+                    has_scolor ? scolor[2] : fg[2],
+                    has_fg ? fg[3] : 1.0f,
+                };
+                struct media_glyph *st = vec_push(out);
+                *st = (struct media_glyph){
+                    .x = run_x,
+                    .y = base_y - s_pos,
+                    .width = run_w,
+                    .height = s_thick,
+                    .solid = true,
+                    .has_color = use_col,
+                    .color = {col[0], col[1], col[2], col[3]},
+                };
+            }
+            pango_font_metrics_unref(fm);
         }
     } while (ok && pango_layout_iter_next_run(iter));
     pango_layout_iter_free(iter);

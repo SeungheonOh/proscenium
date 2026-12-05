@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { currentSession } from "./session.js";
 import type { Modifier, StageInputEvent, StageKeyEvent } from "./events.js";
-import type { CameraInfo, OutputInfo, ShareInfo, WindowInfo } from "./store.js";
+import type { CameraInfo, OutputInfo, PeerInfo, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
 
 /** Mapped windows in creation order. */
 export function useWindows(): readonly WindowInfo[] {
@@ -51,6 +51,18 @@ export function useClipboard(): { history: readonly string[]; copy: (text: strin
 export function useShares(): readonly ShareInfo[] {
   const store = currentSession().store;
   return useSyncExternalStore(store.subscribe, store.shares);
+}
+
+/** Connected multiplayer remote viewers and their live 60 FPS collaborative cursors. */
+export function usePeers(): readonly PeerInfo[] {
+  const store = currentSession().store;
+  return useSyncExternalStore(store.subscribe, store.peers);
+}
+
+/** Active remote viewer's device posture, touch mode, and soft-keyboard inset (stable across pointer moves). */
+export function useRemote(): RemoteViewerInfo {
+  const store = currentSession().store;
+  return useSyncExternalStore(store.subscribe, store.remote);
 }
 
 /** Window with keyboard focus on SEAT, or on the first seat. */

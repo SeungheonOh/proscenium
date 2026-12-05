@@ -43,6 +43,7 @@
 
 #include "display.h"
 #include "gl.h"
+#include "link.h"
 #include "input.h"
 #include "stage.h"
 #include "stream.h"
@@ -96,7 +97,7 @@ struct tap {
     /* Under the lock. */
     bool enabled;
     int width, height;
-    double interval, last;
+    double interval, last, next_due;
     /* A frame was drawn but not taken, as it came too soon or no slot was free. */
     bool missed;
     /* The context has no GLES 3: the compositor's loop reads frames back itself. */
@@ -169,6 +170,8 @@ struct remote {
     bool scrolling_v, scrolling_h;
     char cursor[32];
     char input_kind[16];
+    struct stream_peer peers[STREAM_MAX_PEERS];
+    int peer_count;
 };
 
 static const struct wlr_pointer_impl pointer_impl = {.name = "proscenium-remote-pointer"};
@@ -711,8 +714,11 @@ static void tap_frame(unsigned int framebuffer, int buffer_width, int buffer_hei
     struct slot *slot = NULL;
     int slot_index = -1;
     uint64_t active_pool = tap->hw_active_pool_id;
-    /* A little early is fine: frames come on the refresh, which jitters around the interval. */
-    if (tap->enabled && !tap->unsupported && now - tap->last >= tap->interval * 0.75) {
+    /* Allow 1 frame of render-thread lookahead ahead of vblank while keeping long-run cadence
+     * locked to 1 / interval (fixes halving 60Hz headless/pipelined outputs to 30fps). */
+    bool pacing_ok =
+        tap->next_due == 0.0 || now >= tap->next_due - tap->interval * 1.15;
+    if (tap->enabled && !tap->unsupported && pacing_ok) {
         for (int i = 0; i < SLOTS && !slot; i++) {
             if (tap->slots[i].state == SLOT_FREE) {
                 slot = &tap->slots[i];
@@ -747,6 +753,10 @@ static void tap_frame(unsigned int framebuffer, int buffer_width, int buffer_hei
         slot->hw_pool_id = use_hw ? tap->hw_gl_pool_id : 0;
         slot->sequence = ++tap->sequence;
         tap->last = now;
+        if (tap->next_due == 0.0 || now > tap->next_due + tap->interval)
+            tap->next_due = now + tap->interval;
+        else
+            tap->next_due += tap->interval;
     } else {
         slot->state = SLOT_FREE;
         slot->is_hw = false;
@@ -865,6 +875,7 @@ static void update_tap(struct remote *remote) {
     remote->tap.width = remote->width;
     remote->tap.height = remote->height;
     remote->tap.interval = remote->interval;
+    if (!want) remote->tap.next_due = 0.0;
     pthread_mutex_unlock(&remote->tap.lock);
 
     if (want_hw && !import_failed &&
@@ -1121,6 +1132,56 @@ void remote_touch_feedback(struct server *server, const char *kind) {
 void remote_clipboard(struct server *server, const char *text, size_t length) {
     struct remote *remote = server->remote;
     if (remote && remote->viewers > 0) stream_set_clipboard(remote->stream, text, length);
+}
+
+static void write_peers_array(const struct remote *remote, struct json_writer *w) {
+    double ow = remote && remote->output ? remote->output->width : 1920.0;
+    double oh = remote && remote->output ? remote->output->height : 1080.0;
+    json_array_begin(w);
+    if (remote) {
+        for (int i = 0; i < remote->peer_count; i++) {
+            const struct stream_peer *p = &remote->peers[i];
+            json_object_begin(w);
+            json_key(w, "id");
+            json_int(w, (int64_t)p->id);
+            json_key(w, "name");
+            json_string(w, p->name);
+            json_key(w, "color");
+            json_string(w, p->color);
+            json_key(w, "x");
+            json_number(w, p->x * ow);
+            json_key(w, "y");
+            json_number(w, p->y * oh);
+            json_key(w, "normX");
+            json_number(w, p->x);
+            json_key(w, "normY");
+            json_number(w, p->y);
+            json_key(w, "hasCursor");
+            json_bool(w, p->has_cursor);
+            json_key(w, "pressing");
+            json_bool(w, p->pressing);
+            json_key(w, "isController");
+            json_bool(w, p->is_controller);
+            json_key(w, "posture");
+            json_string(w, p->posture[0] ? p->posture : "desktop");
+            json_key(w, "touchMode");
+            json_string(w, p->touch_mode[0] ? p->touch_mode : "direct");
+            json_key(w, "compact");
+            json_bool(w, p->compact);
+            json_key(w, "keyboardOpen");
+            json_bool(w, p->keyboard_open);
+            json_key(w, "keyboardHeight");
+            json_int(w, p->keyboard_height);
+            json_key(w, "foldSplitY");
+            json_int(w, p->fold_split_y);
+            json_object_end(w);
+        }
+    }
+    json_array_end(w);
+}
+
+void remote_peers_describe(struct server *server, struct json_writer *writer) {
+    write_peers_array(server ? server->remote : NULL, writer);
 }
 
 bool remote_has_viewers(struct server *server) {
@@ -1511,6 +1572,18 @@ static void play(struct remote *remote, const struct stream_event *event) {
     case STREAM_EVENT_CLIPBOARD:
         clipboard_set_text(remote->server, event->text, event->text_length);
         break;
+    case STREAM_EVENT_PEERS: {
+        int count = CLAMP(event->peer_count, 0, STREAM_MAX_PEERS);
+        if (count > 0 && event->peers)
+            memcpy(remote->peers, event->peers, (size_t)count * sizeof *remote->peers);
+        remote->peer_count = count;
+        struct message msg;
+        message_begin(&msg, "peers");
+        json_key(&msg.writer, "peers");
+        write_peers_array(remote, &msg.writer);
+        message_send(remote->server, &msg, "peers");
+        break;
+    }
     }
 }
 
@@ -1600,6 +1673,7 @@ void remote_init(struct server *server, const char *listen, const char *token) {
     remote->tap.stream = stream;
     remote->tap.egl_display = egl_display;
     remote->tap.interval = remote->interval;
+    remote->tap.next_due = 0.0;
     remote->tap.last = -INFINITY;
     for (int i = 0; i < SLOTS; i++) {
         remote->tap.hw_pending_slots[i].y.fd = -1;

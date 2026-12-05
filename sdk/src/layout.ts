@@ -119,61 +119,108 @@ function length(value: unknown): Length | undefined {
   return typeof value === "number" || typeof value === "string" ? (value as Length) : undefined;
 }
 
-function edges(style: Style, prefix: "margin" | "padding"): [Edge, unknown][] {
-  return [
-    [Edge.All, style[prefix]],
-    [Edge.Horizontal, style[`${prefix}X`]],
-    [Edge.Vertical, style[`${prefix}Y`]],
-    [Edge.Top, style[`${prefix}Top`]],
-    [Edge.Right, style[`${prefix}Right`]],
-    [Edge.Bottom, style[`${prefix}Bottom`]],
-    [Edge.Left, style[`${prefix}Left`]],
-  ];
+/**
+ * Returns true if `style` uses relative positioning with no `right`/`bottom` edge,
+ * meaning `x`/`y` are pure post-layout visual offsets that never affect flex layout.
+ */
+export function isRelativeVisualOffset(style: Style): boolean {
+  return style.position !== "absolute" && style.right === undefined && style.bottom === undefined;
 }
 
 /**
- * Set every layout property of NODE from STYLE, so a removed prop returns to
- * its default. A <Box> also reads the container properties.
+ * Set layout properties of NODE from STYLE. When PREV is supplied, only properties
+ * that changed between PREV and STYLE cross the Yoga WASM boundary.
  */
-export function applyLayoutStyle(node: Node, style: Style, container: boolean): void {
+export function applyLayoutStyle(node: Node, style: Style, container: boolean, prev?: Style): void {
+  const prevAbs = prev ? prev.position === "absolute" : false;
   const absolute = style.position === "absolute";
-  node.setPositionType(absolute ? PositionType.Absolute : PositionType.Relative);
-  node.setPosition(Edge.Left, typeof style.x === "number" ? style.x : undefined);
-  node.setPosition(Edge.Top, typeof style.y === "number" ? style.y : undefined);
-  node.setPosition(Edge.Right, typeof style.right === "number" ? style.right : undefined);
-  node.setPosition(Edge.Bottom, typeof style.bottom === "number" ? style.bottom : undefined);
-  // A border takes room inside the box, as with CSS `box-sizing: border-box`.
-  node.setBorder(Edge.All, typeof style.borderWidth === "number" ? style.borderWidth : undefined);
-  node.setDisplay(style.display === "none" ? Display.None : Display.Flex);
+  const prevRelVisual = prev ? isRelativeVisualOffset(prev) : false;
+  const relVisual = isRelativeVisualOffset(style);
 
-  node.setWidth(length(style.width) ?? "auto");
-  node.setHeight(length(style.height) ?? "auto");
-  node.setMinWidth(length(style.minWidth) as number | undefined);
-  node.setMinHeight(length(style.minHeight) as number | undefined);
-  node.setMaxWidth(length(style.maxWidth) as number | undefined);
-  node.setMaxHeight(length(style.maxHeight) as number | undefined);
-  node.setAspectRatio(typeof style.aspectRatio === "number" ? style.aspectRatio : undefined);
-
-  node.setFlexGrow(typeof style.flexGrow === "number" ? style.flexGrow : 0);
-  node.setFlexShrink(typeof style.flexShrink === "number" ? style.flexShrink : 1);
-  node.setFlexBasis(length(style.flexBasis) ?? "auto");
-  node.setAlignSelf(lookup(alignments, style.alignSelf, Align.Auto));
-  for (const [edge, value] of edges(style, "margin")) {
-    node.setMargin(edge, length(value) ?? undefined);
+  if (!prev || prevAbs !== absolute) {
+    node.setPositionType(absolute ? PositionType.Absolute : PositionType.Relative);
   }
+
+  const nextLeft = relVisual ? undefined : (typeof style.x === "number" ? style.x : undefined);
+  const prevLeft = prev ? (prevRelVisual ? undefined : (typeof prev.x === "number" ? prev.x : undefined)) : Symbol();
+  if (nextLeft !== prevLeft) node.setPosition(Edge.Left, nextLeft);
+
+  const nextTop = relVisual ? undefined : (typeof style.y === "number" ? style.y : undefined);
+  const prevTop = prev ? (prevRelVisual ? undefined : (typeof prev.y === "number" ? prev.y : undefined)) : Symbol();
+  if (nextTop !== prevTop) node.setPosition(Edge.Top, nextTop);
+
+  if (!prev || prev.right !== style.right) {
+    node.setPosition(Edge.Right, typeof style.right === "number" ? style.right : undefined);
+  }
+  if (!prev || prev.bottom !== style.bottom) {
+    node.setPosition(Edge.Bottom, typeof style.bottom === "number" ? style.bottom : undefined);
+  }
+  if (!prev || prev.borderWidth !== style.borderWidth) {
+    // A border takes room inside the box, as with CSS `box-sizing: border-box`.
+    node.setBorder(Edge.All, typeof style.borderWidth === "number" ? style.borderWidth : undefined);
+  }
+  if (!prev || prev.display !== style.display) {
+    node.setDisplay(style.display === "none" ? Display.None : Display.Flex);
+  }
+
+  if (!prev || prev.width !== style.width) node.setWidth(length(style.width) ?? "auto");
+  if (!prev || prev.height !== style.height) node.setHeight(length(style.height) ?? "auto");
+  if (!prev || prev.minWidth !== style.minWidth) node.setMinWidth(length(style.minWidth) as number | undefined);
+  if (!prev || prev.minHeight !== style.minHeight) node.setMinHeight(length(style.minHeight) as number | undefined);
+  if (!prev || prev.maxWidth !== style.maxWidth) node.setMaxWidth(length(style.maxWidth) as number | undefined);
+  if (!prev || prev.maxHeight !== style.maxHeight) node.setMaxHeight(length(style.maxHeight) as number | undefined);
+  if (!prev || prev.aspectRatio !== style.aspectRatio) {
+    node.setAspectRatio(typeof style.aspectRatio === "number" ? style.aspectRatio : undefined);
+  }
+
+  if (!prev || prev.flexGrow !== style.flexGrow) {
+    node.setFlexGrow(typeof style.flexGrow === "number" ? style.flexGrow : 0);
+  }
+  if (!prev || prev.flexShrink !== style.flexShrink) {
+    node.setFlexShrink(typeof style.flexShrink === "number" ? style.flexShrink : 1);
+  }
+  if (!prev || prev.flexBasis !== style.flexBasis) {
+    node.setFlexBasis(length(style.flexBasis) ?? "auto");
+  }
+  if (!prev || prev.alignSelf !== style.alignSelf) {
+    node.setAlignSelf(lookup(alignments, style.alignSelf, Align.Auto));
+  }
+
+  if (!prev || prev.margin !== style.margin) node.setMargin(Edge.All, length(style.margin) ?? undefined);
+  if (!prev || prev.marginX !== style.marginX) node.setMargin(Edge.Horizontal, length(style.marginX) ?? undefined);
+  if (!prev || prev.marginY !== style.marginY) node.setMargin(Edge.Vertical, length(style.marginY) ?? undefined);
+  if (!prev || prev.marginTop !== style.marginTop) node.setMargin(Edge.Top, length(style.marginTop) ?? undefined);
+  if (!prev || prev.marginRight !== style.marginRight) node.setMargin(Edge.Right, length(style.marginRight) ?? undefined);
+  if (!prev || prev.marginBottom !== style.marginBottom) node.setMargin(Edge.Bottom, length(style.marginBottom) ?? undefined);
+  if (!prev || prev.marginLeft !== style.marginLeft) node.setMargin(Edge.Left, length(style.marginLeft) ?? undefined);
 
   if (!container) return;
-  node.setFlexDirection(lookup(directions, style.flexDirection, FlexDirection.Row));
-  node.setFlexWrap(lookup(wraps, style.flexWrap, Wrap.NoWrap));
-  node.setJustifyContent(lookup(justifications, style.justifyContent, Justify.FlexStart));
-  node.setAlignItems(lookup(alignments, style.alignItems, Align.Stretch));
-  node.setAlignContent(lookup(alignments, style.alignContent, Align.Stretch));
-  node.setGap(Gutter.All, typeof style.gap === "number" ? style.gap : undefined);
-  node.setGap(Gutter.Row, typeof style.rowGap === "number" ? style.rowGap : undefined);
-  node.setGap(Gutter.Column, typeof style.columnGap === "number" ? style.columnGap : undefined);
-  for (const [edge, value] of edges(style, "padding")) {
-    node.setPadding(edge, length(value) as number | undefined);
+  if (!prev || prev.flexDirection !== style.flexDirection) {
+    node.setFlexDirection(lookup(directions, style.flexDirection, FlexDirection.Row));
   }
+  if (!prev || prev.flexWrap !== style.flexWrap) {
+    node.setFlexWrap(lookup(wraps, style.flexWrap, Wrap.NoWrap));
+  }
+  if (!prev || prev.justifyContent !== style.justifyContent) {
+    node.setJustifyContent(lookup(justifications, style.justifyContent, Justify.FlexStart));
+  }
+  if (!prev || prev.alignItems !== style.alignItems) {
+    node.setAlignItems(lookup(alignments, style.alignItems, Align.Stretch));
+  }
+  if (!prev || prev.alignContent !== style.alignContent) {
+    node.setAlignContent(lookup(alignments, style.alignContent, Align.Stretch));
+  }
+  if (!prev || prev.gap !== style.gap) node.setGap(Gutter.All, typeof style.gap === "number" ? style.gap : undefined);
+  if (!prev || prev.rowGap !== style.rowGap) node.setGap(Gutter.Row, typeof style.rowGap === "number" ? style.rowGap : undefined);
+  if (!prev || prev.columnGap !== style.columnGap) node.setGap(Gutter.Column, typeof style.columnGap === "number" ? style.columnGap : undefined);
+
+  if (!prev || prev.padding !== style.padding) node.setPadding(Edge.All, length(style.padding) as number | undefined);
+  if (!prev || prev.paddingX !== style.paddingX) node.setPadding(Edge.Horizontal, length(style.paddingX) as number | undefined);
+  if (!prev || prev.paddingY !== style.paddingY) node.setPadding(Edge.Vertical, length(style.paddingY) as number | undefined);
+  if (!prev || prev.paddingTop !== style.paddingTop) node.setPadding(Edge.Top, length(style.paddingTop) as number | undefined);
+  if (!prev || prev.paddingRight !== style.paddingRight) node.setPadding(Edge.Right, length(style.paddingRight) as number | undefined);
+  if (!prev || prev.paddingBottom !== style.paddingBottom) node.setPadding(Edge.Bottom, length(style.paddingBottom) as number | undefined);
+  if (!prev || prev.paddingLeft !== style.paddingLeft) node.setPadding(Edge.Left, length(style.paddingLeft) as number | undefined);
 }
 
 export function createLayoutNode(): Node {
@@ -208,24 +255,39 @@ export class TextMetrics {
   private readonly sizes = new Map<string, Size>();
   private readonly pending = new Map<string, MeasureRequest>();
   /** Sizes asked for and not answered yet: asked for once, however often layout wants them meanwhile. */
-  private readonly asked = new Set<string>();
+  private readonly askedKeys = new Map<string, number>();
   private readonly keys = new Map<number, string>();
+  private readonly baseKeyCache = new WeakMap<WireProps, string>();
   private nextKey = 1;
 
+  private baseKey(wire: WireProps): string {
+    let base = this.baseKeyCache.get(wire);
+    if (base === undefined) {
+      base = `${wire.text ?? ""}\0${wire.markup ? 1 : 0}\0${wire.font ?? ""}\0${wire.fontSize ?? ""}\0${wire.fontWeight ?? ""}\0${wire.italic ? 1 : 0}\0${wire.lineHeight ?? ""}\0${wire.maxLines ?? ""}`;
+      this.baseKeyCache.set(wire, base);
+    }
+    return base;
+  }
+
   /** NODE's size for WIRE's text, wrapped to MAX-WIDTH when it is given. */
-  measure(wire: WireProps, maxWidth?: number): Size {
-    const props: WireProps = {};
-    for (const key of textKeys) if (wire[key] !== undefined) props[key] = wire[key] as WireValue;
-    if (maxWidth !== undefined) props.width = Math.floor(maxWidth);
-    const id = JSON.stringify(props);
+  measure(wire: WireProps, maxWidth?: number, onPending?: (key: number) => void): Size {
+    const w = maxWidth !== undefined ? Math.floor(maxWidth) : -1;
+    const id = `${this.baseKey(wire)}\0${w}`;
     const known = this.sizes.get(id);
     if (known) return known;
-    if (!this.pending.has(id) && !this.asked.has(id)) {
-      const key = this.nextKey++;
+    let key = this.pending.get(id)?.key ?? this.askedKeys.get(id);
+    if (key === undefined) {
+      const props: WireProps = {};
+      for (const k of textKeys) if (wire[k] !== undefined) props[k] = wire[k] as WireValue;
+      if (w >= 0) props.width = w;
+      key = this.nextKey++;
       this.keys.set(key, id);
       this.pending.set(id, { key, props });
+      onPending?.(key);
+      return estimate(props);
     }
-    return estimate(props);
+    onPending?.(key);
+    return estimate(wire, w >= 0 ? w : undefined);
   }
 
   hasPending(): boolean {
@@ -234,7 +296,7 @@ export class TextMetrics {
 
   takePending(): MeasureRequest[] {
     const requests = [...this.pending.values()];
-    for (const id of this.pending.keys()) this.asked.add(id);
+    for (const [id, req] of this.pending.entries()) this.askedKeys.set(id, req.key);
     this.pending.clear();
     return requests;
   }
@@ -244,7 +306,7 @@ export class TextMetrics {
       const id = this.keys.get(key);
       if (id === undefined) continue;
       this.keys.delete(key);
-      this.asked.delete(id);
+      this.askedKeys.delete(id);
       this.remember(id, { width, height });
     }
   }
@@ -255,7 +317,7 @@ export class TextMetrics {
       const id = this.keys.get(key);
       if (id === undefined) continue;
       this.keys.delete(key);
-      this.asked.delete(id);
+      this.askedKeys.delete(id);
       this.remember(id, estimate(props));
     }
   }
@@ -268,13 +330,14 @@ export class TextMetrics {
   }
 }
 
-function estimate(props: WireProps): Size {
+function estimate(props: WireProps, wrapWidth?: number): Size {
   const size = typeof props.fontSize === "number" ? props.fontSize : 14;
   const text = String(props.text ?? "");
   const lines = (props.markup ? text.replace(/<[^>]*>/g, "") : text).split("\n");
   const longest = Math.max(...lines.map((line) => line.length));
   const width = longest * size * 0.55;
-  const wrapped = typeof props.width === "number" ? Math.min(width, props.width) : width;
+  const maxW = wrapWidth ?? (typeof props.width === "number" ? props.width : undefined);
+  const wrapped = maxW !== undefined ? Math.min(width, maxW) : width;
   return { width: wrapped, height: lines.length * size * 1.3 };
 }
 
@@ -294,14 +357,19 @@ export function leading(metrics: TextMetrics, wire: WireProps): number {
 }
 
 /** A Yoga measure function sizing a text node from METRICS; with CSS, as CSS sizes its lines. */
-export function textMeasure(metrics: TextMetrics, wire: () => WireProps, css = false) {
+export function textMeasure(
+  metrics: TextMetrics,
+  wire: () => WireProps,
+  css = false,
+  onPending?: (key: number) => void,
+) {
   const measure = (width: number, widthMode: MeasureMode): Size => {
     const props = wire();
-    const natural = metrics.measure(props);
+    const natural = metrics.measure(props, undefined, onPending);
     if (widthMode === MeasureMode.Undefined || natural.width <= width) return natural;
     // A single line ellipsizes instead of wrapping.
     if (props.maxLines === 1) return { width, height: natural.height };
-    return metrics.measure(props, width);
+    return metrics.measure(props, width, onPending);
   };
   if (!css) return measure;
   return (width: number, widthMode: MeasureMode): Size => {

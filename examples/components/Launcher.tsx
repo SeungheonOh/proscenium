@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { scale, Screen, Shortcut, spring, Web, type OutputInfo } from "proscenium";
+import { Rect, scale, Screen, Shortcut, spring, Web, type OutputInfo } from "proscenium";
 import { launchApplication, useApplications } from "../lib/system/applications.js";
 import launcherPage from "../pages/launcher/index.tsx?url";
 import type {
@@ -12,15 +12,23 @@ const size = { width: 640, height: 420 };
 
 interface LauncherProps {
   output?: OutputInfo;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 /**
  * The application launcher on Super+D. It stays mounted, so it opens instantly;
  * a hidden page costs nothing.
  */
-export function Launcher({ output }: LauncherProps) {
+export function Launcher({ output, open: controlledOpen, onOpenChange }: LauncherProps) {
   const applications = useApplications();
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen ?? internalOpen;
+  const setOpen = (next: boolean | ((current: boolean) => boolean)) => {
+    const value = typeof next === "function" ? next(open) : next;
+    if (onOpenChange) onOpenChange(value);
+    else setInternalOpen(value);
+  };
   const pageProps: LauncherPageProps = { applications, shown: open };
 
   function handleMessage(message: LauncherMessage) {
@@ -28,20 +36,30 @@ export function Launcher({ output }: LauncherProps) {
     setOpen(false);
   }
 
+  const width = output ? Math.min(size.width, Math.max(280, output.width - 24)) : size.width;
+  const height = output ? Math.min(size.height, Math.max(240, output.height - 96)) : size.height;
+
   return (
     <>
       <Shortcut keys="Super+D" onPress={() => setOpen((current) => !current)} />
       {output && (
         <Screen output={output.name}>
+          {open && (
+            <Rect
+              width={output.width}
+              height={output.height}
+              onPointerDown={() => setOpen(false)}
+            />
+          )}
           <Web
             src={launcherPage}
             props={pageProps}
             autoFocus
             interactive={open}
-            x={(output.width - size.width) / 2}
-            y={output.height * 0.22}
-            width={size.width}
-            height={size.height}
+            x={(output.width - width) / 2}
+            y={Math.max(56, (output.height - height) * 0.35)}
+            width={width}
+            height={height}
             radius={16}
             blur={28}
             border={{ width: 1, color: "#ffffff22" }}

@@ -5,7 +5,16 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Modifier } from "./events.js";
-import type { ServerMessage, WireCamera, WireOutput, WireShare, WireWindow } from "./protocol.js";
+import type {
+  RemotePosture,
+  RemoteTouchMode,
+  ServerMessage,
+  WireCamera,
+  WireOutput,
+  WirePeer,
+  WireShare,
+  WireWindow,
+} from "./protocol.js";
 
 export interface WindowInfo {
   readonly id: number;
@@ -55,6 +64,105 @@ export interface CameraInfo {
 
 export type ShareInfo = Readonly<WireShare>;
 
+export interface PeerInfo {
+  readonly id: number;
+  readonly name: string;
+  readonly color: string;
+  readonly x: number;
+  readonly y: number;
+  readonly normX: number;
+  readonly normY: number;
+  readonly hasCursor: boolean;
+  readonly pressing: boolean;
+  readonly isController: boolean;
+  readonly posture: RemotePosture;
+  readonly touchMode: RemoteTouchMode;
+  readonly compact: boolean;
+  readonly keyboardOpen: boolean;
+  /** Logical output pixels obscured at the bottom by the remote soft keyboard + accessory strip. */
+  readonly keyboardHeight: number;
+  /** Logical output Y of the fold hinge in tabletop posture, or 0. */
+  readonly foldSplitY: number;
+}
+
+/** Active remote viewer posture & soft-keyboard state; stable across pointer-only moves. */
+export interface RemoteViewerInfo {
+  readonly connected: boolean;
+  readonly viewers: number;
+  readonly controllerId: number | null;
+  readonly posture: RemotePosture;
+  readonly touchMode: RemoteTouchMode;
+  readonly compact: boolean;
+  readonly keyboardOpen: boolean;
+  /** Logical output pixels obscured at the bottom by the remote soft keyboard + accessory strip. */
+  readonly keyboardHeight: number;
+  /** Logical output Y of the fold hinge in tabletop posture, or null when not in tabletop mode. */
+  readonly foldSplitY: number | null;
+}
+
+const DEFAULT_REMOTE: RemoteViewerInfo = Object.freeze({
+  connected: false,
+  viewers: 0,
+  controllerId: null,
+  posture: "desktop",
+  touchMode: "direct",
+  compact: false,
+  keyboardOpen: false,
+  keyboardHeight: 0,
+  foldSplitY: null,
+});
+
+function toPeer(p: WirePeer): PeerInfo {
+  return Object.freeze({
+    id: p.id,
+    name: p.name,
+    color: p.color,
+    x: p.x,
+    y: p.y,
+    normX: p.normX,
+    normY: p.normY,
+    hasCursor: p.hasCursor,
+    pressing: p.pressing,
+    isController: p.isController,
+    posture: p.posture ?? "desktop",
+    touchMode: p.touchMode ?? "direct",
+    compact: Boolean(p.compact),
+    keyboardOpen: Boolean(p.keyboardOpen),
+    keyboardHeight: p.keyboardHeight ?? 0,
+    foldSplitY: p.foldSplitY ?? 0,
+  });
+}
+
+function deriveRemote(peers: readonly PeerInfo[], prev: RemoteViewerInfo): RemoteViewerInfo {
+  if (peers.length === 0) return prev.connected ? DEFAULT_REMOTE : prev;
+  const ctrl = peers.find((p) => p.isController) ?? peers[0]!;
+  const foldSplitY = ctrl.foldSplitY > 0 ? ctrl.foldSplitY : null;
+  if (
+    prev.connected &&
+    prev.viewers === peers.length &&
+    prev.controllerId === ctrl.id &&
+    prev.posture === ctrl.posture &&
+    prev.touchMode === ctrl.touchMode &&
+    prev.compact === ctrl.compact &&
+    prev.keyboardOpen === ctrl.keyboardOpen &&
+    prev.keyboardHeight === ctrl.keyboardHeight &&
+    prev.foldSplitY === foldSplitY
+  ) {
+    return prev;
+  }
+  return Object.freeze({
+    connected: true,
+    viewers: peers.length,
+    controllerId: ctrl.id,
+    posture: ctrl.posture,
+    touchMode: ctrl.touchMode,
+    compact: ctrl.compact,
+    keyboardOpen: ctrl.keyboardOpen,
+    keyboardHeight: ctrl.keyboardHeight,
+    foldSplitY,
+  });
+}
+
 type Listener = () => void;
 
 function toCamera(camera: WireCamera): CameraInfo {
@@ -90,6 +198,8 @@ export class Store {
   private outputList: readonly OutputInfo[] = [];
   private clipboardList: readonly string[] = [];
   private shareList: readonly ShareInfo[] = [];
+  private peerList: readonly PeerInfo[] = [];
+  private remoteState: RemoteViewerInfo = DEFAULT_REMOTE;
   private persistPath: string | null = null;
   private persistTimer: NodeJS.Timeout | null = null;
   private readonly listeners = new Set<Listener>();
@@ -112,6 +222,10 @@ export class Store {
     (seat === undefined ? this.modifierMap.values().next().value : this.modifierMap.get(seat)) ?? noModifiers;
   /** Screen-sharing requests and running shares. */
   shares = (): readonly ShareInfo[] => this.shareList;
+  /** Connected collaborative multiplayer remote viewers and their live cursors. */
+  peers = (): readonly PeerInfo[] => this.peerList;
+  /** Active remote controller's posture, touch mode, and soft-keyboard state. */
+  remote = (): RemoteViewerInfo => this.remoteState;
   /** Text copied this session, newest first; kept in memory only. */
   clipboard = (): readonly string[] => this.clipboardList;
 
@@ -142,6 +256,8 @@ export class Store {
           message.modifiers.map((held) => [held.seat, Object.freeze(held.modifiers)]),
         );
         this.shareList = Object.freeze(message.shares ?? []);
+        this.peerList = Object.freeze((message.peers ?? []).map(toPeer));
+        this.remoteState = deriveRemote(this.peerList, this.remoteState);
         windows = outputs = true;
         break;
       case "camera":
@@ -172,6 +288,10 @@ export class Store {
         return true;
       case "shares":
         this.shareList = Object.freeze(message.shares);
+        break;
+      case "peers":
+        this.peerList = Object.freeze(message.peers.map(toPeer));
+        this.remoteState = deriveRemote(this.peerList, this.remoteState);
         break;
       default:
         return false;

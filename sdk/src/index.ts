@@ -1,7 +1,7 @@
-export { Background, Box, Camera, GestureBinding, Group, Image, Mirror, PointerBinding, Rect,
+export { Background, Box, Camera, GestureBinding, Group, Image, Instances, Mirror, PointerBinding, Rect,
   Reserve, Screen, Shortcut, Spacer, Text, WheelBinding, Window } from "./components.js";
 export { useCamera, useClipboard, useCompositorInstance, useFocusedWindow, useInput, useKeyboardGrab,
-  useModifiers, useOutputs,
+  useModifiers, useOutputs, usePeers, useRemote,
   usePersistentReducer, usePersistentState, useShares, useWindow, useWindowIds, useWindows } from "./hooks.js";
 export { decay, ease, instant, spring, tween } from "./motion.js";
 export { matrix3d, perspective, rotate, rotate3d, rotateX, rotateY, rotateZ, scale, skew, translate,
@@ -20,9 +20,10 @@ export type { WebProps } from "./web.js";
 export type { CubicBezier, DecayOptions, Easing, EasingFunction, Motion, SpringOptions,
   TweenOptions } from "./motion.js";
 export type { Color } from "./color.js";
+export { encodeInstances, packInstances } from "./props.js";
 export type { AnimatedValues, BackgroundProps, BindingAction, Border, BoxProps, CameraProps, Cursor,
-  DragProps, ElementProps, GestureBindingProps, Grid, GroupProps, ImageProps, MirrorProps,
-  ModifierName, Paint,
+  DragProps, ElementProps, GestureBindingProps, Grid, GroupProps, ImageProps, InstanceItem,
+  InstancesProps, MirrorProps, ModifierName, Paint,
   PaintValues, PointerBindingProps, RectProps, ReserveProps, ScreenProps, Shadow, ShaderProps,
   ShapeProps, ShortcutProps, Style, TextContent, TextProps, Transition,
   WheelBindingProps, WindowProps } from "./props.js";
@@ -32,10 +33,10 @@ export type { Modifier, StageBubblingEvent, StageDragEvent, StageElement,
   StageMeasureEvent,
   StagePointerEvent, StageRequestEvent, StageResizeEvent,
   StageWheelEvent } from "./events.js";
-export type { CameraInfo, OutputInfo, Rectangle, ShareInfo, WindowInfo } from "./store.js";
+export type { CameraInfo, OutputInfo, PeerInfo, Rectangle, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
 import type { CameraInfo } from "./store.js";
 export type { CameraMove, Screenshot, ShareSource } from "./session.js";
-export type { InjectedPointer } from "./protocol.js";
+export type { InjectedPointer, RemotePosture, RemoteTouchMode } from "./protocol.js";
 export { encodePng } from "./png.js";
 import type { Motion } from "./motion.js";
 import { currentSession, type CameraMove, type Screenshot, type ShareSource } from "./session.js";

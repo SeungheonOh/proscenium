@@ -18,6 +18,7 @@
 
 #include "content.h"
 #include "input.h"
+#include "instances.h"
 #include "render.h"
 #include "renderthread.h"
 #include "stage.h"
@@ -41,6 +42,7 @@ enum item_kind {
     ITEM_IMAGE,
     ITEM_WEB,
     ITEM_EFFECT,
+    ITEM_INSTANCES,
 };
 
 /*
@@ -62,9 +64,7 @@ struct item {
     struct box bounds;
     bool clipped;
     struct box clip;
-    bool round_clipped;
-    struct box round_clip;
-    double round_radius;
+    struct render_round_clips round_clips;
     /* Backdrop readers and non-local effects read every pixel of this area. */
     bool reads;
     struct box read_area;
@@ -116,6 +116,12 @@ struct item {
             struct render_effect_draw draw;
             int end; /* items up to here may be its descendants */
         } effect;
+        struct {
+            struct instance_buffer *buffer; /* referenced */
+            struct render_instances_draw draw;
+            uint32_t range_first;
+            int range_count;
+        } instances;
     };
 };
 
@@ -148,6 +154,7 @@ struct item_set {
     int refs;
     struct vec items;  /* struct item */
     struct vec values; /* float */
+    struct vec ranges; /* struct instance_range */
 };
 
 struct display {
@@ -242,17 +249,16 @@ struct display_frame {
 struct clip_state {
     bool clipped, logical_clipped;
     struct box box, logical;
-    bool round_clipped, logical_round_clipped;
-    struct box round_clip, logical_round_clip;
-    double round_radius, logical_round_radius;
+    struct render_round_clips round_clips;
+    struct render_round_clips logical_round_clips;
 };
 
 struct emit {
     struct server *server;
     struct output *output;
     struct display *display;
-    /* Where items and their uniform values go. */
-    struct vec *items, *values;
+    /* Where items, their uniform values, and culled instance ranges go. */
+    struct vec *items, *values, *ranges;
     uint64_t tag;
     struct mat3 screen, to_logical; /* output-logical to buffer, and back */
     bool has_to_logical;
@@ -300,9 +306,13 @@ static uint64_t key_of(uint64_t tag, int64_t id, int part, int index) {
 static uint64_t signature_of(const struct emit *e, const void *params, size_t size) {
     uint64_t hash = hash_bytes(HASH_SEED, params, size);
     if (e->clip.clipped) hash = hash_bytes(hash, &e->clip.box, sizeof e->clip.box);
-    if (e->clip.round_clipped) {
-        hash = hash_bytes(hash, &e->clip.round_clip, sizeof e->clip.round_clip);
-        hash = hash_bytes(hash, &e->clip.round_radius, sizeof e->clip.round_radius);
+    if (e->clip.round_clips.count > 0) {
+        hash = hash_bytes(hash, &e->clip.round_clips.count, sizeof e->clip.round_clips.count);
+        for (int i = 0; i < e->clip.round_clips.count; i++) {
+            hash = hash_bytes(hash, &e->clip.round_clips.box[i], sizeof e->clip.round_clips.box[i]);
+            hash = hash_bytes(hash, &e->clip.round_clips.radius[i],
+                              sizeof e->clip.round_clips.radius[i]);
+        }
     }
     return hash;
 }
@@ -323,9 +333,7 @@ static struct item *emit_item(struct emit *e, int64_t id, int part, int index, s
     item->bounds = visible;
     item->clipped = e->clip.clipped;
     item->clip = e->clip.box;
-    item->round_clipped = e->clip.round_clipped;
-    item->round_clip = e->clip.round_clip;
-    item->round_radius = e->clip.round_radius;
+    item->round_clips = e->clip.round_clips;
     item->owner = e->owner;
     if (e->moving) e->animating = true;
     return item;
@@ -353,9 +361,11 @@ static void add_hit(struct emit *e, struct node *node, const struct mat3 *invers
     hit->height = height;
     hit->clipped = e->clip.logical_clipped;
     hit->clip = e->clip.logical;
-    hit->round_clipped = e->clip.logical_round_clipped;
-    hit->round_clip = e->clip.logical_round_clip;
-    hit->round_radius = e->clip.logical_round_radius;
+    hit->round_clip_count = e->clip.logical_round_clips.count;
+    for (int i = 0; i < hit->round_clip_count; i++) {
+        hit->round_clip[i] = e->clip.logical_round_clips.box[i];
+        hit->round_radius[i] = e->clip.logical_round_clips.radius[i];
+    }
 }
 
 /* BOX less SIDES (left, top, right, bottom). */
@@ -378,10 +388,12 @@ static bool opaque_rectangle(const struct emit *e, struct mat3 t, struct box inn
     if (!(inner.width > 2 && inner.height > 2)) return false;
     struct box rect = box_inflate(mat3_box_bounds(t, inner, 0), -1);
     if (e->clip.clipped && !box_intersect(rect, e->clip.box, &rect)) return false;
-    if (e->clip.round_clipped && e->clip.round_radius > 0) {
-        double r = ceil(e->clip.round_radius) + 1;
-        struct box safe = inset_box(e->clip.round_clip, (double[]){r, r, r, r});
-        if (!box_intersect(rect, safe, &rect)) return false;
+    for (int i = 0; i < e->clip.round_clips.count; i++) {
+        if (e->clip.round_clips.radius[i] > 0) {
+            double r = ceil(e->clip.round_clips.radius[i]) + 1;
+            struct box safe = inset_box(e->clip.round_clips.box[i], (double[]){r, r, r, r});
+            if (!box_intersect(rect, safe, &rect)) return false;
+        }
     }
     *out = rect;
     return true;
@@ -624,6 +636,7 @@ static bool pointer_handlers(const struct node *node) {
 
 /* Whether NODE's pointer handlers or cursor apply over it and its descendants. */
 static bool claims_pointer(const struct node *node) {
+    if (node->kind == KIND_WINDOW || node->kind == KIND_WEB) return false;
     return pointer_handlers(node) || node->props[PROP_CURSOR].given;
 }
 
@@ -717,8 +730,9 @@ static struct item *emit_surface(struct emit *e, struct node *node, struct windo
             double ox, oy;
             mat3_apply(content, opaque.x, opaque.y, &ox, &oy);
             struct box local = {ox, oy, opaque.width * content.a, opaque.height * content.d};
-            /* Only within the box it is masked to, and not at the rounded corners. */
+            /* Only within this surface's bounds and the window mask, never at rounded corners. */
             item->opaque_valid =
+                box_intersect(local, item->surface.box, &local) &&
                 box_intersect(local, item->surface.mask, &local) &&
                 opaque_rectangle(e, t, inset_box(local, (double[]){radius, radius, radius, radius}),
                                  &item->opaque);
@@ -933,6 +947,70 @@ static void emit_web(struct emit *e, struct node *node, struct mat3 t, double wi
     }
 }
 
+static void emit_instances(struct emit *e, struct node *node, struct mat3 t, double width,
+                           double height, double opacity, const struct mat3 *inverse,
+                           const struct mat3 *parent_inverse) {
+    struct instance_buffer *buf = instances_node_buffer(node);
+    if (!buf || !buf->count) return;
+
+    struct box limit = e->bounds;
+    if (e->clip.clipped && !box_intersect(e->clip.box, e->bounds, &limit)) return;
+
+    /* Project the visible viewport/clip box into node-local space for spatial chunk culling. */
+    struct box local_visible = buf->bounds;
+    struct mat3 t_inv;
+    if (mat3_invert(t, &t_inv)) {
+        local_visible = box_inflate(mat3_box_bounds(t_inv, limit, 0), 2.0);
+    }
+
+    struct instance_range local_ranges[INSTANCE_CELL_COUNT];
+    uint32_t visible_count = 0;
+    int range_count = instance_buffer_cull(buf, local_visible, local_ranges, &visible_count);
+    if (range_count <= 0) return;
+
+    struct box world_vis;
+    if (!box_intersect(buf->bounds, local_visible, &world_vis)) world_vis = buf->bounds;
+    struct box bounds = mat3_box_bounds(t, world_vis, 2.0);
+    struct item *item = emit_item(e, node->id, 13, 0, bounds, ITEM_INSTANCES);
+    if (!item) return;
+
+    double border[4] = {0, 0, 0, 0};
+    node_color(node, PROP_COLOR, border);
+    double pulse = fmax(0.0, node_number(node, PROP_PULSE, 0.0));
+    double anim_time = pulse > 0.0 ? now_seconds() : 0.0;
+    if (pulse > 0.0) e->animating = true;
+
+    uint32_t first = (uint32_t)e->ranges->length;
+    for (int r = 0; r < range_count; r++) {
+        *(struct instance_range *)vec_push(e->ranges) = local_ranges[r];
+    }
+
+    item->instances.buffer = instance_buffer_ref(buf);
+    item->instances.range_first = first;
+    item->instances.range_count = range_count;
+    item->instances.draw = (struct render_instances_draw){
+        .transform = t,
+        .opacity = opacity,
+        .time = anim_time,
+        .pulse = pulse,
+        .border_color = {(float)border[0], (float)border[1], (float)border[2], (float)border[3]},
+    };
+    struct {
+        struct render_instances_draw draw;
+        uint64_t slot, generation;
+        uint32_t visible_count;
+        int range_count;
+    } sig = {item->instances.draw, buf->slot, buf->generation, visible_count, range_count};
+    item->signature = signature_of(e, &sig, sizeof sig);
+    set_node(item, node);
+
+    if (hit_target(e, node)) {
+        double hw = width > 0 ? width : fmax(0, buf->bounds.x + buf->bounds.width);
+        double hh = height > 0 ? height : fmax(0, buf->bounds.y + buf->bounds.height);
+        add_hit(e, node, inverse, parent_inverse, hw > 0 && hh > 0, hw, hh, NULL);
+    }
+}
+
 /* Emit NODE's own items, drawn through T at WIDTH x HEIGHT: paints under its
  * content, the content through its filter, then paints over it. */
 static void emit_content(struct emit *e, struct node *node, struct mat3 t, double width,
@@ -963,6 +1041,9 @@ static void emit_content(struct emit *e, struct node *node, struct mat3 t, doubl
         break;
     case KIND_WEB:
         emit_web(e, node, t, width, height, radius, opacity, &filter, inverse, pi);
+        break;
+    case KIND_INSTANCES:
+        emit_instances(e, node, t, width, height, opacity, inverse, pi);
         break;
     default: break;
     }
@@ -997,18 +1078,39 @@ static void emit_subtree(struct emit *e, struct node *node, struct mat3 t, doubl
         if (radius > 0 && mat3_is_upright(t) && width > 0 && height > 0) {
             double scale = mat3_scale_factor(t, width / 2, height / 2);
             double rrad = radius * scale;
-            e->clip.round_clipped = true;
-            e->clip.round_clip = bounds;
-            e->clip.round_radius = rrad;
+            struct render_round_clips *rc = &e->clip.round_clips;
+            if (rc->count < RENDER_ROUND_CLIP_MAX) {
+                rc->box[rc->count] = bounds;
+                rc->radius[rc->count] = rrad;
+                rc->count++;
+            } else {
+                rc->box[0] = rc->box[1];
+                rc->radius[0] = rc->radius[1];
+                rc->box[1] = bounds;
+                rc->radius[1] = rrad;
+            }
             if (e->has_to_logical) {
                 struct box logical = mat3_box_bounds(e->to_logical, bounds, 0);
                 double lscale = mat3_scale_factor(e->to_logical, bounds.x + bounds.width / 2,
                                                   bounds.y + bounds.height / 2);
-                e->clip.logical_round_clipped = true;
-                e->clip.logical_round_clip = logical;
-                e->clip.logical_round_radius = rrad * lscale;
+                struct render_round_clips *lrc = &e->clip.logical_round_clips;
+                if (lrc->count < RENDER_ROUND_CLIP_MAX) {
+                    lrc->box[lrc->count] = logical;
+                    lrc->radius[lrc->count] = rrad * lscale;
+                    lrc->count++;
+                } else {
+                    lrc->box[0] = lrc->box[1];
+                    lrc->radius[0] = lrc->radius[1];
+                    lrc->box[1] = logical;
+                    lrc->radius[1] = rrad * lscale;
+                }
             }
         }
+    }
+    if (e->clip.clipped && !(e->clip.box.width > 0 && e->clip.box.height > 0)) {
+        e->clip = clip;
+        e->pointer_parent = pointer_parent;
+        return;
     }
     e->pointer_parent = pointer_parent || claims_pointer(node);
     emit_children(e, node, chain, local_inverse, opacity);
@@ -1089,6 +1191,9 @@ static void emit_node(struct emit *e, struct node *node, const struct mat4 *base
         base = &identity;
         base_inverse = &MAT3_IDENTITY;
     }
+    if (node->kind != KIND_SCREEN && e->clip.clipped &&
+        !(e->clip.box.width > 0 && e->clip.box.height > 0))
+        return;
     double width, height;
     node_size(e->server, node, &width, &height);
     struct mat4 local = node_matrix(node, width, height);
@@ -1102,6 +1207,45 @@ static void emit_node(struct emit *e, struct node *node, const struct mat4 *base
     if (!(opacity > 0)) return;
     /* With its back hidden, a node turned away is not drawn, nor what it holds. */
     if (node_choice(node, PROP_BACKFACE) == BACKFACE_HIDDEN && mat3_determinant(plane) <= 0) return;
+
+    /* Explicit frustum culling: skip offscreen culled subtrees in O(1). Clipped containers
+     * still cull their children in emit_subtree() without dropping their own shadows/effects. */
+    if (node->kind != KIND_SCREEN && node_bool(node, PROP_CULL) && width > 0 && height > 0) {
+        struct box limit = e->bounds;
+        if (e->clip.clipped && !box_intersect(e->clip.box, e->bounds, &limit)) return;
+        struct box nbounds = mat3_box_bounds(t, (struct box){0, 0, width, height}, 2.0);
+        struct box visible;
+        if (!box_intersect(nbounds, limit, &visible)) return;
+    }
+
+    /* C-side Semantic Zoom / LOD: smoothly cross-fade and cull subtrees by effective screen zoom. */
+    if (node_given(node, PROP_MIN_ZOOM) || node_given(node, PROP_MAX_ZOOM)) {
+        double z = mat3_scale_factor(plane, width * 0.5, height * 0.5);
+        double fade = fmax(0.0, node_number(node, PROP_LOD_FADE, 0.25));
+        double lod = 1.0;
+        if (node_given(node, PROP_MIN_ZOOM)) {
+            double lo = node_number(node, PROP_MIN_ZOOM, 0.0);
+            if (z <= lo) return;
+            if (fade > 0.0 && lo > 0.0 && z < lo * (1.0 + fade)) {
+                double u = (z - lo) / (lo * fade);
+                lod *= u * u * (3.0 - 2.0 * u);
+            }
+        }
+        if (node_given(node, PROP_MAX_ZOOM)) {
+            double hi = node_number(node, PROP_MAX_ZOOM, 1e9);
+            if (z >= hi) return;
+            if (fade > 0.0 && hi > 0.0) {
+                double edge = hi / (1.0 + fade);
+                if (z > edge) {
+                    double u = (hi - z) / (hi - edge);
+                    lod *= u * u * (3.0 - 2.0 * u);
+                }
+            }
+        }
+        opacity *= lod;
+        if (!(opacity > 1e-3)) return;
+    }
+
     /* Output-logical points back to the node's plane, for its hits. */
     struct mat3 local_inverse;
     const struct mat3 *inverse = mat3_invert(plane, &local_inverse) ? &local_inverse : NULL;
@@ -1132,6 +1276,8 @@ static void emit_children(struct emit *e, struct node *node, const struct mat4 *
 
 static void release_items(struct vec *items) {
     VEC_FOR(items, struct item, item) {
+        if (item->kind == ITEM_INSTANCES && item->instances.buffer)
+            instance_buffer_unref(item->instances.buffer);
         if (item->node) node_unref(item->node);
         if (item->window) window_unref(item->window);
     }
@@ -1150,6 +1296,7 @@ static struct item_set *item_set_new(void) {
         set = xcalloc(1, sizeof *set);
         vec_init(&set->items, sizeof(struct item));
         vec_init(&set->values, sizeof(float));
+        vec_init(&set->ranges, sizeof(struct instance_range));
     }
     set->refs = 1;
     return set;
@@ -1159,6 +1306,7 @@ static void item_set_release(struct item_set *set) {
     if (--set->refs) return;
     release_items(&set->items);
     vec_clear(&set->values);
+    vec_clear(&set->ranges);
     if (!spare_sets.element) vec_init(&spare_sets, sizeof(struct item_set *));
     if (spare_sets.length < 4) {
         *(struct item_set **)vec_push(&spare_sets) = set;
@@ -1166,6 +1314,7 @@ static void item_set_release(struct item_set *set) {
     }
     vec_finish(&set->items);
     vec_finish(&set->values);
+    vec_finish(&set->ranges);
     free(set);
 }
 
@@ -1174,6 +1323,7 @@ static struct item_set *item_set_fresh(struct item_set *set) {
     if (set->refs == 1) {
         release_items(&set->items);
         vec_clear(&set->values);
+        vec_clear(&set->ranges);
         return set;
     }
     item_set_release(set);
@@ -1267,6 +1417,7 @@ static void emit_init(struct emit *e, struct output *output, struct item_set *se
         .display = display,
         .items = &set->items,
         .values = &set->values,
+        .ranges = &set->ranges,
         .tag = tag,
         .screen = screen_transform(output),
         .bounds = {0, 0, display->buffer_width, display->buffer_height},
@@ -1921,15 +2072,36 @@ static void draw_item(struct display_frame *frame, int set, int index) {
     }
     case ITEM_TEXT: {
         if (item->text.glyphs) {
-            double alpha = item->text.color[3] * item->text.opacity;
-            const float color[4] = {(float)(item->text.color[0] * alpha),
-                                    (float)(item->text.color[1] * alpha),
-                                    (float)(item->text.color[2] * alpha), (float)alpha};
+            double base_alpha = item->text.color[3] * item->text.opacity;
+            const float base_color[4] = {(float)(item->text.color[0] * base_alpha),
+                                         (float)(item->text.color[1] * base_alpha),
+                                         (float)(item->text.color[2] * base_alpha),
+                                         (float)base_alpha};
             for (size_t g = draw->first; g < draw->first + draw->count; g++) {
                 const struct content_glyph *glyph = vec_at(&frame->glyphs, g);
-                render_draw_glyph(renderer, glyph->page, glyph->x, glyph->y, glyph->width,
-                                  glyph->height, glyph->colored, item->text.transform, glyph->box,
-                                  color);
+                float gcolor[4];
+                const float *use_color = base_color;
+                if (glyph->has_color) {
+                    double ga = (double)glyph->color[3] * item->text.color[3] * item->text.opacity;
+                    double r = glyph->color[0] >= 0.0f ? (double)glyph->color[0]
+                                                       : item->text.color[0];
+                    double gr = glyph->color[1] >= 0.0f ? (double)glyph->color[1]
+                                                        : item->text.color[1];
+                    double b = glyph->color[2] >= 0.0f ? (double)glyph->color[2]
+                                                       : item->text.color[2];
+                    gcolor[0] = (float)(r * ga);
+                    gcolor[1] = (float)(gr * ga);
+                    gcolor[2] = (float)(b * ga);
+                    gcolor[3] = (float)ga;
+                    use_color = gcolor;
+                }
+                if (glyph->solid) {
+                    render_draw_glyph_solid(renderer, item->text.transform, glyph->box, use_color);
+                } else {
+                    render_draw_glyph(renderer, glyph->page, glyph->x, glyph->y, glyph->width,
+                                      glyph->height, glyph->colored, item->text.transform,
+                                      glyph->box, use_color);
+                }
             }
             break;
         }
@@ -1962,6 +2134,14 @@ static void draw_item(struct display_frame *frame, int set, int index) {
                       item->web.radius, item->web.opacity, shading, &found);
         break;
     case ITEM_EFFECT: return;
+    case ITEM_INSTANCES:
+        if (!item->instances.buffer || item->instances.range_count <= 0) return;
+        render_draw_instances(
+            renderer, item->instances.buffer, &item->instances.draw,
+            (const struct instance_range *)frame->sets[set]->ranges.data +
+                item->instances.range_first,
+            item->instances.range_count);
+        break;
     }
     if (shading) report(frame, set, index, &found);
 }
@@ -2032,16 +2212,14 @@ static void draw_items_range(struct display_frame *frame, int set, int first, in
         if (!rects_overlap(bounds, pass)) continue;
         struct rect box = rect_intersect(bounds, pass);
         if (item->kind == ITEM_EFFECT) {
-            render_set_clip_round(server->renderer, item->round_clipped, item->round_clip,
-                                  item->round_radius);
+            render_set_clip_rounds(server->renderer, &item->round_clips);
             set_scissor(server, box);
             draw_effect(frame, set, i, box);
             set_scissor(server, pass);
             if (owner < 0) render_submit(server->renderer);
             continue;
         }
-        render_set_clip_round(server->renderer, item->round_clipped, item->round_clip,
-                              item->round_radius);
+        render_set_clip_rounds(server->renderer, &item->round_clips);
         struct rect parts[9];
         int part_count = 1;
         parts[0] = box;
@@ -2074,7 +2252,7 @@ static void draw_items_range(struct display_frame *frame, int set, int first, in
         if (scissored) set_scissor(server, pass);
         if (owner < 0) render_submit(server->renderer);
     }
-    render_set_clip_round(server->renderer, false, (struct box){0}, 0);
+    render_set_clip_rounds(server->renderer, NULL);
     vec_finish(&holes);
     vec_finish(&readers);
 }

@@ -56,10 +56,16 @@ struct content_upload {
     int page, x, y;
 };
 
-/* A glyph a text item draws: its place on the atlas, and its box in the text's units. */
+/* A glyph a text item draws: its place on the atlas, its box in the text's units,
+ * and optional per-run straight RGBA color override (negative RGB inherits base RGB).
+ * When SOLID is true, this is a GPU-native decoration quad (background, underline,
+ * or strikethrough) drawn in the same glyph batch without sampling the atlas. */
 struct content_glyph {
     int page, x, y, width, height;
     bool colored;
+    bool solid;
+    bool has_color;
+    float color[4];
     struct box box;
 };
 

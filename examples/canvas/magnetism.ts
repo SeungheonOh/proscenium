@@ -173,14 +173,6 @@ function bodyDisplacement(pushed: Body, pusher: Body, reach: number): Point {
   return Math.abs(dx) <= Math.abs(dy) ? { x: dx, y: 0 } : { x: 0, y: dy };
 }
 
-/**
- * How far R has to move to be clear of PUSHER grown by REACH: along the axis
- * with the smaller overlap, away from the pusher's centre. Zero when clear.
- */
-export function displacement(r: Rectangle, pusher: Rectangle, reach: number): Point {
-  return bodyDisplacement(body(r), body(pusher), reach);
-}
-
 /** The union of RECTS. */
 export function bounds(rects: readonly Rectangle[]): Rectangle {
   const x = Math.min(...rects.map((r) => r.x));

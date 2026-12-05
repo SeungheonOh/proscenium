@@ -10,10 +10,10 @@ import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { BuildOptions } from "esbuild";
-import { createElement, useEffect, useMemo, useSyncExternalStore } from "react";
+import { createElement, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { bundle, describeFailure } from "./build.js";
-import type { StageErrorEvent, StageEvent } from "./events.js";
-import type { CursorProps, ElementProps, MotionProps, ShaderProps, ShapeProps } from "./props.js";
+import type { StageErrorEvent, StageEvent, StagePointerEvent } from "./events.js";
+import type { CursorProps, ElementProps, MotionProps, ScrollAxis, ShaderProps, ShapeProps } from "./props.js";
 import { resolveAsset } from "./props.js";
 import { SourceWatcher } from "./watch.js";
 
@@ -43,8 +43,11 @@ export interface WebProps extends ShapeProps, MotionProps, CursorProps, ShaderPr
    */
   frameTag?: number;
   interactive?: boolean;
+  /** Which axes consume touch scrolling on this page (`"none"` disables touch scroll hold for drawing canvases). */
+  scrollAxis?: ScrollAxis;
   /** A message the page sent with send(name, value). */
   onMessage?: (name: string, value: unknown) => void;
+  onPointerDown?: (event: StagePointerEvent) => void;
   onLoad?: () => void;
   onError?: (event: StageErrorEvent) => void;
 }
@@ -199,15 +202,21 @@ function usePageSource(src: string): { src: string; revision?: number } | null {
 export function Web({ src, props, onMessage, ...rest }: WebProps) {
   const source = usePageSource(src);
   const data = useMemo(() => (props === undefined ? undefined : JSON.stringify(props)), [props]);
+  const onMessageRef = useRef(onMessage);
+  onMessageRef.current = onMessage;
+  const hasOnMessage = Boolean(onMessage);
+  const handleMessage = useCallback((event: StageEvent) => {
+    const fn = onMessageRef.current;
+    if (!fn) return;
+    const { name, value } = JSON.parse((event as { payload: string }).payload) as
+      { name: string; value: unknown };
+    fn(name, value);
+  }, []);
   return createElement("web" as never, {
     ...rest,
     src: source?.src,
     revision: source?.revision,
     data,
-    onMessage: onMessage && ((event: StageEvent) => {
-      const { name, value } = JSON.parse((event as { payload: string }).payload) as
-        { name: string; value: unknown };
-      onMessage(name, value);
-    }),
+    onMessage: hasOnMessage ? handleMessage : undefined,
   });
 }

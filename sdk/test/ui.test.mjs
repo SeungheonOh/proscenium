@@ -17,6 +17,7 @@ import {
   CommandPalette,
   computeDockDropZone,
   computeSplitRects,
+  computeVirtualWindow,
   createPane,
   crispLightTheme,
   darkTheme,
@@ -45,9 +46,11 @@ import {
   reorderDockTab,
   ScrollView,
   SegmentedControl,
+  SelectableText,
   setDockActiveTab,
   slateTheme,
   toggleDockSplitOrientation,
+  VirtualList,
   Slider,
   SplitPane,
   StatusBar,
@@ -274,35 +277,136 @@ test("TextField edits, selects, scrolls, and coalesces Undo/Redo without caret-t
   resetFocusForTest();
 });
 
+test("TextField predictive caret tracks rapid typing and backspace synchronously", () => {
+  resetFocusForTest();
+  const { container, render, act, unmount } = mount();
+  let current = "hello";
+
+  function Wrapper() {
+    return h(TextField, {
+      value: current,
+      autoFocus: true,
+      onChangeText: (next) => {
+        current = next;
+        render(h(Wrapper));
+      },
+    });
+  }
+
+  render(h(Wrapper));
+  const caretRect = () => findNodes(container.children[0], (n) => n.type === "rect" && n.wire.width === 2)[0];
+  let prevX = caretRect()?.wire.x ?? -1;
+  assert.ok(prevX > 0, "caret starts at end of initial text");
+
+  // Rapid burst without waiting for async queryText: caret must stay ahead of every typed char
+  for (const ch of " world123") {
+    act(() => dispatchFocusKey(keyEvent(ch, { text: ch })));
+    const nextX = caretRect()?.wire.x ?? -1;
+    assert.ok(nextX > prevX, `caret x should advance synchronously after typing '${ch}' (${prevX} -> ${nextX})`);
+    prevX = nextX;
+  }
+  assert.equal(current, "hello world123");
+
+  // Backspace synchronously moves caret left
+  act(() => dispatchFocusKey(keyEvent("BackSpace")));
+  const afterBsX = caretRect()?.wire.x ?? -1;
+  assert.ok(afterBsX < prevX, `caret x should retreat synchronously on BackSpace (${prevX} -> ${afterBsX})`);
+
+  // Clearing returns caret to x=0
+  act(() => dispatchFocusKey(keyEvent("a", { modifiers: ["control"] })));
+  act(() => dispatchFocusKey(keyEvent("BackSpace")));
+  assert.equal(current, "");
+  assert.equal(caretRect()?.wire.x, 0, "caret returns to x=0 when cleared");
+
+  unmount();
+  resetFocusForTest();
+});
+
+test("TextField long single-line text stays unconstrained and visible while scrolling horizontally", () => {
+  resetFocusForTest();
+  const { container, render, act, unmount } = mount();
+  let current = "a".repeat(120);
+
+  function Wrapper() {
+    return h(TextField, {
+      value: current,
+      width: 180,
+      autoFocus: true,
+      onChangeText: (next) => {
+        current = next;
+        render(h(Wrapper));
+      },
+    });
+  }
+
+  render(h(Wrapper));
+  // Trigger another char at the end so viewport layout + horizontal scrollX settle
+  act(() => dispatchFocusKey(keyEvent("x", { text: "x" })));
+
+  const field = container.children[0];
+  const viewport = field.children[0];
+  const scroller = viewport.children[0];
+  const textNode = findNodes(scroller, (n) => n.type === "text")[0];
+  const caretNode = findNodes(scroller, (n) => n.type === "rect" && n.wire.width === 2)[0];
+
+  assert.ok(viewport.wire.width <= 180, `viewport stays constrained (${viewport.wire.width})`);
+  assert.ok(textNode.wire.width > 400, `single-line text keeps full unconstrained width (${textNode.wire.width}) instead of wrapping`);
+  assert.ok(scroller.wire.x < -200, `scroller shifts left to reveal tail (${scroller.wire.x})`);
+  const visibleCaretX = caretNode.wire.x + scroller.wire.x;
+  assert.ok(
+    visibleCaretX >= 0 && visibleCaretX <= viewport.wire.width,
+    `caret remains inside viewport (${visibleCaretX} in 0..${viewport.wire.width})`,
+  );
+
+  unmount();
+  resetFocusForTest();
+});
+
 test("ScrollView handles wheel scroll, touchpad decay/rubber-band, and keyboard scrolling", async () => {
   resetFocusForTest();
   const { container, render, act, settle, unmount } = mount();
   let scrolledTo = null;
+  let atEndState = true;
 
   render(h(ScrollView, {
     width: 200,
     height: 150,
     focusable: true,
     onScroll: (y) => { scrolledTo = y; },
+    onAtEndChange: (next) => { atEndState = next; },
   }, h("box", { width: 200, height: 600 })));
 
   const viewport = container.children[0];
   const content = viewport.children[0];
   assert.ok(viewport.handlers.has("wheel"));
 
-  // Wheel notch scrolls down 56px
+  // One standard Wayland mouse wheel detent (discrete: 120) scrolls down 72px (not 120 * 72!)
   act(() => container.dispatch({
     type: "event",
     node: viewport.id,
     name: "wheel",
     orientation: "vertical",
     delta: 15,
-    discrete: 1,
+    discrete: 120,
     source: "wheel",
   }));
   await settle();
-  assert.equal(scrolledTo, 56);
-  assert.equal(content.wire.y, -56);
+  assert.equal(scrolledTo, 72);
+  assert.equal(content.wire.y, -72);
+
+  // High-res mouse wheel micro-tick (discrete: 30 = 1/4 detent) scrolls smoothly by 24px
+  act(() => container.dispatch({
+    type: "event",
+    node: viewport.id,
+    name: "wheel",
+    orientation: "vertical",
+    delta: 3.75,
+    discrete: 30,
+    source: "wheel",
+  }));
+  await settle();
+  assert.equal(scrolledTo, 96);
+  assert.equal(content.wire.y, -96);
 
   // Touchpad drag past top triggers rubber-band (< 0 offset -> positive y)
   act(() => container.dispatch({
@@ -336,9 +440,11 @@ test("ScrollView handles wheel scroll, touchpad decay/rubber-band, and keyboard 
   act(() => dispatchFocusKey(keyEvent("End")));
   await settle();
   assert.equal(scrolledTo, 450);
+  assert.equal(atEndState, true, "onAtEndChange reports true at End");
   act(() => dispatchFocusKey(keyEvent("Home")));
   await settle();
   assert.equal(scrolledTo, 0);
+  assert.equal(atEndState, false, "onAtEndChange reports false away from End");
 
   unmount();
   resetFocusForTest();
@@ -772,6 +878,59 @@ test("Dock tree operations (layout, drop zones, split, merge, reorder, prune) & 
         renderPaneContent: () => null,
         onChange: () => {},
       }))));
+
+  unmount();
+  resetFocusForTest();
+});
+
+test("VirtualList and SelectableText windowing and rendering", () => {
+  resetFocusForTest();
+  const { container, render, unmount } = mount();
+
+  // 1. VirtualList fixed-height O(1) windowing on 100,000 items
+  const fixedWin = computeVirtualWindow({
+    count: 100_000,
+    itemHeight: 32,
+    gap: 2,
+    paddingY: 8,
+    scrollOffset: 34_000,
+    viewportHeight: 340,
+    overscan: 3,
+  });
+  assert.equal(fixedWin.startIndex, 996);
+  assert.equal(fixedWin.endIndex, 1013);
+  assert.equal(fixedWin.offsets.length, 18);
+  assert.equal(fixedWin.totalHeight, 16 + 100_000 * 32 + 99_999 * 2);
+
+  // Variable-height binary search windowing
+  const varWin = computeVirtualWindow({
+    count: 100,
+    itemHeight: (i) => (i % 2 === 0 ? 20 : 40),
+    scrollOffset: 300,
+    viewportHeight: 120,
+    overscan: 1,
+  });
+  assert.ok(varWin.startIndex >= 8 && varWin.startIndex <= 10);
+  assert.ok(varWin.endIndex >= 14 && varWin.endIndex <= 16);
+  assert.equal(varWin.totalHeight, 50 * 20 + 50 * 40);
+
+  // 2. Render VirtualList and SelectableText cleanly
+  const bigItems = Array.from({ length: 5000 }, (_, i) => ({ id: `row-${i}`, title: `Row ${i}` }));
+  render(
+    h(ThemeProvider, { theme: obsidianTheme },
+      h(VirtualList, {
+        width: 300,
+        height: 200,
+        items: bigItems,
+        itemHeight: 28,
+        getKey: (it) => it.id,
+        renderItem: (it) => h("text", { size: 12 }, it.title),
+      }),
+      h(SelectableText, { size: 13 }, "Selectable native GPU text")),
+  );
+  // Confirm VirtualList mounted only ~20 windowed rows out of 5,000 items
+  const textNodes = findNodes(container.children[0], (n) => n.type === "text" && String(n.wire.text ?? "").startsWith("Row "));
+  assert.ok(textNodes.length > 0 && textNodes.length < 40, `Expected <40 windowed rows, got ${textNodes.length}`);
 
   unmount();
   resetFocusForTest();

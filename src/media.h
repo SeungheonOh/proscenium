@@ -214,12 +214,20 @@ struct media_text_box media_text_raster_box(const struct media_text_metrics *met
 bool media_text_rasterize(struct media *media, const struct media_text_style *style,
                           const struct media_text_metrics *metrics, struct media_color color,
                           double scale, struct media_text_raster *raster);
-/* A glyph a text draws: MEDIA's number for its font, its index in the font, and its
- * origin in logical pixels from the layout's origin. Glyphs, their fonts and their
- * numbers belong to the owner thread. */
+/* A glyph a text draws: MEDIA's number for its font, its index in the font, its
+ * origin in logical pixels from the layout's origin, and an optional per-run color
+ * (straight RGBA) from Pango markup foreground/alpha attributes. When SOLID is true,
+ * this entry is a GPU-native decoration quad (background, underline, or strikethrough)
+ * covering (x, y, width, height) in logical pixels, rendered in the same glyph batch
+ * without Cairo rasterization. Glyphs, their fonts and their numbers belong to the
+ * owner thread. */
 struct media_glyph {
     uint32_t font, glyph;
     double x, y;
+    double width, height;
+    bool solid;
+    bool has_color;
+    float color[4];
 };
 
 /*

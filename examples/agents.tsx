@@ -67,7 +67,6 @@ import {
   type DockNode,
   type DockPaneNode,
   type MenuItem,
-  type SplitOrientation,
   type TabBarItem,
   type ToastMessage,
 } from "proscenium/ui";
@@ -107,7 +106,6 @@ import {
   EmptyStageDeck,
   GlobalApprovalBanner,
   InboxDrawer,
-  LeftPaneTabBar,
   StatusDot,
   StudioOverlay,
   THEME_PRESETS,
@@ -125,6 +123,7 @@ import {
 } from "./agents/components.js";
 import { BroadcastModal, type BroadcastTarget } from "./agents/BroadcastModal.js";
 import { AddWorkspaceModal } from "./agents/AddWorkspaceModal.js";
+import { AgentChatView } from "./agents/AgentChatView.js";
 import {
   checkoutBranch,
   formatLinkedWorktreeLabel,
@@ -135,13 +134,26 @@ import {
 } from "./agents/git.js";
 import { MissionControlOverlay } from "./agents/MissionControl.js";
 import {
+  AgentCanvasStage,
+  CANVAS_CARD_HEADER_H,
+  computeFitCamera,
+  computeTidyCanvasLayout,
+  defaultCodeCardRect,
+  placeNewCanvasCard,
+  raiseCanvasCardZ,
+  type CanvasCamera,
+  type CanvasCardRect,
+  type CanvasHerdrCardItem,
+  type CanvasWindowMeta,
+} from "./agents/AgentCanvasStage.js";
+import {
   buildWorkspaceMenuItems,
   expandWorkspacePath,
   mergeWorkspaceOptions,
   normalizeDir,
   resolveOwnerWorkspace,
 } from "./agents/workspace.js";
-import { AGENT_PERSONAS, parseAgentAppId, type AgentKind } from "./agents/personas.js";
+import { AGENT_PERSONAS, isTerminalAppId, parseAgentAppId, type AgentKind } from "./agents/personas.js";
 import {
   captureAgentTelemetry,
   compactPath,
@@ -160,31 +172,11 @@ import {
   type OrphanTmuxSession,
   type WorkspaceOption,
 } from "./agents/runtime.js";
-import {
-  ensurePlannotatorInbox,
-  ensurePlannotatorOpener,
-  launchPlannotatorAnnotate,
-  launchPlannotatorReview,
-  listPlannotatorSessions,
-  mergePlannotatorSessions,
-  parsePlannotatorTabId,
-  plannotatorTabId,
-  sessionIdFromUrl,
-  stopPlannotatorSession,
-  watchPlannotatorRequests,
-  type PlannotatorDecision,
-  type PlannotatorOpenRequest,
-  type PlannotatorSession,
-} from "./agents/plannotator.js";
 
-type SplitMode = "code" | "split" | "console";
-type OverlayKind = "none" | "studio" | "apps" | "inbox" | "mission";
+type ViewMode = "dock" | "canvas";
+type OverlayKind = "none" | "studio" | "inbox" | "mission";
 
 const paneSpring = spring({ duration: 0.18, bounce: 0 });
-
-function clampShare(s: number): number {
-  return Math.min(0.75, Math.max(0.25, s));
-}
 
 function clampDrawerShare(s: number): number {
   return Math.min(0.55, Math.max(0.18, s));
@@ -255,7 +247,6 @@ function parseDockTabId(
   | { kind: "code" }
   | { kind: "window"; windowId: number }
   | { kind: "herdr"; key: string }
-  | { kind: "plannotator"; sessionId: string }
   | null {
   if (tabId === "code") return { kind: "code" };
   if (tabId.startsWith("win:")) {
@@ -266,8 +257,6 @@ function parseDockTabId(
     const key = tabId.slice(6);
     return key ? { kind: "herdr", key } : null;
   }
-  const planId = parsePlannotatorTabId(tabId);
-  if (planId) return { kind: "plannotator", sessionId: planId };
   return null;
 }
 
@@ -321,15 +310,17 @@ function WorkbenchOutput({
   const clipboard = useClipboard();
 
   const [selection, setSelection] = useState<WorkbenchSelection | null>(null);
-  const [splitMode, setSplitMode] = usePersistentState<SplitMode>("agents.splitMode", "split");
-  const [splitOrientation, setSplitOrientation] = usePersistentState<SplitOrientation>(
-    "agents.splitOrientation",
-    "horizontal",
+  const [viewMode, setViewMode] = usePersistentState<ViewMode>("agents.viewMode.v1", "dock");
+  const [canvasCamerasByWs, setCanvasCamerasByWs] = usePersistentState<Record<string, CanvasCamera>>(
+    "agents.canvasCam.v1",
+    {},
   );
-  const [splitShare, setSplitShare] = usePersistentState("agents.splitShare", 0.48);
-  const [dragShare, setDragShare] = useState<number | null>(null);
+  const [canvasCardsByWs, setCanvasCardsByWs] = usePersistentState<Record<string, Record<string, CanvasCardRect>>>(
+    "agents.canvasCards.v1",
+    {},
+  );
+  const pendingCanvasSpawnPosRef = useRef<{ x: number; y: number } | null>(null);
   const [liveDockSplit, setLiveDockSplit] = useState<{ id: string; ratio: number } | null>(null);
-  const [dividerHover, setDividerHover] = useState(false);
 
   const [bottomDrawerOpen, setBottomDrawerOpen] = usePersistentState(
     "agents.bottomDrawerOpen",
@@ -343,7 +334,6 @@ function WorkbenchOutput({
   const [bottomDividerHover, setBottomDividerHover] = useState(false);
   const [bottomWindowId, setBottomWindowId] = useState<number | null>(null);
 
-  const [tabOrder, setTabOrder] = usePersistentState<number[]>("agents.tabOrder", []);
   const [dockTreesByWs, setDockTreesByWs] = usePersistentState<Record<string, DockNode>>(
     "agents.dockTreesByWs.v1",
     {},
@@ -365,9 +355,16 @@ function WorkbenchOutput({
     [],
   );
   const [windowWorkspaces, setWindowWorkspaces] = useState<Record<number, string>>({});
+  const [nativeChatTabs, setNativeChatTabs] = usePersistentState<Record<string, boolean>>(
+    "agents.nativeChatTabs.v1",
+    {},
+  );
+  const [chatSourceByTab, setChatSourceByTab] = usePersistentState<Record<string, string>>(
+    "agents.chatSourceByTab.v1",
+    {},
+  );
   const [activePaneByWs, setActivePaneByWs] = useState<Record<string, string>>({});
   const [selectionByWs, setSelectionByWs] = useState<Record<string, WorkbenchSelection | null>>({});
-  const [leftWindowId, setLeftWindowId] = useState<number | null>(null);
   const [treeOpen, setTreeOpen] = usePersistentState("agents.codeTreeOpen", true);
   const [chosenFiles, setChosenFiles] = usePersistentState<Record<string, string>>(
     "agents.chosenFiles.v2",
@@ -400,7 +397,6 @@ function WorkbenchOutput({
   const [workingSince, setWorkingSince] = useState<Record<string, number>>({});
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [dismissedApprovals, setDismissedApprovals] = useState<Record<string, boolean>>({});
-  const [attentionBusy, setAttentionBusy] = useState(false);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceOption[]>([
     { path: "/home/sho/fun/proscenium", label: "proscenium" },
@@ -412,11 +408,6 @@ function WorkbenchOutput({
   const [repoSnap, setRepoSnap] = useState<RepoSnapshot | null>(null);
   const [repoRev, setRepoRev] = useState(0);
   const [manualSeq, setManualSeq] = useState(0);
-  const [plannotatorPolled, setPlannotatorPolled] = useState<PlannotatorSession[]>([]);
-  const [plannotatorPending, setPlannotatorPending] = useState<PlannotatorOpenRequest[]>([]);
-  const [plannotatorInbox, setPlannotatorInbox] = useState<PlannotatorSession | null>(null);
-  const seenPlannotatorIdsRef = useRef<Set<string>>(new Set());
-  const plannotatorCleanupRef = useRef<Array<() => void>>([]);
 
   const prevWindowCount = useRef(windows.length);
   const knownWindowIdsRef = useRef<Set<number>>(new Set());
@@ -429,8 +420,6 @@ function WorkbenchOutput({
   const phoneNarrow = output.width < 520;
   const portrait = output.height > output.width;
   const shortHeight = output.height < 560;
-  const effectiveSplit: SplitMode =
-    compact && splitMode === "split" ? "console" : splitMode;
 
   const { herdrConsoles, agentWindows, otherWindows } = useMemo(() => {
     const hc = new Map<string, WindowInfo>();
@@ -450,20 +439,7 @@ function WorkbenchOutput({
     return { herdrConsoles: hc, agentWindows: agents, otherWindows: others };
   }, [windows]);
 
-  const nonHerdrWindows = useMemo(() => {
-    const raw = [...agentWindows, ...otherWindows];
-    if (tabOrder.length === 0) return raw;
-    const rank = new Map<number, number>();
-    tabOrder.forEach((id, i) => rank.set(id, i));
-    return [...raw].sort((a, b) => {
-      const ra = rank.get(a.id);
-      const rb = rank.get(b.id);
-      if (ra !== undefined && rb !== undefined) return ra - rb;
-      if (ra !== undefined) return -1;
-      if (rb !== undefined) return 1;
-      return 0;
-    });
-  }, [agentWindows, otherWindows, tabOrder]);
+  const nonHerdrWindows = useMemo(() => [...agentWindows, ...otherWindows], [agentWindows, otherWindows]);
 
   const knownWorkspacePaths = useMemo(() => {
     const home = homedir();
@@ -622,7 +598,6 @@ function WorkbenchOutput({
     }
     setWorkspaceDockTree(activeWorkspaceKey, false, next);
     setActivePaneId("pane-right");
-    setSplitMode("split");
   };
 
   const mergeDockToSingleView = (preferredPaneId?: string | null) => {
@@ -649,30 +624,118 @@ function WorkbenchOutput({
     say({ label: "Single View", detail: `${merged.tabs.length} tabs merged`, dot: "on" });
   };
 
-  const plannotatorSessions = useMemo(
-    () =>
-      mergePlannotatorSessions({
-        polled: plannotatorPolled,
-        pendingOpens: plannotatorPending,
-        inboxSession: plannotatorInbox,
-        now: nowTick,
-      }),
-    [plannotatorPolled, plannotatorPending, plannotatorInbox, nowTick],
-  );
+  const isTerminalWindow = (win: WindowInfo): boolean => {
+    if (!isTerminalAppId(win.appId)) return false;
+    return parseAgentAppId(win.appId, win.title).kind !== "app";
+  };
 
-  const plannotatorById = useMemo(
-    () => new Map(plannotatorSessions.map((s) => [s.id, s])),
-    [plannotatorSessions],
-  );
+  const isTabChatEligible = (tabId: string | null | undefined): boolean => {
+    if (!tabId) return false;
+    const parsed = parseDockTabId(tabId);
+    if (!parsed) return false;
+    if (parsed.kind === "herdr") return true;
+    if (parsed.kind === "window") {
+      const win = workspaceWindows.find((w) => w.id === parsed.windowId);
+      return Boolean(win && isTerminalWindow(win));
+    }
+    return false;
+  };
 
-  const activeEphemeralReviews = useMemo(
-    () => plannotatorSessions.filter((s) => s.ephemeral),
-    [plannotatorSessions],
-  );
+  const windowSessionDisplay = useMemo(() => {
+    const raw = workspaceWindows.map((win) => {
+      const info = parseAgentAppId(win.appId, win.title);
+      const tel = info.sessionId ? telemetries[info.sessionId] : undefined;
+      const effectiveKind: AgentKind =
+        info.kind === "shell" && tel?.detectedAgentKind ? tel.detectedAgentKind : info.kind;
+      const persona = AGENT_PERSONAS[effectiveKind];
+      const fgCmd = tel?.foregroundCommand?.trim() || null;
+      const isPlainShell =
+        !fgCmd || /^(?:bash|zsh|sh|fish|dash|tmux|login)$/i.test(fgCmd);
+      let baseLabel: string;
+      if (info.kind === "app") {
+        baseLabel = shortText(win.title || win.appId || "Window", 14);
+      } else if (info.kind === "shell" && tel?.detectedAgentKind) {
+        baseLabel = persona.shortName;
+      } else if (info.kind === "shell" && fgCmd && !isPlainShell) {
+        baseLabel = `Shell · ${shortText(fgCmd, 9)}`;
+      } else {
+        baseLabel = persona.shortName;
+      }
+      return { win, info, tel, effectiveKind, persona, baseLabel };
+    });
+
+    const totals = new Map<string, number>();
+    for (const r of raw) totals.set(r.baseLabel, (totals.get(r.baseLabel) ?? 0) + 1);
+    const seen = new Map<string, number>();
+    const byId = new Map<
+      number,
+      {
+        label: string;
+        effectiveKind: AgentKind;
+        persona: (typeof AGENT_PERSONAS)[AgentKind];
+        sessionId: string | null;
+        tel: AgentTelemetry | undefined;
+        isTerminal: boolean;
+      }
+    >();
+    for (const r of raw) {
+      const count = totals.get(r.baseLabel) ?? 1;
+      const idx = (seen.get(r.baseLabel) ?? 0) + 1;
+      seen.set(r.baseLabel, idx);
+      const label = count > 1 ? `${r.baseLabel} #${idx}` : r.baseLabel;
+      byId.set(r.win.id, {
+        label,
+        effectiveKind: r.effectiveKind,
+        persona: r.persona,
+        sessionId: r.info.sessionId,
+        tel: r.tel,
+        isTerminal: isTerminalWindow(r.win),
+      });
+    }
+    return byId;
+  }, [workspaceWindows, telemetries]);
+
+  const toggleNativeChatTab = (tabId: string) => {
+    if (!isTabChatEligible(tabId)) {
+      say({ label: "Terminal Only", detail: "Chat view is only available for terminal & agent sessions", dot: "#f59e0b" });
+      return;
+    }
+    setNativeChatTabs((prev) => {
+      const next = !prev[tabId];
+      say({
+        label: next ? "Native Chat View" : "Terminal CLI View",
+        detail: next ? "Attached to running harness" : "Switched back to raw terminal",
+        dot: "on",
+      });
+      return { ...prev, [tabId]: next };
+    });
+  };
+
+  const openFileFromTranscript = (filePath: string, line?: number) => {
+    const clean = filePath.trim();
+    if (!clean) return;
+    const prefix = activeRepoRoot.endsWith("/") ? activeRepoRoot : `${activeRepoRoot}/`;
+    const rel = clean.startsWith(prefix) ? clean.slice(prefix.length) : clean;
+    openFileInViewer(activeRepoRoot, rel);
+    if (line && line > 0) {
+      setJump({ path: rel, line, root: activeRepoRoot, seq: Date.now() });
+    }
+    if (isCanvasMode) {
+      setSelection(null);
+      setActiveCanvasCards((prev) => raiseCanvasCardZ(prev, "code"));
+      const r = activeCanvasCardsRef.current.code ?? defaultCodeCardRect();
+      setActiveCanvasCamera({
+        cx: r.x + r.w * 0.5,
+        cy: r.y + r.h * 0.5,
+        zoom: Number(Math.max(0.25, Math.min(1.0, Math.min((stageBounds.width - 80) / r.w, (stageBounds.height - 120) / r.h))).toFixed(3)),
+      });
+    } else {
+      ensureTabInDock("code", compact ? "pane-mobile" : "pane-left");
+    }
+  };
 
   useEffect(() => {
     const validWinIds = new Set(nonHerdrWindows.map((w) => w.id));
-    const validPlanIds = new Set(plannotatorSessions.map((s) => s.id));
     const newlyOpened = nonHerdrWindows.filter((w) => !knownWindowIdsRef.current.has(w.id));
     knownWindowIdsRef.current = validWinIds;
 
@@ -698,7 +761,6 @@ function WorkbenchOutput({
         const parsed = parseDockTabId(tabId);
         if (!parsed) return false;
         if (parsed.kind === "code") return true;
-        if (parsed.kind === "plannotator") return validPlanIds.has(parsed.sessionId);
         if (parsed.kind === "window") {
           if (!validWinIds.has(parsed.windowId)) return false;
           const win = nonHerdrWindows.find((w) => w.id === parsed.windowId);
@@ -771,7 +833,6 @@ function WorkbenchOutput({
     telemetries,
     sessionDirs,
     knownWorkspacePaths,
-    plannotatorSessions,
   ]);
 
   useEffect(() => {
@@ -793,76 +854,16 @@ function WorkbenchOutput({
     }
   }, [activeDockTree, herdrConsoles, herdrState.sessions, isDark]);
 
-  // Clear left comparison tab if the window closed, changed workspace, or became active primary window.
-  useEffect(() => {
-    if (
-      leftWindowId !== null &&
-      (!workspaceWindows.some((w) => w.id === leftWindowId) || activeWindow?.id === leftWindowId)
-    ) {
-      setLeftWindowId(null);
-    }
-  }, [leftWindowId, workspaceWindows, activeWindow?.id]);
-
-  const leftCompareWindow = useMemo(
-    () => (leftWindowId !== null ? workspaceWindows.find((w) => w.id === leftWindowId) ?? null : null),
-    [leftWindowId, workspaceWindows],
-  );
-
-  // Maintain valid bottom drawer window distinct from activeWindow and leftCompareWindow.
+  // Maintain valid bottom drawer window distinct from activeWindow.
   useEffect(() => {
     if (
       bottomWindowId !== null &&
       (!workspaceWindows.some((w) => w.id === bottomWindowId) ||
-        activeWindow?.id === bottomWindowId ||
-        leftCompareWindow?.id === bottomWindowId)
+        activeWindow?.id === bottomWindowId)
     ) {
       setBottomWindowId(null);
     }
-  }, [bottomWindowId, workspaceWindows, activeWindow?.id, leftCompareWindow?.id]);
-
-  const drawerWindows = useMemo(
-    () =>
-      workspaceWindows.filter(
-        (w) => w.id !== activeWindow?.id && w.id !== leftCompareWindow?.id,
-      ),
-    [workspaceWindows, activeWindow?.id, leftCompareWindow?.id],
-  );
-
-  const bottomWindow = useMemo(() => {
-    if (compact || !bottomDrawerOpen) return null;
-    if (bottomWindowId !== null) {
-      const found = drawerWindows.find((w) => w.id === bottomWindowId);
-      if (found) return found;
-    }
-    return drawerWindows[0] ?? null;
-  }, [compact, bottomDrawerOpen, bottomWindowId, drawerWindows]);
-
-  const reorderWindowTab = (windowId: number, delta: -1 | 1) => {
-    const ids = nonHerdrWindows.map((w) => w.id);
-    const idx = ids.indexOf(windowId);
-    const nextIdx = idx + delta;
-    if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
-    const copy = [...ids];
-    const [moved] = copy.splice(idx, 1);
-    copy.splice(nextIdx, 0, moved!);
-    setTabOrder(copy);
-  };
-
-  const compareTabs = useMemo<LeftTabOption[]>(() => {
-    return workspaceWindows
-      .filter((w) => w.id !== activeWindow?.id)
-      .slice(0, 4)
-      .map((w) => {
-        const parsed = parseAgentAppId(w.appId, w.title);
-        const pers = AGENT_PERSONAS[parsed.kind];
-        return {
-          id: w.id,
-          icon: PERSONA_ICONS[parsed.kind],
-          accent: pers.accent,
-          label: parsed.kind !== "app" ? pers.shortName : shortText(w.title || w.appId || "Window", 14),
-        };
-      });
-  }, [workspaceWindows, activeWindow?.id]);
+  }, [bottomWindowId, workspaceWindows, activeWindow?.id]);
 
   useEffect(() => {
     if (windows.length > prevWindowCount.current) {
@@ -1230,195 +1231,11 @@ function WorkbenchOutput({
     }
     openFileInViewer(activeRepoRoot, target.path);
     setJump({ ...target, root: activeRepoRoot, seq: Date.now() });
-    setLeftWindowId(null);
-    if (effectiveSplit === "console") {
-      setSplitMode(compact ? "code" : "split");
-    }
+    ensureTabInDock("code", compact ? "pane-mobile" : "pane-left");
   };
-
-  const plannotatorCtxRef = useRef({
-    activeWorkspaceKey,
-    knownWorkspacePaths,
-    compact,
-    activeSessionId: activeSessionId as string | null,
-    activePersonaName: activePersona.name,
-  });
-  plannotatorCtxRef.current = {
-    activeWorkspaceKey,
-    knownWorkspacePaths,
-    compact,
-    activeSessionId,
-    activePersonaName: activePersona.name,
-  };
-
-  const openPlannotatorTab = (sessionId: string, targetPath?: string | null) => {
-    const ctx = plannotatorCtxRef.current;
-    const owner = targetPath
-      ? resolveOwnerWorkspace(targetPath, ctx.knownWorkspacePaths, ctx.activeWorkspaceKey)
-      : ctx.activeWorkspaceKey;
-    if (owner !== ctx.activeWorkspaceKey) setWorkspacePath(owner);
-    ensureTabInDock(plannotatorTabId(sessionId), ctx.compact ? "pane-mobile" : "pane-left", owner);
-    if (!ctx.compact) setSplitMode("split");
-  };
-
-  const handlePlannotatorDecision = (label: string, decision: PlannotatorDecision) => {
-    const feedback = decision.message.trim();
-    if (decision.decision === "annotated" && feedback) {
-      const targetSession = plannotatorCtxRef.current.activeSessionId;
-      if (targetSession) {
-        void sendAgentPrompt(targetSession, feedback);
-        say({
-          label: "Sent Review Feedback",
-          detail: plannotatorCtxRef.current.activePersonaName,
-          dot: "on",
-        });
-      } else {
-        clipboard.set(feedback);
-        say({ label: "Review Feedback Copied", detail: label, dot: "on" });
-      }
-    } else if (decision.decision === "approved") {
-      say({ label: "Approved", detail: label, dot: "on" });
-    }
-  };
-
-  const handleOpenPlannotatorReview = () => {
-    setFinder(null);
-    setOverlay("none");
-    setContextMenu(null);
-    const dir = activeRepoRoot;
-    const handle = launchPlannotatorReview(
-      dir,
-      (d) => handlePlannotatorDecision("Diff Review", d),
-      (err) => say({ label: "Plannotator Error", detail: shortText(err, 64), dot: "#f59e0b" }),
-    );
-    plannotatorCleanupRef.current.push(handle.kill);
-    say({ label: "Opening Diff Review", detail: compactPath(dir), dot: "#34d399" });
-  };
-
-  const handleOpenPlannotatorAnnotate = () => {
-    setFinder(null);
-    setOverlay("none");
-    setContextMenu(null);
-    const rel = chosenFiles[activeRepoRoot];
-    const target = rel ? insideProject(activeRepoRoot, rel) ?? activeRepoRoot : activeRepoRoot;
-    const title = rel ? rel.split("/").pop() ?? rel : compactPath(activeRepoRoot);
-    const handle = launchPlannotatorAnnotate(
-      target,
-      activeRepoRoot,
-      (d) => handlePlannotatorDecision(`Annotate · ${title}`, d),
-      (err) => say({ label: "Plannotator Error", detail: shortText(err, 64), dot: "#f59e0b" }),
-    );
-    plannotatorCleanupRef.current.push(handle.kill);
-    say({ label: "Opening Annotator", detail: title, dot: "#34d399" });
-  };
-
-  const handleOpenPlannotatorInbox = () => {
-    setFinder(null);
-    setOverlay("none");
-    setContextMenu(null);
-    void ensurePlannotatorInbox().then((session) => {
-      if (!session) {
-        say({ label: "Plannotator Inbox Unavailable", detail: "Check ~/.local/bin/plannotator", dot: "#f59e0b" });
-        return;
-      }
-      setPlannotatorInbox(session);
-      openPlannotatorTab(session.id);
-    });
-  };
-
-  const openReviewMenu = (x: number, y: number) => {
-    const currentFile = chosenFiles[activeRepoRoot];
-    const items: (MenuItem | "separator")[] = [
-      {
-        label: "Review Git Diff",
-        icon: icons.check,
-        shortcut: "Super+Shift+R",
-        onSelect: handleOpenPlannotatorReview,
-      },
-      {
-        label: currentFile ? `Annotate ${shortText(currentFile.split("/").pop() ?? currentFile, 22)}` : "Annotate Workspace Folder",
-        icon: icons.code,
-        onSelect: handleOpenPlannotatorAnnotate,
-      },
-      {
-        label: "Open Review Inbox",
-        icon: icons.inbox,
-        onSelect: handleOpenPlannotatorInbox,
-      },
-    ];
-    if (activeEphemeralReviews.length > 0) {
-      items.push("separator");
-      for (const s of activeEphemeralReviews) {
-        items.push({
-          label: `Focus: ${shortText(s.label, 24)}`,
-          icon: s.mode === "plan" ? icons.inbox : icons.check,
-          onSelect: () => openPlannotatorTab(s.id, s.target || null),
-        });
-      }
-    }
-    setContextMenu({ x, y, width: 256, title: "Plannotator", items });
-  };
-
-  useEffect(() => {
-    let alive = true;
-    void ensurePlannotatorOpener();
-
-    const refreshSessions = async () => {
-      const list = await listPlannotatorSessions();
-      if (!alive) return;
-      setPlannotatorPolled(list);
-      for (const s of list) {
-        if (!seenPlannotatorIdsRef.current.has(s.id)) {
-          seenPlannotatorIdsRef.current.add(s.id);
-          openPlannotatorTab(s.id, s.target || null);
-        }
-      }
-      const liveIds = new Set(list.map((s) => s.id));
-      for (const id of [...seenPlannotatorIdsRef.current]) {
-        if (!liveIds.has(id)) seenPlannotatorIdsRef.current.delete(id);
-      }
-    };
-
-    const stopWatch = watchPlannotatorRequests((req) => {
-      if (!alive) return;
-      const id = sessionIdFromUrl(req.url, "plan");
-      seenPlannotatorIdsRef.current.add(id);
-      setPlannotatorPending((prev) => [
-        ...prev.filter((p) => p.url !== req.url && Date.now() - p.ts < 8000),
-        req,
-      ]);
-      openPlannotatorTab(id, req.cwd || null);
-      void refreshSessions();
-    });
-
-    void refreshSessions();
-    const poll = setInterval(() => {
-      void refreshSessions();
-    }, 2000);
-
-    return () => {
-      alive = false;
-      stopWatch();
-      clearInterval(poll);
-      for (const kill of plannotatorCleanupRef.current) kill();
-      plannotatorCleanupRef.current = [];
-    };
-  }, []);
 
   const inboxItems = useMemo<InboxItem[]>(() => {
     const items: InboxItem[] = [];
-    for (const s of activeEphemeralReviews) {
-      items.push({
-        id: `plan:${s.id}`,
-        title: s.mode === "plan" ? `${s.label} awaiting approval` : s.label,
-        detail: s.target ? compactPath(s.target) : s.url,
-        tone: s.mode === "plan" ? "blocked" : "done",
-        onJump: () => {
-          openPlannotatorTab(s.id, s.target || null);
-          setOverlay("none");
-        },
-      });
-    }
     for (const w of agentWindows) {
       const parsed = parseAgentAppId(w.appId, w.title);
       if (!parsed.sessionId) continue;
@@ -1467,7 +1284,7 @@ function WorkbenchOutput({
       }
     }
     return items;
-  }, [agentWindows, telemetries, herdrState.sessions, activeWorkspaceKey, sessionWorkspaces, windowWorkspaces, knownWorkspacePaths, activeEphemeralReviews]);
+  }, [agentWindows, telemetries, herdrState.sessions, activeWorkspaceKey, sessionWorkspaces, windowWorkspaces, knownWorkspacePaths]);
 
   const urgentCount = inboxItems.filter((i) => i.tone === "blocked").length;
 
@@ -1568,38 +1385,6 @@ function WorkbenchOutput({
     close(windowId);
   };
 
-  const handleQuickAction = async (act: { kind: "prompt" | "key"; value: string }) => {
-    if (resolvedHerdr) {
-      const err = await sendToPane(
-        resolvedHerdr.session,
-        resolvedHerdr.pane.pane_id,
-        act.value,
-        Boolean(resolvedHerdr.agent),
-      );
-      if (err) say({ label: "Pane Error", detail: err, dot: "#ef4444" });
-      return;
-    }
-    if (!activeSessionId) return;
-    setAttentionBusy(true);
-    try {
-      if (act.kind === "prompt") await sendAgentPrompt(activeSessionId, act.value);
-      else await sendAgentKey(activeSessionId, act.value);
-    } finally {
-      setAttentionBusy(false);
-    }
-  };
-
-  const handleSendPrompt = async (text: string) => {
-    if (resolvedHerdr) {
-      const err = await sendToPane(resolvedHerdr.session, resolvedHerdr.pane.pane_id, text, Boolean(resolvedHerdr.agent));
-      if (err) say({ label: "Send Failed", detail: err, dot: "#ef4444" });
-      return;
-    }
-    if (activeSessionId) {
-      await sendAgentPrompt(activeSessionId, text);
-    }
-  };
-
   const showStartupStudio = overlay === "none" && windows.length === 0 && !resolvedHerdr;
   const activeOverlay: OverlayKind = overlay;
   const modalCoveringStage =
@@ -1620,10 +1405,8 @@ function WorkbenchOutput({
   const mainX = 0;
   const mainW = output.width;
 
-  const hasInteractiveControls = Boolean(activeSessionId || resolvedHerdr) && promptOpen;
-  const controlFooterH = hasInteractiveControls ? 77 : 0;
-
-  const showBottomDrawer = !compact && !shortHeight && bottomDrawerOpen && !showStartupStudio;
+  const isCanvasMode = viewMode === "canvas" && !showStartupStudio;
+  const showBottomDrawer = !isCanvasMode && !compact && !shortHeight && bottomDrawerOpen && !showStartupStudio;
   const stageBounds = { x: mainX, y: stageTop, width: mainW, height: stageH };
   const drawerSplit = showBottomDrawer
     ? computeSplitRects(
@@ -1636,10 +1419,189 @@ function WorkbenchOutput({
   const topStageRect = drawerSplit ? drawerSplit.first : stageBounds;
   const bottomDrawerRect = drawerSplit ? drawerSplit.second : null;
 
-  const useDesktopDock = !showStartupStudio && (compact || effectiveSplit === "split");
+  const useDesktopDock = !isCanvasMode && !showStartupStudio;
+
+  // Workspace-scoped Infinite Spatial Canvas state & auto-placement
+  const activeCanvasCamera: CanvasCamera = canvasCamerasByWs[activeWorkspaceKey] ?? { cx: 0, cy: 0, zoom: 0.88 };
+  const activeCanvasCards: Record<string, CanvasCardRect> = canvasCardsByWs[activeWorkspaceKey] ?? {
+    code: defaultCodeCardRect(),
+  };
+  const canvasHerdrItems = useMemo<CanvasHerdrCardItem[]>(() => {
+    const out: CanvasHerdrCardItem[] = [];
+    for (const s of herdrState.sessions) {
+      if (!s.running || !s.snapshot) continue;
+      for (const pane of s.snapshot.panes) {
+        if (ownerWorkspaceOfHerdr(pane) !== activeWorkspaceKey) continue;
+        const key = paneKey(s.name, pane.pane_id);
+        const attachedWin = herdrConsoles.get(key) ?? null;
+        const openedInDock = findTabPane(activeDockTree, herdrTabId(key)) !== null;
+        if (!attachedWin && !openedInDock) continue;
+        const ag = s.snapshot.agents.find((a) => a.pane_id === pane.pane_id);
+        out.push({
+          key,
+          session: s,
+          paneId: pane.pane_id,
+          title: formatHerdrPaneTitle(pane, ag),
+          kind: herdrAgentKind(ag?.display_agent || ag?.agent),
+          cwd: pane.foreground_cwd || pane.cwd || activeRepoRoot,
+          status: pane.agent_status,
+          window: attachedWin,
+          hasAgent: Boolean(ag),
+        });
+      }
+    }
+    return out;
+  }, [herdrState.sessions, activeWorkspaceKey, activeRepoRoot, herdrConsoles, activeDockTree, knownWorkspacePaths]);
+
+  const liveCanvasCardIds = useMemo(() => {
+    const ids: string[] = ["code"];
+    for (const w of workspaceWindows) ids.push(windowTabId(w.id));
+    for (const h of canvasHerdrItems) ids.push(herdrTabId(h.key));
+    return ids;
+  }, [workspaceWindows, canvasHerdrItems]);
+
+  const canvasWindowMetaById = useMemo(() => {
+    const map = new Map<number, CanvasWindowMeta>();
+    for (const [id, disp] of windowSessionDisplay.entries()) {
+      map.set(id, {
+        label: disp.label,
+        kind: disp.persona.id,
+        accent: disp.persona.accent,
+        sessionId: disp.sessionId,
+      });
+    }
+    return map;
+  }, [windowSessionDisplay]);
+
+  const setActiveCanvasCamera = (
+    next: CanvasCamera | ((prev: CanvasCamera) => CanvasCamera),
+  ) => {
+    setCanvasCamerasByWs((prev) => {
+      const cur = prev[activeWorkspaceKey] ?? { cx: 0, cy: 0, zoom: 0.88 };
+      const resolved = typeof next === "function" ? next(cur) : next;
+      if (resolved === cur || (prev[activeWorkspaceKey] && resolved.cx === cur.cx && resolved.cy === cur.cy && resolved.zoom === cur.zoom)) {
+        return prev;
+      }
+      return { ...prev, [activeWorkspaceKey]: resolved };
+    });
+  };
+
+  const setActiveCanvasCards = (
+    next: Record<string, CanvasCardRect> | ((prev: Record<string, CanvasCardRect>) => Record<string, CanvasCardRect>),
+  ) => {
+    setCanvasCardsByWs((prev) => {
+      const cur = prev[activeWorkspaceKey] ?? { code: defaultCodeCardRect() };
+      const resolved = typeof next === "function" ? next(cur) : next;
+      if (resolved === cur && prev[activeWorkspaceKey]) return prev;
+      return { ...prev, [activeWorkspaceKey]: resolved };
+    });
+  };
+
+  const canvasCameraRef = useRef(activeCanvasCamera);
+  canvasCameraRef.current = activeCanvasCamera;
+  const activeCanvasCardsRef = useRef(activeCanvasCards);
+  activeCanvasCardsRef.current = activeCanvasCards;
+  const prevCanvasViewportRef = useRef<{ w: number; h: number } | null>(null);
+
+  // Sync live workspace windows & herdr panes onto Canvas mode only when Canvas mode is active
+  useEffect(() => {
+    if (!isCanvasMode) return;
+    const wantedSet = new Set(liveCanvasCardIds);
+    setCanvasCardsByWs((prev) => {
+      const cur = prev[activeWorkspaceKey];
+      if (!cur) {
+        return { ...prev, [activeWorkspaceKey]: computeTidyCanvasLayout(liveCanvasCardIds) };
+      }
+      let changed = false;
+      const next: Record<string, CanvasCardRect> = {};
+      for (const [k, v] of Object.entries(cur)) {
+        if (wantedSet.has(k)) next[k] = v;
+        else changed = true;
+      }
+      for (const id of liveCanvasCardIds) {
+        if (!next[id]) {
+          if (id.startsWith("win:") && pendingCanvasSpawnPosRef.current) {
+            const spot = pendingCanvasSpawnPosRef.current;
+            pendingCanvasSpawnPosRef.current = null;
+            let maxZ = 1;
+            for (const r of Object.values(next)) if (r.z > maxZ) maxZ = r.z;
+            next[id] = { x: Math.round(spot.x - 290), y: Math.round(spot.y - 220), w: 580, h: 440, z: maxZ + 1 };
+          } else {
+            next[id] = placeNewCanvasCard(id, next, canvasCameraRef.current);
+          }
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      return { ...prev, [activeWorkspaceKey]: next };
+    });
+  }, [isCanvasMode, activeWorkspaceKey, liveCanvasCardIds]);
+
+  // Smoothly auto-refit Canvas camera when viewport size changes significantly (e.g. desktop <-> fold <-> phone)
+  useEffect(() => {
+    if (!isCanvasMode) return;
+    const prev = prevCanvasViewportRef.current;
+    prevCanvasViewportRef.current = { w: stageBounds.width, h: stageBounds.height };
+    const hasSavedCam = Boolean(canvasCamerasByWs[activeWorkspaceKey]);
+    const resized =
+      prev !== null &&
+      (Math.abs(stageBounds.width - prev.w) > 60 || Math.abs(stageBounds.height - prev.h) > 60);
+    if (!hasSavedCam || resized) {
+      const curMap = canvasCardsByWs[activeWorkspaceKey] ?? computeTidyCanvasLayout(liveCanvasCardIds);
+      const rects = liveCanvasCardIds.map((id) => curMap[id] ?? defaultCodeCardRect());
+      setActiveCanvasCamera(computeFitCamera(rects, stageBounds.width, stageBounds.height));
+    }
+  }, [isCanvasMode, activeWorkspaceKey, stageBounds.width, stageBounds.height]);
+
+  const activeCanvasCardId =
+    selection?.kind === "window"
+      ? windowTabId(selection.windowId)
+      : selection?.kind === "herdr"
+        ? herdrTabId(selection.key)
+        : "code";
+  const canvasCodeCard = activeCanvasCards.code ?? defaultCodeCardRect();
+  const activeChosenFile = chosenFiles[activeRepoRoot] ?? null;
+  const activeJump = jump && jump.root === activeRepoRoot ? jump : null;
+  const webViewerProps = useMemo(
+    () => ({
+      root: activeRepoRoot,
+      title: activeRepoRoot.split("/").pop() ?? "",
+      seq: viewerSeq,
+      path: activeChosenFile,
+      jump: activeJump,
+      treeOpen,
+      dark: isDark,
+      themePreset,
+      reply: channel.reply,
+    }),
+    [activeRepoRoot, viewerSeq, activeChosenFile, activeJump, treeOpen, isDark, themePreset, channel.reply],
+  );
+
+  const toggleViewMode = (target?: ViewMode) => {
+    const next: ViewMode = target ?? (viewMode === "canvas" ? "dock" : "canvas");
+    if (next === viewMode) return;
+    if (next === "canvas") {
+      setOverlay("none");
+      const existing = canvasCardsByWs[activeWorkspaceKey];
+      if (!existing) {
+        const laid = computeTidyCanvasLayout(liveCanvasCardIds);
+        setCanvasCardsByWs((prev) => ({ ...prev, [activeWorkspaceKey]: laid }));
+        setCanvasCamerasByWs((prev) => ({
+          ...prev,
+          [activeWorkspaceKey]: computeFitCamera(Object.values(laid), stageBounds.width, stageBounds.height),
+        }));
+      } else if (!canvasCamerasByWs[activeWorkspaceKey]) {
+        const rects = liveCanvasCardIds.map((id) => existing[id] ?? defaultCodeCardRect());
+        setCanvasCamerasByWs((prev) => ({
+          ...prev,
+          [activeWorkspaceKey]: computeFitCamera(rects, stageBounds.width, stageBounds.height),
+        }));
+      }
+    }
+    setViewMode(next);
+  };
   const dockTabBarH = compact ? 38 : foldUnfolded || portrait ? 36 : 30;
   const dockDividerHit = compact ? 22 : foldUnfolded || portrait ? 18 : 9;
-  const legacySplitHit = compact ? 22 : foldUnfolded || portrait ? 18 : 11;
   const drawerDividerHit = compact ? 22 : foldUnfolded || portrait ? 18 : 11;
   const dockMinPane = compact ? 140 : 160;
   const liveDockTree = useMemo(
@@ -1670,28 +1632,6 @@ function WorkbenchOutput({
     [dockLayout],
   );
 
-  const dockPlannotatorPanes = useMemo(() => {
-    const map = new Map<string, (NonNullable<typeof dockLayout>["panes"])[number]>();
-    if (!dockLayout) return map;
-    for (const lp of dockLayout.panes) {
-      if (!lp.pane.activeTab) continue;
-      const planId = parsePlannotatorTabId(lp.pane.activeTab);
-      if (planId) map.set(planId, lp);
-    }
-    return map;
-  }, [dockLayout]);
-
-  const openPlannotatorSessionIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const pane of listDockPanes(activeDockTree)) {
-      for (const tabId of pane.tabs) {
-        const planId = parsePlannotatorTabId(tabId);
-        if (planId) ids.add(planId);
-      }
-    }
-    return ids;
-  }, [activeDockTree]);
-
   const dockMountedWindowIds = useMemo(() => {
     const ids = new Set<number>();
     if (!dockLayout) return ids;
@@ -1711,7 +1651,7 @@ function WorkbenchOutput({
     () => workspaceWindows.filter((w) => !dockMountedWindowIds.has(w.id)),
     [workspaceWindows, dockMountedWindowIds],
   );
-  const effectiveDrawerWindows = useDesktopDock ? dockDrawerWindows : drawerWindows;
+  const effectiveDrawerWindows = dockDrawerWindows;
   const effectiveBottomWindow = useMemo(() => {
     if (compact || !bottomDrawerOpen) return null;
     if (bottomWindowId !== null) {
@@ -1735,55 +1675,6 @@ function WorkbenchOutput({
     [effectiveDrawerWindows],
   );
 
-  const liveShare = clampShare(dragShare ?? splitShare);
-  const primarySplit =
-    effectiveSplit === "split"
-      ? computeSplitRects(topStageRect, splitOrientation, liveShare, {
-          minFirst: splitOrientation === "horizontal" ? 200 : 160,
-          minSecond: splitOrientation === "horizontal" ? 200 : 150,
-        })
-      : null;
-
-  const codeRect =
-    effectiveSplit === "code"
-      ? topStageRect
-      : primarySplit
-        ? primarySplit.first
-        : { x: topStageRect.x, y: topStageRect.y, width: 0, height: 0 };
-
-  const consoleRect =
-    effectiveSplit === "console"
-      ? topStageRect
-      : primarySplit
-        ? primarySplit.second
-        : { x: topStageRect.x, y: topStageRect.y, width: 0, height: 0 };
-
-  const isAttentionActive =
-    activeTelemetry?.status === "needs_input" ||
-    resolvedHerdr?.pane.agent_status === "blocked";
-  const attentionH = isAttentionActive ? 40 : 0;
-
-  const showLeftPane = !showStartupStudio && effectiveSplit !== "console" && codeRect.width > 40 && codeRect.height > 40;
-  const showLeftTabs = showLeftPane && (compareTabs.length > 0 || leftCompareWindow !== null);
-  const leftTabsH = showLeftTabs ? 30 : 0;
-  const showCodeViewer = showLeftPane && leftCompareWindow === null;
-  const codeInteractive = showCodeViewer && !modalCoveringStage;
-  const canMountLeftWindow = showLeftPane && leftCompareWindow !== null;
-
-  const windowBox = {
-    x: consoleRect.x,
-    y: consoleRect.y + attentionH,
-    width: Math.max(120, consoleRect.width),
-    height: Math.max(100, consoleRect.height - attentionH - controlFooterH),
-  };
-
-  const canMountWindow =
-    !showStartupStudio &&
-    activeWindow !== null &&
-    effectiveSplit !== "code" &&
-    consoleRect.width > 40 &&
-    consoleRect.height > 40;
-
   const drawerBarH = 28;
   const canMountBottomWindow =
     showBottomDrawer &&
@@ -1791,8 +1682,7 @@ function WorkbenchOutput({
     effectiveBottomWindow !== null &&
     bottomDrawerRect.height > drawerBarH + 40;
 
-  const activeTransition =
-    dragShare === null && bottomDragShare === null ? paneSpring : undefined;
+  const activeTransition = bottomDragShare === null ? paneSpring : undefined;
 
   const activeStatusCol = resolvedHerdr
     ? statusColor(resolvedHerdr.pane.agent_status)
@@ -2191,55 +2081,80 @@ function WorkbenchOutput({
               },
             ]
           : []),
-        ...(!compact
+        ...(isCanvasMode
           ? [
               {
-                label: bottomDrawerOpen ? "Hide Bottom Drawer" : "Show Bottom Drawer",
-                icon: icons.shell,
-                onSelect: () => setBottomDrawerOpen((v) => !v),
-              },
-              {
-                label:
-                  effectiveSplit === "split"
-                    ? "Maximize Active Pane"
-                    : "Restore Split View",
-                icon: icons.split,
-                onSelect: () =>
-                  setSplitMode((m) => (m === "split" ? "console" : "split")),
-              },
-            ]
-          : []),
-        ...(activeDockTree.type === "split"
-          ? [
-              {
-                label:
-                  activeDockTree.orientation === "horizontal"
-                    ? "Stack Split Top / Bottom"
-                    : "Split Side-by-Side",
-                icon: icons.split,
+                label: "Canvas: Fit All",
+                icon: icons.grid,
                 onSelect: () => {
-                  setActiveDockTree((prev) => toggleDockSplitOrientation(prev));
+                  const liveIds = ["code", ...workspaceWindows.map((w) => windowTabId(w.id)), ...canvasHerdrItems.map((h) => herdrTabId(h.key))];
+                  const rects = liveIds.map((id) => activeCanvasCards[id] ?? defaultCodeCardRect());
+                  setActiveCanvasCamera(computeFitCamera(rects, stageBounds.width, stageBounds.height));
                 },
               },
-            ]
-          : []),
-        ...(dockLayout && dockLayout.panes.length > 1
-          ? [
               {
-                label: "Merge All Panes (Single View)",
+                label: "Canvas: Tidy Layout",
                 icon: icons.split,
-                onSelect: () => mergeDockToSingleView(activePaneId),
+                onSelect: () => {
+                  const liveIds = ["code", ...workspaceWindows.map((w) => windowTabId(w.id)), ...canvasHerdrItems.map((h) => herdrTabId(h.key))];
+                  const laid = computeTidyCanvasLayout(liveIds);
+                  setActiveCanvasCards(laid);
+                  setActiveCanvasCamera(computeFitCamera(Object.values(laid), stageBounds.width, stageBounds.height));
+                },
+              },
+              {
+                label: "Switch to Dock Mode",
+                icon: icons.split,
+                onSelect: () => toggleViewMode("dock"),
               },
             ]
-          : []),
-        {
-          label: "Reset Dock Layout",
-          icon: icons.apps,
-          onSelect: () => {
-            resetDockLayout();
-            say({ label: "Dock Layout Reset", dot: "on" });
-          },
-        },
+          : [
+              {
+                label: "Switch to Canvas Mode",
+                icon: icons.grid,
+                onSelect: () => toggleViewMode("canvas"),
+              },
+              ...(!compact && !shortHeight
+                ? [
+                    {
+                      label: bottomDrawerOpen ? "Hide Bottom Drawer" : "Show Bottom Drawer",
+                      icon: icons.shell,
+                      onSelect: () => setBottomDrawerOpen((v) => !v),
+                    },
+                  ]
+                : []),
+              ...(activeDockTree.type === "split"
+                ? [
+                    {
+                      label:
+                        activeDockTree.orientation === "horizontal"
+                          ? "Stack Split Top / Bottom"
+                          : "Split Side-by-Side",
+                      icon: icons.split,
+                      onSelect: () => {
+                        setActiveDockTree((prev) => toggleDockSplitOrientation(prev));
+                      },
+                    },
+                  ]
+                : []),
+              ...(dockLayout && dockLayout.panes.length > 1
+                ? [
+                    {
+                      label: "Merge All Panes (Single View)",
+                      icon: icons.split,
+                      onSelect: () => mergeDockToSingleView(activePaneId),
+                    },
+                  ]
+                : []),
+              {
+                label: "Reset Dock Layout",
+                icon: icons.apps,
+                onSelect: () => {
+                  resetDockLayout();
+                  say({ label: "Dock Layout Reset", dot: "on" });
+                },
+              },
+            ]),
         "separator" as const,
         ...THEME_PRESETS.map((preset) => ({
           label: preset.label,
@@ -2269,7 +2184,6 @@ function WorkbenchOutput({
     const win = workspaceWindows.find((w) => w.id === windowId);
     const parsed = win ? parseAgentAppId(win.appId, win.title) : null;
     const label = parsed && parsed.kind !== "app" ? AGENT_PERSONAS[parsed.kind].name : (win?.title || "Window");
-    const idx = workspaceWindows.findIndex((w) => w.id === windowId);
     setContextMenu({
       x,
       y,
@@ -2283,20 +2197,16 @@ function WorkbenchOutput({
             focus(windowId);
           },
         },
-        {
-          label: leftWindowId === windowId ? "Show Code Viewer in Left Pane" : "Compare in First Pane",
-          icon: icons.split,
-          onSelect: () => {
-            if (leftWindowId === windowId) {
-              setLeftWindowId(null);
-            } else {
-              setLeftWindowId(windowId);
-              if (effectiveSplit === "console" && !compact) setSplitMode("split");
-              focus(windowId);
-            }
-          },
-        },
-        ...(!compact
+        ...(parsed && parsed.kind !== "app"
+          ? [
+              {
+                label: nativeChatTabs[windowTabId(windowId)] ? "Switch to Raw Terminal" : "Switch to Native Chat View",
+                icon: icons.code,
+                onSelect: () => toggleNativeChatTab(windowTabId(windowId)),
+              },
+            ]
+          : []),
+        ...(!isCanvasMode && !compact && !shortHeight
           ? [
               {
                 label: bottomWindowId === windowId && bottomDrawerOpen ? "Undock from Drawer" : "Dock in Bottom Drawer",
@@ -2309,24 +2219,6 @@ function WorkbenchOutput({
                     setBottomDrawerOpen(true);
                   }
                 },
-              },
-            ]
-          : []),
-        ...(idx > 0
-          ? [
-              {
-                label: "Move Tab Left",
-                icon: icons.chevLeft,
-                onSelect: () => reorderWindowTab(windowId, -1),
-              },
-            ]
-          : []),
-        ...(idx >= 0 && idx < workspaceWindows.length - 1
-          ? [
-              {
-                label: "Move Tab Right",
-                icon: icons.chevRight,
-                onSelect: () => reorderWindowTab(windowId, 1),
               },
             ]
           : []),
@@ -2443,31 +2335,6 @@ function WorkbenchOutput({
         onSelect: () => openBranchMenu(compact ? 10 : 180, headerH + 6),
       },
       {
-        id: "plannotator-review",
-        title: "Plannotator: Review Git Diff",
-        subtitle: compactPath(activeRepoRoot),
-        category: "Review",
-        icon: icons.check,
-        shortcut: "Super+Shift+R",
-        onSelect: handleOpenPlannotatorReview,
-      },
-      {
-        id: "plannotator-annotate",
-        title: "Plannotator: Annotate Current File",
-        subtitle: chosenFiles[activeRepoRoot] ?? compactPath(activeRepoRoot),
-        category: "Review",
-        icon: icons.code,
-        onSelect: handleOpenPlannotatorAnnotate,
-      },
-      {
-        id: "plannotator-inbox",
-        title: "Plannotator: Open Review Inbox",
-        subtitle: "Unified async plan, diff, and question inbox",
-        category: "Review",
-        icon: icons.inbox,
-        onSelect: handleOpenPlannotatorInbox,
-      },
-      {
         id: "open-mission-control",
         title: "Open Mission Control Overview",
         subtitle: "Live multi-agent grid preview & quick approvals",
@@ -2479,56 +2346,57 @@ function WorkbenchOutput({
           setOverlay((o) => (o === "mission" ? "none" : "mission"));
         },
       },
-      {
-        id: "toggle-bottom-drawer",
-        title: bottomDrawerOpen ? "Hide Bottom Terminal Drawer" : "Show Bottom Terminal Drawer",
-        category: "View",
-        icon: icons.shell,
-        shortcut: "Super+grave",
-        onSelect: () => {
-          if (compact) return;
-          setOverlay("none");
-          setBottomDrawerOpen((v) => !v);
-        },
-      },
-      {
-        id: "toggle-split-orientation",
-        title: splitOrientation === "horizontal" ? "Split Vertically (Top / Bottom)" : "Split Horizontally (Side by Side)",
-        category: "View",
-        icon: icons.split,
-        shortcut: "Super+Shift+V",
-        onSelect: () => {
-          setSplitMode("split");
-          setSplitOrientation((o) => (o === "horizontal" ? "vertical" : "horizontal"));
-        },
-      },
-      {
-        id: "cycle-layout",
-        title: "Cycle Split / Code / Console Layout",
-        category: "View",
-        icon: icons.split,
-        shortcut: "Super+S",
-        onSelect: () =>
-          setSplitMode((m) =>
-            compact
-              ? m === "console"
-                ? "code"
-                : "console"
-              : m === "split"
-                ? "console"
-                : m === "console"
-                  ? "code"
-                  : "split",
-          ),
-      },
+      ...(!isCanvasMode && !compact && !shortHeight
+        ? [
+            {
+              id: "toggle-bottom-drawer",
+              title: bottomDrawerOpen ? "Hide Bottom Terminal Drawer" : "Show Bottom Terminal Drawer",
+              category: "View",
+              icon: icons.shell,
+              shortcut: "Super+grave",
+              onSelect: () => {
+                setOverlay("none");
+                setBottomDrawerOpen((v) => !v);
+              },
+            },
+          ]
+        : []),
       {
         id: "open-code-dock-tab",
         title: "Focus or Reopen Code Viewer Tab",
         category: "View",
         icon: icons.code,
         onSelect: () => {
-          ensureTabInDock("code", compact ? "pane-mobile" : "pane-left");
-          if (!compact) setSplitMode("split");
+          if (isCanvasMode) {
+            setSelection(null);
+            setActiveCanvasCards((prev) => raiseCanvasCardZ(prev, "code"));
+            const r = activeCanvasCardsRef.current.code ?? defaultCodeCardRect();
+            setActiveCanvasCamera({
+              cx: r.x + r.w * 0.5,
+              cy: r.y + r.h * 0.5,
+              zoom: Number(Math.max(0.25, Math.min(1.0, Math.min((stageBounds.width - 80) / r.w, (stageBounds.height - 120) / r.h))).toFixed(3)),
+            });
+          } else {
+            ensureTabInDock("code", compact ? "pane-mobile" : "pane-left");
+          }
+        },
+      },
+      {
+        id: "toggle-native-chat-view",
+        title: "Toggle Native Chat View (Attach Lens)",
+        subtitle: "Switch active terminal or agent tab between native chat UI and raw CLI",
+        category: "View",
+        icon: icons.code,
+        shortcut: "Super+Shift+V",
+        onSelect: () => {
+          const tabId = isCanvasMode
+            ? activeCanvasCardId
+            : (findDockPane(activeDockTree, activePaneId) ?? listDockPanes(activeDockTree)[0])?.activeTab;
+          if (tabId && isTabChatEligible(tabId)) {
+            toggleNativeChatTab(tabId);
+          } else {
+            say({ label: "Terminal Tab Required", detail: "Chat view only attaches to terminal & agent tabs", dot: "#f59e0b" });
+          }
         },
       },
       {
@@ -2562,6 +2430,47 @@ function WorkbenchOutput({
               category: "View",
               icon: icons.split,
               onSelect: () => mergeDockToSingleView(activePaneId),
+            },
+          ]
+        : []),
+      {
+        id: "toggle-canvas-mode",
+        title: viewMode === "canvas" ? "Switch to Dock Split Mode" : "Switch to Infinite Canvas Mode",
+        subtitle: "Toggle between tiled split panes and the infinite zoomable multi-agent spatial canvas",
+        category: "View",
+        icon: icons.grid,
+        shortcut: "Super+Shift+C",
+        onSelect: () => {
+          toggleViewMode();
+          say({
+            label: viewMode === "canvas" ? "Dock Mode" : "Canvas Mode",
+            detail: viewMode === "canvas" ? "Tiled split panes" : "Infinite zoomable agent canvas",
+            dot: "on",
+          });
+        },
+      },
+      ...(isCanvasMode
+        ? [
+            {
+              id: "canvas-fit-all",
+              title: "Canvas: Fit All Cards in View",
+              category: "View",
+              icon: icons.grid,
+              onSelect: () => {
+                const rects = liveCanvasCardIds.map((id) => activeCanvasCardsRef.current[id] ?? defaultCodeCardRect());
+                setActiveCanvasCamera(computeFitCamera(rects, stageBounds.width, stageBounds.height));
+              },
+            },
+            {
+              id: "canvas-tidy-layout",
+              title: "Canvas: Tidy Spatial Layout",
+              category: "View",
+              icon: icons.split,
+              onSelect: () => {
+                const laid = computeTidyCanvasLayout(liveCanvasCardIds);
+                setActiveCanvasCards(laid);
+                setActiveCanvasCamera(computeFitCamera(Object.values(laid), stageBounds.width, stageBounds.height));
+              },
             },
           ]
         : []),
@@ -2776,14 +2685,27 @@ function WorkbenchOutput({
 
     return list;
   }, [
+    viewMode,
+    isCanvasMode,
+    activeCanvasCardId,
+    liveCanvasCardIds,
+    workspaceWindows,
     activeRepoRoot,
+    activeRepoSnap,
+    activeBranch,
     activeCwd,
     compact,
+    shortHeight,
     density,
     urgentCount,
     themePreset,
     bottomDrawerOpen,
-    splitOrientation,
+    promptOpen,
+    activeDockTree,
+    dockLayout,
+    activePaneId,
+    stageBounds.width,
+    stageBounds.height,
     nonHerdrWindows,
     telemetries,
     sessionDirs,
@@ -2843,7 +2765,17 @@ function WorkbenchOutput({
       <Shortcut keys="Super+O" onPress={() => openFinder("projects")} />
       <Shortcut keys="Super+Shift+T" onPress={() => openFinder("workspace")} />
       <Shortcut keys="Super+B" onPress={() => openBranchMenu(compact ? 10 : 180, headerH + 6)} />
-      <Shortcut keys="Super+Shift+R" onPress={handleOpenPlannotatorReview} />
+      <Shortcut
+        keys="Super+Shift+V"
+        onPress={() => {
+          const tabId = isCanvasMode
+            ? activeCanvasCardId
+            : (findDockPane(activeDockTree, activePaneId) ?? listDockPanes(activeDockTree)[0])?.activeTab;
+          if (tabId && isTabChatEligible(tabId)) {
+            toggleNativeChatTab(tabId);
+          }
+        }}
+      />
       <Shortcut keys="Super+1" onPress={() => handleLaunchAgent("claude", activeCwd)} />
       <Shortcut keys="Super+2" onPress={() => handleLaunchAgent("codex", activeCwd)} />
       <Shortcut keys="Super+3" onPress={() => handleLaunchAgent("antigravity", activeCwd)} />
@@ -2851,16 +2783,8 @@ function WorkbenchOutput({
       <Shortcut keys="Super+T" onPress={() => handleLaunchAgent("shell", activeCwd)} />
       <Shortcut keys="Super+N" onPress={() => { setFinder(null); setOverlay((o) => (o === "inbox" ? "none" : "inbox")); }} />
       <Shortcut keys="Super+G" onPress={() => { setFinder(null); setPaletteOpen(false); setContextMenu(null); setOverlay((o) => (o === "mission" ? "none" : "mission")); }} />
-      <Shortcut keys="Super+grave" onPress={() => { if (!compact) { setOverlay("none"); setBottomDrawerOpen((v) => !v); } }} />
-      <Shortcut keys="Super+Shift+V" onPress={() => { setSplitMode("split"); setSplitOrientation((o) => (o === "horizontal" ? "vertical" : "horizontal")); }} />
-      <Shortcut
-        keys="Super+S"
-        onPress={() =>
-          setSplitMode((m) =>
-            compact ? (m === "console" ? "code" : "console") : m === "split" ? "console" : m === "console" ? "code" : "split",
-          )
-        }
-      />
+      <Shortcut keys="Super+Shift+C" onPress={() => { setFinder(null); setPaletteOpen(false); setContextMenu(null); toggleViewMode(); }} />
+      <Shortcut keys="Super+grave" onPress={() => { if (!compact && !shortHeight && !isCanvasMode) { setOverlay("none"); setBottomDrawerOpen((v) => !v); } }} />
 
       {/* Stage Header Bar — Zed-style [Workspace] [Worktree / Branch] */}
       <Box x={mainX} y={0} width={mainW} height={headerH} flexDirection="column" fill={p.bar}>
@@ -3013,15 +2937,11 @@ function WorkbenchOutput({
             {compact ? (
               <>
                 <ToolbarButton
-                  icon={icons.check}
-                  label={activeEphemeralReviews.length > 0 ? String(activeEphemeralReviews.length) : undefined}
+                  icon={viewMode === "canvas" ? icons.split : icons.grid}
                   isDark={isDark}
                   themePreset={themePreset}
-                  active={contextMenu?.title === "Plannotator" || dockPlannotatorPanes.size > 0}
-                  onPress={() => {
-                    if (contextMenu?.title === "Plannotator") setContextMenu(null);
-                    else openReviewMenu(Math.max(10, output.width - 280), headerH + 6);
-                  }}
+                  active={viewMode === "canvas"}
+                  onPress={() => toggleViewMode()}
                 />
                 <ToolbarButton
                   icon={icons.plus}
@@ -3060,25 +2980,48 @@ function WorkbenchOutput({
               </>
             ) : (
               <>
-                <ToolbarButton
-                  icon={icons.check}
-                  label={
-                    output.width >= 680
-                      ? activeEphemeralReviews.length > 0
-                        ? `Review (${activeEphemeralReviews.length})`
-                        : "Review"
-                      : activeEphemeralReviews.length > 0
-                        ? String(activeEphemeralReviews.length)
-                        : undefined
-                  }
-                  isDark={isDark}
-                  themePreset={themePreset}
-                  active={contextMenu?.title === "Plannotator" || dockPlannotatorPanes.size > 0}
-                  onPress={() => {
-                    if (contextMenu?.title === "Plannotator") setContextMenu(null);
-                    else openReviewMenu(Math.max(12, output.width - 280), headerH + 6);
-                  }}
-                />
+                {/* Crisp Dock | Canvas Mode Switcher */}
+                <Row
+                  padding={2}
+                  gap={2}
+                  radius={7}
+                  alignItems="center"
+                  fill={p.panel}
+                  border={{ width: 1, color: p.hairline }}
+                >
+                  {(
+                    [
+                      { id: "dock" as const, label: "Dock", icon: icons.split },
+                      { id: "canvas" as const, label: "Canvas", icon: icons.grid },
+                    ]
+                  ).map((m) => {
+                    const on = viewMode === m.id;
+                    return (
+                      <Pressable
+                        key={m.id}
+                        clearHoverOnPress
+                        onPress={() => toggleViewMode(m.id)}
+                        style={({ hovered }) => ({
+                          height: 24,
+                          paddingX: 8,
+                          gap: 5,
+                          radius: 5,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          fill: on ? p.bar : hovered ? p.hover : "#00000000",
+                          border: { width: on ? 1 : 0, color: p.hairline },
+                        })}
+                      >
+                        <Icon src={m.icon} size={11.5} tint={on ? p.ink : p.muted} />
+                        <Text size={11} weight={on ? 600 : 500} color={on ? p.ink : p.muted}>
+                          {m.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </Row>
+
                 <ToolbarButton
                   icon={icons.search}
                   label={output.width >= 820 ? "Search" : undefined}
@@ -3115,129 +3058,147 @@ function WorkbenchOutput({
         <Rect width="100%" height={1} fill={p.hairline} />
       </Box>
 
-      {/* Desktop Legacy Left Tabs (non-dock fallback only) */}
-      {!useDesktopDock && showLeftTabs && (
-        <Box x={codeRect.x} y={codeRect.y} width={codeRect.width} height={leftTabsH}>
-          <LeftPaneTabBar
-            isDark={isDark}
-            themePreset={themePreset}
-            selectedWindowId={leftCompareWindow?.id ?? null}
-            compareTabs={compareTabs}
-            onSelectCode={() => setLeftWindowId(null)}
-            onSelectWindow={(id) => {
-              setLeftWindowId(id);
-              focus(id);
-            }}
-            onCloseWindow={handleCloseWindow}
-            onContextMenuWindow={openWindowMenu}
-          />
-        </Box>
-      )}
-
-      {/* Persistent Real CodeMirror 6 <Web> Code & Diff Viewer */}
+      {/* Unified Persistent Stage: Atomic World-Space Canvas (zero <Web> lag & reload!) & Persistent Dock <Web> Host */}
       {!showStartupStudio && (
-        <Web
-          src={codeViewerPage}
-          x={
-            useDesktopDock
-              ? (dockCodePane ? dockCodePane.rect.x : topStageRect.x)
-              : codeRect.x
+        <AgentCanvasStage
+          active={isCanvasMode}
+          codeWeb={
+            <Web
+              key="code-web"
+              src={codeViewerPage}
+              x={
+                isCanvasMode
+                  ? 1
+                  : (dockCodePane ? dockCodePane.rect.x : topStageRect.x) - stageBounds.x
+              }
+              y={
+                isCanvasMode
+                  ? CANVAS_CARD_HEADER_H + 1
+                  : (dockCodePane ? dockCodePane.rect.y + dockTabBarH : topStageRect.y + dockTabBarH) - stageBounds.y
+              }
+              width={
+                isCanvasMode
+                  ? Math.max(200, canvasCodeCard.w - 2)
+                  : Math.max(
+                      80,
+                      dockCodePane ? dockCodePane.rect.width : Math.round(topStageRect.width * 0.48),
+                    )
+              }
+              height={
+                isCanvasMode
+                  ? Math.max(120, canvasCodeCard.h - CANVAS_CARD_HEADER_H - 2)
+                  : Math.max(
+                      80,
+                      (dockCodePane ? dockCodePane.rect.height : topStageRect.height) - dockTabBarH,
+                    )
+              }
+              radius={0}
+              opacity={isCanvasMode ? 1 : dockCodePane !== null ? 1 : 0}
+              interactive={
+                isCanvasMode
+                  ? !modalCoveringStage
+                  : dockCodePane !== null && !modalCoveringStage
+              }
+              transition={isCanvasMode ? undefined : liveDockSplit ? undefined : activeTransition}
+              onPointerDown={() => {
+                if (!isCanvasMode) return;
+                setSelection(null);
+                setActiveCanvasCards((prev) => raiseCanvasCardZ(prev, "code"));
+              }}
+              props={webViewerProps}
+              onMessage={(name, value) => {
+                if (channel.onMessage(name, value)) return;
+                if (name === "open" && activeRepoRoot) {
+                  openFileInViewer(activeRepoRoot, String(value));
+                } else if (name === "tree") {
+                  setTreeOpen(Boolean(value));
+                } else if (name === "finder") {
+                  openFinder(value === "grep" ? "grep" : "files");
+                } else if (name === "external" && activeRepoRoot) {
+                  const { path, reveal } = value as { path: string; reveal?: boolean };
+                  const target = insideProject(activeRepoRoot, String(path));
+                  if (target) launch(["xdg-open", reveal ? dirname(target) : target]);
+                } else if (name === "copy" && activeRepoRoot) {
+                  const target = insideProject(activeRepoRoot, String(value));
+                  if (target) {
+                    clipboard.copy(target);
+                    say({ label: "Copied Path", detail: compactPath(target), dot: "on" });
+                  }
+                }
+              }}
+            />
           }
-          y={
-            useDesktopDock
-              ? (dockCodePane ? dockCodePane.rect.y + dockTabBarH : topStageRect.y + dockTabBarH)
-              : codeRect.y + leftTabsH
+          stageRect={stageBounds}
+          compact={compact}
+          isDark={isDark}
+          themePreset={themePreset}
+          accent={activePersona.accent}
+          repoTitle={
+            activeRepoSnap?.isRepo
+              ? activeRepoSnap.repoName
+              : activeRepoRoot.split("/").filter(Boolean).pop() || "Code"
           }
-          width={
-            useDesktopDock
-              ? Math.max(
-                  80,
-                  dockCodePane ? dockCodePane.rect.width : Math.round(topStageRect.width * 0.48),
-                )
-              : Math.max(
-                  80,
-                  codeRect.width > 0 ? codeRect.width : Math.round(topStageRect.width * liveShare),
-                )
-          }
-          height={
-            useDesktopDock
-              ? Math.max(
-                  80,
-                  (dockCodePane ? dockCodePane.rect.height : topStageRect.height) - dockTabBarH,
-                )
-              : Math.max(
-                  80,
-                  (codeRect.height > 0 ? codeRect.height : topStageRect.height) - leftTabsH,
-                )
-          }
-          opacity={useDesktopDock ? (dockCodePane !== null ? 1 : 0) : showCodeViewer ? 1 : 0}
-          interactive={useDesktopDock ? dockCodePane !== null && !modalCoveringStage : codeInteractive}
-          transition={liveDockSplit ? undefined : activeTransition}
-          props={{
-            root: activeRepoRoot,
-            title: activeRepoRoot.split("/").pop() ?? "",
-            seq: viewerSeq,
-            path: chosenFiles[activeRepoRoot] ?? null,
-            jump: jump && jump.root === activeRepoRoot ? jump : null,
-            treeOpen,
-            dark: isDark,
-            themePreset,
-            reply: channel.reply,
-          }}
-          onMessage={(name, value) => {
-            if (channel.onMessage(name, value)) return;
-            if (name === "open" && activeRepoRoot) {
-              openFileInViewer(activeRepoRoot, String(value));
-            } else if (name === "tree") {
-              setTreeOpen(Boolean(value));
-            } else if (name === "finder") {
-              openFinder(value === "grep" ? "grep" : "files");
-            } else if (name === "external" && activeRepoRoot) {
-              const { path, reveal } = value as { path: string; reveal?: boolean };
-              const target = insideProject(activeRepoRoot, String(path));
-              if (target) launch(["xdg-open", reveal ? dirname(target) : target]);
-            } else if (name === "copy" && activeRepoRoot) {
-              const target = insideProject(activeRepoRoot, String(value));
-              if (target) {
-                clipboard.copy(target);
-                say({ label: "Copied Path", detail: compactPath(target), dot: "on" });
+          branchLabel={activeBranch ?? null}
+          activeFilePath={chosenFiles[activeRepoRoot] ?? null}
+          activeRepoRoot={activeRepoRoot}
+          windows={workspaceWindows}
+          windowMetaById={canvasWindowMetaById}
+          herdrCards={canvasHerdrItems}
+          telemetries={telemetries}
+          sessionDirs={sessionDirs}
+          workingSince={workingSince}
+          nowTick={nowTick}
+          activeCardId={activeCanvasCardId}
+          modalCoveringStage={modalCoveringStage}
+          camera={activeCanvasCamera}
+          cards={activeCanvasCards}
+          nativeChatTabs={nativeChatTabs}
+          chatSourceByTab={chatSourceByTab}
+          onChangeCamera={setActiveCanvasCamera}
+          onChangeCards={setActiveCanvasCards}
+          onFocusCard={(cardId) => {
+            if (cardId === "code") {
+              setSelection(null);
+              return;
+            }
+            const parsed = parseDockTabId(cardId);
+            if (parsed?.kind === "window") {
+              setSelection({ kind: "window", windowId: parsed.windowId });
+              focus(parsed.windowId);
+            } else if (parsed?.kind === "herdr") {
+              const bar = parsed.key.indexOf("|");
+              if (parsed.key.startsWith("p:") && bar > 0) {
+                const sName = parsed.key.slice(2, bar);
+                const pId = parsed.key.slice(bar + 1);
+                setSelection({ kind: "herdr", key: parsed.key as `p:${string}|${string}`, sessionName: sName, paneId: pId });
+                const hw = herdrConsoles.get(parsed.key);
+                if (hw) focus(hw.id);
               }
             }
           }}
+          onCloseWindow={handleCloseWindow}
+          onToggleChatMode={toggleNativeChatTab}
+          onSelectChatSource={(tabId, nextKey) =>
+            setChatSourceByTab((prev) => ({ ...prev, [tabId]: nextKey }))
+          }
+          onOpenFileFromTranscript={openFileFromTranscript}
+          onCopyText={(text) => {
+            clipboard.copy(text);
+            say({ label: "Copied", detail: `${text.length} chars`, dot: "on" });
+          }}
+          onSendAgentPrompt={sendAgentPrompt}
+          onSendAgentKey={sendAgentKey}
+          onSendHerdr={async (session, paneId, text, isAgent) => {
+            await sendToPane(session, paneId, text, isAgent);
+          }}
+          onLaunchAgent={(kind, worldPos) => {
+            if (worldPos) pendingCanvasSpawnPosRef.current = worldPos;
+            handleLaunchAgent(kind, activeCwd);
+          }}
+          onOpenWindowMenu={openWindowMenu}
+          onOpenCodeFinder={() => openFinder("files")}
         />
       )}
-
-      {/* Persistent Plannotator <Web> Review / Plan / Inbox Tabs */}
-      {!showStartupStudio &&
-        useDesktopDock &&
-        plannotatorSessions
-          .filter((s) => openPlannotatorSessionIds.has(s.id))
-          .map((s) => {
-            const activePane = dockPlannotatorPanes.get(s.id) ?? null;
-            const rx = activePane ? activePane.rect.x : topStageRect.x;
-            const ry = activePane ? activePane.rect.y + dockTabBarH : topStageRect.y + dockTabBarH;
-            const rw = Math.max(
-              80,
-              activePane ? activePane.rect.width : Math.round(topStageRect.width * 0.48),
-            );
-            const rh = Math.max(
-              80,
-              (activePane ? activePane.rect.height : topStageRect.height) - dockTabBarH,
-            );
-            return (
-              <Web
-                key={`plannotator:${s.id}`}
-                src={s.url}
-                x={rx}
-                y={ry}
-                width={rw}
-                height={rh}
-                opacity={activePane !== null ? 1 : 0}
-                interactive={activePane !== null && !modalCoveringStage}
-                transition={liveDockSplit ? undefined : activeTransition}
-              />
-            );
-          })}
 
       {/* Interactive Recursive Split / Tab Dock (Desktop & Mobile Touch) */}
       {useDesktopDock && dockLayout && (
@@ -3312,40 +3273,29 @@ function WorkbenchOutput({
                 closable: true,
               };
             }
-            if (parsed.kind === "plannotator") {
-              const session = plannotatorById.get(parsed.sessionId);
-              if (!session) return null;
-              return {
-                id: tabId,
-                label: shortText(session.label, 20),
-                icon: session.mode === "inbox" ? icons.inbox : icons.check,
-                iconTint:
-                  session.mode === "plan"
-                    ? "#f59e0b"
-                    : session.mode === "inbox"
-                      ? "#38bdf8"
-                      : "#34d399",
-                badge: session.mode === "plan" ? "!" : undefined,
-                badgeColor: "#f59e0b",
-                closable: true,
-              };
-            }
             if (parsed.kind === "window") {
               const win = workspaceWindows.find((w) => w.id === parsed.windowId);
               if (!win) return null;
+              const disp = windowSessionDisplay.get(win.id);
               const info = parseAgentAppId(win.appId, win.title);
-              const pers = AGENT_PERSONAS[info.kind];
-              const tel = info.sessionId ? telemetries[info.sessionId] : undefined;
+              const pers = disp?.persona ?? AGENT_PERSONAS[info.kind];
+              const tel = disp?.tel ?? (info.sessionId ? telemetries[info.sessionId] : undefined);
               return {
                 id: tabId,
                 label:
-                  info.kind !== "app"
+                  disp?.label ??
+                  (info.kind !== "app"
                     ? pers.shortName
-                    : shortText(win.title || win.appId || "Window", 14),
-                icon: PERSONA_ICONS[info.kind],
+                    : shortText(win.title || win.appId || "Window", 14)),
+                icon: PERSONA_ICONS[pers.id],
                 iconTint: pers.accent,
-                badge: tel?.status === "needs_input" ? "!" : undefined,
-                badgeColor: "#f59e0b",
+                badge:
+                  tel?.status === "needs_input"
+                    ? "!"
+                    : tel?.status === "working"
+                      ? "•"
+                      : undefined,
+                badgeColor: tel?.status === "needs_input" ? "#f59e0b" : "#38bdf8",
                 closable: true,
               };
             }
@@ -3371,16 +3321,6 @@ function WorkbenchOutput({
             const parsed = parseDockTabId(tabId);
             if (parsed?.kind === "window") {
               handleCloseWindow(parsed.windowId);
-            } else if (parsed?.kind === "plannotator") {
-              const session = plannotatorById.get(parsed.sessionId);
-              setActiveDockTree((prev) => removeDockTab(prev, tabId));
-              if (session?.ephemeral) {
-                void stopPlannotatorSession(session);
-                setPlannotatorPolled((prev) => prev.filter((s) => s.id !== session.id));
-                setPlannotatorPending((prev) =>
-                  prev.filter((req) => sessionIdFromUrl(req.url, "plan") !== session.id),
-                );
-              }
             } else {
               setActiveDockTree((prev) => removeDockTab(prev, tabId));
             }
@@ -3409,16 +3349,6 @@ function WorkbenchOutput({
                     onSelect: () => openFinder("files"),
                   },
                   {
-                    label: "Review Git Diff (Plannotator)",
-                    icon: icons.check,
-                    onSelect: handleOpenPlannotatorReview,
-                  },
-                  {
-                    label: "Annotate Current File",
-                    icon: icons.code,
-                    onSelect: handleOpenPlannotatorAnnotate,
-                  },
-                  {
                     label: "Reset Dock Layout",
                     icon: icons.grid,
                     onSelect: resetDockLayout,
@@ -3436,9 +3366,22 @@ function WorkbenchOutput({
           renderTabBarTrailing={(pane: DockPaneNode) => {
             const onlyCode = pane.tabs.length === 1 && pane.tabs[0] === "code";
             const canMerge = dockLayout.panes.length > 1;
-            if (onlyCode && !canMerge) return null;
+            const activeTab = pane.activeTab;
+            const canAttachNative = isTabChatEligible(activeTab);
+            const isNative = Boolean(activeTab && canAttachNative && nativeChatTabs[activeTab]);
+            if (onlyCode && !canMerge && !canAttachNative) return null;
             return (
               <>
+                {canAttachNative && activeTab && (
+                  <ToolbarButton
+                    icon={isNative ? icons.shell : icons.code}
+                    label={isNative ? "CLI" : "Chat"}
+                    isDark={isDark}
+                    themePreset={themePreset}
+                    active={isNative}
+                    onPress={() => toggleNativeChatTab(activeTab)}
+                  />
+                )}
                 {canMerge && (
                   <ToolbarButton
                     icon={icons.split}
@@ -3468,7 +3411,7 @@ function WorkbenchOutput({
           }}
           renderPaneContent={(tabId, contentRect, pane, draggingSplit) => {
             const parsed = tabId ? parseDockTabId(tabId) : null;
-            if (parsed?.kind === "code" || parsed?.kind === "plannotator") {
+            if (parsed?.kind === "code") {
               return null;
             }
             if (!parsed) {
@@ -3520,8 +3463,55 @@ function WorkbenchOutput({
               const win = workspaceWindows.find((w) => w.id === parsed.windowId);
               if (!win) return null;
               const info = parseAgentAppId(win.appId, win.title);
-              const pers = AGENT_PERSONAS[info.kind];
-              const tel = info.sessionId ? telemetries[info.sessionId] : undefined;
+              const disp = windowSessionDisplay.get(win.id);
+              const pers = disp?.persona ?? AGENT_PERSONAS[info.kind];
+              const tel = disp?.tel ?? (info.sessionId ? telemetries[info.sessionId] : undefined);
+              const tabCwd =
+                (info.sessionId ? tel?.cwd || sessionDirs[info.sessionId] : null) ||
+                ownerWorkspaceOfWindow(win);
+
+              if (tabId && nativeChatTabs[tabId] && isTerminalWindow(win)) {
+                return (
+                  <AgentChatView
+                    key={tabId}
+                    x={contentRect.x}
+                    y={contentRect.y}
+                    width={contentRect.width}
+                    height={contentRect.height}
+                    persona={pers}
+                    cwd={tabCwd}
+                    tmuxSessionId={info.sessionId}
+                    pinnedSessionId={tel?.pinnedTranscriptId ?? null}
+                    preferLiveCli={info.kind === "shell" && !tel?.detectedAgentKind}
+                    selectedSourceKey={chatSourceByTab[tabId] ?? "auto"}
+                    onSelectSourceKey={(nextKey) =>
+                      setChatSourceByTab((prev) => ({ ...prev, [tabId]: nextKey }))
+                    }
+                    status={tel?.status ?? "ready"}
+                    attentionLine={tel?.attentionLine}
+                    isDark={isDark}
+                    themePreset={themePreset}
+                    compact={contentRect.width < 460}
+                    onOpenFile={openFileFromTranscript}
+                    onCopyText={(text) => {
+                      clipboard.copy(text);
+                      say({ label: "Copied", detail: `${text.length} chars`, dot: "on" });
+                    }}
+                    onSendPrompt={async (text) => {
+                      if (info.sessionId) {
+                        await sendAgentPrompt(info.sessionId, text);
+                      } else {
+                        clipboard.copy(text);
+                        say({ label: "Copied Prompt", detail: "Not a tmux-backed window", dot: "#f59e0b" });
+                      }
+                    }}
+                    onSendKey={async (key) => {
+                      if (info.sessionId) await sendAgentKey(info.sessionId, key);
+                    }}
+                  />
+                );
+              }
+
               const attActive = tel?.status === "needs_input";
               const attH = attActive ? 40 : 0;
               const isFocusPane = pane.id === activePaneId || win.id === activeWindow?.id;
@@ -3535,8 +3525,9 @@ function WorkbenchOutput({
                     <Box x={contentRect.x} y={contentRect.y} width={contentRect.width} height={attH}>
                       <AttentionBanner
                         line={tel?.attentionLine || `${pers.name} awaiting confirmation`}
-                        busy={attentionBusy}
-                        compact={phoneNarrow}
+                        busy={false}
+                        compact={contentRect.width < 460}
+                        isDark={isDark}
                         onApprove={() => void sendAgentKey(info.sessionId!, "y")}
                         onDeny={() => void sendAgentKey(info.sessionId!, "n")}
                         onStop={() => void sendAgentKey(info.sessionId!, "Escape")}
@@ -3572,7 +3563,7 @@ function WorkbenchOutput({
                         persona={pers}
                         targetLabel={pers.name}
                         canInteract
-                        compact={phoneNarrow}
+                        compact={contentRect.width < 460}
                         isDark={isDark}
                         themePreset={themePreset}
                         promptOpen={promptOpen}
@@ -3598,6 +3589,52 @@ function WorkbenchOutput({
             const hWindow = herdrConsoles.get(parsed.key) ?? null;
             const hKind = herdrAgentKind(resolved.agent?.display_agent || resolved.agent?.agent);
             const hPers = AGENT_PERSONAS[hKind];
+            const hCwd = resolved.pane.foreground_cwd || resolved.pane.cwd || activeRepoRoot;
+
+            if (tabId && nativeChatTabs[tabId]) {
+              return (
+                <AgentChatView
+                  key={tabId}
+                  x={contentRect.x}
+                  y={contentRect.y}
+                  width={contentRect.width}
+                  height={contentRect.height}
+                  persona={hPers}
+                  cwd={hCwd}
+                  selectedSourceKey={chatSourceByTab[tabId] ?? "auto"}
+                  onSelectSourceKey={(nextKey) =>
+                    setChatSourceByTab((prev) => ({ ...prev, [tabId]: nextKey }))
+                  }
+                  status={
+                    resolved.pane.agent_status === "blocked"
+                      ? "needs_input"
+                      : resolved.pane.agent_status === "working"
+                        ? "working"
+                        : "ready"
+                  }
+                  attentionLine={
+                    resolved.pane.agent_status === "blocked"
+                      ? `Herdr pane "${paneName(resolved.pane, resolved.agent)}" needs confirmation`
+                      : null
+                  }
+                  isDark={isDark}
+                  themePreset={themePreset}
+                  compact={contentRect.width < 460}
+                  onOpenFile={openFileFromTranscript}
+                  onCopyText={(text) => {
+                    clipboard.copy(text);
+                    say({ label: "Copied", detail: `${text.length} chars`, dot: "on" });
+                  }}
+                  onSendPrompt={async (text) => {
+                    await sendToPane(resolved.session, resolved.pane.pane_id, text, Boolean(resolved.agent));
+                  }}
+                  onSendKey={async (key) => {
+                    await sendToPane(resolved.session, resolved.pane.pane_id, key, Boolean(resolved.agent));
+                  }}
+                />
+              );
+            }
+
             const attActive = resolved.pane.agent_status === "blocked";
             const attH = attActive ? 40 : 0;
             const isFocusPane =
@@ -3613,8 +3650,9 @@ function WorkbenchOutput({
                   <Box x={contentRect.x} y={contentRect.y} width={contentRect.width} height={attH}>
                     <AttentionBanner
                       line={`Herdr pane "${paneName(resolved.pane, resolved.agent)}" needs confirmation`}
-                      busy={attentionBusy}
-                      compact={phoneNarrow}
+                      busy={false}
+                      compact={contentRect.width < 460}
+                      isDark={isDark}
                       onApprove={() =>
                         void sendToPane(resolved.session, resolved.pane.pane_id, "y", Boolean(resolved.agent))
                       }
@@ -3680,7 +3718,7 @@ function WorkbenchOutput({
                       persona={hPers}
                       targetLabel={paneName(resolved.pane, resolved.agent)}
                       canInteract
-                      compact={phoneNarrow}
+                      compact={contentRect.width < 460}
                       isDark={isDark}
                       themePreset={themePreset}
                       promptOpen={promptOpen}
@@ -3708,103 +3746,6 @@ function WorkbenchOutput({
             );
           }}
         />
-      )}
-
-      {/* Left Side-by-Side Comparison Window (legacy single/mobile fallback) */}
-      {!useDesktopDock && canMountLeftWindow && leftCompareWindow && (
-        <Window
-          window={leftCompareWindow.id}
-          x={codeRect.x}
-          y={codeRect.y + leftTabsH}
-          width={codeRect.width}
-          height={Math.max(120, codeRect.height - leftTabsH)}
-          radius={0}
-          tiled
-          interactive={!modalCoveringStage}
-          transition={activeTransition}
-          onActivateRequest={() => focus(leftCompareWindow.id)}
-        />
-      )}
-
-      {/* Console + Attention Banner + Per-Agent Action Strip (non-dock single/mobile modes) */}
-      {!useDesktopDock && !showStartupStudio && effectiveSplit !== "code" && consoleRect.width > 40 && consoleRect.height > 40 && (
-        <>
-          {isAttentionActive && (
-            <Box x={consoleRect.x} y={consoleRect.y} width={consoleRect.width} height={attentionH}>
-              <AttentionBanner
-                line={
-                  activeTelemetry?.attentionLine ||
-                  `Herdr pane "${paneName(resolvedHerdr!.pane, resolvedHerdr!.agent)}" needs confirmation`
-                }
-                busy={attentionBusy}
-                compact={phoneNarrow}
-                onApprove={() => void handleQuickAction({ kind: "key", value: "y" })}
-                onDeny={() => void handleQuickAction({ kind: "key", value: "n" })}
-                onStop={() => void handleQuickAction({ kind: "key", value: "Escape" })}
-              />
-            </Box>
-          )}
-
-          {canMountWindow && activeWindow ? (
-            <Window
-              window={activeWindow.id}
-              {...windowBox}
-              radius={0}
-              tiled
-              interactive={!modalCoveringStage}
-              transition={activeTransition}
-              onActivateRequest={() => {
-                setSelection({ kind: "window", windowId: activeWindow.id });
-                focus(activeWindow.id);
-              }}
-            />
-          ) : (
-            !activeWindow && (
-              <Box
-                {...windowBox}
-                flexDirection="column"
-                alignItems="center"
-                justifyContent="center"
-                gap={10}
-                fill={p.panel}
-              >
-                <Text size={13} weight="bold" color={p.ink}>
-                  {resolvedHerdr ? "Attaching Herdr Console…" : "No Active Console"}
-                </Text>
-                <Text size={11.5} color={p.muted}>
-                  {resolvedHerdr
-                    ? "Connecting borderless terminal to herdr pane"
-                    : "Launch Claude Code, Codex, Antigravity, OpenCode, or Shell"}
-                </Text>
-                {!resolvedHerdr && (
-                  <Button label="Open Studio" variant="filled" onPress={() => setOverlay("studio")} />
-                )}
-              </Box>
-            )
-          )}
-
-          {hasInteractiveControls && (
-            <Box
-              x={consoleRect.x}
-              y={consoleRect.y + consoleRect.height - controlFooterH}
-              width={consoleRect.width}
-              height={controlFooterH}
-            >
-              <AgentActionStrip
-                persona={activePersona}
-                targetLabel={resolvedHerdr ? paneName(resolvedHerdr.pane, resolvedHerdr.agent) : activePersona.name}
-                canInteract={hasInteractiveControls}
-                compact={phoneNarrow}
-                isDark={isDark}
-                themePreset={themePreset}
-                promptOpen={promptOpen}
-                onTogglePrompt={() => setPromptOpen((v) => !v)}
-                onQuickAction={handleQuickAction}
-                onSendPrompt={handleSendPrompt}
-              />
-            </Box>
-          )}
-        </>
       )}
 
       {/* Collapsible Bottom Terminal / Window Drawer */}
@@ -3882,65 +3823,6 @@ function WorkbenchOutput({
         </>
       )}
 
-      {/* Legacy Draggable Split Divider (non-dock mode only) */}
-      {!useDesktopDock && !showStartupStudio && primarySplit && (
-        <>
-          <Rect
-            x={primarySplit.divider.x}
-            y={primarySplit.divider.y}
-            width={primarySplit.divider.width}
-            height={primarySplit.divider.height}
-            fill={dragShare !== null || dividerHover ? "#7c8aff" : p.hairline}
-            interactive={false}
-          />
-          <Rect
-            x={
-              splitOrientation === "horizontal"
-                ? primarySplit.divider.x - Math.floor(legacySplitHit / 2)
-                : primarySplit.divider.x
-            }
-            y={
-              splitOrientation === "horizontal"
-                ? primarySplit.divider.y
-                : primarySplit.divider.y - Math.floor(legacySplitHit / 2)
-            }
-            width={
-              splitOrientation === "horizontal"
-                ? legacySplitHit
-                : primarySplit.divider.width
-            }
-            height={
-              splitOrientation === "horizontal"
-                ? primarySplit.divider.height
-                : legacySplitHit
-            }
-            fill="#ffffff01"
-            cursor={splitOrientation === "horizontal" ? "ew-resize" : "ns-resize"}
-            draggable
-            onPointerEnter={() => setDividerHover(true)}
-            onPointerLeave={() => {
-              if (dragShare === null) setDividerHover(false);
-            }}
-            onDrag={({ x, y }) => {
-              const next =
-                splitOrientation === "horizontal"
-                  ? (x - topStageRect.x) / Math.max(1, topStageRect.width)
-                  : (y - topStageRect.y) / Math.max(1, topStageRect.height);
-              setDragShare(clampShare(next));
-            }}
-            onDragEnd={({ x, y }) => {
-              const next =
-                splitOrientation === "horizontal"
-                  ? (x - topStageRect.x) / Math.max(1, topStageRect.width)
-                  : (y - topStageRect.y) / Math.max(1, topStageRect.height);
-              setSplitShare(clampShare(next));
-              setDragShare(null);
-              setDividerHover(false);
-            }}
-          />
-        </>
-      )}
-
       {showBottomDrawer && drawerSplit && (
         <>
           <Rect
@@ -4004,23 +3886,27 @@ function WorkbenchOutput({
               const label = cwd.split("/").filter(Boolean).pop() || "workspace";
               void newWorkspace(s, cwd, label)
                 .then((pid) => {
+                  const key = paneKey(s.name, pid);
                   setSelection({
                     kind: "herdr",
-                    key: paneKey(s.name, pid),
+                    key,
                     sessionName: s.name,
                     paneId: pid,
                   });
+                  ensureTabInDock(herdrTabId(key));
                   say({ label: "New Herdr Workspace", detail: label, dot: "on" });
                 })
                 .catch((err: Error) => say({ label: "Herdr Error", detail: err.message, dot: "#ef4444" }));
             }}
             onJumpHerdrPane={(sessionName, paneId) => {
+              const key = paneKey(sessionName, paneId);
               setSelection({
                 kind: "herdr",
-                key: paneKey(sessionName, paneId),
+                key,
                 sessionName,
                 paneId,
               });
+              ensureTabInDock(herdrTabId(key));
             }}
             onReattachOrphan={(orphan) => {
               reattachTmuxSession(orphan.sessionId, orphan.kind, orphan.cwd, isDark);
@@ -4044,8 +3930,8 @@ function WorkbenchOutput({
         </Box>
       )}
 
-      {/* Studio / Apps Modal */}
-      {(activeOverlay === "studio" || activeOverlay === "apps") && (
+      {/* Studio Modal */}
+      {activeOverlay === "studio" && (
         <Box x={0} y={stageTop} width={output.width} height={stageH}>
           <Rect
             position="absolute"
@@ -4057,7 +3943,7 @@ function WorkbenchOutput({
             onPointerDown={() => setOverlay("none")}
           />
           <StudioOverlay
-            initialTab={activeOverlay === "apps" ? "apps" : "studio"}
+            initialTab="studio"
             compact={compact}
             isDark={isDark}
             themePreset={themePreset}
@@ -4079,22 +3965,26 @@ function WorkbenchOutput({
             onNewHerdrWorkspace={(s, cwd) => {
               const label = cwd.split("/").filter(Boolean).pop() || "workspace";
               void newWorkspace(s, cwd, label).then((pid) => {
+                const key = paneKey(s.name, pid);
                 setSelection({
                   kind: "herdr",
-                  key: paneKey(s.name, pid),
+                  key,
                   sessionName: s.name,
                   paneId: pid,
                 });
+                ensureTabInDock(herdrTabId(key));
                 setOverlay("none");
               });
             }}
             onJumpHerdrPane={(sessionName, paneId) => {
+              const key = paneKey(sessionName, paneId);
               setSelection({
                 kind: "herdr",
-                key: paneKey(sessionName, paneId),
+                key,
                 sessionName,
                 paneId,
               });
+              ensureTabInDock(herdrTabId(key));
               setOverlay("none");
             }}
             onReattachOrphan={(orphan) => {
@@ -4163,20 +4053,15 @@ function WorkbenchOutput({
             telemetries={telemetries}
             sessionDirs={sessionDirs}
             activeWindowId={activeWindow?.id ?? null}
-            leftCompareWindowId={leftCompareWindow?.id ?? null}
-            bottomWindowId={bottomWindow?.id ?? null}
+            bottomWindowId={effectiveBottomWindow?.id ?? null}
             onFocusWindow={(id) => {
               setSelection({ kind: "window", windowId: id });
+              ensureTabInDock(windowTabId(id));
               focus(id);
               setOverlay("none");
             }}
-            onCompareWindow={(id) => {
-              setLeftWindowId((cur) => (cur === id ? null : id));
-              if (!compact) setSplitMode("split");
-              setOverlay("none");
-            }}
             onDockBottomWindow={(id) => {
-              if (compact) return;
+              if (compact || isCanvasMode) return;
               setBottomWindowId(id);
               setBottomDrawerOpen(true);
               setOverlay("none");
@@ -4185,12 +4070,14 @@ function WorkbenchOutput({
             onApproveSession={(sid) => void sendAgentKey(sid, "y")}
             onDenySession={(sid) => void sendAgentKey(sid, "n")}
             onSelectHerdr={(sName, pid) => {
+              const key = paneKey(sName, pid);
               setSelection({
                 kind: "herdr",
-                key: paneKey(sName, pid),
+                key,
                 sessionName: sName,
                 paneId: pid,
               });
+              ensureTabInDock(herdrTabId(key));
               setOverlay("none");
             }}
             onQuickLaunchAgent={(kind) => {
@@ -4202,29 +4089,65 @@ function WorkbenchOutput({
       )}
 
       {/* Quiet Bottom StatusBar (Desktop / Fold Unfolded) */}
-      {!compact && statusBarH > 0 && (
+      {!compact && statusBarH > 0 && (() => {
+        const focusedDockPane =
+          findDockPane(activeDockTree, activePaneId) ?? listDockPanes(activeDockTree)[0] ?? null;
+        const activeDockTabId = useDesktopDock ? (focusedDockPane?.activeTab ?? null) : null;
+        const activeDockParsed = activeDockTabId ? parseDockTabId(activeDockTabId) : null;
+        const activeDisp = activeWindow ? windowSessionDisplay.get(activeWindow.id) : undefined;
+        const activeTabIsNonWindow = isCanvasMode
+          ? activeCanvasCardId === "code"
+          : activeDockParsed?.kind === "code";
+
+        const primaryIcon = activeTabIsNonWindow
+          ? icons.code
+          : PERSONA_ICONS[activeDisp?.persona.id ?? activePersona.id];
+        const primaryTint = activeTabIsNonWindow
+          ? "#7c8aff"
+          : (activeDisp?.persona.accent ?? activePersona.accent);
+        const primaryLabel = activeTabIsNonWindow
+          ? "Code"
+          : resolvedHerdr
+            ? shortText(formatHerdrPaneTitle(resolvedHerdr.pane, resolvedHerdr.agent), 18)
+            : (activeDisp?.label ?? activePersona.shortName);
+        const primaryDot = activeTabIsNonWindow ? "#94a3b8" : activeStatusCol;
+        const primaryPulse =
+          !activeTabIsNonWindow &&
+          (activeTelemetry?.status === "working" ||
+            activeTelemetry?.status === "needs_input" ||
+            resolvedHerdr?.pane.agent_status === "working");
+        const primaryDetail = activeTabIsNonWindow
+          ? undefined
+          : activeTelemetry?.status === "working" &&
+              activeSessionId &&
+              workingSince[activeSessionId]
+            ? `${activeStatusText} · ${formatElapsed(nowTick - workingSince[activeSessionId]!)}`
+            : activeStatusText;
+
+        // Distinct working sessions (excluding whichever session is already shown in primary)
+        const activePrimarySessionId = activeTabIsNonWindow ? null : activeSessionId;
+        const otherWorking = workspaceWindows
+          .map((w) => ({ win: w, disp: windowSessionDisplay.get(w.id) }))
+          .filter(
+            (x) =>
+              x.disp?.sessionId &&
+              x.disp.sessionId !== activePrimarySessionId &&
+              x.disp.tel?.status === "working",
+          );
+
+        return (
         <Box x={0} y={output.height - statusBarH} width={output.width} height={statusBarH}>
           <StatusBar
             height={statusBarH}
             left={
               <Row gap={4} alignItems="center">
                 <StatusBarItem
-                  dot={activeStatusCol}
-                  dotPulse={
-                    activeTelemetry?.status === "working" ||
-                    activeTelemetry?.status === "needs_input" ||
-                    resolvedHerdr?.pane.agent_status === "working"
-                  }
-                  icon={PERSONA_ICONS[activePersona.id]}
-                  iconTint={activePersona.accent}
-                  label={activePersona.shortName}
-                  detail={
-                    activeTelemetry?.status === "working" &&
-                    activeSessionId &&
-                    workingSince[activeSessionId]
-                      ? `${activeStatusText} · ${formatElapsed(nowTick - workingSince[activeSessionId]!)}`
-                      : activeStatusText
-                  }
+                  dot={primaryDot}
+                  dotPulse={primaryPulse}
+                  icon={primaryIcon}
+                  iconTint={primaryTint}
+                  label={primaryLabel}
+                  detail={primaryDetail}
                   onPress={() => {
                     setFinder(null);
                     setOverlay("none");
@@ -4232,6 +4155,39 @@ function WorkbenchOutput({
                     setPaletteOpen(true);
                   }}
                 />
+                {otherWorking.slice(0, output.width >= 960 ? 2 : 1).map(({ win, disp }) => {
+                  const sid = disp!.sessionId!;
+                  const started = workingSince[sid];
+                  return (
+                    <StatusBarItem
+                      key={`wrk:${sid}`}
+                      dot="#38bdf8"
+                      dotPulse
+                      icon={PERSONA_ICONS[disp!.persona.id]}
+                      iconTint={disp!.persona.accent}
+                      label={disp!.label}
+                      detail={
+                        started
+                          ? `Working · ${formatElapsed(nowTick - started)}`
+                          : "Working"
+                      }
+                      onPress={() => {
+                        const tId = windowTabId(win.id);
+                        ensureTabInDock(tId, compact ? "pane-mobile" : "pane-right");
+                        setSelection({ kind: "window", windowId: win.id });
+                        focus(win.id);
+                      }}
+                    />
+                  );
+                })}
+                {otherWorking.length > 2 && (
+                  <StatusBarItem
+                    dot="#38bdf8"
+                    dotPulse
+                    label={`+${otherWorking.length - 2} working`}
+                    onPress={() => setOverlay("mission")}
+                  />
+                )}
                 <StatusBarItem
                   icon={icons.branch}
                   label={activeBranch ?? "workspace"}
@@ -4281,7 +4237,7 @@ function WorkbenchOutput({
             }
             right={
               <Row gap={4} alignItems="center">
-                {(activeSessionId || resolvedHerdr) && (
+                {!isCanvasMode && (activeSessionId || resolvedHerdr) && (
                   <StatusBarItem
                     icon={icons.chevRight}
                     label="Prompt"
@@ -4289,7 +4245,7 @@ function WorkbenchOutput({
                     onPress={() => setPromptOpen((v) => !v)}
                   />
                 )}
-                {(listDockPanes(activeDockTree).length > 2 || !findTabPane(activeDockTree, "code")) && (
+                {!isCanvasMode && (listDockPanes(activeDockTree).length > 2 || !findTabPane(activeDockTree, "code")) && (
                   <StatusBarItem
                     icon={icons.grid}
                     label="Reset Layout"
@@ -4300,7 +4256,8 @@ function WorkbenchOutput({
             }
           />
         </Box>
-      )}
+        );
+      })()}
 
       </Screen>
 

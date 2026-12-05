@@ -712,3 +712,255 @@ export const CanvasHudPill = memo(function CanvasHudPill({
     </Row>
   );
 });
+
+/**
+ * 100%-Themed Entered-Room HUD Pill (replaces the off-theme white RoomTouchBar!).
+ * Matches Caelestia, Illogical Impulse, HyprGlass Liquid Glass, and Omarchy 0px sharp,
+ * positioned cleanly in the exact same dock-safe bottom-center slot.
+ */
+export const CanvasRoomHudPill = memo(function CanvasRoomHudPill({
+  output,
+  insets,
+  rice,
+  pal,
+  kind,
+  colIndex,
+  colCount,
+  wsIndex,
+  wsCount,
+  stackedInCol,
+  onToggleHyprLayout,
+  onNiriPrevCol,
+  onNiriNextCol,
+  onNiriPrevWs,
+  onNiriNextWs,
+  onNiriPresetWidth,
+  onNiriToggleStack,
+  onLeaveRoom,
+}: {
+  output: OutputInfo;
+  insets: ShellInsets;
+  rice: RiceArchitecture;
+  pal: MaterialPalette;
+  kind: "hypr" | "niri";
+  colIndex: number;
+  colCount: number;
+  wsIndex: number;
+  wsCount: number;
+  stackedInCol: boolean;
+  onToggleHyprLayout: () => void;
+  onNiriPrevCol: () => void;
+  onNiriNextCol: () => void;
+  onNiriPrevWs: () => void;
+  onNiriNextWs: () => void;
+  onNiriPresetWidth: () => void;
+  onNiriToggleStack: () => void;
+  onLeaveRoom: () => void;
+}) {
+  const sharp = rice.windowRadius === 0;
+  const isGlass = rice.id === "hyprglass";
+  const pillR = sharp ? 0 : 14;
+  const btnR = sharp ? 0 : 9;
+
+  const usableX = insets.left;
+  const usableW = Math.max(320, output.width - insets.left - insets.right);
+  const hudY = Math.round(output.height - insets.bottom - 38);
+  const maxRightBeforeMinimap = output.width - insets.right - MINIMAP_W - 26;
+  const hudAreaW = Math.min(usableW, Math.max(420, maxRightBeforeMinimap - usableX));
+
+  return (
+    <Row
+      x={usableX}
+      y={hudY}
+      width={usableW > 960 ? usableW : hudAreaW}
+      height={28}
+      alignItems="center"
+      justifyContent="center"
+      interactive={false}
+    >
+      <Surface
+        variant="glass"
+        height={28}
+        paddingX={10}
+        gap={6}
+        radius={pillR}
+        fill={isGlass ? "#ffffff0a" : undefined}
+        border={isGlass ? { width: 1, color: "#ffffff38" } : undefined}
+        flexDirection="row"
+        alignItems="center"
+        shaders={
+          isGlass
+            ? crystalGlass("canvas-room-hud-glass", `${pal.bezel}b0`, { refract: 16, dispersion: 0.12, frost: 1.6 })
+            : undefined
+        }
+      >
+        <Row alignItems="center" gap={5} style={{ flexShrink: 0 }}>
+          <Rect width={6} height={6} radius={sharp ? 0 : 3} fill={pal.primary} />
+          <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.onSurfaceVariant} maxLines={1} style={{ flexShrink: 0 }}>
+            {kind === "niri" ? "NIRI ROOM" : "HYPR ROOM"}
+          </Text>
+        </Row>
+
+        <Rect width={1} height={13} fill={pal.outlineVariant} />
+
+        {kind === "niri" ? (
+          <>
+            <Pressable
+              onPress={onNiriPrevCol}
+              style={({ hovered }) => ({
+                width: 20,
+                height: 19,
+                radius: btnR,
+                alignItems: "center",
+                justifyContent: "center",
+                fill: hovered ? pal.containerHighest : pal.container,
+                flexShrink: 0,
+              })}
+            >
+              <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.onSurfaceVariant} maxLines={1}>
+                ←
+              </Text>
+            </Pressable>
+            <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.onSurface} maxLines={1} style={{ flexShrink: 0 }}>
+              {`COL ${colIndex}/${colCount}`}
+            </Text>
+            <Pressable
+              onPress={onNiriNextCol}
+              style={({ hovered }) => ({
+                width: 20,
+                height: 19,
+                radius: btnR,
+                alignItems: "center",
+                justifyContent: "center",
+                fill: hovered ? pal.containerHighest : pal.container,
+                flexShrink: 0,
+              })}
+            >
+              <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.onSurfaceVariant} maxLines={1}>
+                →
+              </Text>
+            </Pressable>
+
+            <Rect width={1} height={13} fill={pal.outlineVariant} />
+
+            <Pressable
+              onPress={onNiriPrevWs}
+              style={({ hovered }) => ({
+                width: 20,
+                height: 19,
+                radius: btnR,
+                alignItems: "center",
+                justifyContent: "center",
+                fill: hovered ? pal.containerHighest : pal.container,
+                flexShrink: 0,
+              })}
+            >
+              <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.onSurfaceVariant} maxLines={1}>
+                ↑
+              </Text>
+            </Pressable>
+            <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.outline} maxLines={1} style={{ flexShrink: 0 }}>
+              {`WS ${wsIndex}/${wsCount}`}
+            </Text>
+            <Pressable
+              onPress={onNiriNextWs}
+              style={({ hovered }) => ({
+                width: 20,
+                height: 19,
+                radius: btnR,
+                alignItems: "center",
+                justifyContent: "center",
+                fill: hovered ? pal.containerHighest : pal.container,
+                flexShrink: 0,
+              })}
+            >
+              <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.onSurfaceVariant} maxLines={1}>
+                ↓
+              </Text>
+            </Pressable>
+
+            <Rect width={1} height={13} fill={pal.outlineVariant} />
+
+            <Pressable
+              onPress={onNiriPresetWidth}
+              style={({ hovered }) => ({
+                height: 19,
+                paddingX: 8,
+                radius: btnR,
+                alignItems: "center",
+                justifyContent: "center",
+                fill: hovered ? pal.primaryContainer : pal.container,
+                flexShrink: 0,
+              })}
+            >
+              <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.primary} maxLines={1} style={{ flexShrink: 0 }}>
+                WIDTH
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={onNiriToggleStack}
+              style={({ hovered }) => ({
+                height: 19,
+                paddingX: 8,
+                radius: btnR,
+                alignItems: "center",
+                justifyContent: "center",
+                fill: hovered ? pal.primaryContainer : pal.container,
+                flexShrink: 0,
+              })}
+            >
+              <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.secondary} maxLines={1} style={{ flexShrink: 0 }}>
+                {stackedInCol ? "EXPEL" : "V-SPLIT"}
+              </Text>
+            </Pressable>
+          </>
+        ) : (
+          <Pressable
+            onPress={onToggleHyprLayout}
+            style={({ hovered }) => ({
+              height: 19,
+              paddingX: 9,
+              radius: btnR,
+              alignItems: "center",
+              justifyContent: "center",
+              fill: hovered ? pal.primaryContainer : pal.container,
+              flexShrink: 0,
+            })}
+          >
+            <Text font="monospace" size={9} weight="bold" lineHeight={1.1} color={pal.secondary} maxLines={1} style={{ flexShrink: 0 }}>
+              DWINDLE ⇄ MASTER
+            </Text>
+          </Pressable>
+        )}
+
+        <Rect width={1} height={13} fill={pal.outlineVariant} />
+
+        <Pressable
+          onPress={onLeaveRoom}
+          style={({ hovered }) => ({
+            height: 19,
+            paddingX: 9,
+            radius: btnR,
+            alignItems: "center",
+            justifyContent: "center",
+            fill: hovered ? pal.primaryContainer : pal.container,
+            flexShrink: 0,
+          })}
+        >
+          <Text
+            font="monospace"
+            size={9}
+            weight="bold"
+            lineHeight={1.1}
+            color={pal.primary}
+            maxLines={1}
+            style={{ flexShrink: 0 }}
+          >
+            CANVAS ⎋
+          </Text>
+        </Pressable>
+      </Surface>
+    </Row>
+  );
+});

@@ -35,7 +35,7 @@ export type { Modifier, StageBubblingEvent, StageDragEvent, StageElement,
   StageWheelEvent } from "./events.js";
 export type { CameraInfo, OutputInfo, PeerInfo, Rectangle, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
 import type { CameraInfo } from "./store.js";
-export type { CameraMove, Screenshot, ShareSource } from "./session.js";
+export type { CameraMove, RemoteIdentity, Screenshot, ShareSource } from "./session.js";
 export type { InjectedPointer, RemotePosture, RemoteTouchMode } from "./protocol.js";
 export { encodePng } from "./png.js";
 import type { Motion } from "./motion.js";
@@ -50,6 +50,15 @@ export function focus(window: number | null): void {
 /** Ask WINDOW's client to close. */
 export function close(window: number): void {
   currentSession().close(window);
+}
+
+/**
+ * Keep the frame WINDOW shows now under whatever its client draws next, which
+ * fades in over SECONDS. For a client about to change its whole look at once,
+ * as a terminal does when told its colors: call this, then tell the client.
+ */
+export function crossfade(window: number, seconds: number): void {
+  currentSession().crossfade(window, seconds);
 }
 
 /** Answer screen-sharing request ID with what to share. */

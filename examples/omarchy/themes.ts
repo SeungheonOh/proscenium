@@ -1,761 +1,288 @@
 /**
- * Refined Hyprland & Omarchy Theme / Palette Engine for Proscenium
- *
- * 4 authentic, distinct Linux desktop shell architectures paired with:
- *   - 6 wallpaper-adaptive Material Design 3 tonal palettes (Caelestia / end-4 / HyprGlass)
- *   - 6 iconic Omarchy global developer themes (Tokyo Night, Catppuccin Mocha,
- *     Rose Pine, Gruvbox Dark, Nord, Matte Black)
- *   - Compositor-side `spring()` physics (0% idle GPU) + optical window spawn shader defaults
- *   - Whole-pixel typography & `proscenium/ui` `createTheme` integration
+ * Omarchy's themes: every colors.toml of github.com/basecamp/omarchy at e4d74ab5
+ * (themes/<name>/colors.toml), as data. Generated; a theme's wallpaper is
+ * assets/backgrounds/<name>.* once scripts/fetch-omarchy has run.
  */
 
-import { spring, type Motion } from "proscenium";
-import { createTheme, darkTheme, type Theme } from "proscenium/ui";
-import type { SpawnEffectId } from "../spawn_effects.js";
+import type { Paint } from "proscenium";
 
-export type RiceId = "caelestia" | "illogical" | "hyprglass" | "omarchy";
-export type LayoutMode = "dwindle" | "master" | "niri" | "canvas";
-
-export interface FootTheme {
-  bg: string;
-  fg: string;
-  cursorBg: string;
-  cursorFg: string;
-  accent: string;
-  dim: string;
-  /** 8 ANSI normal colors (6-digit hex, no #) */
-  ansi: readonly [string, string, string, string, string, string, string, string];
-  /** 8 ANSI bright colors (6-digit hex, no #) */
-  bright: readonly [string, string, string, string, string, string, string, string];
-}
-
-export interface MaterialPalette {
+export interface Palette {
+  /** The directory name Omarchy gives the theme. */
   id: string;
-  label: string;
-  subtitle: string;
-  /** 4K wallpaper path (empty = Omarchy pure matte dot-grid surface) */
-  src: string;
-  /** Swatch preview color for matte/color-only themes */
-  swatch: string;
-  /** Solid bezel/frame color for Caelestia & end-4 concave corners (6-digit hex) */
-  bezel: string;
-  /** Dark scrim over wallpaper for legibility */
-  scrim: string;
-  surface: string;
-  container: string;
-  containerHigh: string;
-  containerHighest: string;
-  primary: string;
-  onPrimary: string;
-  primaryContainer: string;
-  onPrimaryContainer: string;
-  secondary: string;
-  tertiary: string;
-  onSurface: string;
-  onSurfaceVariant: string;
-  outline: string;
-  outlineVariant: string;
-  success: string;
-  warning: string;
-  danger: string;
-  activeBorder: { from: string; to: string; angle: number };
-  inactiveBorder: string;
-  foot: FootTheme;
-}
-
-export interface RiceArchitecture {
-  id: RiceId;
   name: string;
-  short: string;
-  tag: string;
-  description: string;
-  defaultWallpaper: string;
-  defaultOmarchyTheme: string;
-  defaultLayout: LayoutMode;
-  defaultSpawnEffect: SpawnEffectId;
-  gap: number;
-  windowRadius: number;
-  borderWidth: number;
-  usesLiquidGlass: boolean;
-  adaptivePalette: boolean;
-  motion: {
-    workspace: Motion;
-    window: Motion;
-    drawer: Motion;
-    popover: Motion;
-    snappy: Motion;
-    press: Motion;
-  };
+  mode: "dark" | "light";
+  background: string;
+  darkBackground: string;
+  darkerBackground: string;
+  lighterBackground: string;
+  foreground: string;
+  darkForeground: string;
+  lightForeground: string;
+  brightForeground: string;
+  accent: string;
+  selection: string;
+  muted: string;
+  red: string;
+  yellow: string;
+  green: string;
+  cyan: string;
+  blue: string;
+  magenta: string;
+  brightRed: string;
+  brightYellow: string;
+  brightGreen: string;
+  brightCyan: string;
+  brightBlue: string;
+  brightMagenta: string;
+  orange: string;
+  /** Hyprland's window borders, where a theme sets them: the accent and a grey otherwise. */
+  activeBorder?: Paint;
+  inactiveBorder?: Paint;
 }
 
-// ---------------------------------------------------------------------------
-// 1. 6 Wallpaper-Adaptive Material Design 3 Palettes (Caelestia / end-4 / HyprGlass)
-// ---------------------------------------------------------------------------
-
-export const WALLPAPER_PALETTES: readonly MaterialPalette[] = [
+export const themes: readonly Palette[] = [
   {
-    id: "winter",
-    label: "Night Sky",
-    subtitle: "Periwinkle MD3",
-    src: "/usr/share/backgrounds/mizuno-as-Winter_Grand_Triangle.jpg",
-    swatch: "#b6c4ff",
-    bezel: "#10131d",
-    scrim: "#090c1438",
-    surface: "#10131d",
-    container: "#181d2b",
-    containerHigh: "#22283a",
-    containerHighest: "#2c344a",
-    primary: "#b6c4ff",
-    onPrimary: "#111c48",
-    primaryContainer: "#2b3b75",
-    onPrimaryContainer: "#dce2ff",
-    secondary: "#c4c6df",
-    tertiary: "#e4b9df",
-    onSurface: "#e6e8f2",
-    onSurfaceVariant: "#b8bdd2",
-    outline: "#7c839d",
-    outlineVariant: "#383f56",
-    success: "#86e0b0",
-    warning: "#f5c97a",
-    danger: "#ffb4ab",
-    activeBorder: { from: "#b6c4ff", to: "#e4b9df", angle: 45 },
-    inactiveBorder: "#383f5699",
-    foot: {
-      bg: "0e111a",
-      fg: "e4e7f2",
-      cursorBg: "b6c4ff",
-      cursorFg: "0e111a",
-      accent: "b6c4ff",
-      dim: "7c839d",
-      ansi: ["181d2b", "f38ba8", "86e0b0", "f5c97a", "89b4fa", "d6b4fc", "89dceb", "c8cde0"],
-      bright: ["444d6a", "ff9eb8", "a2ecc4", "f9d99a", "b6c4ff", "e4b9df", "a8e8f5", "ffffff"],
-    },
+    id: "tokyo-night", name: "Tokyo Night", mode: "dark",
+    background: "#1a1b26", darkBackground: "#13141c", darkerBackground: "#0e0e14",
+    lighterBackground: "#24283b", foreground: "#a9b1d6", darkForeground: "#565f89",
+    lightForeground: "#b4bee6", brightForeground: "#c0caf5", accent: "#7aa2f7", selection: "#292e42",
+    muted: "#414868", red: "#f7768e", yellow: "#e0af68", green: "#9ece6a", cyan: "#449dab", blue: "#7aa2f7",
+    magenta: "#ad8ee6", brightRed: "#ff7a93", brightYellow: "#ff9e64", brightGreen: "#b9f27c",
+    brightCyan: "#0db9d7", brightBlue: "#7da6ff", brightMagenta: "#bb9af7",
+    orange: "#eb927b",
   },
   {
-    id: "acer",
-    label: "Red Acer",
-    subtitle: "Crimson Rose MD3",
-    src: "/usr/share/backgrounds/mendhak-Red_Acer.jpg",
-    swatch: "#ffb2bc",
-    bezel: "#171113",
-    scrim: "#100a0c42",
-    surface: "#171113",
-    container: "#23191d",
-    containerHigh: "#2e2226",
-    containerHighest: "#3b2c31",
-    primary: "#ffb2bc",
-    onPrimary: "#531320",
-    primaryContainer: "#6f2535",
-    onPrimaryContainer: "#ffd9de",
-    secondary: "#e6bdc2",
-    tertiary: "#f2c191",
-    onSurface: "#f2e1e3",
-    onSurfaceVariant: "#d2bbc0",
-    outline: "#9c8589",
-    outlineVariant: "#4c3c40",
-    success: "#9cd6a8",
-    warning: "#f2c191",
-    danger: "#ff8a96",
-    activeBorder: { from: "#ffb2bc", to: "#f2c191", angle: 45 },
-    inactiveBorder: "#4c3c4099",
-    foot: {
-      bg: "140e10",
-      fg: "f2e1e3",
-      cursorBg: "ffb2bc",
-      cursorFg: "140e10",
-      accent: "ffb2bc",
-      dim: "9c8589",
-      ansi: ["23191d", "f28095", "9cd6a8", "f2c191", "a8b8f0", "e8a8d8", "8ad4d4", "d8c4c8"],
-      bright: ["5a464b", "ffb2bc", "b6e4c0", "f7d5b0", "c4d0f8", "f4c2e6", "a8e4e4", "ffffff"],
-    },
+    id: "catppuccin", name: "Catppuccin", mode: "dark",
+    background: "#1e1e2e", darkBackground: "#161622", darkerBackground: "#101019",
+    lighterBackground: "#313244", foreground: "#cdd6f4", darkForeground: "#6c7086",
+    lightForeground: "#bac2de", brightForeground: "#cdd6f4", accent: "#89b4fa", selection: "#45475a",
+    muted: "#585b70", red: "#f38ba8", yellow: "#f9e2af", green: "#a6e3a1", cyan: "#94e2d5", blue: "#89b4fa",
+    magenta: "#f5c2e7", brightRed: "#f38ba8", brightYellow: "#f9e2af", brightGreen: "#a6e3a1",
+    brightCyan: "#94e2d5", brightBlue: "#89b4fa", brightMagenta: "#f5c2e7",
+    orange: "#f6b6ab",
   },
   {
-    id: "bluebells",
-    label: "Bluebells",
-    subtitle: "Violet Moss MD3",
-    src: "/usr/share/backgrounds/mendhak-Bluebells_Suspended_In_Time.jpg",
-    swatch: "#cbbdff",
-    bezel: "#11121a",
-    scrim: "#0a0c122e",
-    surface: "#11121a",
-    container: "#1b1d28",
-    containerHigh: "#252836",
-    containerHighest: "#313547",
-    primary: "#cbbdff",
-    onPrimary: "#2a1b5e",
-    primaryContainer: "#443482",
-    onPrimaryContainer: "#e8ddff",
-    secondary: "#b8d9a8",
-    tertiary: "#a8d4f0",
-    onSurface: "#e9e7f2",
-    onSurfaceVariant: "#c4c1d4",
-    outline: "#8a879e",
-    outlineVariant: "#414054",
-    success: "#a6e3a1",
-    warning: "#f2d28b",
-    danger: "#ffb4ab",
-    activeBorder: { from: "#cbbdff", to: "#b8d9a8", angle: 45 },
-    inactiveBorder: "#41405499",
-    foot: {
-      bg: "0f1017",
-      fg: "e9e7f2",
-      cursorBg: "cbbdff",
-      cursorFg: "0f1017",
-      accent: "cbbdff",
-      dim: "8a879e",
-      ansi: ["1b1d28", "f38ba8", "a6e3a1", "f2d28b", "89b4fa", "cbbdff", "94e2d5", "cbc8dc"],
-      bright: ["4d4c64", "ffa5be", "c0f0bc", "f8e1a8", "a8c8ff", "dfd4ff", "b4eee4", "ffffff"],
-    },
+    id: "gruvbox", name: "Gruvbox", mode: "dark",
+    background: "#282828", darkBackground: "#1e1e1e", darkerBackground: "#161616",
+    lighterBackground: "#3c3836", foreground: "#d4be98", darkForeground: "#7c6f64",
+    lightForeground: "#bdae93", brightForeground: "#d4be98", accent: "#7daea3", selection: "#504945",
+    muted: "#665c54", red: "#ea6962", yellow: "#d8a657", green: "#a9b665", cyan: "#89b482", blue: "#7daea3",
+    magenta: "#d3869b", brightRed: "#ea6962", brightYellow: "#d8a657", brightGreen: "#a9b665",
+    brightCyan: "#89b482", brightBlue: "#7daea3", brightMagenta: "#d3869b",
+    orange: "#e1875c",
   },
   {
-    id: "anomaly",
-    label: "Anomaly",
-    subtitle: "Amber Solar MD3",
-    src: "/usr/share/backgrounds/iryge-Anomaly.png",
-    swatch: "#ffb77c",
-    bezel: "#16110e",
-    scrim: "#0d0a0844",
-    surface: "#16110e",
-    container: "#221b17",
-    containerHigh: "#2d241f",
-    containerHighest: "#3a2f29",
-    primary: "#ffb77c",
-    onPrimary: "#4d2600",
-    primaryContainer: "#6f3a08",
-    onPrimaryContainer: "#ffdcbe",
-    secondary: "#e4c0a4",
-    tertiary: "#c7cc91",
-    onSurface: "#f0e3dc",
-    onSurfaceVariant: "#d1bfb4",
-    outline: "#9b897e",
-    outlineVariant: "#4d3f37",
-    success: "#a8d89c",
-    warning: "#ffb77c",
-    danger: "#ff9b8f",
-    activeBorder: { from: "#ffb77c", to: "#e88b5a", angle: 45 },
-    inactiveBorder: "#4d3f3799",
-    foot: {
-      bg: "130f0c",
-      fg: "f0e3dc",
-      cursorBg: "ffb77c",
-      cursorFg: "130f0c",
-      accent: "ffb77c",
-      dim: "9b897e",
-      ansi: ["221b17", "f07a6c", "a8d89c", "ffb77c", "8cb4e8", "d8a4d4", "86cfc6", "d8c8be"],
-      bright: ["584940", "ff9b8f", "c0e6b6", "ffd0a4", "accaf2", "e8bee4", "a6e0d8", "ffffff"],
-    },
+    id: "nord", name: "Nord", mode: "dark",
+    background: "#2e3440", darkBackground: "#222730", darkerBackground: "#191c23",
+    lighterBackground: "#3b4252", foreground: "#d8dee9", darkForeground: "#667080",
+    lightForeground: "#adb5c4", brightForeground: "#d8dee9", accent: "#81a1c1", selection: "#434c5e",
+    muted: "#4c566a", red: "#bf616a", yellow: "#ebcb8b", green: "#a3be8c", cyan: "#88c0d0", blue: "#81a1c1",
+    magenta: "#b48ead", brightRed: "#bf616a", brightYellow: "#ebcb8b", brightGreen: "#a3be8c",
+    brightCyan: "#8fbcbb", brightBlue: "#81a1c1", brightMagenta: "#b48ead",
+    orange: "#d5967a",
   },
   {
-    id: "dipper",
-    label: "Big Dipper",
-    subtitle: "Arctic Cyan MD3",
-    src: "/usr/share/backgrounds/mizuno-as-Big_Dipper.jpg",
-    swatch: "#88d8f7",
-    bezel: "#0e1318",
-    scrim: "#080c1038",
-    surface: "#0e1318",
-    container: "#161e26",
-    containerHigh: "#1f2a35",
-    containerHighest: "#293745",
-    primary: "#88d8f7",
-    onPrimary: "#063547",
-    primaryContainer: "#154f68",
-    onPrimaryContainer: "#c8eeff",
-    secondary: "#b4cbd6",
-    tertiary: "#c6c0ea",
-    onSurface: "#e2eaf0",
-    onSurfaceVariant: "#b2c2cc",
-    outline: "#768a96",
-    outlineVariant: "#344450",
-    success: "#8ce0b8",
-    warning: "#f2ce88",
-    danger: "#ffb4ab",
-    activeBorder: { from: "#88d8f7", to: "#c6c0ea", angle: 45 },
-    inactiveBorder: "#34445099",
-    foot: {
-      bg: "0c1116",
-      fg: "e2eaf0",
-      cursorBg: "88d8f7",
-      cursorFg: "0c1116",
-      accent: "88d8f7",
-      dim: "768a96",
-      ansi: ["161e26", "f28498", "8ce0b8", "f2ce88", "88d8f7", "c6c0ea", "7de0dc", "c2d2dc"],
-      bright: ["3f5260", "ffa2b4", "a8ecd0", "f8dea6", "a8e4fc", "dad6f4", "9eedeb", "ffffff"],
-    },
+    id: "kanagawa", name: "Kanagawa", mode: "dark",
+    background: "#1f1f28", darkBackground: "#17171e", darkerBackground: "#111116",
+    lighterBackground: "#223249", foreground: "#dcd7ba", darkForeground: "#727169",
+    lightForeground: "#c8c093", brightForeground: "#dcd7ba", accent: "#dcd7ba", selection: "#363646",
+    muted: "#54546d", red: "#c34043", yellow: "#c0a36e", green: "#76946a", cyan: "#6a9589", blue: "#7e9cd8",
+    magenta: "#957fb8", brightRed: "#e82424", brightYellow: "#e6c384", brightGreen: "#98bb6c",
+    brightCyan: "#7aa89f", brightBlue: "#7fb4ca", brightMagenta: "#938aa9",
+    orange: "#c17158",
   },
   {
-    id: "obsidian",
-    label: "Obsidian",
-    subtitle: "Monochrome Slate",
-    src: "/usr/share/backgrounds/Resolute_Raccoon_Wallpaper_Dimmed_3840x2160.png",
-    swatch: "#d4d4dc",
-    bezel: "#101014",
-    scrim: "#08080a48",
-    surface: "#101014",
-    container: "#19191f",
-    containerHigh: "#23232b",
-    containerHighest: "#2e2e38",
-    primary: "#e0e0e8",
-    onPrimary: "#141418",
-    primaryContainer: "#32323d",
-    onPrimaryContainer: "#f4f4f8",
-    secondary: "#b4b4c0",
-    tertiary: "#98a8c8",
-    onSurface: "#ececf0",
-    onSurfaceVariant: "#b4b4c0",
-    outline: "#787886",
-    outlineVariant: "#383844",
-    success: "#8ce0a8",
-    warning: "#e8c882",
-    danger: "#f28b82",
-    activeBorder: { from: "#e0e0e8", to: "#8c8c9c", angle: 45 },
-    inactiveBorder: "#38384499",
-    foot: {
-      bg: "0e0e12",
-      fg: "ececf0",
-      cursorBg: "e0e0e8",
-      cursorFg: "0e0e12",
-      accent: "e0e0e8",
-      dim: "787886",
-      ansi: ["19191f", "e87a7a", "8ce0a8", "e8c882", "8cb0e8", "c4a4e8", "82d4d4", "d0d0d8"],
-      bright: ["484856", "f59a9a", "a8ecc0", "f2da9e", "a8c8f4", "d8c0f4", "a2e4e4", "ffffff"],
-    },
+    id: "everforest", name: "Everforest", mode: "dark",
+    background: "#2d353b", darkBackground: "#21272c", darkerBackground: "#181d20",
+    lighterBackground: "#343f44", foreground: "#d3c6aa", darkForeground: "#4f585e",
+    lightForeground: "#9da9a0", brightForeground: "#d3c6aa", accent: "#7fbbb3", selection: "#3d484d",
+    muted: "#475258", red: "#e67e80", yellow: "#dbbc7f", green: "#a7c080", cyan: "#83c092", blue: "#7fbbb3",
+    magenta: "#d699b6", brightRed: "#e67e80", brightYellow: "#dbbc7f", brightGreen: "#a7c080",
+    brightCyan: "#83c092", brightBlue: "#7fbbb3", brightMagenta: "#d699b6",
+    orange: "#e09d7f",
+  },
+  {
+    id: "rose-pine", name: "Rosé Pine", mode: "light",
+    background: "#faf4ed", darkBackground: "#ede7e1", darkerBackground: "#e1dbd5",
+    lighterBackground: "#f2e9e1", foreground: "#575279", darkForeground: "#9893a5",
+    lightForeground: "#6e6a86", brightForeground: "#575279", accent: "#56949f", selection: "#dfdad9",
+    muted: "#cecacd", red: "#b4637a", yellow: "#ea9d34", green: "#286983", cyan: "#d7827e", blue: "#56949f",
+    magenta: "#907aa9", brightRed: "#b4637a", brightYellow: "#ea9d34", brightGreen: "#286983",
+    brightCyan: "#d7827e", brightBlue: "#56949f", brightMagenta: "#907aa9",
+    orange: "#cf8057",
+  },
+  {
+    id: "catppuccin-latte", name: "Catppuccin Latte", mode: "light",
+    background: "#eff1f5", darkBackground: "#e3e4e8", darkerBackground: "#d7d8dc",
+    lighterBackground: "#dce0e8", foreground: "#4c4f69", darkForeground: "#9ca0b0",
+    lightForeground: "#5c5f77", brightForeground: "#4c4f69", accent: "#1e66f5", selection: "#ccd0da",
+    muted: "#acb0be", red: "#d20f39", yellow: "#df8e1d", green: "#40a02b", cyan: "#179299", blue: "#1e66f5",
+    magenta: "#ea76cb", brightRed: "#d20f39", brightYellow: "#df8e1d", brightGreen: "#40a02b",
+    brightCyan: "#179299", brightBlue: "#1e66f5", brightMagenta: "#ea76cb",
+    orange: "#d84e2b",
+  },
+  {
+    id: "matte-black", name: "Matte Black", mode: "dark",
+    background: "#121212", darkBackground: "#0d0d0d", darkerBackground: "#090909",
+    lighterBackground: "#1e1e1e", foreground: "#bebebe", darkForeground: "#555555",
+    lightForeground: "#8a8a8d", brightForeground: "#bebebe", accent: "#e68e0d", selection: "#2a2a2a",
+    muted: "#333333", red: "#d35f5f", yellow: "#b91c1c", green: "#ffc107", cyan: "#bebebe", blue: "#e68e0d",
+    magenta: "#d35f5f", brightRed: "#b91c1c", brightYellow: "#b90a0a", brightGreen: "#ffc107",
+    brightCyan: "#eaeaea", brightBlue: "#f59e0b", brightMagenta: "#b91c1c",
+    orange: "#c63d3d",
+  },
+  {
+    id: "ristretto", name: "Ristretto", mode: "dark",
+    background: "#2c2525", darkBackground: "#211b1b", darkerBackground: "#181414",
+    lighterBackground: "#3d2f2a", foreground: "#e6d9db", darkForeground: "#72696a",
+    lightForeground: "#c3b7b8", brightForeground: "#e6d9db", accent: "#f38d70", selection: "#403e41",
+    muted: "#72696a", red: "#fd6883", yellow: "#f9cc6c", green: "#adda78", cyan: "#85dacc", blue: "#f38d70",
+    magenta: "#a8a9eb", brightRed: "#ff8297", brightYellow: "#fcd675", brightGreen: "#c8e292",
+    brightCyan: "#9bf1e1", brightBlue: "#f8a788", brightMagenta: "#bebffd",
+    orange: "#fb9a77",
+  },
+  {
+    id: "ethereal", name: "Ethereal", mode: "dark",
+    background: "#060b1e", darkBackground: "#040816", darkerBackground: "#030610",
+    lighterBackground: "#131a3a", foreground: "#ffcead", darkForeground: "#6d7db6",
+    lightForeground: "#c9b8a6", brightForeground: "#ffcead", accent: "#7d82d9", selection: "#252e56",
+    muted: "#6d7db6", red: "#ed5b5a", yellow: "#e9bb4f", green: "#92a593", cyan: "#a3bfd1", blue: "#7d82d9",
+    magenta: "#c89dc1", brightRed: "#faaaa9", brightYellow: "#f7dc9c", brightGreen: "#c4cfc4",
+    brightCyan: "#dfeaf0", brightBlue: "#c2c4f0", brightMagenta: "#ead7e7",
+    orange: "#eb8b54",
+  },
+  {
+    id: "hackerman", name: "Hackerman", mode: "dark",
+    background: "#0b0c16", darkBackground: "#080910", darkerBackground: "#06060c",
+    lighterBackground: "#151828", foreground: "#ddf7ff", darkForeground: "#6a6e95",
+    lightForeground: "#b5c5db", brightForeground: "#ddf7ff", accent: "#82fb9c", selection: "#1f253a",
+    muted: "#2d3450", red: "#50f872", yellow: "#50f7d4", green: "#4fe88f", cyan: "#7cf8f7", blue: "#829dd4",
+    magenta: "#86a7df", brightRed: "#85ff9d", brightYellow: "#a4ffec", brightGreen: "#9cf7c2",
+    brightCyan: "#d1fffe", brightBlue: "#c4d2ed", brightMagenta: "#cddbf4",
+    orange: "#50f7a3", activeBorder: { from: "#26a269ee", to: "#2ec27eee", angle: 45 },
+  },
+  {
+    id: "retro-82", name: "Retro 82", mode: "dark",
+    background: "#05182e", darkBackground: "#031222", darkerBackground: "#020c17",
+    lighterBackground: "#0a2540", foreground: "#f6dcac", darkForeground: "#3f8f8a",
+    lightForeground: "#a7c9c6", brightForeground: "#f6dcac", accent: "#faa968", selection: "#134e5a",
+    muted: "#2a6b78", red: "#f85525", yellow: "#e97b3c", green: "#028391", cyan: "#8cbfb8", blue: "#3f8f8a",
+    magenta: "#3f8f8a", brightRed: "#f85525", brightYellow: "#e97b3c", brightGreen: "#028391",
+    brightCyan: "#8cbfb8", brightBlue: "#faa968", brightMagenta: "#3f8f8a",
+    orange: "#faa968",
+  },
+  {
+    id: "lumon", name: "Lumon", mode: "dark",
+    background: "#16242d", darkBackground: "#101b21", darkerBackground: "#0b1216",
+    lighterBackground: "#1b2d40", foreground: "#d6e2ee", darkForeground: "#4d86b0",
+    lightForeground: "#d6e2ee", brightForeground: "#f2fcff", accent: "#8bc9eb", selection: "#243d56",
+    muted: "#304860", red: "#4d86b0", yellow: "#6fa4c9", green: "#5e95bc", cyan: "#b4e4f6", blue: "#6fb8e3",
+    magenta: "#8bc9eb", brightRed: "#73a6cb", brightYellow: "#9dcae5", brightGreen: "#86b7d8",
+    brightCyan: "#d1eef8", brightBlue: "#f2fcff", brightMagenta: "#b1d8ee",
+    orange: "#8bc9eb",
+  },
+  {
+    id: "jade-horse", name: "Jade Horse", mode: "dark",
+    background: "#142620", darkBackground: "#0f1e19", darkerBackground: "#0a1713",
+    lighterBackground: "#203b31", foreground: "#dfede5", darkForeground: "#91ad9f",
+    lightForeground: "#bed6c9", brightForeground: "#f0faf4", accent: "#8bcbb1", selection: "#2b5147",
+    muted: "#64887b", red: "#d88d91", yellow: "#c5cc91", green: "#8bcbb1", cyan: "#86c7c5", blue: "#96b7d0",
+    magenta: "#b7a1c8", brightRed: "#e6a6aa", brightYellow: "#dce1ac", brightGreen: "#a7dfc5",
+    brightCyan: "#a2dcda", brightBlue: "#b0cde3", brightMagenta: "#cfbce0",
+    orange: "#d2ab8d",
+  },
+  {
+    id: "starship", name: "Starship", mode: "dark",
+    background: "#1c1c1e", darkBackground: "#161618", darkerBackground: "#0e0e10",
+    lighterBackground: "#2c2c2e", foreground: "#f5f5f7", darkForeground: "#98989d",
+    lightForeground: "#fbfbfd", brightForeground: "#ffffff", accent: "#ff9f0a", selection: "#3a3a3c",
+    muted: "#8e8e93", red: "#ff5f4a", yellow: "#ffc27a", green: "#ff9f0a", cyan: "#a6dcef", blue: "#8fb8de",
+    magenta: "#ff8fa3", brightRed: "#ff8373", brightYellow: "#ffd8a8", brightGreen: "#ffb340",
+    brightCyan: "#cdeefa", brightBlue: "#b5d0ea", brightMagenta: "#ffb3c1",
+    orange: "#ff6a3d",
+  },
+  {
+    id: "last-horizon", name: "Last Horizon", mode: "dark",
+    background: "#0c0b0c", darkBackground: "#090809", darkerBackground: "#060606",
+    lighterBackground: "#0c0b0c", foreground: "#fafcfb", darkForeground: "#584e51",
+    lightForeground: "#cfd3cd", brightForeground: "#e2dddc", accent: "#b59790", selection: "#584e51",
+    muted: "#584e51", red: "#c38b7b", yellow: "#6b5e73", green: "#87a9b0", cyan: "#a5a0b6", blue: "#b59790",
+    magenta: "#c4d8e2", brightRed: "#c38b7b", brightYellow: "#6b5e73", brightGreen: "#87a9b0",
+    brightCyan: "#a5a0b6", brightBlue: "#b59790", brightMagenta: "#c4d8e2",
+    orange: "#6b5e73", activeBorder: { from: "#8a8588ee", to: "#e2dddcee", angle: 0 }, inactiveBorder: "#584e51aa",
+  },
+  {
+    id: "solitude", name: "Solitude", mode: "dark",
+    background: "#101315", darkBackground: "#0c0e10", darkerBackground: "#080a0b",
+    lighterBackground: "#101315", foreground: "#cacccc", darkForeground: "#4b4e55",
+    lightForeground: "#cbc2be", brightForeground: "#a5aeb4", accent: "#798186", selection: "#343d41",
+    muted: "#4b4e55", red: "#565d60", yellow: "#d9dbdc", green: "#9fa5a9", cyan: "#707070", blue: "#798186",
+    magenta: "#aeaeae", brightRed: "#de6145", brightYellow: "#c9c2b4", brightGreen: "#343d41",
+    brightCyan: "#707070", brightBlue: "#5d6367", brightMagenta: "#9a9a9a",
+    orange: "#d9dbdc", activeBorder: { from: "#798186ee", to: "#caccccee", angle: 0 }, inactiveBorder: "#1e1e1e",
+  },
+  {
+    id: "anduril-bluechip", name: "Anduril Bluechip", mode: "dark",
+    background: "#0a0b0c", darkBackground: "#060707", darkerBackground: "#020202",
+    lighterBackground: "#1a1c1e", foreground: "#d6d4cd", darkForeground: "#77787a",
+    lightForeground: "#e4e2dc", brightForeground: "#efeeea", accent: "#3d7bff", selection: "#12254d",
+    muted: "#4d4f52", red: "#d8414f", yellow: "#ba9f80", green: "#8fa67a", cyan: "#3fa9d6", blue: "#3d7bff",
+    magenta: "#8f8fc4", brightRed: "#f05d6b", brightYellow: "#dff140", brightGreen: "#a9c492",
+    brightCyan: "#6fc6ec", brightBlue: "#7aa5ff", brightMagenta: "#ababde",
+    orange: "#d08a55",
+  },
+  {
+    id: "miasma", name: "Miasma", mode: "dark",
+    background: "#222222", darkBackground: "#191919", darkerBackground: "#121212",
+    lighterBackground: "#2c2c2c", foreground: "#c2c2b0", darkForeground: "#555555",
+    lightForeground: "#8a8a7e", brightForeground: "#c2c2b0", accent: "#78824b", selection: "#383838",
+    muted: "#666666", red: "#685742", yellow: "#b36d43", green: "#5f875f", cyan: "#c9a554", blue: "#78824b",
+    magenta: "#bb7744", brightRed: "#685742", brightYellow: "#b36d43", brightGreen: "#5f875f",
+    brightCyan: "#c9a554", brightBlue: "#78824b", brightMagenta: "#bb7744",
+    orange: "#8d6242",
+  },
+  {
+    id: "vantablack", name: "Vantablack", mode: "dark",
+    background: "#000000", darkBackground: "#090909", darkerBackground: "#070707",
+    lighterBackground: "#1a1a1a", foreground: "#ffffff", darkForeground: "#505050",
+    lightForeground: "#ececec", brightForeground: "#ffffff", accent: "#8d8d8d", selection: "#1a1a1a",
+    muted: "#7a7a7a", red: "#a4a4a4", yellow: "#cecece", green: "#b6b6b6", cyan: "#b0b0b0", blue: "#8d8d8d",
+    magenta: "#9b9b9b", brightRed: "#a4a4a4", brightYellow: "#cecece", brightGreen: "#b6b6b6",
+    brightCyan: "#b0b0b0", brightBlue: "#8d8d8d", brightMagenta: "#9b9b9b",
+    orange: "#b9b9b9",
+  },
+  {
+    id: "lupine", name: "Lupine", mode: "light",
+    background: "#fafafa", darkBackground: "#ececec", darkerBackground: "#dedede",
+    lighterBackground: "#f5f5f5", foreground: "#212121", darkForeground: "#757575",
+    lightForeground: "#424242", brightForeground: "#000000", accent: "#3264eb", selection: "#d0d0d0",
+    muted: "#9e9e9e", red: "#c900c4", yellow: "#026fde", green: "#4a2fd0", cyan: "#0c67de", blue: "#3264eb",
+    magenta: "#8a4ad7", brightRed: "#f930fb", brightYellow: "#358fff", brightGreen: "#9f85e0",
+    brightCyan: "#3986ff", brightBlue: "#5482ff", brightMagenta: "#b363ff",
+    orange: "#026fde",
+  },
+  {
+    id: "flexoki-light", name: "Flexoki Light", mode: "light",
+    background: "#fffcf0", darkBackground: "#f2efe4", darkerBackground: "#e5e2d8",
+    lighterBackground: "#e6e4d9", foreground: "#100f0f", darkForeground: "#878580",
+    lightForeground: "#403e3c", brightForeground: "#100f0f", accent: "#205ea6", selection: "#cecdc3",
+    muted: "#b7b5ac", red: "#d14d41", yellow: "#d0a215", green: "#879a39", cyan: "#3aa99f", blue: "#205ea6",
+    magenta: "#ce5d97", brightRed: "#d14d41", brightYellow: "#d0a215", brightGreen: "#879a39",
+    brightCyan: "#3aa99f", brightBlue: "#4385be", brightMagenta: "#ce5d97",
+    orange: "#d0772b",
+  },
+  {
+    id: "white", name: "White", mode: "light",
+    background: "#ffffff", darkBackground: "#f5f5f5", darkerBackground: "#e8e8e8",
+    lighterBackground: "#c0c0c0", foreground: "#000000", darkForeground: "#c0c0c0",
+    lightForeground: "#000000", brightForeground: "#000000", accent: "#6e6e6e", selection: "#c0c0c0",
+    muted: "#808080", red: "#2a2a2a", yellow: "#4a4a4a", green: "#3a3a3a", cyan: "#3e3e3e", blue: "#1a1a1a",
+    magenta: "#2e2e2e", brightRed: "#2a2a2a", brightYellow: "#4a4a4a", brightGreen: "#3a3a3a",
+    brightCyan: "#3e3e3e", brightBlue: "#1a1a1a", brightMagenta: "#2e2e2e",
+    orange: "#4a4a4a",
   },
 ];
 
-// ---------------------------------------------------------------------------
-// 2. 6 Authentic Omarchy Global Developer Themes (Tokyo Night, Catppuccin,
-//    Rose Pine, Gruvbox, Nord, Matte Black)
-// ---------------------------------------------------------------------------
-
-export const OMARCHY_THEMES: readonly MaterialPalette[] = [
-  {
-    id: "tokyo-night",
-    label: "Tokyo Night",
-    subtitle: "Omarchy Default",
-    src: "",
-    swatch: "#7aa2f7",
-    bezel: "#1a1b26",
-    scrim: "#00000000",
-    surface: "#16161e",
-    container: "#1a1b26",
-    containerHigh: "#24283b",
-    containerHighest: "#2f3549",
-    primary: "#7aa2f7",
-    onPrimary: "#11131c",
-    primaryContainer: "#283457",
-    onPrimaryContainer: "#c0caf5",
-    secondary: "#bb9af7",
-    tertiary: "#7dcfff",
-    onSurface: "#c0caf5",
-    onSurfaceVariant: "#9aa5ce",
-    outline: "#565f89",
-    outlineVariant: "#2f3549",
-    success: "#9ece6a",
-    warning: "#e0af68",
-    danger: "#f7768e",
-    activeBorder: { from: "#7aa2f7", to: "#bb9af7", angle: 45 },
-    inactiveBorder: "#292e42",
-    foot: {
-      bg: "1a1b26",
-      fg: "c0caf5",
-      cursorBg: "7aa2f7",
-      cursorFg: "1a1b26",
-      accent: "7aa2f7",
-      dim: "565f89",
-      ansi: ["15161e", "f7768e", "9ece6a", "e0af68", "7aa2f7", "bb9af7", "7dcfff", "a9b1d6"],
-      bright: ["414868", "f7768e", "9ece6a", "e0af68", "7aa2f7", "bb9af7", "7dcfff", "c0caf5"],
-    },
-  },
-  {
-    id: "catppuccin",
-    label: "Catppuccin",
-    subtitle: "Mocha Mauve",
-    src: "",
-    swatch: "#cba6f7",
-    bezel: "#1e1e2e",
-    scrim: "#00000000",
-    surface: "#181825",
-    container: "#1e1e2e",
-    containerHigh: "#28283c",
-    containerHighest: "#313244",
-    primary: "#cba6f7",
-    onPrimary: "#11111b",
-    primaryContainer: "#3d2f5a",
-    onPrimaryContainer: "#f5e0dc",
-    secondary: "#89b4fa",
-    tertiary: "#94e2d5",
-    onSurface: "#cdd6f4",
-    onSurfaceVariant: "#a6adc8",
-    outline: "#6c7086",
-    outlineVariant: "#313244",
-    success: "#a6e3a1",
-    warning: "#f9e2af",
-    danger: "#f38ba8",
-    activeBorder: { from: "#cba6f7", to: "#89b4fa", angle: 45 },
-    inactiveBorder: "#313244",
-    foot: {
-      bg: "1e1e2e",
-      fg: "cdd6f4",
-      cursorBg: "cba6f7",
-      cursorFg: "1e1e2e",
-      accent: "cba6f7",
-      dim: "6c7086",
-      ansi: ["45475a", "f38ba8", "a6e3a1", "f9e2af", "89b4fa", "f5c2e7", "94e2d5", "bac2de"],
-      bright: ["585b70", "f38ba8", "a6e3a1", "f9e2af", "89b4fa", "cba6f7", "94e2d5", "cdd6f4"],
-    },
-  },
-  {
-    id: "rose-pine",
-    label: "Rosé Pine",
-    subtitle: "Main Dawn",
-    src: "",
-    swatch: "#ebbcba",
-    bezel: "#191724",
-    scrim: "#00000000",
-    surface: "#15131f",
-    container: "#191724",
-    containerHigh: "#26233a",
-    containerHighest: "#322e4a",
-    primary: "#ebbcba",
-    onPrimary: "#191724",
-    primaryContainer: "#4a333c",
-    onPrimaryContainer: "#f8dedd",
-    secondary: "#c4a7e7",
-    tertiary: "#9ccfd8",
-    onSurface: "#e0def4",
-    onSurfaceVariant: "#908caa",
-    outline: "#6e6a86",
-    outlineVariant: "#2a273f",
-    success: "#9ccfd8",
-    warning: "#f6c177",
-    danger: "#eb6f92",
-    activeBorder: { from: "#ebbcba", to: "#c4a7e7", angle: 45 },
-    inactiveBorder: "#2a273f",
-    foot: {
-      bg: "191724",
-      fg: "e0def4",
-      cursorBg: "ebbcba",
-      cursorFg: "191724",
-      accent: "ebbcba",
-      dim: "6e6a86",
-      ansi: ["26233a", "eb6f92", "31748f", "f6c177", "9ccfd8", "c4a7e7", "ebbcba", "e0def4"],
-      bright: ["6e6a86", "eb6f92", "31748f", "f6c177", "9ccfd8", "c4a7e7", "ebbcba", "e0def4"],
-    },
-  },
-  {
-    id: "gruvbox",
-    label: "Gruvbox",
-    subtitle: "Retro Warm",
-    src: "",
-    swatch: "#fe8019",
-    bezel: "#1d2021",
-    scrim: "#00000000",
-    surface: "#181a1b",
-    container: "#242424",
-    containerHigh: "#32302f",
-    containerHighest: "#3c3836",
-    primary: "#fabd2f",
-    onPrimary: "#1d2021",
-    primaryContainer: "#4d3c15",
-    onPrimaryContainer: "#fbf1c7",
-    secondary: "#fe8019",
-    tertiary: "#8ec07c",
-    onSurface: "#ebdbb2",
-    onSurfaceVariant: "#bdae93",
-    outline: "#7c6f64",
-    outlineVariant: "#3c3836",
-    success: "#b8bb26",
-    warning: "#fabd2f",
-    danger: "#fb4934",
-    activeBorder: { from: "#fabd2f", to: "#fe8019", angle: 45 },
-    inactiveBorder: "#3c3836",
-    foot: {
-      bg: "1d2021",
-      fg: "ebdbb2",
-      cursorBg: "fabd2f",
-      cursorFg: "1d2021",
-      accent: "fabd2f",
-      dim: "7c6f64",
-      ansi: ["282828", "cc241d", "98971a", "d79921", "458588", "b16286", "689d6a", "a89984"],
-      bright: ["928374", "fb4934", "b8bb26", "fabd2f", "83a598", "d3869b", "8ec07c", "ebdbb2"],
-    },
-  },
-  {
-    id: "nord",
-    label: "Nord",
-    subtitle: "Arctic Frost",
-    src: "",
-    swatch: "#88c0d0",
-    bezel: "#242933",
-    scrim: "#00000000",
-    surface: "#1e222a",
-    container: "#272c36",
-    containerHigh: "#2e3440",
-    containerHighest: "#3b4252",
-    primary: "#88c0d0",
-    onPrimary: "#1d222b",
-    primaryContainer: "#2f4654",
-    onPrimaryContainer: "#eceff4",
-    secondary: "#81a1c1",
-    tertiary: "#a3be8c",
-    onSurface: "#eceff4",
-    onSurfaceVariant: "#d8dee9",
-    outline: "#616e88",
-    outlineVariant: "#3b4252",
-    success: "#a3be8c",
-    warning: "#ebcb8b",
-    danger: "#bf616a",
-    activeBorder: { from: "#88c0d0", to: "#81a1c1", angle: 45 },
-    inactiveBorder: "#3b4252",
-    foot: {
-      bg: "242933",
-      fg: "eceff4",
-      cursorBg: "88c0d0",
-      cursorFg: "242933",
-      accent: "88c0d0",
-      dim: "616e88",
-      ansi: ["3b4252", "bf616a", "a3be8c", "ebcb8b", "81a1c1", "b48ead", "88c0d0", "e5e9f0"],
-      bright: ["4c566a", "bf616a", "a3be8c", "ebcb8b", "81a1c1", "b48ead", "8fbcbb", "eceff4"],
-    },
-  },
-  {
-    id: "matte-black",
-    label: "Matte Black",
-    subtitle: "OLED Stealth",
-    src: "",
-    swatch: "#ff5533",
-    bezel: "#09090b",
-    scrim: "#00000000",
-    surface: "#070709",
-    container: "#111114",
-    containerHigh: "#18181d",
-    containerHighest: "#222229",
-    primary: "#ff5533",
-    onPrimary: "#ffffff",
-    primaryContainer: "#3b1710",
-    onPrimaryContainer: "#ffd8cf",
-    secondary: "#e4e4e7",
-    tertiary: "#f59e0b",
-    onSurface: "#f4f4f5",
-    onSurfaceVariant: "#a1a1aa",
-    outline: "#52525b",
-    outlineVariant: "#27272a",
-    success: "#34d399",
-    warning: "#f59e0b",
-    danger: "#ef4444",
-    activeBorder: { from: "#ff5533", to: "#ff5533", angle: 0 },
-    inactiveBorder: "#27272a",
-    foot: {
-      bg: "070709",
-      fg: "f4f4f5",
-      cursorBg: "ff5533",
-      cursorFg: "070709",
-      accent: "ff5533",
-      dim: "52525b",
-      ansi: ["18181b", "ef4444", "34d399", "f59e0b", "60a5fa", "c084fc", "22d3ee", "d4d4d8"],
-      bright: ["52525b", "f87171", "6ee7b7", "fbbf24", "93c5fd", "d8b4fe", "67e8f9", "ffffff"],
-    },
-  },
-];
-
-// ---------------------------------------------------------------------------
-// 3. 4 Iconic Shell Architectures with Compositor-Side Spring Physics
-// ---------------------------------------------------------------------------
-
-export const RICES: Record<RiceId, RiceArchitecture> = {
-  caelestia: {
-    id: "caelestia",
-    name: "Caelestia Shell",
-    short: "Caelestia",
-    tag: "CONCAVE BEZEL · MD3",
-    description: "Concave picture-frame bezel, vertical Material 3 rail, anchored flyouts & wallpaper sync",
-    defaultWallpaper: "winter",
-    defaultOmarchyTheme: "tokyo-night",
-    defaultLayout: "dwindle",
-    defaultSpawnEffect: "focus",
-    gap: 10,
-    windowRadius: 16,
-    borderWidth: 1.5,
-    usesLiquidGlass: false,
-    adaptivePalette: true,
-    motion: {
-      workspace: spring({ duration: 0.36, bounce: 0.06 }),
-      window: spring({ duration: 0.34, bounce: 0.1 }),
-      drawer: spring({ duration: 0.3, bounce: 0.1 }),
-      popover: spring({ duration: 0.24, bounce: 0.08 }),
-      snappy: spring({ duration: 0.2, bounce: 0.06 }),
-      press: spring({ duration: 0.14, bounce: 0 }),
-    },
-  },
-  illogical: {
-    id: "illogical",
-    name: "Illogical Impulse",
-    short: "end-4",
-    tag: "CONCAVE BAR · DOCK",
-    description: "end-4 concave-fillet top bar, floating pill dock, anchored flyouts & live Mirror overview",
-    defaultWallpaper: "acer",
-    defaultOmarchyTheme: "catppuccin",
-    defaultLayout: "dwindle",
-    defaultSpawnEffect: "fluted",
-    gap: 12,
-    windowRadius: 16,
-    borderWidth: 1.5,
-    usesLiquidGlass: false,
-    adaptivePalette: true,
-    motion: {
-      workspace: spring({ duration: 0.34, bounce: 0.05 }),
-      window: spring({ duration: 0.32, bounce: 0.08 }),
-      drawer: spring({ duration: 0.28, bounce: 0.08 }),
-      popover: spring({ duration: 0.22, bounce: 0.06 }),
-      snappy: spring({ duration: 0.18, bounce: 0.05 }),
-      press: spring({ duration: 0.14, bounce: 0 }),
-    },
-  },
-  hyprglass: {
-    id: "hyprglass",
-    name: "HyprGlass",
-    short: "Glass",
-    tag: "LIQUID GLASS · DOCK",
-    description: "Zero-idle-cost Crystal Optical Liquid Glass pills, dock & flyouts refracting 4K photography",
-    defaultWallpaper: "bluebells",
-    defaultOmarchyTheme: "nord",
-    defaultLayout: "dwindle",
-    defaultSpawnEffect: "ripple",
-    gap: 14,
-    windowRadius: 18,
-    borderWidth: 1.5,
-    usesLiquidGlass: true,
-    adaptivePalette: true,
-    motion: {
-      workspace: spring({ duration: 0.38, bounce: 0.08 }),
-      window: spring({ duration: 0.36, bounce: 0.12 }),
-      drawer: spring({ duration: 0.32, bounce: 0.12 }),
-      popover: spring({ duration: 0.25, bounce: 0.1 }),
-      snappy: spring({ duration: 0.2, bounce: 0.08 }),
-      press: spring({ duration: 0.14, bounce: 0 }),
-    },
-  },
-  omarchy: {
-    id: "omarchy",
-    name: "Omarchy",
-    short: "Omarchy",
-    tag: "WAYBAR · WALKER",
-    description: "Razor-clean 28px Waybar, 6 global Omarchy themes, Walker palette & Master-Stack tiling",
-    defaultWallpaper: "obsidian",
-    defaultOmarchyTheme: "tokyo-night",
-    defaultLayout: "master",
-    defaultSpawnEffect: "dissolve",
-    gap: 6,
-    windowRadius: 0,
-    borderWidth: 1.5,
-    usesLiquidGlass: false,
-    adaptivePalette: false,
-    motion: {
-      workspace: spring({ duration: 0.24, bounce: 0 }),
-      window: spring({ duration: 0.22, bounce: 0 }),
-      drawer: spring({ duration: 0.2, bounce: 0 }),
-      popover: spring({ duration: 0.18, bounce: 0 }),
-      snappy: spring({ duration: 0.14, bounce: 0 }),
-      press: spring({ duration: 0.12, bounce: 0 }),
-    },
-  },
-};
-
-export const RICE_ORDER: readonly RiceId[] = ["caelestia", "illogical", "hyprglass", "omarchy"];
-
-export function resolvePalette(
-  rice: RiceArchitecture,
-  wallpaperId: string,
-  omarchyThemeId: string,
-): MaterialPalette {
-  if (!rice.adaptivePalette) {
-    return OMARCHY_THEMES.find((t) => t.id === omarchyThemeId) ?? OMARCHY_THEMES[0]!;
-  }
-  return WALLPAPER_PALETTES.find((w) => w.id === wallpaperId) ?? WALLPAPER_PALETTES[0]!;
-}
-
-// Memoized `proscenium/ui` Theme builder so ThemeProvider + makeStyles never churn
-const uiThemeCache = new Map<string, Theme>();
-
-export function getUiTheme(rice: RiceArchitecture, pal: MaterialPalette): Theme {
-  const key = `${rice.id}:${pal.id}`;
-  const cached = uiThemeCache.get(key);
-  if (cached) return cached;
-
-  const sharp = rice.windowRadius === 0;
-  const built = createTheme(
-    {
-      density: sharp ? "compact" : "comfortable",
-      surfaceBlur: sharp ? 0 : rice.usesLiquidGlass ? 26 : 22,
-      radii: sharp ? { sm: 0, md: 0, lg: 0 } : { sm: 8, md: 12, lg: 16 },
-      glassBorder: sharp
-        ? { width: 1, color: pal.outlineVariant }
-        : { width: 1, color: { from: "#ffffff2e", to: "#ffffff0d", angle: 90 } },
-      shadows: sharp
-        ? {
-            pill: { color: "#00000050", blur: 6, y: 2 },
-            card: { color: "#00000060", blur: 10, y: 4 },
-            float: { color: "#00000078", blur: 16, y: 6 },
-            knob: { color: "#00000048", blur: 3, y: 1 },
-          }
-        : {
-            pill: { color: "#00000048", blur: 12, y: 3 },
-            card: { color: "#00000040", blur: 20, y: 8 },
-            float: { color: "#0000005c", blur: 34, y: 14 },
-            knob: { color: "#00000048", blur: 4, y: 1 },
-          },
-      motion: {
-        glide: rice.motion.workspace,
-        pop: rice.motion.popover,
-        press: rice.motion.press,
-        rubber: rice.motion.window,
-        menu: rice.motion.snappy,
-        roll: rice.motion.drawer,
-        arrive: rice.motion.window,
-        slide: rice.motion.drawer,
-        layout: rice.motion.window,
-        scroll: spring({ duration: 0.26, bounce: 0 }),
-      },
-      colors: {
-        ink: pal.onSurface,
-        soft: pal.onSurfaceVariant,
-        muted: pal.outline,
-        faint: `${pal.outline}66`,
-        inverse: pal.bezel,
-        onAccent: pal.onPrimary,
-        paper: pal.surface,
-        accent: pal.primary,
-        accentLight: pal.secondary,
-        accentHover: pal.secondary,
-        accentPress: pal.tertiary,
-        accentSoft: `${pal.primary}22`,
-        accentSoftHover: `${pal.primary}34`,
-        accentSoftPress: `${pal.primary}48`,
-        accentTint: `${pal.primary}2b`,
-        accentLine: `${pal.primary}70`,
-        accentClear: `${pal.primary}00`,
-        focusRing: `${pal.primary}aa`,
-        selection: `${pal.primary}3c`,
-        scrim: "#04050a78",
-        specular: "#ffffff28",
-        danger: pal.danger,
-        hover: `${pal.onSurface}12`,
-        press: `${pal.onSurface}1f`,
-        line: `${pal.outlineVariant}cc`,
-        track: `${pal.outlineVariant}b0`,
-        control: pal.containerHighest,
-        controlHover: `${pal.outline}66`,
-        knob: pal.onSurface,
-        raised: pal.containerHigh,
-        glass: sharp ? `${pal.bezel}fa` : `${pal.bezel}e2`,
-        card: sharp ? `${pal.container}fa` : `${pal.container}eb`,
-        cardLine: pal.outlineVariant,
-        clear: "#00000000",
-      },
-    },
-    darkTheme,
-  );
-  uiThemeCache.set(key, built);
-  return built;
+export function themeById(id: string): Palette {
+  return themes.find((theme) => theme.id === id) ?? themes[0]!;
 }

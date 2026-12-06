@@ -81,6 +81,9 @@ static void release_fade(struct window *window) {
     vec_clear(&window->fade);
     if (window->fade_release) wl_event_source_remove(window->fade_release);
     window->fade_release = NULL;
+    if (window->fade_tick) wl_event_source_remove(window->fade_tick);
+    window->fade_tick = NULL;
+    window->fade_duration = 0;
 }
 
 /* An idle source runs once and goes, so it is not removed again. */
@@ -103,6 +106,11 @@ static struct node *first_node(struct window *window) {
 double window_fade_progress(struct window *window) {
     struct node *node = first_node(window);
     if (!window->fade.length || !node) return 1;
+    if (window->fade_duration > 0) {
+        /* Eased out, as the shell's own short fades are. */
+        double left = 1 - (server_time(window->server) - window->fade_start) / window->fade_duration;
+        return left <= 0 ? 1 : 1 - left * left * left;
+    }
     if (!node_moving(node, PROP_WIDTH) && !node_moving(node, PROP_HEIGHT)) return 1;
     double width, height;
     node_size(window->server, node, &width, &height);
@@ -115,7 +123,10 @@ double window_fade_progress(struct window *window) {
     if (fabs(span_width) >= fabs(span_height) && fabs(span_width) > 0.5)
         progress = 1 - (target_width - width) / span_width;
     else if (fabs(span_height) > 0.5) progress = 1 - (target_height - height) / span_height;
-    return CLAMP(progress, 0, 1);
+    /* Eased out: the new frame is mostly there early on, so whatever of the box only one of
+     * the two frames covers is see-through for the first of the way, while it is still narrow. */
+    double left = 1 - CLAMP(progress, 0, 1);
+    return 1 - left * left * left;
 }
 
 /* A frame of a new size while the box presenting the window still moves: the kept
@@ -136,6 +147,37 @@ static void begin_fade(struct window *window) {
     vec_clear(&window->snapshot);
     window->snapshot_commit = 0;
     node_size(window->server, node, &window->fade_from_width, &window->fade_from_height);
+}
+
+static void hold_frame(struct window *window);
+
+/* Milliseconds between the frames a timed crossfade asks for: under any output's. */
+#define FADE_TICK_MS 4
+
+static int fade_tick(void *data) {
+    struct window *window = data;
+    invalidate_displays(window->server);
+    if (window->fade.length && window->fade_duration > 0)
+        wl_event_source_timer_update(window->fade_tick, FADE_TICK_MS);
+    return 0;
+}
+
+void window_crossfade(struct window *window, double seconds) {
+    if (!window_presentable(window) || !first_node(window) || !(seconds > 0)) return;
+    hold_frame(window);
+    if (!window->snapshot.length) return;
+    release_fade(window);
+    /* The kept frame's buffers stay locked, now by the fade. */
+    VEC_FOR(&window->snapshot, struct surface_draw, draw)
+        *(struct surface_draw *)vec_push(&window->fade) = *draw;
+    window->fade_bounds = window->snapshot_bounds;
+    vec_clear(&window->snapshot);
+    window->snapshot_commit = 0;
+    window->fade_start = server_time(window->server);
+    window->fade_duration = seconds;
+    window->fade_tick = wl_event_loop_add_timer(window->server->loop, fade_tick, window);
+    wl_event_source_timer_update(window->fade_tick, FADE_TICK_MS);
+    invalidate_displays(window->server);
 }
 
 static void clear_nodes(struct window *window) {

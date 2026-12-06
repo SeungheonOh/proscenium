@@ -113,6 +113,10 @@ struct window {
     struct wlr_box fade_bounds;
     double fade_from_width, fade_from_height;
     struct wl_event_source *fade_release;
+    /* A crossfade the director asked for runs on the clock instead: when it began and
+     * how long it takes, in seconds (0 for none), and the timer that keeps frames coming. */
+    double fade_start, fade_duration;
+    struct wl_event_source *fade_tick;
 
     /* xdg toplevels'; X11 windows listen through their xsurface. */
     struct wl_listener map, unmap, commit, destroy, request_move, request_resize, request_maximize,
@@ -175,6 +179,12 @@ struct output {
     int64_t frame_cost, gpu_cost;
     int streak;
     struct wl_event_source *pace_timer, *idle_frame;
+    /* An output with no vblank of its own keeps a beat: frames start a refresh apart by the
+     * clock. BEAT is when the last one was due; ON_BEAT, that the frame starting is on it. */
+    bool timed, on_beat;
+    int64_t beat;
+    int beat_fd;
+    struct wl_event_source *beat_source;
     /* Commits failed in a row, which back the retries off. */
     int failures;
     struct gpu_timer *gpu_timer;
@@ -313,8 +323,11 @@ void window_release_snapshot(struct window *window);
  * commit replaces it with one of a new size mid-resize, or withdraws it before an exit. */
 void window_client_commit(struct window *window, struct wlr_surface *surface);
 void window_surface_destroying(struct window *window);
-/* How far WINDOW's resize crossfade has come, 0..1; 1 when none runs. */
+/* How far WINDOW's crossfade has come, 0..1; 1 when none runs. */
 double window_fade_progress(struct window *window);
+/* Keep the frame WINDOW shows now under what its client draws next, which fades in
+ * over SECONDS: for a client about to change its whole look in one frame. */
+void window_crossfade(struct window *window, double seconds);
 /* The crossfade is over: its frame goes once this frame is drawn. */
 void window_fade_finished(struct window *window);
 /* The surface at content point (X, Y) and the point within it, or NULL. */

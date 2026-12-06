@@ -12,6 +12,7 @@ import { Container, createRoot, reconciler } from "./host.js";
 import type { StageInputEvent, StageKeyEvent } from "./events.js";
 import type { InjectedPointer, ServerMessage, TextQuery, TextQueryResult, WireProps } from "./protocol.js";
 import { type Motion, wireMotion } from "./motion.js";
+import { resolveAsset } from "./props.js";
 import { Store, type Rectangle } from "./store.js";
 
 export interface CameraMove {
@@ -30,6 +31,23 @@ export interface Screenshot {
   width: number;
   height: number;
   pixels: Uint8Array;
+}
+
+/**
+ * What the remote viewer page calls itself: in a browser's tab, as an installed
+ * app and on its own cards. A world module exports one as `remoteIdentity`.
+ */
+export interface RemoteIdentity {
+  /** E.g. "Omarchy Remote". */
+  name: string;
+  /** Under an installed app's icon, where a long name is cut short; NAME by default. */
+  shortName?: string;
+  /**
+   * A square PNG, 32 to 1024 pixels a side, or a small and a large one (192 and
+   * 512 suit browsers), with a margin for the platforms that crop app icons to
+   * a circle. A path, from the world's entry. Without one the icon is Proscenium's.
+   */
+  icon?: string | readonly string[];
 }
 
 export interface SessionOptions {
@@ -71,6 +89,7 @@ export class Session {
   /** Whoever holds the keyboard, latest last: only the latest hears keys. */
   private readonly grabs: ((event: StageKeyEvent) => void)[] = [];
   private readonly watchers = new Set<(event: StageInputEvent) => void>();
+  private remoteIdentity: RemoteIdentity | null = null;
 
   constructor(options: SessionOptions) {
     if (current) throw new Error("A Stage session is already running.");
@@ -120,6 +139,10 @@ export class Session {
 
   close(window: number): void {
     this.connection.send({ type: "close", window });
+  }
+
+  crossfade(window: number, seconds: number): void {
+    this.connection.send({ type: "crossfade", window, seconds });
   }
 
   /** Share WINDOW, or OUTPUT (or a REGION of it), for screen-sharing request ID. */
@@ -218,6 +241,22 @@ export class Session {
     if (this.connection.connected) this.connection.send({ type: "watch-input", watch: this.watchers.size > 0 });
   }
 
+  /** Name the remote viewer page and give it icons; null makes it Proscenium Remote again. */
+  setRemoteIdentity(identity: RemoteIdentity | null): void {
+    // A world that names nothing, after one that named nothing, has nothing to say.
+    if (!identity && !this.remoteIdentity) return;
+    this.remoteIdentity = identity;
+    this.sendRemoteIdentity();
+  }
+
+  private sendRemoteIdentity(): void {
+    const identity = this.remoteIdentity;
+    this.connection.send({
+      type: "remote-identity", name: identity?.name ?? null, "short-name": identity?.shortName,
+      icons: identity?.icon === undefined ? undefined : [identity.icon].flat().map(resolveAsset),
+    });
+  }
+
   /** Move the pointer to (X, Y) on OUTPUT, in its logical pixels. */
   warpPointer(output: string, x: number, y: number): void {
     this.connection.send({ type: "warp-pointer", output, x, y });
@@ -290,9 +329,10 @@ export class Session {
         }
         case "welcome":
           this.store.apply(message);
-          // A new connection starts with the keyboard free and nothing watched.
+          // A new connection starts with the keyboard free, nothing watched and the remote page unnamed.
           if (this.grabs.length) this.sendGrab();
           if (this.watchers.size) this.sendWatch();
+          if (this.remoteIdentity) this.sendRemoteIdentity();
           this.container.requestResync();
           // Before React's first commit there is nothing to show yet; replaying
           // an empty tree would briefly hide every window.

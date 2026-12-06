@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Fetch what the omarchy world borrows from Omarchy into examples/omarchy/assets.
+
+Omarchy (github.com/basecamp/omarchy, MIT) is the look the world follows; nothing
+of it is kept in this repository. From a pinned commit come its mark (logo.svg and
+the block-drawn icon.txt that `fastfetch` prints), the one-glyph font its bar and
+fastfetch use for that mark, and its fastfetch configuration. Each theme's first
+wallpaper comes from github.com/omacom/omarchy-themes-backgrounds, where Omarchy
+keeps them; see that repository for whose pictures they are. They are saved as
+JPEGs no wider than a 4K screen, since most are WebP, which gdk-pixbuf decodes
+only where its WebP loader is installed. JetBrainsMono Nerd Font, Omarchy's
+default, comes from Nerd Fonts (OFL). The mark is also drawn, with Pillow, as
+the icons the world gives its remote view (remote-icon-192.png and -512.png).
+
+Without the assets the world still runs: wallpapers fall back to the Omarchy mark
+drawn in the theme's accent on its background, as Omarchy itself does for a theme
+with no pictures, and text falls back to the system's monospace font.
+
+  scripts/fetch-omarchy                 fetch everything
+  scripts/fetch-omarchy --install-fonts also copy the fonts to
+                                        ~/.local/share/fonts/proscenium-omarchy
+"""
+import io
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import urllib.request
+
+OMARCHY = 'e4d74ab5fc785fd4cc45b2b0cc7db7336428409c'
+RAW = f'https://raw.githubusercontent.com/basecamp/omarchy/{OMARCHY}'
+BACKGROUNDS = 'omacom/omarchy-themes-backgrounds'
+NERD = 'https://github.com/ryanoasis/nerd-fonts/raw/v3.4.0/patched-fonts/JetBrainsMono/Ligatures'
+
+FILES = {
+    'logo.svg': 'logo.svg',
+    'icon.txt': 'icon.txt',
+    'default/fonts/omarchy/omarchy.ttf': 'fonts/omarchy.ttf',
+    'etc/fastfetch/config.jsonc': 'fastfetch/config.jsonc',
+}
+FONTS = ['Regular', 'Medium', 'SemiBold', 'Bold', 'Italic', 'BoldItalic']
+PICTURES = ('.jpg', '.jpeg', '.png', '.webp')
+WIDEST = 3840
+# The mark in the one-glyph font, and the icons drawn from it: the green fastfetch prints
+# it in, on the background of Tokyo Night, the theme Omarchy starts in.
+MARK = '\ue900'
+ICONS = (192, 512)
+ICON_COLORS = {'background': '#1a1b26', 'mark': '#9ece6a'}
+# The mark's side in the icon's: its corners stay inside the circle some platforms crop app icons to.
+ICON_MARK = 0.56
+
+here = pathlib.Path(__file__).resolve().parent
+assets = here.parent / 'examples' / 'omarchy' / 'assets'
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={'User-Agent': 'proscenium-fetch'})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return response.read()
+
+
+def save(url, path):
+    if path.exists() and path.stat().st_size > 0:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    print(f'  {path.relative_to(assets)}')
+    path.write_bytes(fetch(url))
+
+
+def picture(url, theme, suffix):
+    """A theme's wallpaper as backgrounds/THEME.jpg; as fetched, without Pillow to convert it."""
+    target = assets / 'backgrounds' / f'{theme}.jpg'
+    if target.exists():
+        return
+    try:
+        from PIL import Image
+    except ImportError:
+        save(url, assets / 'backgrounds' / f'{theme}{suffix}')
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    print(f'  {target.relative_to(assets)}')
+    image = Image.open(io.BytesIO(fetch(url))).convert('RGB')
+    if image.width > WIDEST:
+        image = image.resize((WIDEST, round(image.height * WIDEST / image.width)), Image.LANCZOS)
+    image.save(target, quality=90)
+
+
+def icons():
+    """The mark as remote-icon-SIZE.png, the remote view's tab and app icons; none without Pillow."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        print("  no Pillow to draw the remote view's icons with: it keeps Proscenium's")
+        return
+    for size in ICONS:
+        target = assets / f'remote-icon-{size}.png'
+        if target.exists():
+            continue
+        print(f'  {target.relative_to(assets)}')
+        # The glyph fills its em square, so the font's size is the mark's side.
+        side = round(size * ICON_MARK)
+        font = ImageFont.truetype(str(assets / 'fonts' / 'omarchy.ttf'), side)
+        image = Image.new('RGB', (size, size), ICON_COLORS['background'])
+        corner = (size - side) // 2
+        ImageDraw.Draw(image).text((corner, corner), MARK, font=font, fill=ICON_COLORS['mark'])
+        image.save(target, optimize=True)
+
+
+def main():
+    print(f'Omarchy {OMARCHY[:8]} into {assets}')
+    for source, target in FILES.items():
+        save(f'{RAW}/{source}', assets / target)
+    icons()
+    for style in FONTS:
+        name = f'JetBrainsMonoNerdFont-{style}.ttf'
+        save(f'{NERD}/{style}/{name}', assets / 'fonts' / name)
+
+    # The first picture of each theme, by name: Omarchy numbers them in the order it offers them.
+    tree = json.loads(fetch(f'https://api.github.com/repos/{BACKGROUNDS}/git/trees/HEAD?recursive=1'))
+    commit = tree['sha']
+    first = {}
+    for entry in sorted(tree['tree'], key=lambda entry: entry['path']):
+        theme, _, name = entry['path'].partition('/')
+        if name and '/' not in name and name.lower().endswith(PICTURES) and not name.startswith('omarchy.'):
+            first.setdefault(theme, name)
+    for theme, name in first.items():
+        picture(f'https://raw.githubusercontent.com/{BACKGROUNDS}/{commit}/{theme}/{name}', theme,
+                pathlib.Path(name).suffix.lower())
+
+    if '--install-fonts' in sys.argv:
+        target = pathlib.Path.home() / '.local/share/fonts/proscenium-omarchy'
+        target.mkdir(parents=True, exist_ok=True)
+        for font in (assets / 'fonts').glob('*.ttf'):
+            shutil.copy2(font, target / font.name)
+        subprocess.run(['fc-cache', '-f', str(target)], check=False)
+        print(f'Fonts installed to {target}')
+    else:
+        print('Fonts are in assets/fonts: pass --install-fonts, or point fontconfig at them.')
+
+
+if __name__ == '__main__':
+    main()

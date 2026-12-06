@@ -32,6 +32,8 @@ export interface Style {
   stroke: string;
   background: string;
   width: number;
+  /** New text's size in scene units; Excalidraw's own (20) unless given. */
+  fontSize?: number;
 }
 
 /**
@@ -63,6 +65,19 @@ export interface PaperProps {
   style: Style & { serial: number };
   /** Raised to ask for every render still owed, then a "flushed" with it. */
   flush: number;
+  /**
+   * Renders in white, strokes and fills alike, for the world to tint each with its
+   * element's color as it shows it, so a color can change without a render.
+   */
+  monochrome?: boolean;
+  /** The color of Excalidraw's selection boxes and handles, for a world with its own accent. */
+  selection?: string;
+  /** Shape tools stay picked after a shape, and keys pick no tools; see `PaperLayer`'s `quiet`. */
+  quiet?: boolean;
+  /** Canvas units to a scene unit, for renders as sharp on the canvas whatever it is. */
+  units?: number;
+  /** Counts Escapes the world bound: each ends what is in progress, or with nothing, an "away". */
+  escape?: number;
   /**
    * Elements the world drew itself, rendered already, for the page to take in,
    * a few at a time: `serial` numbers the last, and the page says "added" with
@@ -123,6 +138,8 @@ export type PaperMessage =
   | { name: "look"; value: { x: number; y: number; zoom: number } }
   /** The tool changed in the page, by its own keys. */
   | { name: "tool"; value: Tool }
+  /** Escape found nothing in progress: the paper is to be put away. */
+  | { name: "away" }
   /** Every render asked for by flush `value` is on its way. */
   | { name: "flushed"; value: number }
   /** The page has the elements the world drew itself up to number `value`. */

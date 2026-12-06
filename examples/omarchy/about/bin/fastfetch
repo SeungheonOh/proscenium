@@ -1,0 +1,41 @@
+#!/bin/sh
+# fastfetch as Omarchy sets it up: run bare, it shows the About screen (Omarchy's
+# mark and boxes, see ../fastfetch.jsonc); with arguments it is fastfetch as
+# installed. The shell puts this directory first on its terminals' PATH.
+here=$(dirname "$(readlink -f "$0")")
+
+real=
+old=$IFS
+IFS=:
+for dir in $PATH; do
+  [ -x "$dir/fastfetch" ] || continue
+  [ "$(readlink -f "$dir/fastfetch")" = "$here/fastfetch" ] && continue
+  real=$dir/fastfetch
+  break
+done
+IFS=$old
+
+if [ -z "$real" ]; then
+  echo "fastfetch is not installed" >&2
+  exit 127
+fi
+[ $# -eq 0 ] || exec "$real" "$@"
+
+# The screen fits itself to the terminal: the boxes are 54 columns wide, the mark
+# 54 by 26 and its small form 27 by 13. Beside the boxes where both fit, above
+# them in a narrow and tall terminal, and the boxes alone where neither fits.
+assets=$here/../../assets
+size=$(stty size 2>/dev/null) || size="24 120"
+rows=${size% *} columns=${size#* }
+set -- --config "$here/../fastfetch.jsonc"
+if [ "$columns" -ge 116 ] && [ -f "$assets/icon.txt" ]; then
+  set -- "$@" --logo-type file --logo "$assets/icon.txt"
+elif [ "$columns" -ge 88 ] && [ -f "$assets/icon-small.txt" ]; then
+  set -- "$@" --logo-type file --logo "$assets/icon-small.txt" --logo-padding-top 7 --logo-padding-right 4
+elif [ "$columns" -ge 56 ] && [ "$rows" -ge 40 ] && [ -f "$assets/icon-small.txt" ]; then
+  set -- "$@" --logo-type file --logo "$assets/icon-small.txt" --logo-position top \
+    --logo-padding-top 1 --logo-padding-left 15
+else
+  set -- "$@" --logo-type none
+fi
+exec "$real" "$@"

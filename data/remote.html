@@ -7,10 +7,12 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
-<link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png">
-<link rel="manifest" href="./manifest.webmanifest">
-<title>Proscenium Remote</title>
+<!-- The compositor fills in what the world names this page, and in the URLs a hash of
+     the name and icons, so a browser fetches them anew when the world changes them. -->
+<link rel="icon" type="image/png" href="./icon-192.png?v=@ICON@">
+<link rel="apple-touch-icon" href="./icon-192.png?v=@ICON@">
+<link rel="manifest" href="./manifest.webmanifest?v=@ICON@">
+<title>@NAME@</title>
 <style>
   html, body {
     margin: 0;
@@ -29,7 +31,7 @@
 </style>
 </head>
 <body>
-<proscenium-remote id="viewer"></proscenium-remote>
+<proscenium-remote id="viewer" app-name="@NAME@"></proscenium-remote>
 <script type="module">
   import "./remote.js";
 

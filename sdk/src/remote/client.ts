@@ -727,14 +727,39 @@ export class ProsceniumRemote extends EventTarget {
 
   // Video pipeline.
 
-  private onFrameDecoded = (frame: VideoFrame): void => {
-    this.framesSinceConfig++;
-    const started = this.sentAt.get(frame.timestamp);
-    if (started !== undefined) {
-      this.stats.decodeMs += performance.now() - started;
-      this.stats.decoded++;
-      this.sentAt.delete(frame.timestamp);
+  /** Decoded frames waiting for their refresh of the display, oldest first. */
+  private waiting: VideoFrame[] = [];
+  private presenting = 0;
+
+  /**
+   * Shows FRAME at the display's next refresh, one frame to a refresh. Frames
+   * reach the decoder in uneven bursts; painted as they come, two in one
+   * refresh show only the second and the next refresh repeats it, which reads
+   * as a dropped frame in every pan. No more than two wait, so a display slower
+   * than the stream skips ahead instead of falling behind.
+   */
+  private present(frame: VideoFrame): void {
+    const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    if (hidden || typeof requestAnimationFrame !== "function") {
+      // A hidden page gets no refreshes: it keeps the newest frame for when it shows again.
+      for (const stale of this.waiting.splice(0)) stale.close();
+      this.paint(frame);
+      return;
     }
+    this.waiting.push(frame);
+    // Not counted as dropped: that count is the network's, and steers the bitrate.
+    while (this.waiting.length > 2) this.waiting.shift()!.close();
+    if (!this.presenting) this.presenting = requestAnimationFrame(this.presentNext);
+  }
+
+  private presentNext = (): void => {
+    this.presenting = 0;
+    const frame = this.waiting.shift();
+    if (frame) this.paint(frame);
+    if (this.waiting.length > 0) this.presenting = requestAnimationFrame(this.presentNext);
+  };
+
+  private paint(frame: VideoFrame): void {
     const frameW = frame.displayWidth || frame.codedWidth || this.config?.width || 0;
     const frameH = frame.displayHeight || frame.codedHeight || this.config?.height || 0;
     let resized = false;
@@ -755,6 +780,17 @@ export class ProsceniumRemote extends EventTarget {
     if (resized) {
       this.emit("frame-size", { width: frameW, height: frameH });
     }
+  }
+
+  private onFrameDecoded = (frame: VideoFrame): void => {
+    this.framesSinceConfig++;
+    const started = this.sentAt.get(frame.timestamp);
+    if (started !== undefined) {
+      this.stats.decodeMs += performance.now() - started;
+      this.stats.decoded++;
+      this.sentAt.delete(frame.timestamp);
+    }
+    this.present(frame);
     this.stats.frames++;
     this.totals.frames++;
     const now = performance.now();

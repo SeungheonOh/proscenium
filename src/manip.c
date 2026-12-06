@@ -123,6 +123,23 @@ static void emit_box(struct server *server, struct node *node, enum event_name n
     event_end(server, &event);
 }
 
+/* A move of NODE, now at (X, Y): with where the pointer took hold of it, from its (x, y),
+ * in its parent's space, so the director knows what is under the pointer as it goes. */
+static void emit_move(struct server *server, struct node *node, enum event_name name, double x,
+                      double y, const struct manipulation *manipulation) {
+    struct event event;
+    if (!event_begin(server, &event, node, name)) return;
+    json_key(&event.writer, "x");
+    json_number(&event.writer, x);
+    json_key(&event.writer, "y");
+    json_number(&event.writer, y);
+    json_key(&event.writer, "grabX");
+    json_number(&event.writer, manipulation->anchor_x - manipulation->origin_x);
+    json_key(&event.writer, "grabY");
+    json_number(&event.writer, manipulation->anchor_y - manipulation->origin_y);
+    event_end(server, &event);
+}
+
 /* Targets. */
 
 struct node *move_target(const struct node *node) {
@@ -204,8 +221,8 @@ static struct manipulation *begin_node(struct server *server, struct node *node,
 struct manipulation *manipulation_begin_move(struct server *server, struct node *node) {
     struct manipulation *manipulation = begin_node(server, node, MANIPULATION_MOVE);
     if (manipulation)
-        emit_box(server, node, EVENT_DRAGSTART, manipulation->origin_x, manipulation->origin_y,
-                 false, 0, 0);
+        emit_move(server, node, EVENT_DRAGSTART, manipulation->origin_x, manipulation->origin_y,
+                  manipulation);
     return manipulation;
 }
 
@@ -292,7 +309,7 @@ static void update_node(struct server *server, struct manipulation *manipulation
         double y = manipulation->origin_y + py - manipulation->anchor_y;
         node_jump(scene, node, PROP_X, x);
         node_jump(scene, node, PROP_Y, y);
-        emit_box(server, node, EVENT_DRAG, x, y, false, 0, 0);
+        emit_move(server, node, EVENT_DRAG, x, y, manipulation);
     } else {
         double box[4];
         resized_box(manipulation, node, screen_x, screen_y, box);
@@ -337,7 +354,7 @@ void manipulation_end(struct server *server) {
         if (node->state == NODE_LIVE) {
             double x = node_number(node, PROP_X, 0), y = node_number(node, PROP_Y, 0);
             if (manipulation->kind == MANIPULATION_MOVE) {
-                emit_box(server, node, EVENT_DRAGEND, x, y, false, 0, 0);
+                emit_move(server, node, EVENT_DRAGEND, x, y, manipulation);
             } else {
                 double width, height;
                 node_size(server, node, &width, &height);

@@ -21,23 +21,43 @@ function center(box: Rectangle) {
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
 }
 
-/** The box nearest to `from` in `direction`, preferring boxes straight ahead. */
+/**
+ * The box next to `from` in `direction`, as Hyprland picks: of the boxes that
+ * way, those beside it on the other axis first, the nearest edge first, then
+ * the one sharing most of its side; with none beside it, the nearest overall.
+ */
 export function neighbour(
   boxes: ReadonlyMap<number, Rectangle>,
   from: number,
   [dx, dy]: Direction,
+  loose = false,
 ): number | null {
   const origin = boxes.get(from);
   if (!origin) return null;
   const start = center(origin);
+  const horizontal = dx !== 0;
+  const sign = horizontal ? dx : dy;
   let best: number | null = null;
-  let bestScore = Infinity;
+  let bestScore: [number, number, number] = [Infinity, Infinity, Infinity];
   for (const [id, box] of boxes) {
-    const { x, y } = center(box);
-    const along = (x - start.x) * dx + (y - start.y) * dy;
-    const across = Math.abs((x - start.x) * dy - (y - start.y) * dx);
-    const score = along + 2 * across;
-    if (id !== from && along > 0 && score < bestScore) {
+    if (id === from) continue;
+    const middle = center(box);
+    const along = horizontal ? (middle.x - start.x) * sign : (middle.y - start.y) * sign;
+    if (along <= 0) continue;
+    // From `from`'s edge that way to the box's near edge; negative where they overlap.
+    const gap = horizontal
+      ? sign > 0 ? box.x - (origin.x + origin.width) : origin.x - (box.x + box.width)
+      : sign > 0 ? box.y - (origin.y + origin.height) : origin.y - (box.y + box.height);
+    const shared = horizontal
+      ? Math.min(origin.y + origin.height, box.y + box.height) - Math.max(origin.y, box.y)
+      : Math.min(origin.x + origin.width, box.x + box.width) - Math.max(origin.x, box.x);
+    const across = horizontal ? Math.abs(middle.y - start.y) : Math.abs(middle.x - start.x);
+    // Windows must share a span across the direction, as Hyprland's do; workspaces, which sit anywhere, may fall back to the nearest.
+    if (shared <= 0 && !loose) continue;
+    const score: [number, number, number] =
+      shared > 0 ? [0, Math.round(Math.max(gap, 0)), -shared] : [1, Math.max(gap, 0) + across, 0];
+    if (score[0] < bestScore[0] || (score[0] === bestScore[0] &&
+        (score[1] < bestScore[1] || (score[1] === bestScore[1] && score[2] < bestScore[2])))) {
       best = id;
       bestScore = score;
     }

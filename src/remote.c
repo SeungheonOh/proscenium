@@ -22,12 +22,15 @@
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wlr/backend/headless.h>
 #include <wlr/interfaces/wlr_keyboard.h>
@@ -66,6 +69,10 @@
 #define SLOTS STREAM_HW_SLOTS
 /* How often to look whether a readback finished. */
 #define COLLECT_MS 1
+/* The largest icon file a director may give the viewer page, and the sides its square may have. */
+#define ICON_FILE_LIMIT (1 << 20)
+#define ICON_SIDE_MIN 32
+#define ICON_SIDE_MAX 1024
 
 enum slot_state { SLOT_FREE, SLOT_FILLING, SLOT_FLIGHT, SLOT_ENCODING };
 
@@ -81,6 +88,8 @@ struct slot {
     uint64_t hw_pool_id;
     /* Taps fill slots in order; the oldest in flight is collected first. */
     uint64_t sequence;
+    /* The moment of motion the frame shows, on the monotonic clock. */
+    double time;
 };
 
 struct hw_gl_slot {
@@ -696,7 +705,8 @@ static bool fill_slot(struct tap *tap, struct slot *slot, GLuint framebuffer, in
     return slot->fence != NULL;
 }
 
-static void tap_frame(unsigned int framebuffer, int buffer_width, int buffer_height, void *data) {
+static void tap_frame(unsigned int framebuffer, int buffer_width, int buffer_height, double time,
+                      void *data) {
     struct tap *tap = data;
     if (!tap->checked) {
         tap->checked = true;
@@ -752,6 +762,7 @@ static void tap_frame(unsigned int framebuffer, int buffer_width, int buffer_hei
         slot->is_hw = use_hw;
         slot->hw_pool_id = use_hw ? tap->hw_gl_pool_id : 0;
         slot->sequence = ++tap->sequence;
+        slot->time = time;
         tap->last = now;
         if (tap->next_due == 0.0 || now > tap->next_due + tap->interval)
             tap->next_due = now + tap->interval;
@@ -955,7 +966,8 @@ static bool collect(struct remote *remote) {
             if (oldest->is_hw) {
                 if (remote->viewers > 0) {
                     pushed_hw = stream_push_hw_frame(remote->stream, oldest->hw_pool_id,
-                                                     oldest_index, oldest->width, oldest->height);
+                                                     oldest_index, oldest->width, oldest->height,
+                                                     oldest->time);
                 }
             } else {
                 glBindBuffer(GL_PIXEL_PACK_BUFFER, oldest->buffer);
@@ -965,7 +977,7 @@ static bool collect(struct remote *remote) {
                 if (mapped && remote->viewers > 0) {
                     memcpy(frame_buffer(remote, size), mapped, size);
                     stream_push_frame(remote->stream, &remote->pixels, oldest->format,
-                                      oldest->width, oldest->height);
+                                      oldest->width, oldest->height, oldest->time);
                 }
                 if (mapped) glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
                 glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -999,7 +1011,8 @@ static bool read_back(struct remote *remote) {
         !capture_read(server, &source, (struct box){0}, remote->width, remote->height, pixels,
                       &remote->targets))
         return false;
-    stream_push_frame(remote->stream, &remote->pixels, STREAM_RGBA, remote->width, remote->height);
+    stream_push_frame(remote->stream, &remote->pixels, STREAM_RGBA, remote->width, remote->height,
+                      now_seconds());
     return true;
 }
 
@@ -1132,6 +1145,92 @@ void remote_touch_feedback(struct server *server, const char *kind) {
 void remote_clipboard(struct server *server, const char *text, size_t length) {
     struct remote *remote = server->remote;
     if (remote && remote->viewers > 0) stream_set_clipboard(remote->stream, text, length);
+}
+
+/* Whether VALUE can name the viewer page: a line of text that fits. */
+static bool names_page(const struct json_value *value) {
+    if (value->type != JSON_STRING || !value->string.length ||
+        value->string.length >= STREAM_NAME_BYTES)
+        return false;
+    for (size_t i = 0; i < value->string.length; i++) {
+        unsigned char c = (unsigned char)value->string.chars[i];
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
+/* The file at PATH as the viewer page's ICON, if it is a square PNG of a size icons have. */
+static bool read_icon(const char *path, struct stream_icon *icon) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat info;
+    if (fd < 0 || fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size < 24 ||
+        info.st_size > ICON_FILE_LIMIT) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
+    size_t length = (size_t)info.st_size, done = 0;
+    uint8_t *data = xmalloc(length);
+    while (done < length) {
+        ssize_t count = read(fd, data + done, length - done);
+        if (count <= 0 && !(count < 0 && errno == EINTR)) break;
+        if (count > 0) done += (size_t)count;
+    }
+    close(fd);
+    /* A PNG starts with its signature, then the header chunk: width and height, big-endian. */
+    static const uint8_t start[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+                                    0,    0,   0,   13,  'I',  'H',  'D',  'R'};
+    uint32_t side[2] = {0, 0};
+    for (int i = 0; i < 8; i++) side[i / 4] = side[i / 4] << 8 | data[16 + i];
+    if (done < length || memcmp(data, start, sizeof start) || side[0] != side[1] ||
+        side[0] < ICON_SIDE_MIN || side[0] > ICON_SIDE_MAX) {
+        free(data);
+        return false;
+    }
+    *icon = (struct stream_icon){.data = data, .length = length, .size = (int)side[0]};
+    return true;
+}
+
+bool remote_identity(struct server *server, const struct json_value *message,
+                     struct protocol_error *error) {
+    struct remote *remote = server->remote;
+    const struct json_value *name = message ? json_given(message, "name") : NULL;
+    if (!name) {
+        if (remote) stream_set_identity(remote->stream, NULL, NULL, NULL, 0);
+        return true;
+    }
+    const struct json_value *brief = json_given(message, "short-name"),
+                            *paths = json_given(message, "icons");
+    if (!names_page(name) || (brief && !names_page(brief)))
+        return protocol_fail(error, "remote-identity names are 1 to %d bytes on one line.",
+                             STREAM_NAME_BYTES - 1);
+    if (paths && (paths->type != JSON_ARRAY || paths->array.count > 2))
+        return protocol_fail(error, "remote-identity takes at most two icons.");
+    struct stream_icon icons[2] = {0};
+    int count = 0;
+    for (size_t i = 0; paths && i < paths->array.count; i++) {
+        const struct json_value *path = &paths->array.items[i];
+        if (path->type == JSON_STRING && read_icon(path->string.chars, &icons[count])) {
+            count++;
+            continue;
+        }
+        if (count) free(icons[0].data);
+        return protocol_fail(error,
+                             "A remote-identity icon is a square PNG file, %d to %d pixels a "
+                             "side and at most %d KiB.",
+                             ICON_SIDE_MIN, ICON_SIDE_MAX, ICON_FILE_LIMIT >> 10);
+    }
+    if (count == 2 && icons[0].size > icons[1].size) {
+        struct stream_icon larger = icons[0];
+        icons[0] = icons[1];
+        icons[1] = larger;
+    }
+    if (remote) {
+        stream_set_identity(remote->stream, name->string.chars,
+                            (brief ? brief : name)->string.chars, icons, count);
+    } else {
+        while (count) free(icons[--count].data);
+    }
+    return true;
 }
 
 static void write_peers_array(const struct remote *remote, struct json_writer *w) {

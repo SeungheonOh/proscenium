@@ -173,7 +173,14 @@ export function Pressable({
           setHeld("over");
           if ((event.clickCount ?? 1) >= 2) onDoublePress?.();
         }}
-        onPointerMove={held ? (event) => setHeld(over(event) ? "over" : "off") : undefined}
+        onPointerMove={
+          held
+            ? (event) => {
+                // A move can arrive after the release but before its render; it must not press again.
+                if (holding.current) setHeld(over(event) ? "over" : "off");
+              }
+            : undefined
+        }
         onPointerUp={(event) => {
           if (!holding.current) return;
           holding.current = false;

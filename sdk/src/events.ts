@@ -101,6 +101,12 @@ export interface StageKeyEvent {
 export interface StageDragEvent {
   x: number;
   y: number;
+  /**
+   * Where the pointer took hold of the node, from its (x, y), in its parent
+   * space: the pointer is at (x + grabX, y + grabY) throughout the drag.
+   */
+  grabX?: number;
+  grabY?: number;
 }
 
 /** Box a native resize left a window with, in its parent space. */

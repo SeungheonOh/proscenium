@@ -789,6 +789,24 @@ Three-finger swipes on a touchpad stay with the viewer's own system, so the
 page's swipe toggle turns two-finger scrolling into a three-finger swipe.
 `PROSCENIUM_REMOTE_OUTPUT` picks the output; the first one streams otherwise.
 
+The page is "Proscenium Remote" until the world names it. A world module that
+exports a `remoteIdentity` beside its default component gives the page its
+title, its name as an installed app and its icons, for as long as that version
+of the world is loaded:
+
+```tsx
+import type { RemoteIdentity } from "proscenium";
+
+export const remoteIdentity: RemoteIdentity = {
+  name: "Omarchy Remote",
+  shortName: "Omarchy",                         // under an app icon; the name by default
+  icon: ["icons/192.png", "icons/512.png"],     // square PNGs, from the entry's directory
+};
+```
+
+One icon serves as both sizes. Browsers crop app icons to a circle on some
+platforms, so keep the mark within the middle of the picture.
+
 ## Computer use
 
 A world can let agents use the computer as a person does, from screenshots, a

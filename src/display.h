@@ -57,7 +57,9 @@ void display_add_damage(struct output *output, const pixman_region32_t *damage);
  * output buffer, WIDTH x HEIGHT pixels) bound, before software cursors go over
  * it. NULL stops it; frames already built may still call the old one.
  */
-typedef void (*display_tap)(unsigned int framebuffer, int width, int height, void *data);
+/* TIME is the moment of motion the frame shows (display_build's). */
+typedef void (*display_tap)(unsigned int framebuffer, int width, int height, double time,
+                            void *data);
 void display_set_tap(struct output *output, display_tap tap, void *data);
 void display_damage_whole(struct output *output);
 void display_invalidate(struct output *output);

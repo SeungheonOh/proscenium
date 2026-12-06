@@ -656,6 +656,16 @@ static bool dispatch(struct director *director, const struct json_value *message
         window_close(window);
         return true;
     }
+    if (json_is_string(type, "crossfade")) {
+        struct window *window;
+        if (!window_field(server, message, &window, false, error)) return false;
+        const struct json_value *seconds = json_get(message, "seconds");
+        if (!seconds || seconds->type != JSON_NUMBER || !(seconds->number > 0) ||
+            seconds->number > 10)
+            return protocol_fail(error, "crossfade requires seconds, above 0 and at most 10.");
+        window_crossfade(window, seconds->number);
+        return true;
+    }
     if (json_is_string(type, "camera")) return move_cameras(server, message, error);
     if (json_is_string(type, "measure")) return measure_texts(director, message, error);
     if (json_is_string(type, "text-query")) return query_text(director, message, error);
@@ -698,6 +708,7 @@ static bool dispatch(struct director *director, const struct json_value *message
         return true;
     }
     if (json_is_string(type, "inject")) return inject(server, message, error);
+    if (json_is_string(type, "remote-identity")) return remote_identity(server, message, error);
     if (json_is_string(type, "capture")) {
         int64_t id;
         struct capture_source source;
@@ -738,7 +749,10 @@ static void handle_line(struct director *director, const char *text, size_t leng
         reject_director(director, "Messages must be JSON objects.");
     } else if (director->ready) {
         struct protocol_error error = {0};
-        if (!dispatch(director, message, &error)) send_error(director, error.message, false);
+        if (!dispatch(director, message, &error)) {
+            send_error(director, error.message, false);
+            flush_director(director);
+        }
     } else {
         int64_t protocol;
         if (json_is_string(json_get(message, "type"), "hello") &&

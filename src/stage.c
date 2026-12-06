@@ -239,6 +239,7 @@ void stage_reindex(struct server *server) {
 
 void director_detached(struct server *server, bool was_active) {
     input_release_director(server);
+    remote_identity(server, NULL, NULL);
     if (was_active) {
         windows_sync_fallback(server);
         scene_changed(server);

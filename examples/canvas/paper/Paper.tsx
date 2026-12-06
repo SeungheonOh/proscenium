@@ -29,6 +29,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  filterShader,
   getCamera,
   Group,
   Image,
@@ -39,9 +40,10 @@ import {
   usePersistentState,
   Web,
   type CameraInfo,
+  type Motion,
   type OutputInfo,
 } from "proscenium";
-import { PaperDocument, type Drawing } from "./document.js";
+import { sharedDocument, type Drawing, type PaperDocument } from "./document.js";
 import paperPage from "./page/index.tsx?url";
 import {
   Inbox,
@@ -53,8 +55,12 @@ import {
   type Wheel,
 } from "./wire.js";
 
-/** How long the page has to hand over, and the pictures to load, before the paper goes ahead anyway. */
-const handOverPatience = 2000;
+/**
+ * How long the page may say nothing while it hands over, and the pictures take to load, before the paper
+ * goes ahead anyway. A long drawing's first picture alone can take a few seconds on a busy machine, and
+ * what is given up on is not shown until the paper is next out.
+ */
+const handOverPatience = 8000;
 /** The page's pixels a side, at most; the browser helper's frames go to 4096. */
 const pageSide = 4000;
 /** The page's margin around the view, a share of it on each side, as far as its pixels allow. */
@@ -68,12 +74,16 @@ const nearEdge = 0.1;
  * less often.
  */
 const rezoom = 1.3;
+/** Excalidraw draws at no zoom below this; a camera further out sees the page drawn at it, made smaller. */
+const leastZoom = 0.1;
 
 /** Placements are numbered 1 to 4095, from anywhere, so a world started again repeats none at once. */
 let tags = Math.floor(Math.random() * 4095);
 
 interface PaperContextValue {
   output: OutputInfo | undefined;
+  /** What the paper's settings are kept under. */
+  name: string;
   document: PaperDocument;
   /** Whether the paper is out, or wanted out. */
   out: boolean;
@@ -84,6 +94,19 @@ interface PaperContextValue {
   pickStyle: (style: Partial<Style>) => void;
   /** The page changed tools by its own keys. */
   toolChanged: (type: Tool) => void;
+  /**
+   * Escape, for a world that binds it: ends what the page has in progress (a
+   * word being written, a shape being drawn, a selection), or with nothing in
+   * progress puts the paper away. `escapes` counts the presses.
+   */
+  escape: () => void;
+  escapes: number;
+  /**
+   * Canvas units to a scene unit: Excalidraw draws in scene units, each this many
+   * of the canvas's, so a canvas seen from far out still gets Excalidraw's own
+   * proportions (stroke widths, arrowheads, wobble, text) at its own sizes.
+   */
+  units: number;
 }
 
 const PaperContext = createContext<PaperContextValue | null>(null);
@@ -99,28 +122,45 @@ interface PaperProviderProps {
   /** What the paper's settings are kept under, and the folder its drawings are kept in. */
   name?: string;
   folder?: string;
+  /** Whether the paper is out, for a world that decides that itself; otherwise the paper remembers it. */
+  out?: boolean;
+  /** The paper wants to be out or put away: its toolbar's done, or a page that failed. */
+  onOutChange?: (out: boolean) => void;
+  /** Canvas units to a scene unit (`usePaper().units`); 1 unless given. A document drawn at one is drawn at it for good. */
+  units?: number;
   children: ReactNode;
 }
 
-export function PaperProvider({ output, name = "canvas.paper", folder = "paper", children }: PaperProviderProps) {
-  const [document] = useState(() => new PaperDocument(folder));
-  const [out, setOut] = usePersistentState(`${name}.out`, false);
+export function PaperProvider({
+  output,
+  name = "canvas.paper",
+  folder = "paper",
+  out: outProp,
+  onOutChange,
+  units = 1,
+  children,
+}: PaperProviderProps) {
+  const document = sharedDocument(folder);
+  const [kept, setKept] = usePersistentState(`${name}.out`, false);
+  const out = outProp ?? kept;
+  const setOut = onOutChange ?? setKept;
   const [tool, setTool] = usePersistentState<PaperProps["tool"]>(`${name}.tool`, {
     type: "freedraw",
     serial: 0,
   });
+  const [escapes, setEscapes] = useState(0);
   const [style, setStyle] = usePersistentState<PaperProps["style"]>(`${name}.style`, {
     stroke: "#1e1e1e",
     background: "transparent",
     width: 2,
     serial: 0,
   });
-  useEffect(() => () => document.close(), [document]);
 
   // The same value until something in it changes, so the world's own renders, a window's drag
   // for one, leave the paper alone.
   const value = useMemo<PaperContextValue>(() => ({
     output,
+    name,
     document,
     out,
     setOut,
@@ -129,7 +169,10 @@ export function PaperProvider({ output, name = "canvas.paper", folder = "paper",
     style,
     pickStyle: (next) => setStyle((current) => ({ ...current, ...next, serial: current.serial + 1 })),
     toolChanged: (type) => setTool((current) => (current.type === type ? current : { ...current, type })),
-  }), [output, document, out, setOut, tool, setTool, style, setStyle]);
+    escape: () => setEscapes((count) => count + 1),
+    escapes,
+    units,
+  }), [output, name, document, out, setOut, tool, setTool, style, setStyle, escapes, units]);
   return <PaperContext.Provider value={value}>{children}</PaperContext.Provider>;
 }
 
@@ -139,13 +182,20 @@ function pageSize(output: OutputInfo): { width: number; height: number } {
   return { width: Math.round(output.width * (1 + 2 * margin)), height: Math.round(output.height * (1 + 2 * margin)) };
 }
 
-/** Where the page lies for CAMERA: centered on it, at its zoom, with a new number. */
-function placementFor(camera: CameraInfo, size: { width: number; height: number }): Placement {
+/** The zoom the page draws at for CAMERA: the camera's, as far as Excalidraw goes. */
+const pageZoom = (camera: CameraInfo) => Math.max(leastZoom, camera.zoom);
+
+/**
+ * Where the page lies for CAMERA: centered on it, at its zoom, with a new number. In scene
+ * units, UNITS canvas units each: the page's zoom is the camera's times UNITS.
+ */
+function placementFor(camera: CameraInfo, size: { width: number; height: number }, units: number): Placement {
   tags = (tags % 4095) + 1;
+  const zoom = pageZoom(camera) * units;
   return {
-    x: camera.x - size.width / 2 / camera.zoom,
-    y: camera.y - size.height / 2 / camera.zoom,
-    zoom: camera.zoom,
+    x: camera.x / units - size.width / 2 / zoom,
+    y: camera.y / units - size.height / 2 / zoom,
+    zoom,
     tag: tags,
   };
 }
@@ -156,29 +206,61 @@ function covers(
   camera: CameraInfo,
   output: OutputInfo,
   size: { width: number; height: number },
+  units: number,
 ): boolean {
-  const width = (output.width / camera.zoom) * (1 + 2 * nearEdge);
-  const height = (output.height / camera.zoom) * (1 + 2 * nearEdge);
+  // A page with little margin, its pixels spent on a large screen, is placed again only once the
+  // view leaves it, rather than on every frame.
+  const near = Math.min(nearEdge, (size.width / output.width - 1) / 4);
+  const width = (output.width / camera.zoom) * (1 + 2 * near);
+  const height = (output.height / camera.zoom) * (1 + 2 * near);
   const left = camera.x - width / 2;
   const top = camera.y - height / 2;
-  const ratio = camera.zoom / placement.zoom;
-  return left >= placement.x && top >= placement.y &&
-    left + width <= placement.x + size.width / placement.zoom &&
-    top + height <= placement.y + size.height / placement.zoom &&
+  const zoom = placement.zoom / units;
+  const [x, y] = [placement.x * units, placement.y * units];
+  const ratio = pageZoom(camera) / zoom;
+  return left >= x && top >= y &&
+    left + width <= x + size.width / zoom &&
+    top + height <= y + size.height / zoom &&
     ratio < rezoom && ratio > 1 / rezoom;
 }
 
+interface PaperLayerProps {
+  /**
+   * Shows each drawing in its element's color, tinting a white render, so a
+   * color the world changes (`PaperDocument.recolor`) shows at once, moving with
+   * TRANSITION; otherwise the renders keep the colors they were drawn in.
+   */
+  tint?: { transition: Motion };
+  /** The color of the page's selection boxes and handles; Excalidraw's own violet otherwise. */
+  selection?: string;
+  /**
+   * The page's behaviour for a world with its own toolbar: a shape tool stays
+   * picked after a shape, and letters and digits type nothing unless text is
+   * being written, rather than picking Excalidraw's tools.
+   */
+  quiet?: boolean;
+  /** A new value has a page that is out take the document again, as after the world changed it itself. */
+  reload?: string;
+  /**
+   * What lies between the pictures and the page: the page draws over it while
+   * the paper is out, the pictures stay under it.
+   */
+  children?: ReactNode;
+}
+
 /** The paper's pictures, and the page while the paper is out, under the windows. */
-export function PaperLayer() {
-  const { output, document, out, setOut, tool, style, toolChanged } = usePaper();
+export function PaperLayer({ tint, selection, quiet, reload, children }: PaperLayerProps = {}) {
+  const { output, name, document, out, setOut, tool, style, toolChanged, escapes, units } = usePaper();
   const drawings = useSyncExternalStore(document.subscribe, document.getDrawings);
-  const [session] = useState(() => Math.random().toString(36).slice(2));
+  // A new reload is a new session: the page says hello again and takes the document.
+  const session = useMemo(() => Math.random().toString(36).slice(2), [reload]);
   // Where the page lies while the paper is out, and after, until it has handed everything over.
-  const [placement, setPlacement] = useState<Placement | null>(null);
+  // Both are kept across a reload of the world, which hands the page on to its new node as it is.
+  const [placement, setPlacement] = usePersistentState<Placement | null>(`${name}.placement`, null);
   // The placement the page last drew at; it is placed again only once it has drawn the last.
   const [placed, setPlaced] = useState(0);
   // The page shows the document where it lies, so the pictures step aside.
-  const [ready, setReady] = useState(false);
+  const [ready, setReady] = usePersistentState(`${name}.ready`, false);
   const [load, setLoad] = useState<PaperProps["load"]>(null);
   const [received, setReceived] = useState(0);
   const [flush, setFlush] = useState(0);
@@ -201,8 +283,8 @@ export function PaperLayer() {
    */
   function follow(camera = output && getCamera(output.name)) {
     if (!out || !camera || !output) return;
-    if (placement && (placed !== placement.tag || covers(placement, camera, output, size))) return;
-    setPlacement(placementFor(camera, size));
+    if (placement && (placed !== placement.tag || covers(placement, camera, output, size, units))) return;
+    setPlacement(placementFor(camera, size, units));
   }
 
   function takeAway() {
@@ -232,6 +314,14 @@ export function PaperLayer() {
     outChanged(out);
   }, [out]);
 
+  // Escape with no page showing yet has nothing to end: the paper goes away.
+  const escaped = useEffectEvent(() => {
+    if (out && !ready) setOut(false);
+  });
+  useEffect(() => {
+    if (escapes > 0) escaped();
+  }, [escapes]);
+
   // Once the page has drawn where it lies, the camera may have gone on past it.
   const drew = useEffectEvent(() => follow());
   useEffect(() => {
@@ -255,7 +345,8 @@ export function PaperLayer() {
       case "hello":
         inbox.reset();
         setReceived(0);
-        setReady(false);
+        // A page that kept its document across a reload of the world keeps showing it.
+        if (message.value.fresh) setReady(false);
         parts.current = document.parts();
         setLoad({ part: 0, parts: parts.current.length, data: parts.current[0]! });
         break;
@@ -278,13 +369,19 @@ export function PaperLayer() {
         break;
       }
       case "wheel":
-        if (output) wheel(output, message.value);
+        if (output) wheel(output, { ...message.value, x: message.value.x * units, y: message.value.y * units });
         break;
       case "look":
-        if (output) moveCamera(message.value, { output: output.name });
+        if (output) {
+          const { x, y, zoom } = message.value;
+          moveCamera({ x: x * units, y: y * units, zoom: zoom / units }, { output: output.name });
+        }
         break;
       case "tool":
         toolChanged(message.value);
+        break;
+      case "away":
+        setOut(false);
         break;
       case "flushed":
         setFlushed(message.value);
@@ -299,21 +396,29 @@ export function PaperLayer() {
 
   return (
     <>
-      <Pictures drawings={drawings} hidden={ready} onLoad={pictureLoaded} onError={pictureFailed} />
+      <Pictures
+        drawings={drawings}
+        units={units}
+        hidden={ready && placement !== null}
+        tint={tint?.transition ?? null}
+        onLoad={pictureLoaded}
+        onError={pictureFailed}
+      />
+      {children}
       {placement && output && (
         <>
           {out && <Watching output={output.name} onCamera={follow} />}
           <Group
-            x={placement.x}
-            y={placement.y}
+            x={placement.x * units}
+            y={placement.y * units}
             originX={0}
             originY={0}
-            transform={scale(1 / placement.zoom)}
+            transform={scale(units / placement.zoom)}
             transition={instant}
           >
             <Web
               src={paperPage}
-              props={{ session, placement, load, received, tool, style, flush } satisfies PaperProps}
+              props={{ session, placement, load, received, tool, style, flush, monochrome: Boolean(tint), selection, quiet, escape: escapes, units } satisfies PaperProps}
               frameTag={placement.tag}
               width={size.width}
               height={size.height}
@@ -321,6 +426,9 @@ export function PaperLayer() {
               // Until it is ready the page is all but transparent rather than hidden, as a
               // hidden page stops drawing; the pictures stand in for it meanwhile.
               opacity={ready ? 1 : 0.001}
+              // A press on a page not yet showing would draw unseen, or hold its placement up; and one put
+              // away, still handing its pictures over, is no longer drawn on.
+              interactive={ready && out}
               transition={instant}
               autoFocus
               onMessage={(name, value) => handle({ name, value } as PaperMessage)}
@@ -361,26 +469,44 @@ function wheel(output: OutputInfo, { dx, dy, factor, x, y }: Wheel) {
   moveCamera({ x: x - (x - camera.x) * keep, y: y - (y - camera.y) * keep, zoom }, move);
 }
 
+/** A white picture shown in `tint` instead, as far as it covers. */
+const tinted = filterShader({
+  uniforms: { tint: 4 },
+  source: `
+vec4 filter(vec4 color, vec2 position) {
+  return vec4(tint.rgb * tint.a, tint.a) * color.a;
+}
+`,
+});
+
 interface PicturesProps {
   drawings: readonly Drawing[];
+  /** Canvas units to a scene unit. */
+  units: number;
   /** While the page shows the drawing, the pictures step aside. */
   hidden: boolean;
+  /** How a tinted picture's color moves; null leaves pictures their own colors. */
+  tint: Motion | null;
   onLoad: (src: string) => void;
   onError: (drawing: Drawing) => void;
 }
 
 /** Each element's picture, bottom first. The pointer passes through them to the canvas. */
-const Pictures = memo(function Pictures({ drawings, hidden, onLoad, onError }: PicturesProps) {
+const Pictures = memo(function Pictures({ drawings, units, hidden, tint, onLoad, onError }: PicturesProps) {
   return (
-    <Group interactive={false} opacity={hidden ? 0 : 1} transition={instant}>
+    // Tinted, hidden pictures are all but transparent rather than skipped, so the tint is built and
+    // their first frame back shows in color.
+    <Group interactive={false} opacity={hidden ? (tint ? 0.001 : 0) : 1} transition={instant}>
       {drawings.map((drawing) => (
         <Image
           key={drawing.id}
           src={drawing.src}
-          x={drawing.x}
-          y={drawing.y}
-          width={drawing.width}
-          height={drawing.height}
+          x={drawing.x * units}
+          y={drawing.y * units}
+          width={drawing.width * units}
+          height={drawing.height * units}
+          shaders={tint ? [{ id: "tint", shader: tinted, uniforms: { tint: drawing.color.startsWith("#") ? drawing.color : "#ffffff" } }] : undefined}
+          transition={tint ? { shaders: tint } : undefined}
           interactive={false}
           onLoad={() => onLoad(drawing.src)}
           onError={() => onError(drawing)}

@@ -45,8 +45,10 @@ import {
 
 /** How long after the last change the page sends what changed. */
 const settleChanges = 160;
-/** Pixels per canvas unit in an element's render: twice the screen's, sharp to 200%. */
-const renderScale = () => Math.max(2, 2 * devicePixelRatio);
+/** Canvas units to a scene unit, as the world last said (`PaperProps.units`). */
+let units = 1;
+/** Pixels per scene unit in an element's render: twice the screen's per canvas unit, sharp to 200%. */
+const renderScale = () => Math.max(2, 2 * devicePixelRatio) * units;
 /** The largest render, in pixels a side and in all; the compositor decodes up to 4096 a side. */
 const renderSide = 4096;
 const renderPixels = 8e6;
@@ -126,9 +128,12 @@ interface Live {
   tool: Tool | null;
   timer: ReturnType<typeof setTimeout> | null;
   rendering: Promise<void> | null;
+  /** Renders are white, for the world to tint; see `PaperProps.monochrome`. */
+  monochrome: boolean;
 }
 
-function Paper({ session, placement, load, received, tool, style, flush, added }: PaperProps) {
+function Paper({ session, placement, load, received, tool, style, flush, added, monochrome = false, selection, quiet = false, escape = 0, units: sceneUnits = 1 }: PaperProps) {
+  units = sceneUnits;
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
   // The document as the world last had it, and the session it came with.
   const [loaded, setLoaded] = useState<{ session: string; document: Loaded } | null>(null);
@@ -143,7 +148,9 @@ function Paper({ session, placement, load, received, tool, style, flush, added }
     tool: null,
     timer: null,
     rendering: null,
+    monochrome,
   });
+  live.current.monochrome = monochrome;
   const [outbox] = useState(() => new Outbox((chunk) => tell({ name: "chunk", value: chunk })));
   // Whether a document has come at all: another session's does not pick the tool or flush again.
   const hasDocument = loaded !== null;
@@ -178,6 +185,33 @@ function Paper({ session, placement, load, received, tool, style, flush, added }
   useEffect(() => {
     outbox.confirm(received);
   }, [outbox, received]);
+
+  // Excalidraw draws its selection in this CSS variable's color.
+  useEffect(() => {
+    if (!selection) return;
+    const sheet = document.createElement("style");
+    sheet.textContent = `.excalidraw { --color-selection: ${selection} !important; }`;
+    document.head.append(sheet);
+    return () => sheet.remove();
+  }, [selection]);
+
+  // The compositor rasters the page at the scale it is seen, which changes devicePixelRatio under
+  // Excalidraw; it keeps each element's drawing cached for a zoom, not a pixel ratio, and would draw
+  // the cached ones at the old ratio. A zoom off by a hair makes it draw them all again.
+  useEffect(() => {
+    if (!api) return;
+    let query = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+    let nudged = false;
+    function ratioChanged() {
+      nudged = !nudged;
+      const zoom = live.current.placement.zoom * (nudged ? 1 + 1e-9 : 1);
+      api!.updateScene({ appState: { zoom: { value: zoom as NormalizedZoomValue } }, captureUpdate: CaptureUpdateAction.NEVER });
+      query = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+      query.addEventListener("change", ratioChanged, { once: true });
+    }
+    query.addEventListener("change", ratioChanged, { once: true });
+    return () => query.removeEventListener("change", ratioChanged);
+  }, [api]);
 
   // After Excalidraw's own mount, which started the trails.
   useEffect(() => {
@@ -280,7 +314,7 @@ function Paper({ session, placement, load, received, tool, style, flush, added }
   // the page picked by its own keys comes back with the same serial, and is in already.
   const takeTool = useEffectEvent((api: ExcalidrawImperativeAPI) => {
     live.current.tool = tool.type;
-    api.setActiveTool({ type: tool.type });
+    api.setActiveTool({ type: tool.type, locked: quiet && tool.type !== "selection" && tool.type !== "eraser" });
   });
   useEffect(() => {
     if (api && hasDocument) takeTool(api);
@@ -299,6 +333,7 @@ function Paper({ session, placement, load, received, tool, style, flush, added }
         currentItemStrokeColor: style.stroke,
         currentItemBackgroundColor: style.background,
         currentItemStrokeWidth: style.width,
+        currentItemFontSize: style.fontSize ?? state.currentItemFontSize,
       },
       elements: restyle
         ? api.getSceneElementsIncludingDeleted().map((element) =>
@@ -315,11 +350,36 @@ function Paper({ session, placement, load, received, tool, style, flush, added }
   // since the world asked answers once it has the document.
   useEffect(() => {
     if (!api || !hasDocument || flush === 0) return;
+    // The page's last frames show the drawing alone, as its pictures will.
+    api.updateScene({ appState: { selectedElementIds: {}, selectedGroupIds: {} }, captureUpdate: CaptureUpdateAction.NEVER });
     sync(api, live.current, outbox);
     void renderOwed(api, live.current, outbox)
       .then(() => outbox.drained())
       .then(() => tell({ name: "flushed", value: flush }));
   }, [api, hasDocument, flush, outbox]);
+
+  // Escape from the world: it ends the word being written (leaving nothing selected), the shape
+  // being drawn or the selection, as Excalidraw's own Escape does; with none of them, the paper goes.
+  const escaped = useRef(escape);
+  useEffect(() => {
+    if (!api || escaped.current === escape) return;
+    escaped.current = escape;
+    const state = api.getAppState();
+    const writing = Boolean(state.editingTextElement);
+    const busy = writing || state.newElement || state.multiElement || Object.keys(state.selectedElementIds).length > 0;
+    if (!busy) {
+      tell({ name: "away" });
+      return;
+    }
+    const target = document.activeElement instanceof HTMLElement ? document.activeElement : document;
+    target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    setTimeout(() => {
+      api.updateScene({ appState: { selectedElementIds: {}, selectedGroupIds: {} }, captureUpdate: CaptureUpdateAction.NEVER });
+    });
+  }, [api, escape]);
+
+  const quietKeys = useRef(quiet);
+  quietKeys.current = quiet;
 
   // Excalidraw's own panning, by its hand tool or by dragging with Space held, would follow
   // the pointer across a page that the camera moves under it; the canvas pans by itself.
@@ -328,6 +388,8 @@ function Paper({ session, placement, load, received, tool, style, flush, added }
       const typing = event.target instanceof HTMLElement && event.target.closest("textarea, input");
       if (typing || event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.code === "Space" || (event.key.toLowerCase() === "h" && !event.shiftKey)) event.stopPropagation();
+      // A world with its own toolbar picks the tools: letters and digits do nothing here.
+      else if (quietKeys.current && /^[\p{L}\p{N}]$/u.test(event.key)) event.stopPropagation();
     }
     addEventListener("keydown", key, { capture: true });
     return () => removeEventListener("keydown", key, { capture: true });
@@ -396,6 +458,7 @@ function Paper({ session, placement, load, received, tool, style, flush, added }
       currentItemStrokeColor: style.stroke,
       currentItemBackgroundColor: style.background,
       currentItemStrokeWidth: style.width,
+      ...(style.fontSize ? { currentItemFontSize: style.fontSize } : {}),
     },
     scrollToContent: false,
   }));
@@ -456,7 +519,7 @@ function renderOwed(api: ExcalidrawImperativeAPI, live: Live, outbox: Outbox): P
       const element = api.getSceneElements().find((each) => live.rendered.get(each.id) !== each.version);
       if (!element) return;
       try {
-        outbox.push({ type: "render", ...(await draw(element, api)) });
+        outbox.push({ type: "render", ...(await draw(element, api, live.monochrome)) });
       } catch (error) {
         // An element Excalidraw cannot export keeps the picture it had.
         console.error(`paper: cannot render ${element.id}:`, error);
@@ -469,8 +532,8 @@ function renderOwed(api: ExcalidrawImperativeAPI, live: Live, outbox: Outbox): P
   return live.rendering;
 }
 
-/** ELEMENT drawn alone over its bounds and a margin for its stroke, as Excalidraw exports it. */
-async function draw(element: ExcalidrawElement, api: ExcalidrawImperativeAPI) {
+/** ELEMENT drawn alone over its bounds and a margin for its stroke, as Excalidraw exports it; in white if MONOCHROME. */
+async function draw(element: ExcalidrawElement, api: ExcalidrawImperativeAPI, monochrome: boolean) {
   const id = element.id;
   const version = element.version;
   if (isInvisiblySmallElement(element)) return { id, version, x: 0, y: 0, width: 0, height: 0, png: null };
@@ -479,13 +542,32 @@ async function draw(element: ExcalidrawElement, api: ExcalidrawImperativeAPI) {
   const width = maxX - minX + 2 * padding;
   const height = maxY - minY + 2 * padding;
   const scale = Math.min(renderScale(), renderSide / Math.max(width, height), Math.sqrt(renderPixels / (width * height)));
+  const white = (color: string) => (color === "transparent" ? color : "#ffffff");
+  const drawn = monochrome
+    ? { ...element, strokeColor: white(element.strokeColor), backgroundColor: white(element.backgroundColor) }
+    : element;
   const blob = await exportToBlob({
-    elements: [element],
+    elements: [drawn],
     appState: { exportBackground: false, exportScale: scale, viewBackgroundColor: "transparent" },
     files: api.getFiles(),
     exportPadding: padding,
+    // Excalidraw's own export draws at 1:1 whatever `exportScale` says; this draws at SCALE.
+    getDimensions: (width: number, height: number) => ({
+      width: Math.ceil(width * scale),
+      height: Math.ceil(height * scale),
+      scale,
+    }),
     mimeType: "image/png",
   });
   const png = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
-  return { id, version, x: minX - padding, y: minY - padding, width, height, png };
+  // The picture spans its whole pixels, a little past the bounds, so it shows at the scale it was drawn at.
+  return {
+    id,
+    version,
+    x: minX - padding,
+    y: minY - padding,
+    width: Math.ceil(width * scale) / scale,
+    height: Math.ceil(height * scale) / scale,
+    png,
+  };
 }

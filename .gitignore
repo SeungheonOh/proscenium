@@ -6,3 +6,4 @@ examples/persona/assets/
 node_modules/
 .claude/worktrees/
 examples/genui/.build/
+examples/omarchy/assets/

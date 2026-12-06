@@ -1328,6 +1328,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     "autoconnect",
     "name",
     "color",
+    "app-name",
   ];
 
   private client!: ProsceniumRemote;
@@ -1513,6 +1514,8 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
       this.applyHudVisibility();
     } else if (name === "name" || name === "color") {
       this.syncPresence();
+    } else if (name === "app-name") {
+      this.nameCard();
     }
   }
 
@@ -3492,13 +3495,14 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
           typeof location !== "undefined"
             ? `https://${location.hostname}:${location.port || 443}/`
             : "";
-        this.overlayEl.innerHTML = `<div class="card"><div class="card-badge">Proscenium Remote</div><h2>${
+        this.overlayEl.innerHTML = `<div class="card"><div class="card-badge"></div><h2>${
           reason === "insecure-context" ? "Open the secure address" : "Unsupported Browser"
         }</h2><p>${
           reason === "insecure-context"
             ? `WebCodecs requires HTTPS on remote hosts. Open <a href="${secureUrl}">${secureUrl}</a> and accept the certificate.`
             : "This browser does not support WebCodecs VideoDecoder (H.264)."
         }</p></div>`;
+        this.nameCard();
         this.overlayEl.classList.add("open");
       }
 
@@ -3605,11 +3609,17 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     this.client.addEventListener("stats", (e) => this.renderStats(e.detail));
   }
 
+  /** The overlay card's badge says what the page is called: its `app-name`, which the compositor's page carries. */
+  private nameCard(): void {
+    const badge = this.overlayEl.querySelector(".card-badge");
+    if (badge) badge.textContent = this.getAttribute("app-name")?.trim() || "Proscenium Remote";
+  }
+
   private showAuthPrompt(): void {
     const rejected = this.authAttempted;
     this.overlayEl.innerHTML = `
       <div class="card">
-        <div class="card-badge">Proscenium Remote</div>
+        <div class="card-badge"></div>
         <h2>Authentication Required</h2>
         <p>Enter the remote access token for this compositor session.</p>
         ${rejected ? '<div class="auth-err">Token was rejected. Please check and try again.</div>' : ""}
@@ -3619,6 +3629,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         </form>
       </div>
     `;
+    this.nameCard();
     this.overlayEl.classList.add("open");
     const form = this.overlayEl.querySelector("form")!;
     const inp = this.overlayEl.querySelector("input")!;

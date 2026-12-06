@@ -105,6 +105,10 @@ void remote_cursor(struct server *server, const char *name);
 void remote_input_kind(struct server *server, const char *kind);
 void remote_touch_feedback(struct server *server, const char *kind);
 void remote_clipboard(struct server *server, const char *text, size_t length);
+/* Name the viewer page and give it icons as a `remote-identity` MESSAGE says; NULL, or one
+ * without a name, makes it Proscenium Remote again. */
+bool remote_identity(struct server *server, const struct json_value *message,
+                     struct protocol_error *error);
 void remote_peers_describe(struct server *server, struct json_writer *writer);
 bool remote_has_viewers(struct server *server);
 

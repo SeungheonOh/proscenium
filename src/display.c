@@ -201,6 +201,9 @@ struct item_draw {
     size_t first, count;
     /* Set where it is drawn: a surface drawn, for presentation feedback. */
     bool presented;
+    /* A live surface's texture coordinates, of the buffer the frame draws. */
+    double uv[8];
+    bool live_uv;
 };
 
 /* What drawing found of a shader, reported back to the main thread. */
@@ -229,6 +232,8 @@ struct display_frame {
      * pixels or a client waits for it. */
     bool sync, check, shown;
     double built_at;
+    /* The moment of motion it shows. */
+    double time;
     /* Where it draws: the buffer, imported by the render thread from its dma-buf, or
      * wlroots' framebuffer for it when the main thread draws. */
     struct wlr_buffer *buffer;
@@ -741,6 +746,23 @@ static struct item *emit_surface(struct emit *e, struct node *node, struct windo
     return item;
 }
 
+/* How opaque a frame that does not say it is opaque is taken to be while it crossfades:
+ * terminals and the like are see-through by a tenth or less, and within that the two
+ * frames together stay within a fiftieth of either alone. */
+#define SEE_THROUGH_ALPHA 0.9
+
+/* Whether WINDOW's own surface, among SURFACES, covers its box with opaque pixels. */
+static bool frame_opaque(const struct window *window, const struct vec *surfaces) {
+    VEC_FOR(surfaces, struct surface_draw, draw) {
+        if (draw->surface != window->surface) continue;
+        return draw->opaque_whole ||
+               (draw->opaque_box_valid && draw->opaque_box.x <= 0 && draw->opaque_box.y <= 0 &&
+                draw->opaque_box.x + draw->opaque_box.width >= draw->width &&
+                draw->opaque_box.y + draw->opaque_box.height >= draw->height);
+    }
+    return false;
+}
+
 /* A window's frame in NODE's box; a MIRROR draws it once more, taking no input. While
  * a resize crossfades, the frame from before it lies under the new one, which fades in. */
 static void emit_window(struct emit *e, struct node *node, struct mat3 t, double width,
@@ -757,14 +779,33 @@ static void emit_window(struct emit *e, struct node *node, struct mat3 t, double
     if (!e->surfaces->length || !(width > 0 && height > 0)) return;
     double fade = live ? window_fade_progress(window) : 1;
     if (fade >= 1) window_fade_finished(window);
+    /* While the box is on its way to a new size a frame keeps its own scale, held by its
+     * top left corner and cut by the box, as it would be were the edge dragged: what it
+     * shows stays where it is while the edge passes over it. Fitted to the box instead,
+     * the frame from before the resize and the new one would lie over each other at two
+     * scales until the box arrives. A box at rest, and a mirror, show the frame fitted. */
+    bool held = live && !mirror &&
+                (node_moving(node, PROP_WIDTH) || node_moving(node, PROP_HEIGHT));
     int index = 0;
     if (fade < 1) {
-        struct mat3 before = content_transform(window->fade_bounds, width, height);
+        /* Under an opaque frame the old one stays whole, so nothing behind shows through
+         * the two. Under a see-through frame it thins as the new one comes, or the two
+         * together would hide what either alone lets through, and show it again at once
+         * when the fade ends. */
+        double under = opacity;
+        if (!frame_opaque(window, e->surfaces))
+            under *= (1 - fade) / (1 - SEE_THROUGH_ALPHA * fade);
+        struct mat3 before =
+            held ? content_transform(window->fade_bounds, window->fade_bounds.width,
+                                     window->fade_bounds.height)
+                 : content_transform(window->fade_bounds, width, height);
         VEC_FOR(&window->fade, struct surface_draw, draw)
-            emit_surface(e, node, window, draw, t, before, width, height, radius, opacity, filter,
+            emit_surface(e, node, window, draw, t, before, width, height, radius, under, filter,
                          16, index++);
     }
-    struct mat3 content = content_transform(window_bounds(window), width, height);
+    struct wlr_box bounds = window_bounds(window);
+    struct mat3 content = held ? content_transform(bounds, bounds.width, bounds.height)
+                               : content_transform(bounds, width, height);
     int shown = 0;
     struct wlr_box content_bounds = {0};
     index = 0;
@@ -2062,8 +2103,9 @@ static void draw_item(struct display_frame *frame, int set, int index) {
         break;
     case ITEM_SURFACE: {
         if (!draw->surface.texture.name) return;
+        const double *uv = draw->live_uv ? draw->uv : item->surface.uv;
         struct render_texture_draw texture = {
-            item->surface.transform, item->surface.box,    item->surface.uv,
+            item->surface.transform, item->surface.box,    uv,
             item->surface.mask,      item->surface.radius, item->surface.opacity,
         };
         if (render_draw_surface(renderer, &draw->surface, &texture, shading, item->key, &found))
@@ -2322,6 +2364,16 @@ static void prepare_frame(struct display_frame *frame, bool all) {
                     .source = texture,
                     .generation = surface ? surface->current.seq : 0,
                 };
+                if (surface) {
+                    /* A client may commit a buffer of another size, or another source box,
+                     * for a surface of the same size: the item's coordinates are of the
+                     * buffer it was emitted with, so the newest buffer brings its own. */
+                    struct surface_draw live = {.texture = texture,
+                                                .transform = surface->current.transform};
+                    wlr_surface_get_buffer_source_box(surface, &live.source);
+                    surface_uv(&live, draw->uv);
+                    draw->live_uv = true;
+                }
                 /* Held while the frame draws: a live surface's texture, and the client's own
                  * buffer, which it must not draw into again before the frame read it (a
                  * dma-buf); or the snapshot's, which its window may let go. */
@@ -2590,7 +2642,7 @@ static void draw_frame(void *data) {
         /* After the fence the output's commit waits on, so the tap's copy never holds it up. */
         if (frame->tap) {
             glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-            frame->tap(framebuffer, frame->width, frame->height, frame->tap_data);
+            frame->tap(framebuffer, frame->width, frame->height, frame->time, frame->tap_data);
         }
         frame->drawn = true;
     }
@@ -2657,6 +2709,7 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
     frame->check = server->check;
     frame->tap = display->tap;
     frame->tap_data = display->tap_data;
+    frame->time = time;
     frame_passes(&repair, &display->scene->items, frame->width, frame->height, &frame->passes);
     pixman_region32_fini(&repair);
     VEC_FOR(&frame->passes, struct rect, r)

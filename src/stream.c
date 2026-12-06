@@ -94,18 +94,17 @@
 #define SHARP_REFRESH_FIRST_DELAY 0.16
 #define SHARP_REFRESH_STEP_DELAY 0.18
 
-static const char manifest_json[] =
-    "{\"id\":\"./\",\"name\":\"Proscenium Remote\",\"short_name\":\"Proscenium\","
-    "\"description\":\"Remote desktop and agent workbench viewer\","
+/* What the viewer page is called until a director names it. */
+#define DEFAULT_NAME "Proscenium Remote"
+#define DEFAULT_SHORT_NAME "Proscenium"
+
+/* The web manifest between its names and its icons. */
+static const char manifest_middle[] =
+    ",\"description\":\"Remote desktop and agent workbench viewer\","
     "\"start_url\":\"./\",\"scope\":\"./\",\"display\":\"standalone\","
     "\"display_override\":[\"standalone\",\"fullscreen\"],"
     "\"orientation\":\"any\",\"background_color\":\"#090b10\",\"theme_color\":\"#090b10\","
-    "\"icons\":["
-    "{\"src\":\"./icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any\"},"
-    "{\"src\":\"./icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"maskable\"},"
-    "{\"src\":\"./icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"any\"},"
-    "{\"src\":\"./icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"maskable\"}"
-    "]}";
+    "\"icons\":[";
 
 static const char service_worker_js[] =
     "self.addEventListener('install',()=>self.skipWaiting());\n"
@@ -265,6 +264,12 @@ struct stream {
     char info_encoder[32], info_codec[32];
     int info_width, info_height;
     bool info_zero_copy;
+    /* What the viewer page calls itself, its icons (the smaller first; one serves as both,
+     * and without any they are Proscenium's), and a hash of it all that its URLs carry
+     * past caches. */
+    char name[STREAM_NAME_BYTES], short_name[STREAM_NAME_BYTES];
+    struct stream_icon icons[2];
+    uint32_t identity_version;
 
     /* The thread's own. */
     struct client clients[MAX_CLIENTS];
@@ -1096,6 +1101,104 @@ static void handle_info(struct stream *stream, struct client *c, const char *ori
     strbuf_finish(&out);
 }
 
+/* TEXT as HTML text, or as a quoted attribute's value. */
+static void put_html(struct strbuf *out, const char *text) {
+    for (; *text; text++) {
+        switch (*text) {
+        case '&': strbuf_puts(out, "&amp;"); break;
+        case '<': strbuf_puts(out, "&lt;"); break;
+        case '>': strbuf_puts(out, "&gt;"); break;
+        case '"': strbuf_puts(out, "&quot;"); break;
+        case '\'': strbuf_puts(out, "&#39;"); break;
+        default: strbuf_putc(out, *text);
+        }
+    }
+}
+
+/* The viewer page, with its name for each @NAME@ and its identity's version for each @ICON@. */
+static void respond_page(struct stream *stream, struct client *c, const char *origin,
+                         bool head_only) {
+    char name[STREAM_NAME_BYTES];
+    pthread_mutex_lock(&stream->lock);
+    memcpy(name, stream->name, sizeof name);
+    uint32_t version = stream->identity_version;
+    pthread_mutex_unlock(&stream->lock);
+
+    struct strbuf page;
+    strbuf_init(&page);
+    const char *from = remote_page;
+    for (const char *at; (at = strchr(from, '@'));) {
+        strbuf_append(&page, from, (size_t)(at - from));
+        from = at + 6;
+        if (!strncmp(at, "@NAME@", 6)) put_html(&page, name);
+        else if (!strncmp(at, "@ICON@", 6)) strbuf_printf(&page, "%08x", version);
+        else {
+            strbuf_putc(&page, '@');
+            from = at + 1;
+        }
+    }
+    strbuf_puts(&page, from);
+    respond_http(stream, c, origin, "200 OK", "text/html; charset=utf-8", NULL, page.data,
+                 page.length, head_only);
+    strbuf_finish(&page);
+}
+
+/* The web manifest: the page's names, and each icon as it is and as a maskable one. */
+static void respond_manifest(struct stream *stream, struct client *c, const char *origin,
+                             bool head_only) {
+    char name[STREAM_NAME_BYTES], short_name[STREAM_NAME_BYTES];
+    int sizes[2] = {192, 512};
+    pthread_mutex_lock(&stream->lock);
+    memcpy(name, stream->name, sizeof name);
+    memcpy(short_name, stream->short_name, sizeof short_name);
+    if (stream->icons[0].data) {
+        sizes[0] = stream->icons[0].size;
+        sizes[1] = stream->icons[stream->icons[1].data ? 1 : 0].size;
+    }
+    uint32_t version = stream->identity_version;
+    pthread_mutex_unlock(&stream->lock);
+
+    struct strbuf out;
+    strbuf_init(&out);
+    struct json_writer w;
+    json_writer_init(&w, &out);
+    json_object_begin(&w);
+    json_key(&w, "id");
+    json_string(&w, "./");
+    json_key(&w, "name");
+    json_string(&w, name);
+    json_key(&w, "short_name");
+    json_string(&w, short_name);
+    strbuf_puts(&out, manifest_middle);
+    for (int i = 0; i < 4; i++) {
+        strbuf_printf(&out,
+                      "%s{\"src\":\"./icon-%d.png?v=%08x\",\"sizes\":\"%dx%d\","
+                      "\"type\":\"image/png\",\"purpose\":\"%s\"}",
+                      i ? "," : "", i < 2 ? 192 : 512, version, sizes[i / 2], sizes[i / 2],
+                      i % 2 ? "maskable" : "any");
+    }
+    strbuf_puts(&out, "]}");
+    respond_http(stream, c, origin, "200 OK", "application/manifest+json; charset=utf-8", NULL,
+                 out.data, out.length, head_only);
+    strbuf_finish(&out);
+}
+
+/* The page's small icon or its LARGE one: the director's, or Proscenium's. */
+static void respond_icon(struct stream *stream, struct client *c, const char *origin, bool large,
+                         bool head_only) {
+    const void *png = large ? remote_icon_512_png : remote_icon_192_png;
+    size_t length = large ? sizeof remote_icon_512_png - 1 : sizeof remote_icon_192_png - 1;
+    /* The lock keeps a director's icon while its bytes are copied. */
+    pthread_mutex_lock(&stream->lock);
+    const struct stream_icon *icon = &stream->icons[large && stream->icons[1].data ? 1 : 0];
+    if (icon->data) {
+        png = icon->data;
+        length = icon->length;
+    }
+    respond_http(stream, c, origin, "200 OK", "image/png", NULL, png, length, head_only);
+    pthread_mutex_unlock(&stream->lock);
+}
+
 static void handle_request(struct stream *stream, struct client *c, char *head) {
     char method[16], raw_path[1024];
     if (sscanf(head, "%15s %1023s", method, raw_path) != 2) {
@@ -1170,8 +1273,7 @@ static void handle_request(struct stream *stream, struct client *c, char *head) 
         return;
     }
     if (!strcmp(raw_path, "/") || !strcmp(raw_path, "/index.html")) {
-        respond_http(stream, c, origin, "200 OK", "text/html; charset=utf-8", NULL, remote_page,
-                     sizeof remote_page - 1, head_only);
+        respond_page(stream, c, origin, head_only);
         return;
     }
     if (!strcmp(raw_path, "/remote.js") || !strcmp(raw_path, "/embed.js")) {
@@ -1180,8 +1282,7 @@ static void handle_request(struct stream *stream, struct client *c, char *head) 
         return;
     }
     if (!strcmp(raw_path, "/manifest.webmanifest")) {
-        respond_http(stream, c, origin, "200 OK", "application/manifest+json; charset=utf-8", NULL,
-                     manifest_json, sizeof manifest_json - 1, head_only);
+        respond_manifest(stream, c, origin, head_only);
         return;
     }
     if (!strcmp(raw_path, "/sw.js")) {
@@ -1190,14 +1291,9 @@ static void handle_request(struct stream *stream, struct client *c, char *head) 
                      sizeof service_worker_js - 1, head_only);
         return;
     }
-    if (!strcmp(raw_path, "/icon-192.png") || !strcmp(raw_path, "/apple-touch-icon.png")) {
-        respond_http(stream, c, origin, "200 OK", "image/png", NULL, remote_icon_192_png,
-                     sizeof remote_icon_192_png - 1, head_only);
-        return;
-    }
-    if (!strcmp(raw_path, "/icon-512.png")) {
-        respond_http(stream, c, origin, "200 OK", "image/png", NULL, remote_icon_512_png,
-                     sizeof remote_icon_512_png - 1, head_only);
+    bool small = !strcmp(raw_path, "/icon-192.png") || !strcmp(raw_path, "/apple-touch-icon.png");
+    if (small || !strcmp(raw_path, "/icon-512.png")) {
+        respond_icon(stream, c, origin, !small, head_only);
         return;
     }
     respond_cors(stream, c, origin, "404 Not Found", "text/plain", "", 0);
@@ -2617,6 +2713,7 @@ struct stream *stream_create(const struct stream_options *options) {
     snprintf(stream->url, sizeof stream->url, "http://localhost:%d/", options->port);
     pthread_mutex_init(&stream->lock, NULL);
     pthread_mutex_init(&stream->hw_lock, NULL);
+    stream_set_identity(stream, NULL, NULL, NULL, 0);
     stream->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     stream->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     stream->tls = make_tls(options);
@@ -2679,6 +2776,7 @@ void stream_destroy(struct stream *stream) {
     free(stream->spare);
     free(stream->work);
     free(stream->shared_clipboard);
+    for (int i = 0; i < 2; i++) free(stream->icons[i].data);
     for (size_t i = 0; i < stream->event_count; i++) stream_event_finish(&stream->events[i]);
     free(stream->events);
     pthread_mutex_destroy(&stream->hw_lock);
@@ -2707,7 +2805,7 @@ bool stream_next_event(struct stream *stream, struct stream_event *event) {
 }
 
 void stream_push_frame(struct stream *stream, uint8_t **pixels, enum stream_format format,
-                       int width, int height) {
+                       int width, int height, double at) {
     size_t size = stream_frame_size(format, width, height);
     struct hw_pool *dead_hw = NULL;
     pthread_mutex_lock(&stream->lock);
@@ -2725,7 +2823,7 @@ void stream_push_frame(struct stream *stream, uint8_t **pixels, enum stream_form
     stream->pending_height = height;
     stream->pending_format = format;
     stream->pending_size = size;
-    stream->pending_at = now_seconds();
+    stream->pending_at = at;
     /* Back goes a buffer of the same size: the frame it replaced, or the spare. */
     uint8_t *back = NULL;
     if (previous && previous_size == size) back = previous;
@@ -2897,7 +2995,7 @@ fail:
 }
 
 bool stream_push_hw_frame(struct stream *stream, uint64_t pool_id, int slot_index, int width,
-                          int height) {
+                          int height, double at) {
     if (!stream || !pool_id || slot_index < 0 || slot_index >= STREAM_HW_SLOTS) return false;
     struct hw_pool *dead = NULL;
     bool accepted = false;
@@ -2920,7 +3018,7 @@ bool stream_push_hw_frame(struct stream *stream, uint64_t pool_id, int slot_inde
         stream->pending_hw_slot = slot_index;
         stream->pending_width = width;
         stream->pending_height = height;
-        stream->pending_at = now_seconds();
+        stream->pending_at = at;
         accepted = true;
     }
     pthread_mutex_unlock(&stream->lock);
@@ -3003,6 +3101,26 @@ void stream_set_clipboard(struct stream *stream, const char *text, size_t length
     stream->clipboard_changed = true;
     pthread_mutex_unlock(&stream->lock);
     wake(stream);
+}
+
+void stream_set_identity(struct stream *stream, const char *name, const char *short_name,
+                         const struct stream_icon *icons, int count) {
+    uint64_t hash = 0;
+    if (name) {
+        hash = hash_bytes(HASH_SEED, name, strlen(name));
+        hash = hash_bytes(hash, short_name, strlen(short_name));
+        for (int i = 0; i < count; i++) hash = hash_bytes(hash, icons[i].data, icons[i].length);
+    }
+    pthread_mutex_lock(&stream->lock);
+    snprintf(stream->name, sizeof stream->name, "%s", name ? name : DEFAULT_NAME);
+    snprintf(stream->short_name, sizeof stream->short_name, "%s",
+             name ? short_name : DEFAULT_SHORT_NAME);
+    for (int i = 0; i < 2; i++) {
+        free(stream->icons[i].data);
+        stream->icons[i] = i < count ? icons[i] : (struct stream_icon){0};
+    }
+    stream->identity_version = (uint32_t)(hash ^ hash >> 32);
+    pthread_mutex_unlock(&stream->lock);
 }
 
 const char *stream_local_url(struct stream *stream) {

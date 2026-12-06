@@ -11,7 +11,10 @@
 #include <GLES2/gl2ext.h>
 #include <EGL/egl.h>
 #include <math.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 #include <wlr/backend.h>
+#include <wlr/backend/headless.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/pass.h>
 #include <wlr/render/swapchain.h>
@@ -39,6 +42,12 @@
 #define FLIP_WINDOW 2000000
 /* Frames in a row following flips before frames start late. */
 #define PACED_AFTER 3
+/* Nanoseconds before its beat within which a frame starts at once, and after it within which
+ * the beat still holds: a timer's wakeup latency, not a late frame. */
+#define BEAT_EARLY 200000
+#define BEAT_LATE 1000000
+/* Beats with nothing drawn after which the next frame starts at once, and the beat anew. */
+#define BEAT_IDLE 4
 /* Nanoseconds past which a frame is logged: a visible hitch. */
 #define SLOW_FRAME 50000000
 
@@ -346,10 +355,15 @@ static void start_frame(struct output *output);
  * the flip before it is done; with one, also while the frame before it still draws, but
  * never while a finished one waits for its flip, which would only add latency. A failed
  * frame waits for its retry. */
+/* Whether the frame shown last still waits for its flip. An output that keeps its own beat
+ * has no flip to wait for: its backend's frame event is only a coarse timer. */
+static bool flip_pending(struct output *output) {
+    return !output->timed && output->wlr_output->frame_pending;
+}
+
 static bool can_start(struct output *output) {
     if (output->retrying || output->closing) return false;
-    if (!output->server->render_thread)
-        return !output->wlr_output->frame_pending && !output->frame_count;
+    if (!output->server->render_thread) return !flip_pending(output) && !output->frame_count;
     return !output->frame_count || (output->frame_count == 1 && !output->frames[0].finished);
 }
 
@@ -405,8 +419,10 @@ static int frame_delay(struct output *output) {
 static int pace_timer_fired(void *data) {
     struct output *output = data;
     output->retrying = false;
-    if (output->frame_requested && output->wlr_output->enabled && can_start(output))
-        render_frame(output);
+    if (output->frame_requested && output->wlr_output->enabled && can_start(output)) {
+        if (output->timed) start_frame(output);
+        else render_frame(output);
+    }
     return 0;
 }
 
@@ -424,6 +440,13 @@ static double refresh_seconds(struct output *output) {
     return 1.0 / 60;
 }
 
+/* Nanoseconds of one refresh. */
+static int64_t refresh_nanoseconds(struct output *output) {
+    if (output->refresh > 0) return output->refresh;
+    if (output->wlr_output->refresh > 0) return 1000000000000LL / output->wlr_output->refresh;
+    return 1000000000 / 60;
+}
+
 /* The moment a frame built now shows motion at: now, unless frames built before it have yet
  * to show (drawing, or committed and waiting for their flip). Then it shows a refresh after
  * the newest of them, so it shows motion a refresh on: sampled now, two frames built moments
@@ -432,9 +455,14 @@ static double refresh_seconds(struct output *output) {
  * sooner than the refresh says, the moments it shows stay with the clock. */
 static double frame_time(struct output *output) {
     double now = now_seconds();
+    double refresh = refresh_seconds(output);
+    if (output->timed) {
+        /* On its beat a frame shows the beat's own moment, whatever the wakeup's latency; one
+         * the beat starts anew at shows now. */
+        return output->on_beat ? output->beat / 1e9 : now;
+    }
     int ahead = output->frame_count + (output->wlr_output->frame_pending ? 1 : 0);
     if (!ahead) return now;
-    double refresh = refresh_seconds(output);
     return fmin(fmax(now, output->sampled_at + refresh), now + ahead * refresh);
 }
 
@@ -446,8 +474,60 @@ static int refresh_milliseconds(struct output *output) {
     return refresh > 0 ? (int)(refresh / 1000000) : 16;
 }
 
+static int beat_fired(int fd, uint32_t mask, void *data) {
+    struct output *output = data;
+    uint64_t expirations;
+    if (read(fd, &expirations, sizeof expirations) < 0) return 0;
+    if (output->frame_requested && output->wlr_output->enabled && can_start(output))
+        start_frame(output);
+    return 0;
+}
+
+/* Wake at AT (now_nanoseconds' clock), to the nanosecond: the loop's own timers count
+ * milliseconds, which would make the beat uneven. */
+static bool arm_beat(struct output *output, int64_t at) {
+    if (output->beat_fd < 0) {
+        output->beat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+        if (output->beat_fd < 0) return false;
+        output->beat_source = wl_event_loop_add_fd(output->server->loop, output->beat_fd,
+                                                   WL_EVENT_READABLE, beat_fired, output);
+    }
+    struct itimerspec spec = {.it_value = {at / 1000000000, at % 1000000000}};
+    return timerfd_settime(output->beat_fd, TFD_TIMER_ABSTIME, &spec, NULL) == 0;
+}
+
+/* Start the requested frame of an output that keeps its own beat. The beat is a display's
+ * vblank in all but name: frames start on it, a refresh apart by the clock however long each
+ * took, and one asked for between two beats takes the next, as it would wait for a flip. So a
+ * client that times its frames by when the last was presented stays in step, where starting
+ * its frame at once would push the beat back by the client's own latency every frame. Only
+ * after a few beats with nothing to draw does a frame start at once, and the beat from it. */
+static void start_on_beat(struct output *output) {
+    int64_t now = now_nanoseconds();
+    int64_t period = refresh_nanoseconds(output);
+    int64_t since = now - output->beat;
+    if (since < 0 || since >= BEAT_IDLE * period) {
+        output->on_beat = false;
+        output->beat = now;
+    } else {
+        /* The beat now, give or take a wakeup's latency; or the one to wait for. */
+        int64_t steps = MAX((since + BEAT_LATE) / period, 1);
+        int64_t due = output->beat + steps * period;
+        if (now > due + BEAT_LATE) due += period;
+        if (now < due - BEAT_EARLY && arm_beat(output, due)) return;
+        output->on_beat = true;
+        output->beat = due;
+    }
+    render_frame(output);
+    output->on_beat = false;
+}
+
 /* Start the requested frame: at once, or as late as still meets the next vblank. */
 static void start_frame(struct output *output) {
+    if (output->timed) {
+        start_on_beat(output);
+        return;
+    }
     int delay = frame_delay(output);
     if (delay == 0) render_frame(output);
     else arm_pace_timer(output, delay);
@@ -520,6 +600,15 @@ static void commit_frame(struct output *output, struct output_frame *pending) {
     if (committed) {
         int64_t cost = server->render_thread ? (int64_t)(MAX(build_ms, draw_ms) * 1e6)
                                              : now_nanoseconds() - pending->started;
+        /* PROSCENIUM_FRAME_LOG: every frame's cost, and how long after the last it started. */
+        static int frame_log = -1;
+        static int64_t last_started;
+        if (frame_log < 0) frame_log = getenv("PROSCENIUM_FRAME_LOG") != NULL;
+        if (frame_log)
+            wlr_log(WLR_INFO, "frame: since=%.1f build=%.1f draw=%.1f total=%.1f",
+                    (pending->started - last_started) / 1e6, build_ms, draw_ms,
+                    (now_nanoseconds() - pending->started) / 1e6);
+        last_started = pending->started;
         if (cost > SLOW_FRAME)
             wlr_log(WLR_INFO, "output %s: a frame took %.1f ms", output_name(output), cost / 1e6);
         note_frame_cost(output, cost);
@@ -531,8 +620,8 @@ static void commit_frame(struct output *output, struct output_frame *pending) {
 
 /* Commit the drawn frames whose turn it is: in order, each once the flip before it is done. */
 static void commit_ready(struct output *output) {
-    while (output->frame_count && output->frames[0].finished &&
-           !output->wlr_output->frame_pending && !output->closing) {
+    while (output->frame_count && output->frames[0].finished && !flip_pending(output) &&
+           !output->closing) {
         struct output_frame pending = output->frames[0];
         memmove(output->frames, output->frames + 1,
                 (size_t)(--output->frame_count) * sizeof *output->frames);
@@ -686,7 +775,10 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&output->destroy.link);
     if (output->pace_timer) wl_event_source_remove(output->pace_timer);
     if (output->idle_frame) wl_event_source_remove(output->idle_frame);
-    output->pace_timer = output->idle_frame = NULL;
+    if (output->beat_source) wl_event_source_remove(output->beat_source);
+    if (output->beat_fd >= 0) close(output->beat_fd);
+    output->pace_timer = output->idle_frame = output->beat_source = NULL;
+    output->beat_fd = -1;
     /* Frames on their way finish drawing, and go unshown. */
     output->closing = true;
     if (output->frame_count && server->render_thread) {
@@ -743,6 +835,8 @@ static void handle_new_output(struct wl_listener *listener, void *data) {
     output->wlr_output = wlr_output;
     while (taken & (1u << output->index)) output->index++;
     output->frame_cost = 4000000;
+    output->beat_fd = -1;
+    output->timed = wlr_output_is_headless(wlr_output) && !server->render_thread;
     output->camera = camera_create();
     bool first = wl_list_empty(&server->outputs);
     wl_list_insert(server->outputs.prev, &output->link);

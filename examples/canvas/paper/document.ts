@@ -26,11 +26,13 @@ export interface Drawing {
   height: number;
   /** The PNG's path. */
   src: string;
+  /** The element's stroke color now, which a world tints a white render with (`PaperProps.monochrome`). */
+  color: string;
 }
 
 interface Saved {
   elements: SceneElement[];
-  renders: Record<string, Omit<Drawing, "src" | "id">>;
+  renders: Record<string, Omit<Drawing, "src" | "id" | "color">>;
   blank?: Record<string, number>;
 }
 
@@ -41,13 +43,32 @@ function byIndex(a: SceneElement, b: SceneElement): number {
   return first < second ? -1 : first > second ? 1 : 0;
 }
 
+const shared = ((globalThis as { paperDocuments?: Map<string, PaperDocument> }).paperDocuments ??= new Map());
+
+/**
+ * The one document of FOLDER for as long as the compositor runs. A reload of
+ * the world keeps it rather than reading the folder again while the last one
+ * may still be writing, and it is written once more as the compositor exits.
+ */
+export function sharedDocument(folder = "paper"): PaperDocument {
+  let document = shared.get(folder);
+  if (!document) {
+    const made = new PaperDocument(folder);
+    process.once("exit", () => made.close());
+    shared.set(folder, made);
+    document = made;
+  }
+  return document;
+}
+
 export class PaperDocument {
   private readonly elements = new Map<string, SceneElement>();
-  private readonly renders = new Map<string, Drawing>();
+  private readonly renders = new Map<string, Omit<Drawing, "color">>();
   private readonly listeners = new Set<() => void>();
   /** Elements that draw nothing, at the version that was found to. */
   private readonly blank = new Map<string, number>();
   private drawings: readonly Drawing[] = [];
+  private ordered: readonly SceneElement[] = [];
   private timer: ReturnType<typeof setTimeout> | null = null;
   private saving: Promise<void> = Promise.resolve();
   private closed = false;
@@ -94,6 +115,9 @@ export class PaperDocument {
 
   /** Every element's render, bottom first. */
   getDrawings = (): readonly Drawing[] => this.drawings;
+
+  /** Every element, bottom first; a new list after each change. */
+  getElements = (): readonly SceneElement[] => this.ordered;
 
   /** The number of the last element the world drew itself; see `add`. */
   getAddedSerial = (): number => this.addedSerial;
@@ -186,20 +210,52 @@ export class PaperDocument {
       if (!Number.isFinite(shift) || shift === 0) continue;
       const version = element.version + 1;
       this.elements.set(id, { ...element, x: x + shift, version, versionNonce: Math.floor(Math.random() * 2 ** 31) });
-      const render = this.renders.get(id);
-      if (render) {
-        const src = this.fileOf(id, version);
-        try {
-          renameSync(render.src, src);
-          this.renders.set(id, { ...render, version, x: render.x + shift, src });
-        } catch {
-          this.renders.delete(id);
-        }
-      }
-      if (this.blank.has(id)) this.blank.set(id, version);
+      this.moveRender(id, version, shift);
       moved = true;
     }
     if (moved) this.order();
+  }
+
+  /**
+   * Each element CHANGE gives fields for, with them, counting a version so a
+   * page takes the change; its render moves to the new version unchanged. This
+   * is for what leaves every render as it is, such as the stroke color of a
+   * document rendered in white (`PaperProps.monochrome`), whose pictures take
+   * their color as they are shown.
+   */
+  update(change: (element: SceneElement) => Partial<SceneElement> | null): void {
+    if (this.closed) return;
+    let changed = false;
+    for (const [id, element] of this.elements) {
+      const fields = change(element);
+      if (!fields) continue;
+      const version = element.version + 1;
+      this.elements.set(id, {
+        ...element,
+        ...fields,
+        id,
+        version,
+        versionNonce: Math.floor(Math.random() * 2 ** 31),
+      });
+      this.moveRender(id, version, 0);
+      changed = true;
+    }
+    if (changed) this.order();
+  }
+
+  /** ID's render, and its blankness, carried to VERSION, SHIFT units to the right. */
+  private moveRender(id: string, version: number, shift: number): void {
+    const render = this.renders.get(id);
+    if (render) {
+      const src = this.fileOf(id, version);
+      try {
+        renameSync(render.src, src);
+        this.renders.set(id, { ...render, version, x: render.x + shift, src });
+      } catch {
+        this.renders.delete(id);
+      }
+    }
+    if (this.blank.has(id)) this.blank.set(id, version);
   }
 
   /** A render that could not be shown: the page draws it again next time it is out. */
@@ -251,7 +307,11 @@ export class PaperDocument {
   private order(): void {
     if (this.closed) return;
     const order = [...this.elements.values()].sort(byIndex);
-    this.drawings = order.flatMap((element) => this.renders.get(element.id) ?? []);
+    this.ordered = order;
+    this.drawings = order.flatMap((element) => {
+      const render = this.renders.get(element.id);
+      return render ? [{ ...render, color: String(element.strokeColor ?? "") }] : [];
+    });
     for (const listener of this.listeners) listener();
     this.timer ??= setTimeout(() => this.save(), saveDelay);
   }

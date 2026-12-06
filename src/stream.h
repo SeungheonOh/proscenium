@@ -148,10 +148,11 @@ void stream_event_finish(struct stream_event *event);
  * Stream the frame in *PIXELS: WIDTH x HEIGHT of FORMAT, top row first, both sides
  * even, in a malloc'd buffer, which the thread takes, leaving in *PIXELS a buffer
  * of the same size for the next frame. A frame not yet encoded when the next
- * arrives is dropped for it.
+ * arrives is dropped for it. AT is the moment the frame shows (now_seconds' clock):
+ * viewers are told how long before its packet that was.
  */
 void stream_push_frame(struct stream *stream, uint8_t **pixels, enum stream_format format,
-                       int width, int height);
+                       int width, int height, double at);
 
 struct stream_hw_plane {
     int fd;
@@ -180,7 +181,7 @@ bool stream_hw_configure(struct stream *stream, int width, int height, uint64_t 
  * stream_hw_in_use_mask); returns false if pool_id is stale.
  */
 bool stream_push_hw_frame(struct stream *stream, uint64_t pool_id, int slot_index, int width,
-                          int height);
+                          int height, double at);
 
 /* Bitmask of slots in POOL_ID currently owned by the stream/encoder thread. */
 uint32_t stream_hw_in_use_mask(struct stream *stream, uint64_t pool_id);
@@ -200,6 +201,25 @@ void stream_set_outputs(struct stream *stream, const struct stream_output_info *
 
 /* Push compositor clipboard UTF-8 text to connected remote viewers. */
 void stream_set_clipboard(struct stream *stream, const char *text, size_t length);
+
+/* Bytes a name of the viewer page holds, with its terminator. */
+#define STREAM_NAME_BYTES 64
+
+/* A square PNG the viewer page shows as its icon: malloc'd bytes, and its side in pixels. */
+struct stream_icon {
+    uint8_t *data;
+    size_t length;
+    int size;
+};
+
+/*
+ * What the viewer page calls itself: NAME in its title, its web manifest and its own
+ * cards, SHORT_NAME under an installed app's icon, and COUNT of ICONS, at most two with
+ * the smaller first, as its favicon and app icons; one serves as both. The stream takes
+ * the icons' bytes. A NULL NAME is "Proscenium Remote" again, and no icons are Proscenium's.
+ */
+void stream_set_identity(struct stream *stream, const char *name, const char *short_name,
+                         const struct stream_icon *icons, int count);
 
 /* The URL viewers on this machine open, for the log. */
 const char *stream_local_url(struct stream *stream);

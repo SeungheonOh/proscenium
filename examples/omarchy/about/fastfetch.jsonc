@@ -1,0 +1,42 @@
+// The About screen, after Omarchy's etc/fastfetch/config.jsonc: its mark on the
+// left, its three boxes on the right. The values are this machine's and this
+// session's: on Omarchy the system line is Omarchy's version and channel, as its
+// own commands tell them, and elsewhere the system's name. bin/fastfetch adds
+// the mark, at the size the terminal has room for.
+{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+  "logo": {"color": {"1": "green"}, "padding": {"top": 2, "right": 6, "left": 2}},
+  "display": {"disableLinewrap": true},
+  "modules": [
+    "break",
+    "break",
+    {"type": "custom", "format": "\u001b[90m┌──────────────────────Hardware──────────────────────┐"},
+    {"type": "host", "key": " PC", "keyColor": "green"},
+    {"type": "cpu", "key": "│ ├", "keyColor": "green", "format": "{name} ({cores-online}) @ {freq-max}"},
+    {"type": "gpu", "key": "│ ├", "keyColor": "green", "detectionMethod": "pci", "hideType": "integrated", "format": "{name}"},
+    {"type": "display", "key": "│ ├󱄄", "keyColor": "green"},
+    {"type": "disk", "key": "│ ├󰋊", "keyColor": "green", "folders": "/"},
+    {"type": "memory", "key": "└ └", "keyColor": "green"},
+    {"type": "custom", "format": "\u001b[90m└────────────────────────────────────────────────────┘"},
+    "break",
+    {"type": "custom", "format": "\u001b[90m┌──────────────────────Software──────────────────────┐"},
+    {"type": "command", "key": " OS", "keyColor": "blue", "text": "if command -v omarchy-version >/dev/null 2>&1; then echo \"Omarchy $(omarchy-version)\"; else . /etc/os-release; echo \"$PRETTY_NAME\"; fi"},
+    {"type": "command", "key": "│ ├󰘬", "keyColor": "blue", "text": "omarchy-version-branch 2>/dev/null"},
+    {"type": "command", "key": "│ ├󰔫", "keyColor": "blue", "text": "omarchy-version-channel 2>/dev/null"},
+    {"type": "title", "key": "│ ├󰟀", "keyColor": "blue", "format": "{host-name}"},
+    {"type": "kernel", "key": "│ ├", "keyColor": "blue"},
+    {"type": "wm", "key": "│ ├", "keyColor": "blue"},
+    {"type": "custom", "key": " DE", "keyColor": "blue", "format": "Omarchy shell on a canvas"},
+    {"type": "packages", "key": "│ ├󰏖", "keyColor": "blue"},
+    {"type": "command", "key": "│ ├󰸌", "keyColor": "blue", "text": "theme=$(cat \"${XDG_RUNTIME_DIR:-/tmp}/proscenium-omarchy-theme\" 2>/dev/null); printf '%s \\033[38m●\\033[37m●\\033[36m●\\033[35m●\\033[34m●\\033[33m●\\033[32m●\\033[31m●\\n' \"${theme:-Omarchy}\""},
+    {"type": "command", "key": "└ └", "keyColor": "blue", "text": "echo \"${OMARCHY_TERMINAL_FONT:-monospace}\""},
+    {"type": "custom", "format": "\u001b[90m└────────────────────────────────────────────────────┘"},
+    "break",
+    {"type": "custom", "format": "\u001b[90m┌────────────────Age / Uptime / Update───────────────┐"},
+    {"type": "command", "key": "󱦟 OS Age", "keyColor": "magenta", "text": "days=$(( ($(date +%s) - $(stat -c %W /var/log)) / 86400 )); [ \"$days\" -eq 1 ] && echo '1 day' || echo \"$days days\""},
+    {"type": "command", "key": "󱫐 Uptime", "keyColor": "magenta", "text": "up=$(cut -d. -f1 /proc/uptime); d=$((up / 86400)); h=$((up % 86400 / 3600)); m=$((up % 3600 / 60)); if [ \"$d\" -gt 0 ]; then echo \"${d}d ${h}h\"; elif [ \"$h\" -gt 0 ]; then echo \"${h}h ${m}m\"; else echo \"${m}m\"; fi"},
+    {"type": "command", "key": " Update", "keyColor": "magenta", "text": "if command -v omarchy-version-pkgs >/dev/null 2>&1; then omarchy-version-pkgs; elif [ -r /var/log/pacman.log ]; then date -d \"$(grep upgraded /var/log/pacman.log | tail -1 | sed -E 's/\\[([^]]+)\\].*/\\1/')\" '+%A %d %B %Y at %H:%M'; else date -d \"$(grep ' upgrade ' /var/log/dpkg.log | tail -1 | cut -d' ' -f1,2)\" '+%A %d %B %Y at %H:%M'; fi"},
+    {"type": "custom", "format": "\u001b[90m└────────────────────────────────────────────────────┘"},
+    "break"
+  ]
+}

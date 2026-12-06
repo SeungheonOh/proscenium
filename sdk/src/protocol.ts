@@ -218,6 +218,8 @@ export type ClientMessage =
   | { type: "commit"; ops: Op[] }
   | { type: "focus"; window: number | null }
   | { type: "close"; window: number }
+  /** Keeps WINDOW's frame under what its client draws next, which fades in over SECONDS. */
+  | { type: "crossfade"; window: number; seconds: number }
   | { type: "set-clipboard"; text: string }
   /** Hands the file at PATH, in the runtime directory, to the compositor to offer as MIME. */
   | { type: "set-clipboard"; mime: string; path: string }
@@ -227,6 +229,8 @@ export type ClientMessage =
   | { type: "grab-keyboard"; grab: boolean }
   /** While WATCH, every press, scroll and gesture start is also told as an `input` message. */
   | { type: "watch-input"; watch: boolean }
+  /** What the remote viewer page calls itself, with its icons as PNG files; a null NAME is Proscenium's own. */
+  | { type: "remote-identity"; name: string | null; "short-name"?: string; icons?: string[] }
   | { type: "share-accept"; id: number; window?: number; output?: string; region?: WireRect }
   | { type: "share-cancel"; id: number }
   | { type: "capture"; id: number; window?: number; output?: string; region?: WireRect }

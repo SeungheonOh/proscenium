@@ -16,7 +16,7 @@ import { Component, type ComponentType, createElement, Fragment, type ReactNode 
 import { Window } from "./components.js";
 import { useWindows } from "./hooks.js";
 import { setAssetBase } from "./props.js";
-import { Session } from "./session.js";
+import { type RemoteIdentity, Session } from "./session.js";
 import { bundle, describeFailure, stopBuilds } from "./build.js";
 import { SourceWatcher } from "./watch.js";
 import { closeWebBundles, configureWebBundles } from "./web.js";
@@ -104,7 +104,8 @@ export async function run(options: RunOptions): Promise<void> {
     const file = join(scratch, `world-${version}.mjs`);
     await writeFile(file, code);
     try {
-      const World = (await import(pathToFileURL(file).href) as { default?: unknown }).default;
+      const module = await import(pathToFileURL(file).href) as { default?: unknown; remoteIdentity?: RemoteIdentity };
+      const World = module.default;
       if (typeof World !== "function") throw new TypeError("the module has no default component export");
       const previous = working;
       const fallback: ReactNode = previous
@@ -116,6 +117,8 @@ export async function run(options: RunOptions): Promise<void> {
         onMount: () => { working = World as ComponentType; },
       }, createElement(World as ComponentType)));
       log(`loaded ${basename(entry)}${version > 1 ? ` (reload ${version - 1})` : ""}`);
+      // Each version names the remote page for itself: one that stops naming it gives the name up.
+      session.setRemoteIdentity(module.remoteIdentity ?? null);
     } catch (error) {
       report(error);
     } finally {

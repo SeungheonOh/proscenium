@@ -85,8 +85,6 @@ struct gpu_timer {
 };
 
 static struct gpu_timer *gpu_timer_create(void) {
-    const char *vendor = (const char *)glGetString(GL_VENDOR);
-    if (vendor && strstr(vendor, "freedreno")) return NULL;
     const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
     if (!extensions || !strstr(extensions, "GL_EXT_disjoint_timer_query")) return NULL;
     struct gpu_timer *timer = xcalloc(1, sizeof *timer);
@@ -963,6 +961,9 @@ static bool commit_frame(struct output *output) {
         /* Once, whatever tries follow: a cursor drawn again where it moved meanwhile would
          * show twice. */
         pending->tried = now;
+        /* What the render thread drew reaches the buffer before wlroots uses it. */
+        if (server->render_thread && server_gl_current(server))
+            display_frame_wait(frame);
         if (wlr_output->software_cursor_locks > 0 || !wlr_output->hardware_cursor) {
             /* Cursors without a plane are drawn over the frame, as wlroots tracks them. */
             struct wlr_render_pass *pass =

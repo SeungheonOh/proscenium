@@ -19,7 +19,6 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <EGL/egl.h>
-#include <GLES2/gl2.h>
 #include <wlr/backend.h>
 #include <wlr/backend/headless.h>
 #include <wlr/render/allocator.h>
@@ -283,6 +282,7 @@ static void free_shader_program(void *program) {
 void server_render_for(struct server *server, void (*job)(void *data), void *data,
                        const char *who) {
     if (!server->render_thread) {
+        if (!server_gl_current(server)) return;
         job(data);
         return;
     }
@@ -313,15 +313,6 @@ static void destroy_renderer(void *data) {
 static void start_render_thread(struct server *server) {
     const char *setting = getenv("PROSCENIUM_RENDER_THREAD");
     if (setting && !strcmp(setting, "0")) return;
-    if (!setting || !*setting) {
-        const char *vendor = (const char *)glGetString(GL_VENDOR);
-        if (vendor && strstr(vendor, "freedreno")) {
-            wlr_log(WLR_INFO,
-                    "Drawing on the main thread (freedreno; set PROSCENIUM_RENDER_THREAD=1 to "
-                    "override)");
-            return;
-        }
-    }
     if (!(server->allocator->buffer_caps & WLR_BUFFER_CAP_DMABUF)) return;
     struct wlr_egl *egl = wlr_gles2_renderer_get_egl(server->wlr_renderer);
     server->render_thread =

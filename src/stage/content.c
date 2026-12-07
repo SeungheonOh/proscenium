@@ -782,8 +782,7 @@ static void image_done(void *data, struct media_image *image, bool first) {
         if (trace_motion())
             wlr_log(WLR_INFO, "trace: image %s decoded at %dx%d, uploaded at=%.4f", image->path,
                     image->pixels.width, image->pixels.height, now_seconds());
-        sliced = server->render_thread != NULL &&
-                 (int64_t)image->pixels.width * image->pixels.height * 4 > SLICE_BYTES &&
+        sliced = (int64_t)image->pixels.width * image->pixels.height * 4 > SLICE_BYTES &&
                  image->pixels.stride == image->pixels.width * 4;
         if (sliced) {
             upload_sliced(server, image, first);

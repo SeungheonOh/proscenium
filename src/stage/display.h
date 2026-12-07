@@ -55,6 +55,8 @@ void display_frame_times(const struct display_frame *frame, double *build_ms, do
 void display_frame_feedback(struct display_frame *frame);
 /* After the commit: frame callbacks, or its damage back on failure. */
 void display_frame_done(struct display_frame *frame, bool committed);
+/* Wait (on the main GL context's GPU queue) for FRAME's render-thread fence, if any. */
+void display_frame_wait(struct display_frame *frame);
 void display_frame_free(struct display_frame *frame);
 
 void display_add_damage(struct output *output, const pixman_region32_t *damage);

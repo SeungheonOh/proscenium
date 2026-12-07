@@ -294,6 +294,7 @@ struct display_frame {
     bool has_dmabuf;
     _Atomic bool drawn;
     GLuint framebuffer;
+    EGLSyncKHR fence;
     /* The cursor in buffer pixels when it was built, which its check leaves out. */
     double cursor[2];
     /* Its display's count of frames when it was built. */
@@ -2912,6 +2913,7 @@ static struct display_frame *frame_new(struct output *output) {
     pixman_region32_init(&frame->damage);
     frame->width = display->buffer_width;
     frame->height = display->buffer_height;
+    frame->fence = EGL_NO_SYNC_KHR;
     *(struct display_frame **)vec_push(&display->frames) = frame;
     frame->serial = ++display->frame_serial;
     return frame;
@@ -2946,6 +2948,11 @@ static void take_results(struct display_frame *frame) {
 void display_frame_free(struct display_frame *frame) {
     if (!frame) return;
     struct display *display = frame->output->display;
+    struct server *server = frame->output->server;
+    if (frame->fence != EGL_NO_SYNC_KHR && server->render_thread) {
+        render_thread_fence_destroy(server->render_thread, frame->fence);
+        frame->fence = EGL_NO_SYNC_KHR;
+    }
     take_results(frame);
     for (size_t i = 0; i < display->frames.length; i++) {
         if (*(struct display_frame **)vec_at(&display->frames, i) == frame) {
@@ -3177,17 +3184,14 @@ static void draw_frame(void *data) {
         /* Unbind the scanout FBO before fencing and sweeps so tiled GPUs finish the render pass
          * cleanly and later jobs never touch the scanned-out buffer. */
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (server->render_thread)
+            frame->fence = render_thread_fence_create(server->render_thread);
         /* After the fence the output's commit waits on, so the tap's copy never holds it up. */
         if (frame->tap) {
             glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             frame->tap(framebuffer, frame->width, frame->height, frame->time, frame->tap_data);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
-        /* Wait on the render thread for the scanout buffer's GPU work to finish before the main
-         * thread commits it to the backend: prevents racing async driver flushes against DRM
-         * commits without stalling the main thread or relying on DRM explicit sync timelines.
-         * Main-thread draws already flushed inside render_finish_frame() while bound. */
-        if (server->render_thread) glFinish();
         atomic_store_explicit(&frame->drawn, true, memory_order_release);
     }
     /* Mipmaps of surfaces shown but not drawn stay; the rest go once unused a while. */
@@ -3338,19 +3342,23 @@ static void uploads_done(void *data) {
 
 void display_upload(struct server *server, struct vec *uploads) {
     if (!uploads->length) return;
+    struct upload_job *job = xcalloc(1, sizeof *job);
+    job->server = server;
+    job->uploads = *uploads;
+    vec_init(uploads, sizeof(struct content_upload));
     if (server->render_thread) {
-        struct upload_job *job = xcalloc(1, sizeof *job);
-        job->server = server;
-        job->uploads = *uploads;
-        vec_init(uploads, sizeof(struct content_upload));
         render_thread_queue(server->render_thread, run_uploads, uploads_done, job);
         return;
     }
-    /* Without a render thread, defer uploads into the next frame instead of drawing an
-     * out-of-frame 1x1 FBO on freedreno. */
-    VEC_FOR(uploads, struct content_upload, upload)
-        *(struct content_upload *)vec_push(&server->pending_uploads) = *upload;
-    vec_clear(uploads);
+    if (server_gl_current(server)) {
+        run_uploads(job);
+    } else {
+        /* No context now: the next frame puts them in place first. */
+        VEC_FOR(&job->uploads, struct content_upload, upload)
+            *(struct content_upload *)vec_push(&server->pending_uploads) = *upload;
+        vec_clear(&job->uploads);
+    }
+    uploads_done(job);
 }
 
 void display_draw(struct display_frame *frame,
@@ -3378,6 +3386,13 @@ bool display_frame_shown(const struct display_frame *frame) {
 
 bool display_frame_drew(const struct display_frame *frame) {
     return atomic_load_explicit(&frame->drawn, memory_order_acquire) || !frame->passes.length;
+}
+
+void display_frame_wait(struct display_frame *frame) {
+    struct server *server = frame->output->server;
+    if (frame->fence == EGL_NO_SYNC_KHR) return;
+    if (server->render_thread) render_thread_fence_wait(server->render_thread, frame->fence);
+    frame->fence = EGL_NO_SYNC_KHR;
 }
 
 const pixman_region32_t *display_frame_damage(const struct display_frame *frame) {

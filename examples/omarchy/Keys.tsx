@@ -36,6 +36,7 @@ import { launchDefaultAgent } from "./system/agents.js";
 import { notify } from "./system/notifications.js";
 import { usePolkitActive } from "./system/polkit.js";
 import { createStore } from "./system/store.js";
+import { closeVoice, toggleVoice, toggleVoiceMute, useVoiceOpen } from "./system/voice.js";
 import { directoryOf, openTerminal } from "./terminal.js";
 
 export type BindingGroup = "Launch" | "Windows" | "Workspaces" | "Canvas" | "Shell";
@@ -132,6 +133,7 @@ export function Keys() {
   const inRoom = activeRoom !== null && !canvas.on;
   const locked = useLocked();
   const polkitActive = usePolkitActive();
+  const voiceOpen = useVoiceOpen();
   const setLayout = useSetLayout();
 
   const onFocused = (action: (window: number) => void) => () => {
@@ -506,6 +508,8 @@ export function Keys() {
     { keys: "Super+Ctrl+N", run: () => togglePanel(session, "network") },
     { keys: "Super+Ctrl+P", helpKeys: "Super+Ctrl+A / B / N / P", label: "Audio, Bluetooth, network, power panels; Super+Ctrl+1…9 by place", group: "Shell", runnable: false, run: () => togglePanel(session, "power") },
     { keys: "Super+Shift+Space", label: "Hide or show the bar", group: "Shell", run: toggleBar },
+    { keys: "Super+Shift+V", aliases: ["Super+Alt+V"], label: "Voice assistant", group: "Shell", run: toggleVoice },
+    { keys: "Super+Shift+M", label: "Mute voice assistant", group: "Shell", enabled: voiceOpen, run: toggleVoiceMute },
     { keys: "Super+N", label: "Control center", group: "Shell", run: open({ kind: "center" }) },
     { keys: "Print", label: "Picture of an area or a window; Shift+Print the screen", group: "Shell", run: () => toggleCapture(session, "picture") },
     { keys: "Shift+Print", run: () => void shoot(session, null) },
@@ -578,6 +582,7 @@ export function Keys() {
     },
     "escape:paper": paperEscape,
     "escape:overlay": () => overlayEscape() || session.close(),
+    "escape:voice": closeVoice,
   };
 
   // Build guarded compositor handlers, raw Super+K handlers, active key list, and help rows from the one specs list.
@@ -683,7 +688,9 @@ const KeyTable = memo(function KeyTable({
 
 function EscapeKey({ press, marking }: { press: Press; marking: boolean }) {
   const over = useSurfaceIs((surface) => (surface === null ? null : surface.kind === "paper" ? "paper" : "other"));
+  const voiceOpen = useVoiceOpen();
   if (marking) return <Shortcut keys="Escape" onPress={cancelGrouping} />;
-  if (!over) return null;
-  return <Shortcut keys="Escape" onPress={press(over === "paper" ? "escape:paper" : "escape:overlay")} />;
+  if (over) return <Shortcut keys="Escape" onPress={press(over === "paper" ? "escape:paper" : "escape:overlay")} />;
+  if (voiceOpen) return <Shortcut keys="Escape" onPress={press("escape:voice")} />;
+  return null;
 }

@@ -46,6 +46,7 @@ import { Popups } from "./omarchy/popups/Popups.js";
 import { Session } from "./omarchy/session.js";
 import { SpeedTest } from "./omarchy/SpeedTest.js";
 import { SwitchEffects } from "./omarchy/Transitions.js";
+import { Voice } from "./omarchy/Voice.js";
 import { WifiQr } from "./omarchy/WifiQr.js";
 
 /** The remote view is Omarchy Remote in a browser, under Omarchy's mark. */
@@ -84,6 +85,7 @@ export default function Omarchy() {
             <Capture />
             <WifiQr />
             <SpeedTest />
+            <Voice />
             <Polkit />
             <Keys />
             <Input />

@@ -1,0 +1,732 @@
+/**
+ * Gemini Live tool declarations & autonomous desktop control bridge for Omarchy:
+ * live screenshots (JPEG/PNG), virtual pointer/keyboard via proscenium-drive,
+ * window/workspace/canvas navigation, system controls, clipboard, and shell commands.
+ */
+
+import { spawn } from "node:child_process";
+import { chmodSync, readlinkSync, unlinkSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { close, copyData, encodePng, focus, launch, screenshot } from "proscenium";
+import type { MetaContextValue } from "../../meta/MetaProvider.js";
+import type { Canvas } from "../Canvas.js";
+import type { Workspaces } from "../Desk.js";
+import { lockSession } from "../Lock.js";
+import { flashLevel } from "../Osd.js";
+import type { SessionValue } from "../session.js";
+import { setDisplayBrightness, setOutputMuted, setOutputVolume, useOutputVolume } from "./levels.js";
+import { themes } from "../themes.js";
+
+export interface VoiceDeskBridge {
+  session: SessionValue;
+  meta: MetaContextValue;
+  workspaces: Workspaces;
+  canvas: Canvas;
+  volumePercent: number | null;
+  volumeMuted: boolean;
+  onAction: (label: string, point?: { x: number; y: number }) => void;
+  onCloseAssistant: () => void;
+}
+
+let activeDesk: VoiceDeskBridge | null = null;
+
+/** Called by Voice.tsx to keep the live desktop control context fresh. */
+export function registerVoiceDesk(bridge: VoiceDeskBridge | null): void {
+  activeDesk = bridge;
+}
+
+function desk(): VoiceDeskBridge {
+  if (!activeDesk) throw new Error("Omarchy desktop bridge is not mounted.");
+  return activeDesk;
+}
+
+function driveBinary(): string {
+  if (process.env.PROSCENIUM_DRIVE) return process.env.PROSCENIUM_DRIVE;
+  const parent = process.env.PROSCENIUM_PARENT;
+  if (parent) {
+    try {
+      return join(dirname(readlinkSync(`/proc/${parent}/exe`)), "proscenium-drive");
+    } catch {
+      // fall through to PATH
+    }
+  }
+  return "proscenium-drive";
+}
+
+function drive(lines: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(driveBinary(), [], { stdio: ["pipe", "ignore", "pipe"] });
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(stderr.trim() || `proscenium-drive exited with code ${code}`));
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(lines.join("\n") + "\n");
+  });
+}
+
+const keysyms: Record<string, string> = {
+  enter: "Return",
+  return: "Return",
+  esc: "Escape",
+  escape: "Escape",
+  tab: "Tab",
+  space: "space",
+  backspace: "BackSpace",
+  delete: "Delete",
+  del: "Delete",
+  up: "Up",
+  down: "Down",
+  left: "Left",
+  right: "Right",
+  home: "Home",
+  end: "End",
+  pageup: "Prior",
+  pagedown: "Next",
+  minus: "minus",
+  equal: "equal",
+  plus: "plus",
+};
+
+const modifiers: Record<string, string> = {
+  ctrl: "ctrl",
+  control: "ctrl",
+  alt: "alt",
+  shift: "shift",
+  super: "super",
+  meta: "super",
+  logo: "super",
+  cmd: "super",
+};
+
+function normalizeChord(keys: string): string {
+  const parts = keys
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) throw new Error("Empty key sequence.");
+  const rawKey = parts.pop()!;
+  const sym = keysyms[rawKey.toLowerCase()] ?? rawKey;
+  const mods = parts.map((m) => modifiers[m.toLowerCase()] ?? m.toLowerCase());
+  return mods.length > 0 ? `chord ${[...mods, sym].join("+")}` : `key ${sym}`;
+}
+
+function clampCoord(value: unknown, max: number, fallback: number): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  return Math.max(0, Math.min(Math.round(max), Math.round(n)));
+}
+
+function pipeBytes(command: string, args: string[], input: Uint8Array, timeoutMs = 8000): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: ["pipe", "pipe", "ignore"], timeout: timeoutMs });
+    const chunks: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.on("error", () => resolve(null));
+    child.on("exit", (code) => resolve(code === 0 ? Buffer.concat(chunks) : null));
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
+  });
+}
+
+export interface CapturedFrame {
+  mimeType: string;
+  base64: string;
+  logicalWidth: number;
+  logicalHeight: number;
+}
+
+/** Captures the active output cleanly, downscaled JPEG via ffmpeg with PNG fallback. */
+export async function captureScreenFrame(): Promise<CapturedFrame> {
+  const { session } = desk();
+  const shot = await screenshot({ output: session.output.name });
+  const jpeg = await pipeBytes(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "rawvideo",
+      "-pix_fmt",
+      "rgba",
+      "-s",
+      `${shot.width}x${shot.height}`,
+      "-i",
+      "pipe:0",
+      "-vf",
+      "scale='min(1280,iw)':-2",
+      "-f",
+      "mjpeg",
+      "-q:v",
+      "5",
+      "pipe:1",
+    ],
+    shot.pixels,
+  );
+  if (jpeg && jpeg.byteLength > 0) {
+    return {
+      mimeType: "image/jpeg",
+      base64: jpeg.toString("base64"),
+      logicalWidth: session.output.width,
+      logicalHeight: session.output.height,
+    };
+  }
+  const png = await encodePng(shot);
+  return {
+    mimeType: "image/png",
+    base64: Buffer.from(png).toString("base64"),
+    logicalWidth: session.output.width,
+    logicalHeight: session.output.height,
+  };
+}
+
+/** Captures the active output and writes a PNG file on disk (for Ultra / view_file inspection). */
+export async function captureScreenPngFile(destPath?: string): Promise<{ path: string; logicalWidth: number; logicalHeight: number }> {
+  const { session } = desk();
+  const shot = await screenshot({ output: session.output.name });
+  const png = await encodePng(shot);
+  const path = destPath && destPath.trim() !== "" ? destPath.trim() : join(tmpdir(), `omarchy-voice-screen-${process.pid}.png`);
+  await writeFile(path, png);
+  return { path, logicalWidth: session.output.width, logicalHeight: session.output.height };
+}
+
+function listWindowsSnapshot() {
+  const { meta, workspaces } = desk();
+  const list = [...meta.windows.entries()].map(([id, info]) => {
+    const box = meta.boxes.get(id);
+    return {
+      id,
+      title: info.title,
+      appId: info.appId,
+      focused: id === meta.focused,
+      x: box ? Math.round(box.x) : undefined,
+      y: box ? Math.round(box.y) : undefined,
+      width: Math.round(box?.width ?? info.width),
+      height: Math.round(box?.height ?? info.height),
+    };
+  });
+  const activeWs = workspaces.list.find((w) => w.active)?.number ?? null;
+  return { windows: list, activeWorkspace: activeWs, canvasMode: workspaces.canvas, focusedWindowId: meta.focused };
+}
+
+/** Tool declarations sent in Gemini Live setup frame. */
+export const voiceToolDeclarations = [
+  {
+    name: "take_screenshot",
+    description:
+      "Capture the current live computer screen so you can see open windows, UI elements, text, and cursor coordinates. Call this before clicking UI elements if you haven't seen the screen recently.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "mouse_click",
+    description:
+      "Move the mouse pointer to logical screen coordinates (x, y) and click. Coordinate origin (0, 0) is top-left of the screen.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        x: { type: "NUMBER", description: "X coordinate in logical screen pixels" },
+        y: { type: "NUMBER", description: "Y coordinate in logical screen pixels" },
+        button: { type: "STRING", description: "Mouse button: left, right, or middle (default left)" },
+        double: { type: "BOOLEAN", description: "True for a double click" },
+      },
+      required: ["x", "y"],
+    },
+  },
+  {
+    name: "mouse_move",
+    description: "Glide the mouse pointer smoothly to (x, y) without clicking.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        x: { type: "NUMBER", description: "Target X coordinate in logical screen pixels" },
+        y: { type: "NUMBER", description: "Target Y coordinate in logical screen pixels" },
+      },
+      required: ["x", "y"],
+    },
+  },
+  {
+    name: "mouse_drag",
+    description: "Press and drag the mouse pointer from (from_x, from_y) to (to_x, to_y).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        from_x: { type: "NUMBER" },
+        from_y: { type: "NUMBER" },
+        to_x: { type: "NUMBER" },
+        to_y: { type: "NUMBER" },
+        button: { type: "STRING", description: "left, right, or middle (default left)" },
+      },
+      required: ["from_x", "from_y", "to_x", "to_y"],
+    },
+  },
+  {
+    name: "mouse_scroll",
+    description: "Scroll vertically at screen coordinate (x, y). Negative steps scroll up; positive steps scroll down.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        x: { type: "NUMBER" },
+        y: { type: "NUMBER" },
+        steps: { type: "NUMBER", description: "Wheel notches (negative = up, positive = down)" },
+      },
+      required: ["x", "y", "steps"],
+    },
+  },
+  {
+    name: "type_text",
+    description: "Type text into the currently focused window or input field.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        text: { type: "STRING", description: "Text to type" },
+        press_enter: { type: "BOOLEAN", description: "Press Return/Enter after typing" },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "press_keys",
+    description:
+      "Press a keyboard key or shortcut chord (examples: 'Return', 'Escape', 'Tab', 'ctrl+c', 'ctrl+l', 'super+Return', 'super+Space', 'alt+Tab').",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        keys: { type: "STRING", description: "Key name or modifier+key chord" },
+      },
+      required: ["keys"],
+    },
+  },
+  {
+    name: "launch_app",
+    description: "Launch a desktop application or GUI command directly (for example: 'foot', 'chromium', 'firefox', 'nautilus').",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        command: { type: "STRING", description: "Application binary or shell command to launch" },
+      },
+      required: ["command"],
+    },
+  },
+  {
+    name: "manage_window",
+    description: "List, focus, or close open windows.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: { type: "STRING", description: "One of: list, focus, close" },
+        id: { type: "NUMBER", description: "Window id if known" },
+        query: { type: "STRING", description: "Case-insensitive substring matching window title or appId" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "switch_workspace",
+    description: "Switch to numbered workspace 1..10, or toggle the infinite canvas view.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        workspace: { type: "NUMBER", description: "Workspace number 1..10" },
+        canvas: { type: "BOOLEAN", description: "Set true to toggle or open canvas overview" },
+      },
+    },
+  },
+  {
+    name: "control_system",
+    description: "Control desktop volume, mute, screen brightness, night light, theme, or lock screen.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        volume: { type: "NUMBER", description: "Speaker volume 0..100" },
+        muted: { type: "BOOLEAN", description: "Mute/unmute speaker output" },
+        brightness: { type: "NUMBER", description: "Display brightness 0..100" },
+        night_light: { type: "BOOLEAN", description: "Enable or disable warm night light" },
+        theme: { type: "STRING", description: "Theme id or name (e.g. 'tokyo-night', 'catppuccin', 'gruvbox')" },
+        lock: { type: "BOOLEAN", description: "Lock screen if true" },
+      },
+    },
+  },
+  {
+    name: "run_shell",
+    description: "Execute a bash command and return stdout/stderr (great for file operations, system inspection, git, scripts).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        command: { type: "STRING", description: "Bash command to execute" },
+        timeout_ms: { type: "NUMBER", description: "Optional timeout in ms (default 25000, max 60000)" },
+      },
+      required: ["command"],
+    },
+  },
+  {
+    name: "clipboard",
+    description: "Read from or write text to the Wayland clipboard.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: { type: "STRING", description: "read or write" },
+        text: { type: "STRING", description: "Text to copy when action is write" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "close_voice_assistant",
+    description: "Close and disconnect the voice assistant when the user says goodbye or asks to turn voice mode off.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+] as const;
+
+export interface ToolExecContext {
+  sendVisualFrame: (frame: CapturedFrame) => void;
+}
+
+function runBash(command: string, timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn("/bin/bash", ["-lc", command], { stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
+    let stdout = "";
+    let stderr = "";
+    const cap = 8192;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < cap) stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < cap) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) => resolve({ exitCode: 1, stdout, stderr: err.message }));
+    child.on("exit", (code) => resolve({ exitCode: code, stdout: stdout.slice(0, cap), stderr: stderr.slice(0, cap) }));
+  });
+}
+
+function readClipboard(): Promise<string> {
+  return new Promise((resolve) => {
+    const child = spawn("wl-paste", ["--no-newline"], { stdio: ["ignore", "pipe", "ignore"], timeout: 3000 });
+    const out: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
+    child.on("error", () => resolve(""));
+    child.on("exit", () => resolve(Buffer.concat(out).toString("utf8").slice(0, 8192)));
+  });
+}
+
+function resolveWindowId(id: unknown, query: unknown): number | null {
+  const { meta } = desk();
+  if (typeof id === "number" && meta.windows.has(id)) return id;
+  if (typeof query === "string" && query.trim() !== "") {
+    const q = query.trim().toLowerCase();
+    for (const [winId, info] of meta.windows) {
+      if (info.title.toLowerCase().includes(q) || info.appId.toLowerCase().includes(q)) return winId;
+    }
+  }
+  return meta.focused;
+}
+
+/** Executes a single Gemini tool call against the live Omarchy desktop. */
+export async function executeVoiceTool(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: ToolExecContext,
+): Promise<Record<string, unknown>> {
+  const d = desk();
+  const { output } = d.session;
+  const extent = `extent ${output.width} ${output.height}`;
+
+  switch (name) {
+    case "take_screenshot": {
+      d.onAction("Capturing screen");
+      const frame = await captureScreenFrame();
+      ctx.sendVisualFrame(frame);
+      return {
+        ok: true,
+        screen: { width: frame.logicalWidth, height: frame.logicalHeight },
+        theme: d.session.theme.id,
+        ...listWindowsSnapshot(),
+      };
+    }
+
+    case "take_screenshot_file": {
+      d.onAction("Capturing screen");
+      const requested = typeof args.path === "string" ? args.path : undefined;
+      const saved = await captureScreenPngFile(requested);
+      return {
+        ok: true,
+        path: saved.path,
+        screen: { width: saved.logicalWidth, height: saved.logicalHeight },
+        theme: d.session.theme.id,
+        ...listWindowsSnapshot(),
+      };
+    }
+
+    case "mouse_click": {
+      const x = clampCoord(args.x, output.width, output.width / 2);
+      const y = clampCoord(args.y, output.height, output.height / 2);
+      const button = typeof args.button === "string" && ["left", "right", "middle"].includes(args.button) ? args.button : "left";
+      const dbl = Boolean(args.double);
+      d.onAction(`${dbl ? "Double-clicking" : "Clicking"} (${x}, ${y})`, { x, y });
+      const lines = [extent, `glide ${x} ${y} 110`, `click ${button}`];
+      if (dbl) lines.push("sleep 45", `click ${button}`);
+      await drive(lines);
+      return { ok: true, x, y, button, double: dbl };
+    }
+
+    case "mouse_move": {
+      const x = clampCoord(args.x, output.width, output.width / 2);
+      const y = clampCoord(args.y, output.height, output.height / 2);
+      d.onAction(`Moving to (${x}, ${y})`, { x, y });
+      await drive([extent, `glide ${x} ${y} 140`]);
+      return { ok: true, x, y };
+    }
+
+    case "mouse_drag": {
+      const fx = clampCoord(args.from_x, output.width, output.width / 2);
+      const fy = clampCoord(args.from_y, output.height, output.height / 2);
+      const tx = clampCoord(args.to_x, output.width, output.width / 2);
+      const ty = clampCoord(args.to_y, output.height, output.height / 2);
+      const button = typeof args.button === "string" && ["left", "right", "middle"].includes(args.button) ? args.button : "left";
+      d.onAction(`Dragging (${fx},${fy}) → (${tx},${ty})`, { x: tx, y: ty });
+      await drive([extent, `glide ${fx} ${fy} 90`, `down ${button}`, `glide ${tx} ${ty} 220`, `up ${button}`]);
+      return { ok: true, from: { x: fx, y: fy }, to: { x: tx, y: ty } };
+    }
+
+    case "mouse_scroll": {
+      const x = clampCoord(args.x, output.width, output.width / 2);
+      const y = clampCoord(args.y, output.height, output.height / 2);
+      const steps = typeof args.steps === "number" && Number.isFinite(args.steps) ? Math.max(-20, Math.min(20, Math.round(args.steps))) : 3;
+      d.onAction(`Scrolling at (${x}, ${y})`, { x, y });
+      await drive([extent, `move ${x} ${y}`, `wheel ${steps}`]);
+      return { ok: true, x, y, steps };
+    }
+
+    case "type_text": {
+      const text = typeof args.text === "string" ? args.text : "";
+      const pressEnter = Boolean(args.press_enter);
+      d.onAction(`Typing "${text.slice(0, 24)}${text.length > 24 ? "…" : ""}"`);
+      const asciiOnly = /^[\x20-\x7e\r\n]*$/.test(text);
+      if (asciiOnly) {
+        const lines: string[] = [];
+        const parts = text.replaceAll("\r\n", "\n").split("\n");
+        parts.forEach((part, idx) => {
+          if (part.length > 0) lines.push(`type ${part}`);
+          if (idx < parts.length - 1) lines.push("key Return");
+        });
+        if (pressEnter) lines.push("key Return");
+        if (lines.length > 0) await drive(lines);
+      } else {
+        await copyData("text/plain", Buffer.from(text, "utf8"));
+        const lines = ["chord ctrl+v"];
+        if (pressEnter) lines.push("sleep 40", "key Return");
+        await drive(lines);
+      }
+      return { ok: true, length: text.length, pressEnter };
+    }
+
+    case "press_keys": {
+      const keys = typeof args.keys === "string" ? args.keys : "";
+      const cmd = normalizeChord(keys);
+      d.onAction(`Pressing ${keys}`);
+      await drive([cmd]);
+      return { ok: true, keys };
+    }
+
+    case "launch_app": {
+      const command = typeof args.command === "string" ? args.command.trim() : "";
+      if (!command) return { ok: false, error: "Command is empty" };
+      d.onAction(`Launching ${command.split(/\s+/)[0]}`);
+      if (/[|&;<>()$`"'\\]/.test(command)) {
+        launch(["/bin/sh", "-lc", command]);
+      } else {
+        const parts = command.split(/\s+/);
+        launch(parts);
+      }
+      return { ok: true, command };
+    }
+
+    case "manage_window": {
+      const action = String(args.action ?? "list").toLowerCase();
+      if (action === "list") {
+        d.onAction("Listing windows");
+        return { ok: true, ...listWindowsSnapshot() };
+      }
+      const target = resolveWindowId(args.id, args.query);
+      if (target === null) return { ok: false, error: "No matching window found" };
+      if (action === "focus") {
+        d.onAction(`Focusing window #${target}`);
+        d.meta.reveal(target);
+        focus(target);
+        return { ok: true, action: "focus", id: target };
+      }
+      if (action === "close") {
+        d.onAction(`Closing window #${target}`);
+        close(target);
+        return { ok: true, action: "close", id: target };
+      }
+      return { ok: false, error: `Unknown manage_window action: ${action}` };
+    }
+
+    case "switch_workspace": {
+      if (args.canvas) {
+        d.onAction("Toggling canvas view");
+        d.workspaces.toggleCanvas();
+        return { ok: true, canvas: !d.workspaces.canvas };
+      }
+      const ws = typeof args.workspace === "number" ? Math.max(1, Math.min(10, Math.round(args.workspace))) : null;
+      if (ws === null) return { ok: false, error: "Specify workspace (1..10) or canvas: true" };
+      d.onAction(`Switching to workspace ${ws}`);
+      d.workspaces.go(ws);
+      return { ok: true, workspace: ws };
+    }
+
+    case "control_system": {
+      const changed: string[] = [];
+      if (typeof args.volume === "number" && Number.isFinite(args.volume)) {
+        const v = Math.max(0, Math.min(100, Math.round(args.volume)));
+        setOutputVolume(v / 100, true);
+        flashLevel("volume");
+        changed.push(`volume ${v}%`);
+      }
+      if (typeof args.muted === "boolean") {
+        setOutputMuted(args.muted, d.volumeMuted);
+        flashLevel("volume");
+        changed.push(args.muted ? "muted" : "unmuted");
+      }
+      if (typeof args.brightness === "number" && Number.isFinite(args.brightness)) {
+        const b = Math.max(0, Math.min(100, Math.round(args.brightness)));
+        setDisplayBrightness(b);
+        flashLevel("brightness");
+        changed.push(`brightness ${b}%`);
+      }
+      if (typeof args.night_light === "boolean") {
+        d.session.setNight({ ...d.session.night, on: args.night_light });
+        changed.push(`night light ${args.night_light ? "on" : "off"}`);
+      }
+      if (typeof args.theme === "string" && args.theme.trim() !== "") {
+        const q = args.theme.trim().toLowerCase();
+        const found = themes.find((t) => t.id.toLowerCase() === q || t.name.toLowerCase() === q || t.name.toLowerCase().includes(q));
+        if (found) {
+          d.session.setTheme(found.id);
+          changed.push(`theme ${found.name}`);
+        } else {
+          return { ok: false, error: `Unknown theme "${args.theme}". Available sample: ${themes.slice(0, 8).map((t) => t.id).join(", ")}` };
+        }
+      }
+      if (args.lock === true) {
+        changed.push("locked");
+        setTimeout(() => lockSession(), 150);
+      }
+      d.onAction(changed.length ? changed.join(" · ") : "System updated");
+      return { ok: true, changed };
+    }
+
+    case "run_shell": {
+      const command = typeof args.command === "string" ? args.command.trim() : "";
+      if (!command) return { ok: false, error: "Command is empty" };
+      const timeout = typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms) ? Math.min(60000, Math.max(500, args.timeout_ms)) : 25000;
+      d.onAction(`Running: ${command.slice(0, 26)}${command.length > 26 ? "…" : ""}`);
+      const res = await runBash(command, timeout);
+      return { ok: res.exitCode === 0, ...res };
+    }
+
+    case "clipboard": {
+      const action = String(args.action ?? "read").toLowerCase();
+      if (action === "write") {
+        const text = typeof args.text === "string" ? args.text : "";
+        d.onAction("Copied to clipboard");
+        await copyData("text/plain", Buffer.from(text, "utf8"));
+        return { ok: true, action: "write", bytes: text.length };
+      }
+      d.onAction("Reading clipboard");
+      const text = await readClipboard();
+      return { ok: true, action: "read", text };
+    }
+
+    case "close_voice_assistant": {
+      d.onAction("Closing voice assistant");
+      setTimeout(() => d.onCloseAssistant(), 1400);
+      return { ok: true };
+    }
+
+    default:
+      return { ok: false, error: `Unknown tool: ${name}` };
+  }
+}
+
+export function voiceDeskOutputSync() {
+  return useOutputVolume();
+}
+
+/**
+ * Starts a local Unix domain socket bridge allowing `agy` (via voiceCtl.mjs)
+ * to invoke `executeVoiceTool` asynchronously for full computer control.
+ */
+export function startVoiceControlServer(): { socketPath: string; stop: () => void } {
+  const dir = process.env.XDG_RUNTIME_DIR ?? tmpdir();
+  const socketPath = join(dir, `omarchy-voice-ctl-${process.pid}-${Date.now()}.sock`);
+  try {
+    unlinkSync(socketPath);
+  } catch {
+    // ignore missing file
+  }
+
+  const server: Server = createServer((conn) => {
+    let buf = "";
+    conn.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        nl = buf.indexOf("\n");
+        if (!line) continue;
+        void (async () => {
+          try {
+            const req = JSON.parse(line) as { name?: string; args?: Record<string, unknown> };
+            const res = await executeVoiceTool(req.name ?? "", req.args ?? {}, { sendVisualFrame: () => {} });
+            if (!conn.destroyed) conn.write(JSON.stringify(res) + "\n");
+          } catch (err) {
+            if (!conn.destroyed) {
+              conn.write(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) + "\n");
+            }
+          }
+        })();
+      }
+    });
+    conn.on("error", () => {});
+  });
+
+  server.listen(socketPath, () => {
+    try {
+      chmodSync(socketPath, 0o600);
+    } catch {
+      // ignore chmod errors
+    }
+  });
+
+  return {
+    socketPath,
+    stop: () => {
+      try {
+        server.close();
+      } catch {
+        // ignore
+      }
+      try {
+        unlinkSync(socketPath);
+      } catch {
+        // ignore
+      }
+    },
+  };
+}

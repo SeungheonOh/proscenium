@@ -13,6 +13,7 @@ import { layoutInfo, type Layout } from "../layouts.js";
 import { lockSession } from "../Lock.js";
 import type { SessionValue } from "../session.js";
 import type { Look } from "../style.js";
+import { openVoice } from "../system/voice.js";
 import { glyph } from "../ui.js";
 
 /** What an entry's actions and conditions are given. */
@@ -148,6 +149,14 @@ export const root: Entry = {
       icon: glyph.apps,
       aliases: ["app", "applications"],
       run: (context) => context.session.open({ kind: "launcher", mode: "apps" }),
+    },
+    {
+      id: "voice",
+      label: "Voice Assistant",
+      icon: glyph.microphone,
+      aliases: ["voice", "gemini", "assistant", "ai", "speak", "talk"],
+      description: "Live voice assistant with reactive shader and computer control",
+      run: then(() => openVoice()),
     },
     {
       id: "appearance",

@@ -1,0 +1,789 @@
+/**
+ * Voice Assistant state store and Gemini Live API bidirectional WebSocket client.
+ */
+
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { useSyncExternalStore } from "react";
+import { createProcessStore } from "./store.js";
+import { MicStream, SpeakerStream, type Bands, type SpectralFrame } from "./voiceAudio.js";
+import { captureScreenFrame, captureScreenPngFile, executeVoiceTool, voiceToolDeclarations } from "./voiceTools.js";
+import { hasAgyCli, UltraVoiceSession } from "./voiceUltra.js";
+
+export type VoicePhase =
+  | "closed"
+  | "needs_key"
+  | "connecting"
+  | "listening"
+  | "thinking"
+  | "speaking"
+  | "acting"
+  | "demo"
+  | "error";
+
+export type VoiceBackend = "ultra" | "live";
+
+export const voiceNames = ["Aoede", "Puck", "Kore", "Fenrir", "Charon", "Zephyr"] as const;
+export type VoiceName = (typeof voiceNames)[number];
+
+export interface VoiceAction {
+  id: number;
+  label: string;
+  at: number;
+}
+
+export interface VoiceState {
+  open: boolean;
+  backend: VoiceBackend;
+  ultraAvailable: boolean;
+  phase: VoicePhase;
+  muted: boolean;
+  visionLive: boolean;
+  voiceName: VoiceName;
+  model: string;
+  hasKey: boolean;
+  editingKey: boolean;
+  level: number;
+  bands: Bands;
+  userTranscript: string;
+  assistantTranscript: string;
+  activeTool: string | null;
+  recentActions: readonly VoiceAction[];
+  actionRipple: { serial: number; x: number; y: number } | null;
+  error: string | null;
+}
+
+const configDir = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "proscenium");
+const keyFile = join(configDir, "gemini-key");
+const prefsFile = join(configDir, "voice.json");
+const envFile = join(configDir, "env");
+
+const defaultModel =
+  process.env.OMARCHY_GEMINI_VOICE_MODEL ??
+  process.env.GEMINI_LIVE_MODEL ??
+  "models/gemini-2.5-flash-native-audio-preview-12-2025";
+
+const systemInstruction = `You are Omarchy's built-in voice assistant on a Linux Wayland desktop running Proscenium.
+You can see the screen, move and click the mouse, type text, press keyboard shortcuts, manage windows and workspaces, adjust volume/brightness/theme, and run bash commands.
+
+Guidelines:
+- Keep spoken answers concise, natural, and clear — you are speaking out loud.
+- When asked to inspect or interact with visual UI on screen, call take_screenshot first to see exact coordinates and open windows.
+- Coordinates for mouse_click, mouse_move, mouse_drag, and mouse_scroll are in logical screen pixels with (0, 0) at the top-left corner.
+- For system tasks, git/file checks, or launching CLI workflows, prefer run_shell when faster and cleaner than clicking.
+- Report briefly what you did once finished, rather than narrating every intermediate tool parameter.`;
+
+const ultraDetected = hasAgyCli();
+
+function readSavedPrefs(): { voiceName: VoiceName; backend: VoiceBackend } {
+  let voiceName: VoiceName = "Aoede";
+  let backend: VoiceBackend = ultraDetected ? "ultra" : "live";
+  try {
+    const parsed = JSON.parse(readFileSync(prefsFile, "utf8")) as { voiceName?: string; backend?: string };
+    if (parsed.voiceName && (voiceNames as readonly string[]).includes(parsed.voiceName)) {
+      voiceName = parsed.voiceName as VoiceName;
+    }
+    if (parsed.backend === "live" || (parsed.backend === "ultra" && ultraDetected)) {
+      backend = parsed.backend;
+    }
+  } catch {
+    // ignore missing/corrupt prefs
+  }
+  return { voiceName, backend };
+}
+
+function writeSavedPrefs(voiceName: VoiceName, backend: VoiceBackend): void {
+  try {
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    writeFileSync(prefsFile, JSON.stringify({ voiceName, backend }, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // ignore write failures
+  }
+}
+
+export function loadGeminiApiKey(): string | null {
+  const fromEnv = (process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY ?? "").trim();
+  if (fromEnv) return fromEnv;
+
+  try {
+    if (existsSync(keyFile)) {
+      const saved = readFileSync(keyFile, "utf8").trim();
+      if (saved) return saved;
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    if (existsSync(envFile)) {
+      const raw = readFileSync(envFile, "utf8");
+      const match = raw.match(/^(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY)=["']?([^\s"'#]+)["']?/m);
+      if (match?.[1]) return match[1].trim();
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function saveGeminiApiKey(key: string): void {
+  const clean = key.trim();
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  writeFileSync(keyFile, clean + "\n", { mode: 0o600 });
+  try {
+    chmodSync(keyFile, 0o600);
+  } catch {
+    // ignore
+  }
+  const cur = voiceStore.get();
+  const nextBackend: VoiceBackend = clean.length > 0 ? "live" : cur.backend;
+  if (clean.length > 0 && cur.backend !== "live") {
+    writeSavedPrefs(cur.voiceName, "live");
+  }
+  voiceStore.update({ hasKey: clean.length > 0, editingKey: false, backend: nextBackend });
+  if (clean && voiceStore.get().open) {
+    connectGeminiLive();
+  }
+}
+
+const initialPrefs = readSavedPrefs();
+
+const voiceStore = createProcessStore<VoiceState>("omarchyVoiceState", {
+  open: false,
+  backend: initialPrefs.backend,
+  ultraAvailable: ultraDetected,
+  phase: "closed",
+  muted: false,
+  visionLive: false,
+  voiceName: initialPrefs.voiceName,
+  model: defaultModel,
+  hasKey: loadGeminiApiKey() !== null,
+  editingKey: false,
+  level: 0,
+  bands: [0, 0, 0, 0],
+  userTranscript: "",
+  assistantTranscript: "",
+  activeTool: null,
+  recentActions: [],
+  actionRipple: null,
+  error: null,
+});
+
+export function useVoice(): VoiceState {
+  return voiceStore.useStore();
+}
+
+export function useVoiceOpen(): boolean {
+  return useSyncExternalStore(voiceStore.subscribe, () => voiceStore.get().open);
+}
+
+interface VoiceRuntime {
+  ws: WebSocket | null;
+  mic: MicStream | null;
+  speaker: SpeakerStream | null;
+  ultra: UltraVoiceSession | null;
+  visionTimer: ReturnType<typeof setInterval> | null;
+  demoTimer: ReturnType<typeof setInterval> | null;
+  turnTimer: ReturnType<typeof setTimeout> | null;
+  turnDone: boolean;
+  actionSeq: number;
+  rippleSeq: number;
+  awaitingNewUserTurn: boolean;
+  awaitingNewAssistantTurn: boolean;
+  sessionGen: number;
+}
+
+const runtime = ((globalThis as { omarchyVoiceRuntime?: VoiceRuntime }).omarchyVoiceRuntime ??= {
+  ws: null,
+  mic: null,
+  speaker: null,
+  ultra: null,
+  visionTimer: null,
+  demoTimer: null,
+  turnTimer: null,
+  turnDone: true,
+  actionSeq: 0,
+  rippleSeq: 0,
+  awaitingNewUserTurn: true,
+  awaitingNewAssistantTurn: true,
+  sessionGen: 0,
+});
+
+export function recordVoiceAction(label: string, point?: { x: number; y: number }): void {
+  const id = ++runtime.actionSeq;
+  const current = voiceStore.get();
+  const nextActions = [{ id, label, at: Date.now() }, ...current.recentActions].slice(0, 3);
+  voiceStore.update({
+    recentActions: nextActions,
+    ...(point ? { actionRipple: { serial: ++runtime.rippleSeq, x: point.x, y: point.y } } : {}),
+  });
+}
+
+function stopVisionTimer(): void {
+  if (runtime.visionTimer) {
+    clearInterval(runtime.visionTimer);
+    runtime.visionTimer = null;
+  }
+}
+
+function stopDemoTimer(): void {
+  if (runtime.demoTimer) {
+    clearInterval(runtime.demoTimer);
+    runtime.demoTimer = null;
+  }
+}
+
+function stopStreams(): void {
+  stopVisionTimer();
+  stopDemoTimer();
+  if (runtime.turnTimer) {
+    clearTimeout(runtime.turnTimer);
+    runtime.turnTimer = null;
+  }
+  runtime.ultra?.stop();
+  runtime.ultra = null;
+  runtime.mic?.stop();
+  runtime.mic = null;
+  runtime.speaker?.stop();
+  runtime.speaker = null;
+  if (runtime.ws) {
+    const ws = runtime.ws;
+    runtime.ws = null;
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function sendJson(payload: unknown): void {
+  const ws = runtime.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify(payload));
+  } catch {
+    // ignore send on closing socket
+  }
+}
+
+async function decodeWsData(data: unknown): Promise<string | null> {
+  if (typeof data === "string") return data;
+  if (Buffer.isBuffer(data)) return data.toString("utf8");
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString("utf8");
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    return Buffer.from(await data.arrayBuffer()).toString("utf8");
+  }
+  return null;
+}
+
+function publishSpectral(frame: SpectralFrame): void {
+  voiceStore.update({ level: frame.level, bands: frame.bands });
+}
+
+function startSyntheticDemoWave(phase: VoicePhase, label?: string): void {
+  stopDemoTimer();
+  let t = 0;
+  if (phase === "acting") {
+    recordVoiceAction(label ?? "Clicking (640, 360)", { x: 640, y: 360 });
+  }
+  voiceStore.update({
+    open: true,
+    phase,
+    muted: false,
+    editingKey: false,
+    error: null,
+    userTranscript: phase === "speaking" || phase === "acting" ? "Open a terminal and check system load." : "Say something to see the shader react…",
+    assistantTranscript:
+      phase === "speaking"
+        ? "Launching Foot terminal now and checking CPU and memory load for you."
+        : phase === "acting"
+          ? "Clicking target control and running command…"
+          : "",
+    activeTool: phase === "acting" ? "Clicking (640, 360)" : null,
+  });
+
+  runtime.demoTimer = setInterval(() => {
+    t += 0.14;
+    const base = phase === "listening" ? 0.34 : phase === "thinking" ? 0.48 : 0.72;
+    const level = Math.min(1, Math.max(0.12, base + 0.22 * Math.sin(t * 2.1) + 0.1 * Math.cos(t * 3.7)));
+    const bands: Bands = [
+      Math.min(1, Math.max(0.08, 0.55 + 0.38 * Math.sin(t * 1.9))),
+      Math.min(1, Math.max(0.08, 0.5 + 0.42 * Math.cos(t * 2.7 + 0.8))),
+      Math.min(1, Math.max(0.08, 0.45 + 0.4 * Math.sin(t * 3.8 + 1.6))),
+      Math.min(1, Math.max(0.08, 0.35 + 0.38 * Math.cos(t * 5.1 + 2.1))),
+    ];
+    publishSpectral({ level, bands });
+  }, 50);
+}
+
+/** Starts local live microphone shader visualizer mode (no Gemini API key needed). */
+export function startVoiceDemo(): void {
+  stopStreams();
+  const gen = ++runtime.sessionGen;
+  voiceStore.update({
+    open: true,
+    phase: "demo",
+    muted: false,
+    editingKey: false,
+    error: null,
+    activeTool: null,
+    userTranscript: "Mic Visualizer Mode · Speak to test shader",
+    assistantTranscript: "",
+  });
+
+  runtime.mic = new MicStream({
+    onAudio: (_b64, spectral) => {
+      if (gen !== runtime.sessionGen) return;
+      publishSpectral(spectral);
+    },
+    onLevel: (spectral) => {
+      if (gen !== runtime.sessionGen) return;
+      publishSpectral(spectral);
+    },
+    onError: () => {
+      if (gen !== runtime.sessionGen) return;
+      startSyntheticDemoWave("demo");
+    },
+  });
+}
+
+function connectGeminiLive(): void {
+  const apiKey = loadGeminiApiKey();
+  if (!apiKey) {
+    stopStreams();
+    voiceStore.update({ open: true, phase: "needs_key", hasKey: false, editingKey: true, error: null });
+    return;
+  }
+
+  stopStreams();
+  const gen = ++runtime.sessionGen;
+  const state = voiceStore.get();
+  runtime.turnDone = true;
+  runtime.awaitingNewUserTurn = true;
+  runtime.awaitingNewAssistantTurn = true;
+
+  voiceStore.update({
+    open: true,
+    phase: "connecting",
+    hasKey: true,
+    editingKey: false,
+    error: null,
+    activeTool: null,
+    level: 0.12,
+    bands: [0.1, 0.1, 0.1, 0.1],
+  });
+
+  const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
+  const ws = new WebSocket(url);
+  runtime.ws = ws;
+
+  const speaker = new SpeakerStream({
+    onLevel: (spectral, active) => {
+      if (gen !== runtime.sessionGen) return;
+      publishSpectral(spectral);
+      const cur = voiceStore.get();
+      if (!active && cur.phase === "speaking" && runtime.turnDone) {
+        voiceStore.update({ phase: "listening" });
+      }
+    },
+    onError: (msg) => {
+      if (gen !== runtime.sessionGen) return;
+      voiceStore.update({ error: msg });
+    },
+  });
+  runtime.speaker = speaker;
+
+  ws.addEventListener("open", () => {
+    if (gen !== runtime.sessionGen) return;
+    sendJson({
+      setup: {
+        model: state.model,
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: voiceStore.get().voiceName,
+              },
+            },
+          },
+        },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        tools: [{ functionDeclarations: voiceToolDeclarations }],
+      },
+    });
+  });
+
+  ws.addEventListener("message", async (event) => {
+    if (gen !== runtime.sessionGen) return;
+    const raw = await decodeWsData(event.data);
+    if (!raw) return;
+
+    let msg: Record<string, any>;
+    try {
+      msg = JSON.parse(raw) as Record<string, any>;
+    } catch {
+      return;
+    }
+
+    if (msg.setupComplete !== undefined) {
+      voiceStore.update({ phase: "listening", error: null });
+      runtime.mic = new MicStream({
+        onAudio: (pcmBase64, spectral) => {
+          if (gen !== runtime.sessionGen) return;
+          if (!speaker.isActive() && voiceStore.get().phase !== "acting") {
+            publishSpectral(spectral);
+          }
+          sendJson({
+            realtimeInput: {
+              mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: pcmBase64 }],
+            },
+          });
+        },
+        onLevel: (spectral) => {
+          if (gen !== runtime.sessionGen) return;
+          if (!speaker.isActive()) publishSpectral(spectral);
+        },
+        onError: (err) => {
+          if (gen !== runtime.sessionGen) return;
+          voiceStore.update({ error: err });
+        },
+      });
+      if (voiceStore.get().muted) runtime.mic.setMuted(true);
+      if (voiceStore.get().visionLive) startVisionLoop();
+      return;
+    }
+
+    if (msg.error) {
+      const errMsg = typeof msg.error.message === "string" ? msg.error.message : JSON.stringify(msg.error);
+      stopStreams();
+      voiceStore.update({ phase: "error", error: errMsg });
+      return;
+    }
+
+    const sc = msg.serverContent;
+    if (sc) {
+      if (sc.interrupted) {
+        speaker.interrupt();
+        runtime.turnDone = true;
+        runtime.awaitingNewAssistantTurn = true;
+        if (voiceStore.get().phase === "speaking") {
+          voiceStore.update({ phase: "listening" });
+        }
+      }
+
+      if (typeof sc.inputTranscription?.text === "string" && sc.inputTranscription.text) {
+        const chunk = sc.inputTranscription.text;
+        const prev = runtime.awaitingNewUserTurn ? "" : voiceStore.get().userTranscript;
+        runtime.awaitingNewUserTurn = false;
+        runtime.awaitingNewAssistantTurn = true;
+        voiceStore.update({
+          userTranscript: (prev + chunk).slice(-240),
+          ...(voiceStore.get().phase === "listening" ? { phase: "thinking" } : {}),
+        });
+      }
+
+      if (typeof sc.outputTranscription?.text === "string" && sc.outputTranscription.text) {
+        const chunk = sc.outputTranscription.text;
+        const prev = runtime.awaitingNewAssistantTurn ? "" : voiceStore.get().assistantTranscript;
+        runtime.awaitingNewAssistantTurn = false;
+        voiceStore.update({ assistantTranscript: (prev + chunk).slice(-320) });
+      }
+
+      const parts = sc.modelTurn?.parts;
+      if (Array.isArray(parts)) {
+        for (const part of parts) {
+          const inline = part?.inlineData;
+          if (inline?.data && typeof inline.mimeType === "string" && inline.mimeType.startsWith("audio/pcm")) {
+            runtime.turnDone = false;
+            runtime.awaitingNewUserTurn = true;
+            if (voiceStore.get().phase !== "acting") {
+              voiceStore.update({ phase: "speaking" });
+            }
+            speaker.write(Buffer.from(inline.data, "base64"));
+          }
+        }
+      }
+
+      if (sc.turnComplete) {
+        runtime.turnDone = true;
+        runtime.awaitingNewUserTurn = true;
+        runtime.awaitingNewAssistantTurn = true;
+        if (!speaker.isActive() && voiceStore.get().phase === "speaking") {
+          voiceStore.update({ phase: "listening" });
+        }
+      }
+    }
+
+    const calls = msg.toolCall?.functionCalls;
+    if (Array.isArray(calls) && calls.length > 0) {
+      voiceStore.update({ phase: "acting", activeTool: calls.map((c: any) => c.name).join(", ") });
+      const responses: Array<{ id: string; name: string; response: { output: unknown } }> = [];
+      for (const call of calls) {
+        const name = String(call.name ?? "");
+        const id = String(call.id ?? name);
+        const args = (call.args && typeof call.args === "object" ? call.args : {}) as Record<string, unknown>;
+        voiceStore.update({ activeTool: name.replaceAll("_", " ") });
+        try {
+          const result = await executeVoiceTool(name, args, {
+            sendVisualFrame: (frame) => {
+              sendJson({
+                realtimeInput: {
+                  mediaChunks: [{ mimeType: frame.mimeType, data: frame.base64 }],
+                },
+              });
+            },
+          });
+          responses.push({ id, name, response: { output: result } });
+        } catch (err) {
+          responses.push({
+            id,
+            name,
+            response: { output: { ok: false, error: err instanceof Error ? err.message : String(err) } },
+          });
+        }
+      }
+      if (gen !== runtime.sessionGen) return;
+      sendJson({ toolResponse: { functionResponses: responses } });
+      voiceStore.update({
+        activeTool: null,
+        phase: speaker.isActive() ? "speaking" : "thinking",
+      });
+    }
+  });
+
+  ws.addEventListener("error", () => {
+    if (gen !== runtime.sessionGen) return;
+    const cur = voiceStore.get();
+    if (cur.open && cur.phase !== "closed") {
+      voiceStore.update({ phase: "error", error: "Connection error to Gemini Live API" });
+    }
+  });
+
+  ws.addEventListener("close", (event) => {
+    if (gen !== runtime.sessionGen) return;
+    stopStreams();
+    const cur = voiceStore.get();
+    if (cur.open && cur.phase !== "needs_key" && cur.phase !== "error") {
+      const reason = event.reason || (event.code !== 1000 ? `Disconnected (${event.code})` : "Session ended");
+      voiceStore.update({ phase: event.code === 1000 ? "listening" : "error", error: event.code === 1000 ? null : reason });
+    }
+  });
+}
+
+function startVisionLoop(): void {
+  stopVisionTimer();
+  runtime.visionTimer = setInterval(() => {
+    const cur = voiceStore.get();
+    if (!cur.open || !cur.visionLive || cur.phase === "acting" || runtime.ws?.readyState !== WebSocket.OPEN) return;
+    void captureScreenFrame()
+      .then((frame) => {
+        if (!voiceStore.get().open || runtime.ws?.readyState !== WebSocket.OPEN) return;
+        sendJson({
+          realtimeInput: {
+            mediaChunks: [{ mimeType: frame.mimeType, data: frame.base64 }],
+          },
+        });
+      })
+      .catch(() => {});
+  }, 3500);
+}
+
+function connectUltra(): void {
+  if (!hasAgyCli()) {
+    voiceStore.update({ open: true, backend: "live", ultraAvailable: false, phase: "needs_key", editingKey: true, error: "agy CLI not found." });
+    return;
+  }
+  stopStreams();
+  const gen = ++runtime.sessionGen;
+  const cur = voiceStore.get();
+  voiceStore.update({
+    open: true,
+    backend: "ultra",
+    phase: "listening",
+    editingKey: false,
+    error: null,
+    activeTool: null,
+    level: 0.08,
+    bands: [0.06, 0.06, 0.06, 0.06],
+  });
+
+  runtime.ultra = new UltraVoiceSession(cur.voiceName, {
+    onPhase: (phase, activeTool = null) => {
+      if (gen !== runtime.sessionGen) return;
+      voiceStore.update({ phase, activeTool: activeTool ?? null });
+    },
+    onSpectral: (frame) => {
+      if (gen !== runtime.sessionGen) return;
+      publishSpectral(frame);
+    },
+    onUserTranscript: (text) => {
+      if (gen !== runtime.sessionGen) return;
+      voiceStore.update({ userTranscript: text.slice(-240) });
+    },
+    onAssistantDelta: (text, reset) => {
+      if (gen !== runtime.sessionGen) return;
+      const next = reset ? text : voiceStore.get().assistantTranscript + text;
+      voiceStore.update({ assistantTranscript: next.slice(-360) });
+    },
+    onError: (msg) => {
+      if (gen !== runtime.sessionGen) return;
+      voiceStore.update({ error: msg });
+    },
+  });
+  if (cur.muted) runtime.ultra.setMuted(true);
+}
+
+/** Opens Voice Assistant Mode (connects via Google AI Ultra or Gemini Live API). */
+export function openVoice(): void {
+  const cur = voiceStore.get();
+  if (cur.open && cur.phase !== "closed" && cur.phase !== "error") return;
+  if (cur.backend === "ultra" && hasAgyCli()) {
+    connectUltra();
+  } else if (loadGeminiApiKey()) {
+    connectGeminiLive();
+  } else {
+    stopStreams();
+    voiceStore.update({
+      open: true,
+      phase: "needs_key",
+      hasKey: false,
+      editingKey: true,
+      error: null,
+    });
+  }
+}
+
+/** Disconnects audio & WebSocket cleanly and hides Voice Assistant Mode. */
+export function closeVoice(): void {
+  ++runtime.sessionGen;
+  stopStreams();
+  voiceStore.update({
+    open: false,
+    phase: "closed",
+    muted: false,
+    editingKey: false,
+    activeTool: null,
+    error: null,
+    level: 0,
+    bands: [0, 0, 0, 0],
+  });
+}
+
+export function toggleVoice(): void {
+  if (voiceStore.get().open) closeVoice();
+  else openVoice();
+}
+
+export function toggleVoiceMute(): void {
+  const cur = voiceStore.get();
+  if (!cur.open) return;
+  const muted = !cur.muted;
+  runtime.mic?.setMuted(muted);
+  runtime.ultra?.setMuted(muted);
+  voiceStore.update({
+    muted,
+    ...(muted ? { level: 0, bands: [0, 0, 0, 0] } : {}),
+  });
+}
+
+export function handleVoiceOrbPress(): void {
+  const cur = voiceStore.get();
+  if (!cur.open) return;
+  if (cur.phase === "needs_key") {
+    startVoiceDemo();
+    return;
+  }
+  if (cur.backend === "ultra" && runtime.ultra) {
+    const res = runtime.ultra.handleOrbAction();
+    if (res !== "toggle_mute") return;
+  }
+  toggleVoiceMute();
+}
+
+export function setVoiceBackend(backend: VoiceBackend): void {
+  const target: VoiceBackend = backend === "ultra" && !hasAgyCli() ? "live" : backend;
+  const cur = voiceStore.get();
+  writeSavedPrefs(cur.voiceName, target);
+  voiceStore.update({ backend: target, editingKey: false, error: null });
+  if (!cur.open) return;
+  if (target === "ultra") connectUltra();
+  else retryVoiceConnection();
+}
+
+export function toggleVoiceBackend(): void {
+  const cur = voiceStore.get();
+  if (cur.backend === "live" && hasAgyCli()) setVoiceBackend("ultra");
+  else setVoiceBackend("live");
+}
+
+export function toggleVisionLive(): void {
+  const cur = voiceStore.get();
+  const next = !cur.visionLive;
+  voiceStore.update({ visionLive: next });
+  if (cur.backend === "live") {
+    if (next) startVisionLoop();
+    else stopVisionTimer();
+  }
+}
+
+export async function sendVoiceSnapshot(): Promise<void> {
+  const cur = voiceStore.get();
+  if (!cur.open) return;
+  recordVoiceAction("Captured screen snapshot");
+  try {
+    if (cur.backend === "ultra" && runtime.ultra) {
+      const saved = await captureScreenPngFile();
+      runtime.ultra.sendTextTurn(`Look at my current screen (${saved.path}) and briefly summarize what you see.`);
+      return;
+    }
+    const frame = await captureScreenFrame();
+    if (runtime.ws?.readyState === WebSocket.OPEN) {
+      sendJson({
+        realtimeInput: {
+          mediaChunks: [{ mimeType: frame.mimeType, data: frame.base64 }],
+        },
+      });
+    }
+  } catch (err) {
+    voiceStore.update({ error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+export function cycleVoiceName(): void {
+  const cur = voiceStore.get();
+  const next = voiceNames[(voiceNames.indexOf(cur.voiceName) + 1) % voiceNames.length]!;
+  writeSavedPrefs(next, cur.backend);
+  voiceStore.update({ voiceName: next });
+  runtime.ultra?.setVoiceName(next);
+  if (cur.open && cur.backend === "live" && cur.phase !== "needs_key" && cur.phase !== "demo" && loadGeminiApiKey()) {
+    connectGeminiLive();
+  }
+}
+
+export function openVoiceKeyEditor(open = true): void {
+  voiceStore.update({ editingKey: open });
+}
+
+export function retryVoiceConnection(): void {
+  const cur = voiceStore.get();
+  if (cur.backend === "ultra" && hasAgyCli()) connectUltra();
+  else if (loadGeminiApiKey()) connectGeminiLive();
+  else voiceStore.update({ phase: "needs_key", editingKey: true, hasKey: false, error: null });
+}
+
+// Optional headless screenshot preview hook (OMARCHY_VOICE_DEMO=listening|thinking|speaking|acting|needs_key|demo)
+const demoEnv = process.env.OMARCHY_VOICE_DEMO as VoicePhase | undefined;
+if (demoEnv) {
+  setTimeout(() => {
+    if (demoEnv === "needs_key") {
+      voiceStore.update({ open: true, backend: "live", phase: "needs_key", editingKey: true, hasKey: false });
+    } else if (demoEnv === "listening" || demoEnv === "thinking" || demoEnv === "speaking" || demoEnv === "acting" || demoEnv === "demo") {
+      startSyntheticDemoWave(demoEnv);
+    }
+  }, 180);
+}

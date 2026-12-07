@@ -15,6 +15,7 @@ import { useKept } from "../system/kept.js";
 import { setOutputMuted, setOutputVolume, useOutputVolume } from "../system/levels.js";
 import { useNetwork } from "../system/network.js";
 import { useUsage } from "../system/usage.js";
+import { openVoice, toggleVoice, toggleVoiceMute, useVoice } from "../system/voice.js";
 import { floatingAppId, openTerminal } from "../terminal.js";
 import { batteryGlyphs, chargingGlyphs, type GlyphName } from "../ui.js";
 import { BarContext, BarIcon, BarLabel, faded, Item, textWidth } from "./primitives.js";
@@ -25,7 +26,7 @@ export interface StatusProps {
   center?: number;
 }
 
-export type StatusId = "activity" | "remote" | "center" | "agents" | "bluetooth" | "audio" | "network" | "battery";
+export type StatusId = "activity" | "remote" | "voice" | "center" | "agents" | "bluetooth" | "audio" | "network" | "battery";
 
 export interface StatusVisibilityContext {
   hasBattery: boolean;
@@ -317,6 +318,37 @@ export const AgentsItem = memo(function AgentsItem(place: StatusProps) {
   );
 });
 
+export const VoiceItem = memo(function VoiceItem(place: StatusProps) {
+  const look = useLook();
+  const voice = useVoice();
+  const { height } = useContext(BarContext);
+  const dot = look.px(4);
+  const middle = place.center ?? place.width / 2;
+  const activeDot = voice.phase === "error" ? look.color.red : voice.muted ? look.color.dim : voice.phase === "acting" ? look.color.green : look.color.accent;
+  return (
+    <Item
+      {...place}
+      open={voice.open}
+      onPress={toggleVoice}
+      onSecondaryPress={() => (voice.open ? toggleVoiceMute() : openVoice())}
+      tip={voice.open ? (voice.muted ? "Voice Assistant (Muted) · Super+Shift+V" : "Voice Assistant active · Super+Shift+V") : "Voice Assistant · Super+Shift+V"}
+    >
+      <BarIcon icon={voice.open && voice.muted ? "microphoneOff" : "microphone"} color={voice.open ? activeDot : undefined} />
+      {voice.open && (
+        <Rect
+          x={Math.round(middle + look.size.barIcon / 2 - dot / 2)}
+          y={Math.round(height / 2 - look.size.barIcon / 2 - dot / 2)}
+          width={dot}
+          height={dot}
+          fill={activeDot}
+          interactive={false}
+          transition={{ fill: look.motion.control }}
+        />
+      )}
+    </Item>
+  );
+});
+
 export const CenterItem = memo(function CenterItem(place: StatusProps) {
   const { toggle } = useSession();
   const open = useSurfaceIs((surface) => surface?.kind === "center");
@@ -340,6 +372,11 @@ export const statusSpecs: readonly StatusSpec[] = [
     popupId: "remote",
     visible: ({ attachable, remoteViewers }) => attachable || remoteViewers > 0,
     render: (place) => <RemoteItem key="remote" {...place} />,
+  },
+  {
+    id: "voice",
+    priority: 5,
+    render: (place) => <VoiceItem key="voice" {...place} />,
   },
   {
     id: "center",

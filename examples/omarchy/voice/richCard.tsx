@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import DOMPurify from "dompurify";
 import katex from "katex";
 import "katex/dist/katex.min.css";
@@ -202,7 +202,9 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 2px 2px 4px;
+  padding: 4px 6px 6px;
+  color: var(--vc-text);
+  font-family: var(--vc-font), "Noto Sans", system-ui, -apple-system, sans-serif;
 }
 .vc-card {
   display: flex;
@@ -239,9 +241,15 @@ html, body, #root {
 .katex-display {
   margin: 0.25em 0 !important;
 }
+.vc-body {
+  color: var(--vc-text);
+  font-family: var(--vc-font), "Noto Sans", system-ui, -apple-system, sans-serif;
+}
 .vc-body > :first-child { margin-top: 0; }
 .vc-body > :last-child { margin-bottom: 0; }
-.vc-body p { margin: 0 0 6px; }
+.vc-body p { margin: 0 0 6px; color: var(--vc-text); }
+.vc-body strong, .vc-body b { color: var(--vc-bright); font-weight: 600; }
+.vc-body a { color: var(--vc-accent); }
 .vc-body h1, .vc-body h2, .vc-body h3 {
   margin: 6px 0 4px;
   color: var(--vc-bright);
@@ -336,17 +344,21 @@ export default function RichCardPage({ cards = [], theme }: RichCardPageProps) {
     [cards],
   );
 
-  const cssVars = {
-    "--vc-text": palette.text,
-    "--vc-bright": palette.bright,
-    "--vc-dim": palette.dim,
-    "--vc-faint": palette.faint,
-    "--vc-accent": palette.accent,
-    "--vc-border": palette.border,
-    "--vc-surface": palette.surface,
-    "--vc-code-bg": palette.codeBg,
-    "--vc-font": JSON.stringify(palette.font),
-  } as CSSProperties;
+  const rootCss = useMemo(
+    () => `:root {
+  color-scheme: ${palette.mode};
+  --vc-text: ${palette.text};
+  --vc-bright: ${palette.bright};
+  --vc-dim: ${palette.dim};
+  --vc-faint: ${palette.faint};
+  --vc-accent: ${palette.accent};
+  --vc-border: ${palette.border};
+  --vc-surface: ${palette.surface};
+  --vc-code-bg: ${palette.codeBg};
+  --vc-font: ${JSON.stringify(palette.font)};
+}`,
+    [palette],
+  );
 
   useEffect(() => {
     const root = stackRef.current;
@@ -400,8 +412,8 @@ export default function RichCardPage({ cards = [], theme }: RichCardPageProps) {
   }, [rendered, palette.mode]);
 
   return (
-    <div ref={stackRef} className="vc-stack" style={cssVars}>
-      <style>{pageStyles}</style>
+    <div ref={stackRef} className="vc-stack">
+      <style>{rootCss + "\n" + pageStyles}</style>
       {rendered.map(({ card, html }) => (
         <div key={card.id} className="vc-card">
           {card.title && cards.length > 1 && <div className="vc-title">{card.title}</div>}

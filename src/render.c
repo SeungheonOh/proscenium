@@ -76,6 +76,7 @@ static const char texture_prelude[] =
     "uniform vec4 u_mask;\n"
     "uniform float u_mask_radius;\n"
     "uniform float u_mask_clip;\n"
+    "uniform vec4 u_cut;\n"
     "uniform float pixel;\n"
     "uniform vec2 u_filter_x;\n"
     "uniform vec2 u_filter_y;\n"
@@ -116,10 +117,14 @@ static const char texture_main[] =
     "  float coverage = 1.0;\n"
     "  vec2 half_size = u_mask.zw * 0.5;\n"
     "  vec2 point = v_local - u_mask.xy - half_size;\n"
-    "  if (u_mask_clip > 0.5 ||\n"
-    "      (u_mask_radius > 0.0 && abs(point.x) <= half_size.x && abs(point.y) <= half_size.y)) {\n"
+    "  if (u_mask_radius > 0.0 && abs(point.x) <= half_size.x && abs(point.y) <= half_size.y) {\n"
     "    float corner = min(u_mask_radius, min(half_size.x, half_size.y));\n"
     "    coverage = clamp(0.5 - stage_box_distance(point, half_size, corner) / pixel, 0.0, 1.0);\n"
+    "  }\n"
+    "  if (u_mask_clip > 0.5) {\n"
+    "    vec2 cut_half = u_cut.zw * 0.5;\n"
+    "    vec2 cut_point = v_local - u_cut.xy - cut_half;\n"
+    "    coverage *= clamp(0.5 - stage_box_distance(cut_point, cut_half, 0.0) / pixel, 0.0, 1.0);\n"
     "  }\n"
     "  gl_FragColor = color * (u_opacity * coverage * stage_round_clip());\n"
     "}\n";
@@ -364,6 +369,7 @@ enum uniform {
     U_MASK,
     U_MASK_RADIUS,
     U_MASK_CLIP,
+    U_CUT,
     U_FILTER_X,
     U_FILTER_Y,
     U_TAPS,
@@ -405,6 +411,7 @@ static const char *const uniform_names[UNIFORM_COUNT] = {
     [U_MASK] = "u_mask",
     [U_MASK_RADIUS] = "u_mask_radius",
     [U_MASK_CLIP] = "u_mask_clip",
+    [U_CUT] = "u_cut",
     [U_FILTER_X] = "u_filter_x",
     [U_FILTER_Y] = "u_filter_y",
     [U_TAPS] = "u_taps",
@@ -1956,6 +1963,7 @@ static bool draw_texture(struct renderer *renderer, const struct render_texture 
     set_4f(p, U_MASK, draw->mask.x, draw->mask.y, draw->mask.width, draw->mask.height);
     set_1f(p, U_MASK_RADIUS, draw->radius);
     set_1f(p, U_MASK_CLIP, draw->clip ? 1 : 0);
+    if (draw->clip) set_4f(p, U_CUT, draw->cut.x, draw->cut.y, draw->cut.width, draw->cut.height);
     set_1f(p, U_PIXEL, 1 / scale);
     if (filtered) set_shading(filtered, filter, 1 / scale);
     glBindTexture(target, name);
@@ -2155,6 +2163,14 @@ void render_drop_raster(struct renderer *renderer, uint64_t slot) {
     flush_batch(renderer);
     slot_remove(&renderer->rasters, slot);
     destroy_raster(raster);
+}
+
+void render_drop_filling(struct renderer *renderer, uint64_t slot) {
+    struct render_raster *raster = render_slot_raster(renderer, slot);
+    if (!raster || !raster->filling) return;
+    flush_batch(renderer);
+    gl_delete_texture(raster->filling);
+    raster->filling = 0;
 }
 
 void render_draw_raster(struct renderer *renderer, const struct render_raster *raster,

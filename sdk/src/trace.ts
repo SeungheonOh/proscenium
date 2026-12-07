@@ -13,6 +13,13 @@ export function monotonic(): number {
   return Number(process.hrtime.bigint()) / 1e9;
 }
 
+/**
+ * PROSCENIUM_TRACE_ANIM=1, as the compositor reads it: the director logs when it reads each
+ * event, when its handlers have run, and when each commit renders and is sent, on the same
+ * clock as the compositor's trace, so one input can be followed from the device to the frame.
+ */
+export const traceMotion = process.env.PROSCENIUM_TRACE_ANIM === "1";
+
 export function trace(message: string, at = monotonic()): void {
   console.error(`[stage] trace: ${message} at=${at.toFixed(4)}`);
 }

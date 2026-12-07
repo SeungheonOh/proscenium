@@ -397,6 +397,59 @@ static bool flip_pending(struct output *output) {
     return !output->timed && output->wlr_output->enabled && output->wlr_output->frame_pending;
 }
 
+/*
+ * Opt-in frame starts, for latency (each off unless set; neither touches commits):
+ *
+ * PROSCENIUM_LATE_START=1: with a render thread, frames are started as they are without one,
+ * one at a time once the flip before is done and, while they follow flips, as late as still
+ * meets the next vblank by what starting to drawn took lately (draw_cost). A frame then shows
+ * what came in up to just before its vblank, rather than what there was at the flip a refresh
+ * before. Only while that fits a refresh: a frame that takes longer is pipelined as before,
+ * so a heavy scene keeps its rate.
+ *
+ * PROSCENIUM_ONE_FRAME=1: with a render thread, a frame starts only once the one before it
+ * is committed, never while it draws: what arrives meanwhile goes into the next frame built
+ * rather than wait behind one built a moment before it.
+ */
+static int frame_setting(const char *name) {
+    const char *value = getenv(name);
+    return value && *value == '1';
+}
+
+static bool late_start_set(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = frame_setting("PROSCENIUM_LATE_START");
+        if (on)
+            wlr_log(WLR_INFO, "frames start late with a render thread (PROSCENIUM_LATE_START)");
+    }
+    return on;
+}
+
+static bool one_frame_set(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = frame_setting("PROSCENIUM_ONE_FRAME");
+        if (on)
+            wlr_log(WLR_INFO, "one frame at a time with a render thread (PROSCENIUM_ONE_FRAME)");
+    }
+    return on;
+}
+
+static int64_t refresh_nanoseconds(struct output *output);
+
+/* Nanoseconds before its vblank a frame starts when it starts late. */
+static int64_t frame_lead(struct output *output) {
+    int64_t cost = output->server->render_thread ? output->draw_cost : output->frame_cost;
+    return cost + output->gpu_cost + FRAME_MARGIN;
+}
+
+/* Whether OUTPUT's frames start late with a render thread: set, and a frame fits a refresh. */
+static bool starts_late(struct output *output) {
+    return output->server->render_thread && late_start_set() &&
+           frame_lead(output) < refresh_nanoseconds(output);
+}
+
 /* Whether another frame may start building. Without a render thread, one at a time once
  * the flip before it is done; with one, also while the frame before it still draws, but
  * never while a finished one waits for its flip, which would only add latency. A failed
@@ -404,7 +457,9 @@ static bool flip_pending(struct output *output) {
  * presented sets when the motion starts (frame_late), which the next frame shows. */
 static bool can_start(struct output *output) {
     if (output->retrying || output->closing) return false;
-    if (!output->server->render_thread) return !flip_pending(output) && !output->frame_count;
+    if (!output->server->render_thread || starts_late(output))
+        return !flip_pending(output) && !output->frame_count;
+    if (one_frame_set()) return !output->frame_count;
     return !output->frame_count ||
            (output->frame_count == 1 && !output->frames[0].finished &&
             !display_frame_began(output->frames[0].frame));
@@ -446,10 +501,10 @@ static int frame_delay(struct output *output) {
     output->target_vblank = 0;
     output->streak = following ? output->streak + 1 : 0;
     /* With a render thread, frames start once the one before has its buffer: pacing a
-     * start would only delay the frame after. */
-    if (output->server->render_thread) return 0;
+     * start would only delay the frame after; unless they start late. */
+    if (output->server->render_thread && !starts_late(output)) return 0;
     if (output->streak < PACED_AFTER) return 0;
-    int64_t lead = output->frame_cost + output->gpu_cost + FRAME_MARGIN;
+    int64_t lead = frame_lead(output);
     /* Flip events report the vblank just presented a moment ahead of now. */
     int64_t next = output->vblank + output->refresh;
     /* Negative when the frame may miss NEXT; waiting for the one after would halve
@@ -590,6 +645,29 @@ static void start_on_beat(struct output *output) {
     }
     render_frame(output);
     output->on_beat = false;
+}
+
+/* The moment (now_nanoseconds' clock) by which the loop must be free again for OUTPUT's next
+ * frame to show on time: a drawn frame waiting for the coming flip is committed at it, one
+ * drawing without a flip to wait for is committed as soon as drawn; else the frame wanted
+ * next must start, and be drawn, before the vblank it can make. Far ahead when no frame is
+ * wanted. It only reads the frames' state, and changes nothing about when they go. */
+int64_t output_free_until(struct output *output) {
+    int64_t now = now_nanoseconds();
+    if (!output->wlr_output->enabled || output->closing) return INT64_MAX;
+    if (output->building) return now;
+    int64_t refresh = refresh_nanoseconds(output);
+    /* The coming flip (or beat): a whole number of refreshes after the last one seen. */
+    int64_t last = output->timed ? output->beat : output->vblank ? output->vblank : output->flipped;
+    int64_t flip = now + refresh;
+    if (last > 0 && now >= last && now - last < 4 * refresh)
+        flip = last + ((now - last) / refresh + 1) * refresh;
+    if (output->frame_count) return flip_pending(output) ? flip : now;
+    if (!output->frame_requested && !output->next_frame) return INT64_MAX;
+    /* On its beat a frame starts at the beat itself. */
+    if (output->timed) return flip;
+    int64_t cost = output->frame_cost + output->gpu_cost + FRAME_MARGIN;
+    return (flip_pending(output) ? flip + refresh : flip) - cost;
 }
 
 /* Start the requested frame: at once, or as late as still meets the next vblank. */
@@ -843,8 +921,9 @@ static bool commit_frame(struct output *output) {
     int64_t started = pending->started, tried = pending->tried;
     if (trace_motion())
         wlr_log(WLR_INFO, "trace: frame %s sampled=%.4f started=%.4f build=%.1fms draw=%.1fms "
-                "committed=%.4f began=%.4f", output_name(output), pending->time, started / 1e9,
-                build_ms, draw_ms, output->committed / 1e9, display_frame_began(frame));
+                "committed=%.4f began=%.4f drawn=%.4f", output_name(output), pending->time,
+                started / 1e9, build_ms, draw_ms, output->committed / 1e9,
+                display_frame_began(frame), pending->drawn / 1e9);
     drop_frame(output);
     /* Its cost up to its first try: tries after it wait on the display, not on drawing. */
     int64_t cost = server->render_thread ? (int64_t)(MAX(build_ms, draw_ms) * 1e6)
@@ -882,8 +961,13 @@ static void commit_ready(struct output *output) {
 
 static void frame_finished(struct display_frame *frame, void *data) {
     struct output *output = data;
-    for (int i = 0; i < output->frame_count; i++)
-        if (output->frames[i].frame == frame) output->frames[i].finished = true;
+    for (int i = 0; i < output->frame_count; i++) {
+        if (output->frames[i].frame != frame) continue;
+        output->frames[i].finished = true;
+        output->frames[i].drawn = now_nanoseconds();
+        int64_t took = output->frames[i].drawn - output->frames[i].started;
+        output->draw_cost = MAX(took, MAX(output->draw_cost * 15 / 16, (int64_t)1000000));
+    }
     commit_ready(output);
     start_wanted(output);
 }
@@ -960,8 +1044,10 @@ static void handle_present(struct wl_listener *listener, void *data) {
         wlr_log(WLR_INFO, "trace: present %s at=%.4f vsync=%d", output_name(output), when / 1e9,
                 !!(event->flags & WLR_OUTPUT_PRESENT_VSYNC));
     /* A frame that came out after the vblank it aimed for makes later frames start earlier. */
-    if (output->target_vblank && when > output->target_vblank + event->refresh / 2)
+    if (output->target_vblank && when > output->target_vblank + event->refresh / 2) {
         output->frame_cost += FRAME_MARGIN;
+        output->draw_cost += FRAME_MARGIN;
+    }
     output->target_vblank = 0;
     output->vblank = (event->flags & WLR_OUTPUT_PRESENT_VSYNC) ? when : 0;
     output->refresh = event->refresh;

@@ -391,23 +391,35 @@ static void hold_frame(struct window *window) {
  * but all of it for a buffer of a new size, or while the texture is still held (a frame drawing
  * it, a kept frame). For a large window that takes 5 to 25 ms, and a commit applied just before
  * a frame was due made that frame late, or several frames when windows resized together, as
- * every tile does when one comes or goes. While something moves on an output, such a commit is
- * held back (wlr_surface_lock_pending), a frame requested where the window shows, and applied
- * just after the next frame starts drawing, one per frame, where the loop has the most of a
- * refresh before it is needed again. Nothing moving, it is applied at once: holding would only
- * make it later. The hold is bounded, so it is never worse than applying at once: a window
- * shown goes before one not shown unless that one waited HELD_FAIR_MS; none waits past
- * HELD_MAX_MS, which a timer keeps when no frame comes; and a second commit of the window lets
- * the held one go at once, rather than stack behind it to be applied, a copy each, in one turn.
+ * every tile does when one comes or goes.
+ *
+ * So while something moves on an output, such a commit is applied at once only if its copy,
+ * as long as copies of its size took lately (server.copy_cost), ends before any output
+ * showing motion needs the loop again (output_free_until): holding it then would only make
+ * it later. Otherwise it is held back (wlr_surface_lock_pending), a frame requested where the
+ * window shows, and applied just after that frame has been handed to be drawn, where the loop
+ * has the most of a refresh before it is needed again: in time for the frame after, a frame
+ * later than it would have shown at best. One goes at each frame start, and more while they
+ * fit: a window shown before one not shown unless that one waited HELD_FAIR_MS, and none
+ * past HELD_MAX_MS. A timer lets one go when no frame has started for HELD_IDLE_MS, as when
+ * the frame asked for does not come; and a second commit of the window lets the held one go
+ * at once, rather than stack behind it to be applied, a copy each, in one turn.
  */
 
 /* Buffers smaller than this upload in well under a millisecond and are applied at once. */
 #define WHOLE_UPLOAD_PIXELS (512 * 512)
-/* How often the timer looks at held commits when no frame starts: a refresh. */
-#define HELD_MS 16
+/* With no frame started for this long, the timer lets a held commit go. */
+#define HELD_IDLE_MS 34
 /* Held this long, a commit goes first, shown or not; held this long, it goes at once. */
 #define HELD_FAIR_MS 34
 #define HELD_MAX_MS 50
+/* Nanoseconds a pixel a whole copy is taken to cost until one is measured. */
+#define COPY_COST_START 8.0
+/* Nanoseconds kept beyond a copy's estimate, for the loop's own work around it. */
+#define COPY_MARGIN 1000000
+/* Nanoseconds past which a copy measured is taken to be something else: a commit applied
+ * later than it was made. */
+#define COPY_LONGEST 100000000
 
 /* Whether wlroots will upload NEXT whole: a large shared-memory buffer the texture shown cannot
  * take in place (wlr_client_buffer_apply_damage; proscenium uses no wlr_scene, whose locks it
@@ -422,6 +434,55 @@ static bool uploads_whole(struct wlr_surface *surface, struct wlr_buffer *next) 
            current->base.n_locks > 1;
 }
 
+/* Nanoseconds a whole copy of PIXELS is expected to take. */
+static int64_t copy_estimate(struct server *server, int64_t pixels) {
+    double cost = server->copy_cost > 0 ? server->copy_cost : COPY_COST_START;
+    return (int64_t)(cost * (double)pixels);
+}
+
+/* A whole copy of WINDOW's is about to be applied: timed by window_committed. */
+static void copy_begins(struct window *window, int64_t pixels) {
+    window->copy_from = now_nanoseconds();
+    window->copy_pixels = pixels;
+}
+
+/* What the copy begun by copy_begins took, folded into the estimate: its peak, decaying a
+ * sixteenth a copy, so one slow copy is remembered for a while. */
+static void copy_ended(struct window *window) {
+    if (!window->copy_from) return;
+    struct server *server = window->server;
+    int64_t took = now_nanoseconds() - window->copy_from;
+    window->copy_from = 0;
+    /* A commit that did not apply at once (another lock held it) measures nothing. */
+    if (took > COPY_LONGEST) return;
+    double cost = (double)took / (double)MAX(window->copy_pixels, 1);
+    server->copy_cost = fmax(cost, server->copy_cost > 0 ? server->copy_cost * 15 / 16 : cost);
+    if (trace_motion())
+        wlr_log(WLR_INFO,
+                "trace: window %" PRIu64 " copied %" PRId64
+                " pixels in %.2fms (%.2fns a pixel, taken as %.2f) at=%.4f",
+                window->id, window->copy_pixels, took / 1e6, cost, server->copy_cost,
+                now_seconds());
+}
+
+/* Whether a copy of PIXELS begun now ends before any output showing motion needs the loop;
+ * true when nothing moves. */
+static bool copy_fits(struct server *server, int64_t pixels) {
+    int64_t ends = now_nanoseconds() + copy_estimate(server, pixels) + COPY_MARGIN;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link)
+        if (display_animating(output) && output_free_until(output) < ends) return false;
+    return true;
+}
+
+/* The pixels of WINDOW's held commit: the state wlroots cached first. */
+static int64_t held_pixels(struct window *window) {
+    if (!window->surface || wl_list_empty(&window->surface->cached)) return 0;
+    struct wlr_surface_state *cached =
+        wl_container_of(window->surface->cached.next, cached, cached_state_link);
+    return cached->buffer ? (int64_t)cached->buffer->width * cached->buffer->height : 0;
+}
+
 static void release_held(struct window *window) {
     wl_list_remove(&window->held_link);
     wl_list_init(&window->held_link);
@@ -431,47 +492,49 @@ static void release_held(struct window *window) {
         if (trace_motion())
             wlr_log(WLR_INFO, "trace: window %" PRIu64 " commit applied at=%.4f", window->id,
                     now_seconds());
+        int64_t pixels = held_pixels(window);
+        if (pixels) copy_begins(window, pixels);
         wlr_surface_unlock_cached(window->surface, seq);
+        window->copy_from = 0;
     }
 }
 
-/* Let one held commit go: the oldest if it waited HELD_FAIR_MS, else the first a frame
- * shows, else the oldest; and every one past HELD_MAX_MS. */
-static void release_next(struct server *server) {
+/* The held commit to let go next: the oldest if it waited HELD_FAIR_MS, else the first a frame
+ * shows, else the oldest. */
+static struct window *next_held(struct server *server, double now) {
+    struct window *oldest = wl_container_of(server->held_commits.next, oldest, held_link);
+    if (now - oldest->held_at >= HELD_FAIR_MS / 1e3) return oldest;
+    struct window *window;
+    wl_list_for_each(window, &server->held_commits, held_link)
+        if (window->outputs) return window;
+    return oldest;
+}
+
+/* Let held commits go: one at least, and more while their copies fit; and every one past
+ * HELD_MAX_MS. */
+static void release_held_commits(struct server *server) {
     if (wl_list_empty(&server->held_commits)) return;
     double now = now_seconds();
-    struct window *oldest = wl_container_of(server->held_commits.next, oldest, held_link);
-    struct window *window, *next, *chosen = NULL;
-    if (now - oldest->held_at < HELD_FAIR_MS / 1e3) {
-        wl_list_for_each(window, &server->held_commits, held_link) {
-            if (window->outputs) {
-                chosen = window;
-                break;
-            }
-        }
+    release_held(next_held(server, now));
+    while (!wl_list_empty(&server->held_commits)) {
+        struct window *window = next_held(server, now_seconds());
+        if (!copy_fits(server, held_pixels(window))) break;
+        release_held(window);
     }
-    release_held(chosen ? chosen : oldest);
+    struct window *window, *next;
     wl_list_for_each_safe(window, next, &server->held_commits, held_link)
         if (now - window->held_at >= HELD_MAX_MS / 1e3) release_held(window);
     if (!wl_list_empty(&server->held_commits))
-        wl_event_source_timer_update(server->held_timer, HELD_MS);
+        wl_event_source_timer_update(server->held_timer, HELD_IDLE_MS);
 }
 
 static int held_due(void *data) {
-    release_next(data);
+    release_held_commits(data);
     return 0;
 }
 
 void windows_frame_started(struct server *server) {
-    release_next(server);
-}
-
-/* Whether any output shows motion: what holding a commit keeps smooth. */
-static bool moving(struct server *server) {
-    struct output *output;
-    wl_list_for_each(output, &server->outputs, link)
-        if (display_animating(output)) return true;
-    return false;
+    release_held_commits(server);
 }
 
 static void hold_commit(struct window *window, struct wlr_surface *surface) {
@@ -479,8 +542,9 @@ static void hold_commit(struct window *window, struct wlr_surface *surface) {
     window->held_commit = wlr_surface_lock_pending(surface);
     window->held_at = now_seconds();
     wl_list_insert(server->held_commits.prev, &window->held_link);
-    if (!server->held_timer) server->held_timer = wl_event_loop_add_timer(server->loop, held_due, server);
-    wl_event_source_timer_update(server->held_timer, HELD_MS);
+    if (!server->held_timer)
+        server->held_timer = wl_event_loop_add_timer(server->loop, held_due, server);
+    wl_event_source_timer_update(server->held_timer, HELD_IDLE_MS);
     /* Let go just after the next frame starts where the window shows. */
     struct output *output;
     wl_list_for_each(output, &server->outputs, link)
@@ -498,9 +562,11 @@ void window_client_commit(struct window *window, struct wlr_surface *surface) {
     if (!window_presentable(window) || !(surface->pending.committed & WLR_SURFACE_STATE_BUFFER))
         return;
     struct wlr_buffer *next = surface->pending.buffer;
-    if (next && surface == window->surface && uploads_whole(surface, next) &&
-        moving(window->server))
-        hold_commit(window, surface);
+    if (next && surface == window->surface && uploads_whole(surface, next)) {
+        int64_t pixels = (int64_t)next->width * next->height;
+        if (copy_fits(window->server, pixels)) copy_begins(window, pixels);
+        else hold_commit(window, surface);
+    }
     if (!next) {
         /* Withdrawn: an exit may show the last frame. */
         if (surface == window->surface && window_exits(window)) hold_frame(window);
@@ -757,6 +823,7 @@ void window_close(struct window *window) {
 
 void window_committed(struct window *window, struct wlr_surface *committed) {
     struct server *server = window->server;
+    if (committed == window->surface) copy_ended(window);
     window->commit_count++;
     struct vec surfaces;
     vec_init(&surfaces, sizeof(struct surface_draw));

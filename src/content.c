@@ -21,6 +21,8 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <math.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/util/log.h>
 
@@ -581,11 +583,12 @@ static void report_serial_to_node(struct node *node, void *data) {
  * A texture copied up in one go keeps the render thread from the frames behind it for as
  * long as the copy takes: 13 ms for a 2896x1630 picture on a laptop GPU. One larger than
  * SLICE_BYTES goes up instead a slice of rows at a time, one slice just after each frame
- * starts drawing, where the thread has most of a refresh before it is needed again, or every
- * SLICE_IDLE_MS while no frame is drawn. Its slot keeps drawing what it had meanwhile, a
- * smaller picture of the same image, and an image with none to show is not shown, nor its
- * load reported, until its texture is whole: a world that waits for onLoad to show it
- * finds it there.
+ * starts drawing, where the thread has most of a refresh before it is needed again; only
+ * when no frame has started for two refreshes do slices go on their own, every
+ * SLICE_IDLE_MS.
+ * Its slot keeps drawing what it had meanwhile, a smaller picture of the same image, and an
+ * image with none to show is not shown, nor its load reported, until its texture is whole:
+ * a world that waits for onLoad to show it finds it there.
  */
 #define SLICE_BYTES (2 << 20)
 #define SLICE_IDLE_MS 4
@@ -598,30 +601,47 @@ struct slicing {
     bool report, wanted;
 };
 
-/* Drop SLICING, whose image is gone: pixels slices already sent read are freed after them. */
+/* Drop SLICING, whose image is gone or which a newer one replaces. Slices already sent may
+ * still be waiting to be put in place, reading its pixels: those go with a last upload after
+ * them, which also drops the texture they went into, or the raster whole when it showed
+ * nothing else meanwhile. */
 static void abandon_slicing(struct server *server, struct slicing *slicing) {
     struct raster_entry *entry = raster_entry(server, slicing->slot);
-    if (entry && entry->key == slicing->serial && entry->filling) {
+    bool filling = entry && entry->key == slicing->serial && entry->filling;
+    if (filling) {
         idmap_remove(&server->rasters, (int64_t)slicing->slot);
         free(entry);
-        struct vec uploads;
-        vec_init(&uploads, sizeof(struct content_upload));
-        *(struct content_upload *)vec_push(&uploads) = (struct content_upload){
-            .kind = CONTENT_DROP_RASTER, .slot = slicing->slot, .pixels = slicing->pixels};
-        slicing->pixels = (struct media_pixels){0};
-        display_upload(server, &uploads);
-        vec_finish(&uploads);
     }
+    struct vec uploads;
+    vec_init(&uploads, sizeof(struct content_upload));
+    *(struct content_upload *)vec_push(&uploads) = (struct content_upload){
+        .kind = filling ? CONTENT_DROP_RASTER : CONTENT_DROP_FILLING, .slot = slicing->slot,
+        .pixels = slicing->pixels};
+    slicing->pixels = (struct media_pixels){0};
+    display_upload(server, &uploads);
+    vec_finish(&uploads);
     if (trace_motion())
-        wlr_log(WLR_INFO, "trace: raster %" PRIu64 " abandoned at=%.4f", slicing->serial,
-                now_seconds());
-    /* Pixels no slice read yet go now. */
-    media_pixels_finish(&slicing->pixels);
+        wlr_log(WLR_INFO, "trace: raster %" PRIu64 " abandoned at=%.4f (%s)", slicing->serial,
+                now_seconds(), filling ? "nothing else shown" : "a smaller one shown");
     wl_list_remove(&slicing->link);
     free(slicing);
 }
 
-static void slice_next(struct server *server) {
+/* Milliseconds after a frame start past which slices go on their own: two refreshes of the
+ * fastest output, and a little, as with a render thread frames may start two at a time, a
+ * refresh apart in their drawing but two apart in their starts. */
+static int slice_wait(struct server *server) {
+    double refresh = 1;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link)
+        if (output->wlr_output->enabled) refresh = fmin(refresh, output_refresh_seconds(output));
+    return (int)ceil(fmin(refresh, 0.1) * 2000) + 2;
+}
+
+/* Send the next slice: just after a frame started drawing (FRAME), or from the timer when
+ * none has started for a while. The timer is set again for the next: soon while frames do
+ * not start, else to stand in for a frame start that does not come. */
+static void slice_next(struct server *server, bool frame) {
     /* Gone images' go; the rest in order, but those a frame wanted on screen first. */
     struct slicing *slicing, *next, *chosen = NULL;
     double wanted = now_seconds() - 0.1;
@@ -651,6 +671,10 @@ static void slice_next(struct server *server) {
     if (last) slicing->pixels = (struct media_pixels){0};
     else upload->pixels.owner = NULL, upload->pixels.release = NULL;
     slicing->next_row += rows;
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: raster %" PRIu64 " slice at row %d of %d, %s at=%.4f",
+                slicing->serial, slicing->next_row - rows, height,
+                frame ? "after a frame start" : "on its own", now_seconds());
     display_upload(server, &uploads);
     vec_finish(&uploads);
     if (last) {
@@ -670,20 +694,29 @@ static void slice_next(struct server *server) {
         scene_changed(server);
     }
     if (!wl_list_empty(&server->slicing))
-        wl_event_source_timer_update(server->slice_timer, SLICE_IDLE_MS);
+        wl_event_source_timer_update(server->slice_timer,
+                                     frame ? slice_wait(server) : SLICE_IDLE_MS);
 }
 
 static int slice_due(void *data) {
-    slice_next(data);
+    slice_next(data, false);
     return 0;
 }
 
 void content_frame_started(struct server *server) {
-    slice_next(server);
+    slice_next(server, true);
 }
 
 static void upload_sliced(struct server *server, struct media_image *image, bool first) {
     uint64_t slot = image_slot(image);
+    /* A larger picture of the image while the last still goes up: the last gives way, its
+     * load still to be told if it was to be. */
+    struct slicing *each, *next;
+    wl_list_for_each_safe(each, next, &server->slicing, link) {
+        if (each->slot != slot) continue;
+        first = first || each->report;
+        abandon_slicing(server, each);
+    }
     struct raster_entry *entry = raster_entry(server, slot);
     bool shown = entry && entry->key == image->serial && !entry->filling;
     if (!entry) {
@@ -700,7 +733,8 @@ static void upload_sliced(struct server *server, struct media_image *image, bool
     wl_list_insert(server->slicing.prev, &slicing->link);
     if (!server->slice_timer)
         server->slice_timer = wl_event_loop_add_timer(server->loop, slice_due, server);
-    wl_event_source_timer_update(server->slice_timer, SLICE_IDLE_MS);
+    /* Frames starting send it; the timer, should none start. */
+    wl_event_source_timer_update(server->slice_timer, slice_wait(server));
 }
 
 static void image_done(void *data, struct media_image *image, bool first) {
@@ -830,6 +864,17 @@ bool content_image_prepare(struct server *server, struct node *node, struct vec 
 
 /* Uploads. */
 
+/* PROSCENIUM_SLOW_SLICES=MS, for testing: each slice of a sliced upload takes MS longer where
+ * it is put in place, so slices queue up there behind the main thread's decisions. */
+static int slow_slices(void) {
+    static int ms = -1;
+    if (ms < 0) {
+        const char *setting = getenv("PROSCENIUM_SLOW_SLICES");
+        ms = setting ? MAX(atoi(setting), 0) : 0;
+    }
+    return ms;
+}
+
 void content_apply_uploads(struct renderer *renderer, const struct vec *uploads) {
     VEC_FOR(uploads, struct content_upload, upload) {
         switch (upload->kind) {
@@ -838,6 +883,7 @@ void content_apply_uploads(struct renderer *renderer, const struct vec *uploads)
                                   upload->pixels.width, upload->pixels.height, upload->format);
             break;
         case CONTENT_RASTER_ROWS:
+            if (slow_slices()) usleep((useconds_t)slow_slices() * 1000);
             render_install_raster_rows(renderer, upload->slot, upload->pixels.data,
                                        upload->pixels.width, upload->pixels.height, upload->y,
                                        upload->rows, upload->format);
@@ -847,6 +893,7 @@ void content_apply_uploads(struct renderer *renderer, const struct vec *uploads)
                                 upload->pixels.height, upload->pixels.data);
             break;
         case CONTENT_DROP_RASTER: render_drop_raster(renderer, upload->slot); break;
+        case CONTENT_DROP_FILLING: render_drop_filling(renderer, upload->slot); break;
         case CONTENT_CLEAR_ATLAS: render_atlas_clear(renderer); break;
         }
     }

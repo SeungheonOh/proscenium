@@ -125,6 +125,10 @@ struct window {
     uint32_t held_commit;
     struct wl_list held_link;
     double held_at;
+    /* A whole upload under way: when its commit began to apply (now_nanoseconds; 0 for none)
+     * and its pixels, for server.copy_cost. */
+    int64_t copy_from;
+    int64_t copy_pixels;
 
     /* xdg toplevels'; X11 windows listen through their xsurface. */
     struct wl_listener map, unmap, commit, destroy, request_move, request_resize, request_maximize,
@@ -163,6 +167,8 @@ struct output_frame {
     bool finished;
     /* The moment of motion it shows. */
     double time;
+    /* When it was drawn (now_nanoseconds), for the trace. */
+    int64_t drawn;
 };
 
 struct output {
@@ -188,6 +194,9 @@ struct output {
     /* The moment the newest frame built shows motion at (seconds, as now_seconds()). */
     double sampled_at;
     int64_t frame_cost, gpu_cost;
+    /* Nanoseconds from a frame's start until it is drawn, with a render thread: the peak,
+     * decaying, as frame_cost. */
+    int64_t draw_cost;
     int streak;
     struct wl_event_source *pace_timer, *idle_frame;
     /* An output with no vblank of its own keeps a beat: frames start a refresh apart by the
@@ -275,6 +284,9 @@ struct server {
      * lets them go when no frame comes to. */
     struct wl_list held_commits;
     struct wl_event_source *held_timer;
+    /* What a whole upload of a client's buffer costs the loop, in nanoseconds a pixel: the
+     * peak of those measured, decaying (window.c). */
+    double copy_cost;
     /* Large rasters going up a slice a frame (content.c). */
     struct wl_list slicing;
     struct wl_event_source *slice_timer;
@@ -430,6 +442,9 @@ struct output *output_at(struct server *server, double layout_x, double layout_y
 void output_request_frame(struct output *output);
 /* Seconds of one refresh of OUTPUT. */
 double output_refresh_seconds(struct output *output);
+/* When the loop must be free again for OUTPUT's next frame to show on time (now_nanoseconds'
+ * clock; INT64_MAX when none is wanted): how long work that cannot be split may take now. */
+int64_t output_free_until(struct output *output);
 /* Around drawing a frame of OUTPUT, where the renderer draws: its GPU timer. */
 void output_draw_begin(struct output *output);
 void output_draw_end(struct output *output);

@@ -4,7 +4,7 @@
  * around it, preventing text from spawning out of thin air outside a growing box.
  */
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Box, type Motion } from "proscenium";
 import { after, revealAfter, useLook } from "./style.js";
 
@@ -25,9 +25,18 @@ export function Expand({ open, axis, size, motion, children }: ExpandProps) {
   const look = useLook();
   const boxMotion = motion ?? look.motion.resize;
   const mounted = useRef(false);
+  const [settled, setSettled] = useState(open);
   useEffect(() => {
     mounted.current = true;
   }, []);
+  useEffect(() => {
+    if (!open) {
+      setSettled(false);
+      return;
+    }
+    const timer = setTimeout(() => setSettled(true), look.reduced ? 0 : 280);
+    return () => clearTimeout(timer);
+  }, [open, look.reduced]);
   const sizeTransition = open ? boxMotion : after(boxMotion, look.reduced ? 0 : 0.03);
 
   return (
@@ -35,7 +44,7 @@ export function Expand({ open, axis, size, motion, children }: ExpandProps) {
       width={axis === "x" ? (open ? size : 0) : "100%"}
       height={axis === "y" ? (open ? size : 0) : undefined}
       flexShrink={0}
-      clip
+      clip={!open || !settled}
       transition={axis === "x" ? { width: sizeTransition } : { height: sizeTransition }}
     >
       {open && (

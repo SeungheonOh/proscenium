@@ -432,7 +432,7 @@ export function PowerPopup() {
           <Divider />
           <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
             <SectionHeader title="Battery saver" />
-            <Box flexDirection="column" flexShrink={0} gap={look.size.labelGap}>
+            <Box flexDirection="column" flexShrink={0} gap={0}>
               <SaverLine
                 label={report?.limit_mode === "firmware" || !report?.limit_end ? "Charge limit" : `Charge to only ${report.limit_end}%`}
                 value={limitOn}
@@ -440,16 +440,18 @@ export function PowerPopup() {
                 cursor={cursor.keyboard && cursor.at === "limit"}
                 onHover={() => cursor.set("limit")}
               />
-              {/* The one-time top-up expands smoothly under the limit while the limit is on. */}
-              <Expand open={limitOn} axis="y" size={look.size.toggleHeight} motion={look.motion.resize}>
-                <SaverLine
-                  label="Top up to 100% once"
-                  italic
-                  value={limitState === "once"}
-                  onChange={() => setLimit(limitState === "once" ? "on" : "once")}
-                  cursor={cursor.keyboard && cursor.at === "topup"}
-                  onHover={() => cursor.set("topup")}
-                />
+              {/* The one-time top-up expands smoothly under the limit with clearance for both hover rings. */}
+              <Expand open={limitOn} axis="y" size={look.size.toggleHeight + look.px(14)} motion={look.motion.resize}>
+                <Box width="100%" paddingTop={look.px(14)}>
+                  <SaverLine
+                    label="Top up to 100% once"
+                    italic
+                    value={limitState === "once"}
+                    onChange={() => setLimit(limitState === "once" ? "on" : "once")}
+                    cursor={cursor.keyboard && cursor.at === "topup"}
+                    onHover={() => cursor.set("topup")}
+                  />
+                </Box>
               </Expand>
             </Box>
           </Box>

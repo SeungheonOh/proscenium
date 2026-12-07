@@ -252,7 +252,7 @@ function ClipboardCard() {
         placeholder="Search clipboard…"
         onKey={key}
         onClose={session.close}
-        onTab={(by) => shown.length > 0 && setSelected(movedBy({ kind: "move", by }, Math.max(0, index), shown.length)!)}
+        onTab={(by) => !confirm.tab() && shown.length > 0 && setSelected(movedBy({ kind: "move", by }, Math.max(0, index), shown.length)!)}
         trailing={clips.length > 0 && <HeaderButton glyph="󰆴" onPress={askClear} danger />}
       />
       <Box height={m.headerGap} flexShrink={0} />

@@ -115,7 +115,7 @@ function windowShader(coming: string | undefined, going: string | undefined): Sh
   return effectShader({
     uniforms: { opening: 1, closing: 1, accent: 4, margin: 1 },
     extent: { uniforms: { margin: 1 } },
-    reads: { local: true },
+    // Not `local`: an effect body may read `content` away from its own position (decode reads at block centres).
     gate: ["opening", "closing"],
     source: `float t = 0.0;${parts}${body}
 vec4 effect(vec2 position) {

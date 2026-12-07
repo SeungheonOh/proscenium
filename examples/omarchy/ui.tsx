@@ -31,7 +31,7 @@ import {
   type Theme,
 } from "proscenium/ui";
 import { frosted } from "./shaders.js";
-import { alpha, darker, mix, useLook, type Look } from "./style.js";
+import { alpha, mix, useLook, type Look } from "./style.js";
 import { inkShift } from "./system/glyphs.js";
 
 /** Nerd Font glyphs the shell uses, by what they mean. */
@@ -517,11 +517,13 @@ interface ToggleProps {
 
 /**
  * An on/off switch after Omarchy's Ui/ToggleSwitch: a 42 by 22 track whose
- * 16-pixel knob slides across. Off, a 4% wash with a hairline and a knob a
- * shade darker than the text; on, the selected 18% wash and the knob in the
- * text color: the text color, never the accent. Under the pointer a ring
- * stands 6 pixels out from it, outside its own room, so nothing moves.
- * Square, or a capsule where the theme rounds its corners.
+ * 16-pixel knob slides across. Off, a quiet track (the 4% wash and its
+ * hairline) and the knob in the label ink; on, the track filled with the
+ * value's ink (the text color, never the accent) and the knob in the card's
+ * own color: on reads at a glance, by more than the knob's side, and the knob
+ * stands out in both. Under the pointer a ring stands 6 pixels out from it,
+ * outside its own room, so nothing moves. Square, or a capsule where the
+ * theme rounds its corners.
  */
 export function Toggle({ value, onChange, disabled = false, focusable = false, ring: cursor = false, onHover }: ToggleProps) {
   const look = useLook();
@@ -543,9 +545,9 @@ export function Toggle({ value, onChange, disabled = false, focusable = false, r
         height,
         flexShrink: 0,
         radius: round ? height / 2 : 0,
-        fill: value ? color.fillSelected : color.fill,
-        // On, the wash runs to the edge, as Omarchy's selected state has no line: the line takes the wash's color.
-        border: { width: 1, color: value ? color.fillSelected : color.line },
+        fill: value ? color.value : color.fill,
+        // On, the fill runs to the edge: the line takes the fill's color.
+        border: { width: 1, color: value ? color.value : color.line },
         opacity: disabled ? 0.45 : 1,
         transition: { default: look.motion.control },
       }}
@@ -572,7 +574,7 @@ export function Toggle({ value, onChange, disabled = false, focusable = false, r
             width={knob + (pressed ? stretch : 0)}
             height={knob}
             radius={round ? knob / 2 : 0}
-            fill={value ? color.text : darker(color.text, 1.25)}
+            fill={value ? color.background : color.dim}
             transition={{ default: look.motion.control }}
             interactive={false}
           />

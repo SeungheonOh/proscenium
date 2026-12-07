@@ -49,6 +49,12 @@ export function showAbout(session: SessionValue): void {
 /** How long a closing surface takes to leave the screen, so it is not in the picture. */
 export const surfaceGone = 320;
 
+/**
+ * How long a moving selection rests on a row before the whole desktop previews it (a theme, a background). A preview
+ * redraws everything; the selection's own frame comes first, and a run of keys previews only the row it stops on.
+ */
+export const previewRest = 100;
+
 /** Opens the chooser for a picture of the screen (Capture.tsx), in place of the surface that asked for it. */
 export function takeScreenshot(session: SessionValue): void {
   session.open({ kind: "capture", mode: "picture" });

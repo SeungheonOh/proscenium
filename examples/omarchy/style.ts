@@ -167,10 +167,13 @@ const parts = {
   sliderHeight: 22,
   sliderTrack: 4,
   sliderKnob: 14,
-  /** The bar: from the screen's sides to its first and last items, an icon's slot, an indicator's, a workspace's. */
+  /**
+   * The bar: from the screen's sides to its first and last items, an icon's slot, an indicator's, a workspace's. An
+   * indicator's slot is an icon's, so the icons left of the clock and right of it stand to one rhythm.
+   */
   barEdge: 8,
   barSlot: 27,
-  barIndicatorSlot: 21,
+  barIndicatorSlot: 27,
   barWorkspace: 20,
   /** A bar icon's ink: its larger side, and the square it is centered in. */
   barIcon: 12,
@@ -433,7 +436,23 @@ export function turnMotion(rate: number): Motion {
 /** Seconds a theme takes to change: the desk's fade, and the crossfade of what recolors itself. */
 export const themeFade = 0.28;
 
+/**
+ * The look of PALETTE, made once per theme: stepping through the theme picker comes back to the same themes, and
+ * every derived color (the legible inks above all) is then already worked out.
+ */
 export function makeLook(palette: Palette, touch: boolean): Look {
+  let made = looks.get(config);
+  if (!made) looks.set(config, (made = new Map()));
+  const key = `${palette.id}${touch ? " touch" : ""}`;
+  const known = made.get(key);
+  if (known && known.palette === palette) return known;
+  const look = lookOf(palette, touch);
+  made.set(key, look);
+  return look;
+}
+const looks = new WeakMap<object, Map<string, Look>>();
+
+function lookOf(palette: Palette, touch: boolean): Look {
   const scale = (config.fontSize / 12) * (touch ? 1.35 : 1);
   const px = (length: number) => Math.round(length * scale);
   const scaled = <T extends Record<string, number>>(values: T) =>

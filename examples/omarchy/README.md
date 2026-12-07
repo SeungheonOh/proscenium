@@ -485,7 +485,8 @@ takes over. It takes no pointer or keys. See [Media and hardware keys](#media-an
   the Canvas), Setup (Security, Git, Network), Update (Omarchy, Channel, Hardware
   restarts, Firmware, Password, Time), Learn, and System (About, Lock, Suspend,
   Hibernate, Logout, Reboot, Shutdown; `Super+Escape` opens this one). Setup, Update and
-  some Learn entries are there only where Omarchy is installed.
+  some Learn entries are there only where Omarchy is installed; System's entries only
+  where they can be used (see Power menu).
 - **Launcher**: type to find an application or one of the shell's own commands
   (Terminal, Themes, Next Theme, Clipboard History, Keybindings, Screenshot,
   Next Layout, the panels, About); type arithmetic (`1920*1080/2`, `2^10`,
@@ -575,7 +576,12 @@ to the next, and the change wipes across every workspace at once.
 ### Power menu
 
 The System menu (`Super+Escape`): Lock, Suspend, Hibernate, Logout, Reboot, Shutdown,
-with About; entries that cannot be taken back ask first. The Power panel
+with About; entries that cannot be taken back ask first, Cancel chosen to begin with. Some
+show only where they can be used, as on Omarchy: About where `fastfetch` is installed;
+Suspend unless `omarchy-toggle-enabled suspend-off` or `omarchy-sleep-disabled` says it
+is off; Hibernate only where `omarchy-hibernation-available` says a resume swap is set up
+(and sleep is not disabled), so on most machines, and on any without Omarchy's scripts, it
+is not there; Reboot to BIOS (Alt on Reboot) only on a UEFI machine. The Power panel
 (`Super+Ctrl+P`) is the battery and the power profile, not a power-off menu.
 
 ### A phone

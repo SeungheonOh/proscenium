@@ -9,7 +9,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, Preload, Rect, Text, useClipboard, usePersistentState } from "proscenium";
 import { iconFile, launchApplication, useApplications, type ApplicationInfo } from "../lib/system/applications.js";
-import { hasAbout, installed as installedProgram, nextTheme, openPopup, showAbout, surfaceGone, takeScreenshot } from "./launcher/actions.js";
+import {
+  hasAbout,
+  installed as installedProgram,
+  nextTheme,
+  openPopup,
+  previewRest,
+  showAbout,
+  surfaceGone,
+  takeScreenshot,
+} from "./launcher/actions.js";
 import { calculate, plainNumber, shownNumber } from "./launcher/calc.js";
 import { useDeskActions, type DeskActions } from "./launcher/desk.js";
 import { fold, score } from "./launcher/fuzzy.js";
@@ -396,6 +405,33 @@ function chipWidth(look: Look, inner: number): number {
   return Math.max(look.px(3), Math.min(look.px(12), Math.floor((inner - taken) / colors)));
 }
 
+/**
+ * PREVIEW, called once the selection has rested on a row (previewRest): the selection moves on its own frame, a run
+ * of keys previews only the row it stops on, and no stale preview is left queued. The returned `cancel` drops one
+ * still waiting, as choosing or closing does.
+ */
+function useRested<T>(preview: (item: T) => void): { rest: (item: T) => void; cancel: () => void } {
+  const latest = useRef(preview);
+  latest.current = preview;
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handle = useMemo(() => {
+    const cancel = () => {
+      if (timer.current !== null) clearTimeout(timer.current);
+      timer.current = null;
+    };
+    const rest = (item: T) => {
+      cancel();
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        latest.current(item);
+      }, previewRest);
+    };
+    return { rest, cancel };
+  }, []);
+  useEffect(() => handle.cancel, [handle]);
+  return handle;
+}
+
 function Themes() {
   const session = useSession();
   // The theme in effect as the list opens: the one a preview is compared with, and gone back to.
@@ -418,6 +454,7 @@ function Themes() {
       reverting = { timer, chosen: chosen.current };
     };
   }, [previewTheme]);
+  const rested = useRested((theme: Palette | null) => previewTheme(theme && theme.id !== chosen.current ? theme.id : null));
   const look = useLook();
   const m = metrics(look);
   const chip = chipWidth(look, Math.min(look.px(listWidth), session.output.width) - 2 * m.pad);
@@ -445,8 +482,9 @@ function Themes() {
       keyOf={themeKey}
       renderRow={renderRow}
       initial={Math.max(0, themes.findIndex((theme) => theme.id === chosen.current))}
-      onSelect={(theme) => previewTheme(theme && theme.id !== chosen.current ? theme.id : null)}
+      onSelect={(theme) => rested.rest(theme)}
       onActivate={(theme) => {
+        rested.cancel();
         chosen.current = theme.id;
         session.setTheme(theme.id);
         session.close();
@@ -486,6 +524,7 @@ function Backgrounds() {
     },
     [],
   );
+  const rested = useRested((path: string | null) => setBackground.current(path ?? chosen.current));
   const itemsFor = useCallback(
     (query: string) => {
       if (query.trim() === "") return list;
@@ -509,8 +548,9 @@ function Backgrounds() {
       keyOf={(path) => path}
       renderRow={renderRow}
       initial={Math.max(0, list.indexOf(chosen.current ?? ""))}
-      onSelect={(path) => setBackground.current(path ?? chosen.current)}
+      onSelect={(path) => rested.rest(path)}
       onActivate={(path) => {
+        rested.cancel();
         kept.current = true;
         session.setBackground(path);
         session.close();

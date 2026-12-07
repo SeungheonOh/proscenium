@@ -8,7 +8,7 @@
  */
 
 import { Children, createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Box, Group, Rect, scale, Text, translate, tween, useOutputs, type StageKeyEvent } from "proscenium";
+import { Box, effectShader, Group, Rect, scale, Text, translate, tween, useOutputs, type StageKeyEvent } from "proscenium";
 import { Pressable, ScrollView, type ScrollViewHandle } from "proscenium/ui";
 import { config } from "../config.js";
 import type { PopupId } from "../session.js";
@@ -261,19 +261,55 @@ export function PanelSwitch({ value, onChange, cursor, onHover }: { value: boole
 }
 
 /**
+ * The soft edge of a list that scrolls: what runs on past its top or its bottom fades out over the last TOP or
+ * BOTTOM pixels of the HEIGHT shown, so a list cut at a row's edge still says there is more. At 0 and 0 it is skipped.
+ */
+const scrollEdges = effectShader({
+  uniforms: { height: 1, top: 1, bottom: 1 },
+  reads: { local: true },
+  gate: ["top", "bottom"],
+  source: `vec4 effect(vec2 position) {
+  vec4 color = content(position);
+  float above = top > 0.0 ? smoothstep(0.0, top, position.y) : 1.0;
+  float below = bottom > 0.0 ? smoothstep(0.0, bottom, height - position.y) : 1.0;
+  return color * (0.15 + 0.85 * min(above, below));
+}`,
+});
+
+/** The soft edges of a list HEIGHT tall, CONTENT tall in all, scrolled to OFFSET: at an end that has more past it. */
+export function useScrollEdges(height: number, content: number, offset: number) {
+  const look = useLook();
+  const fade = look.px(24);
+  return [
+    {
+      id: "edges",
+      shader: scrollEdges,
+      uniforms: { height, top: offset > 0.5 ? fade : 0, bottom: offset < content - height - 0.5 ? fade : 0 },
+      transition: { default: look.motion.quick, height: look.motion.instant },
+    },
+  ];
+}
+
+/**
  * Content that scrolls once it is taller than MAX HEIGHT, and is otherwise
  * just as tall as it is: for a panel that can outgrow the screen (Omarchy caps
- * the audio panel at 560).
+ * the audio panel at 560). Scrolled, its ends have the soft edge of every list
+ * that runs on past them.
  */
 export function PanelScroll({ maxHeight, children }: { maxHeight: number; children: ReactNode }) {
   // Measured in the commit that lays it out, so the first frame already has its height.
   const [height, setHeight] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const shown = Math.min(height, maxHeight);
+  const edges = useScrollEdges(shown, height, offset);
   return (
-    <ScrollView height={Math.min(height, maxHeight)} flexShrink={0}>
-      <Box flexDirection="column" flexShrink={0} onLayout={(box) => setHeight(box.height)}>
-        {children}
-      </Box>
-    </ScrollView>
+    <Box height={shown} flexShrink={0} shaders={height > maxHeight ? edges : undefined}>
+      <ScrollView height={shown} flexShrink={0} onScroll={setOffset}>
+        <Box flexDirection="column" flexShrink={0} onLayout={(box) => setHeight(box.height)}>
+          {children}
+        </Box>
+      </ScrollView>
+    </Box>
   );
 }
 
@@ -345,7 +381,7 @@ export function PanelHeader({ icon, iconOff = false, iconTone, title, status, st
     <Box flexDirection="row" alignItems="center" flexShrink={0} minHeight={look.px(34)}>
       {/* The icon's ink starts at the left edge, as Omarchy's, and the title stands a slot and a gap after it. */}
       <Box width={size.heroIconSlot} flexShrink={0} height={iconPixels}>
-        <PanelIcon icon={icon} size={24} color={iconTone ?? color.text} opacity={iconOff ? 0.5 : 1} marginLeft={Math.round(iconPixels / 2 - cell / 2)} />
+        <PanelIcon icon={icon} size={24} color={iconOff ? color.quiet : (iconTone ?? color.text)} marginLeft={Math.round(iconPixels / 2 - cell / 2)} />
       </Box>
       <Box flexDirection="column" flexGrow={1} flexShrink={1} marginLeft={look.space.xxxl} gap={look.space.xxs}>
         <Label role="title" weight={700} flexShrink={1}>
@@ -383,7 +419,7 @@ export function SectionHeader({ title, value, valueOff = false }: { title: strin
       <Box flexGrow={1} />
       {value !== undefined && (
         <Box marginRight={look.space.md}>
-          <Caps opacity={valueOff ? 0.5 : 1}>{value}</Caps>
+          <Caps color={valueOff ? look.color.quiet : undefined}>{value}</Caps>
         </Box>
       )}
     </Box>
@@ -642,25 +678,36 @@ export function PanelList({ items, gap, maxHeight, cursor, keys = false, childre
       scroller.current?.scrollTo(edge !== undefined && edge <= from ? edge : least);
     }
   }, [index, content, height]);
+  const [scrolled, setScrolled] = useState(0);
+  const edges = useScrollEdges(height, content, scrolled);
   return (
-    <ScrollView
-      ref={scroller}
-      height={height}
-      flexShrink={0}
-      onScroll={(at) => (offset.current = at)}
-      contentStyle={{ flexDirection: "column", gap }}
-    >
-      {/* An item that grows (a password asked for) or goes moves those below it along with the card's height. */}
-      {Children.map(children, (child) => (
-        <Box flexDirection="column" flexShrink={0} transition={{ y: look.motion.resize }}>
-          {child}
-        </Box>
-      ))}
-    </ScrollView>
+    // Its ends have the soft edge of every list that runs on past them.
+    <Box height={height} flexShrink={0} shaders={scrolls ? edges : undefined}>
+      <ScrollView
+        ref={scroller}
+        height={height}
+        flexShrink={0}
+        onScroll={(at) => {
+          offset.current = at;
+          setScrolled(at);
+        }}
+        contentStyle={{ flexDirection: "column", gap }}
+      >
+        {/* An item that grows (a password asked for) or goes moves those below it along with the card's height. */}
+        {Children.map(children, (child) => (
+          <Box flexDirection="column" flexShrink={0} transition={{ y: look.motion.resize }}>
+            {child}
+          </Box>
+        ))}
+      </ScrollView>
+    </Box>
   );
 }
 
-/** A label and its value at either end of a line (Omarchy's InfoPair): label at 60%, both in the small size. */
+/**
+ * A label and its value at either end of a line (Omarchy's InfoPair), both in the small size: the label quieter, as
+ * Omarchy's 60%, but in a label's ink (faint) rather than at an opacity, which would let it fall under 4.5:1.
+ */
 export function InfoPair({ label, value, valueColor, onPress, half = false }: { label: string; value: string; valueColor?: string; onPress?: () => void; half?: boolean }) {
   const look = useLook();
   const live = useContext(PanelLive);
@@ -672,7 +719,7 @@ export function InfoPair({ label, value, valueColor, onPress, half = false }: { 
   return (
     // HALF: one of two side by side in a row, each taking half; otherwise a whole line of a column.
     <Box flexDirection="row" alignItems="center" gap={look.space.lg} flexShrink={0} flexGrow={half ? 1 : 0} flexBasis={half ? 0 : "auto"}>
-      <Label role="small" opacity={0.6} flexShrink={0}>
+      <Label role="small" color={faint(look, 1.5)} flexShrink={0}>
         {label}
       </Label>
       <Box flexGrow={1} />

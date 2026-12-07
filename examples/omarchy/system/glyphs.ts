@@ -26,8 +26,11 @@ export const advance = 0.6;
  */
 export function inkTop(height: number, size: number, scale: number): number {
   const baseline = Math.round(1.02 * size * scale);
-  return Math.round((height * scale) / 2 - (baseline - 0.3625 * size * scale)) / scale;
+  return Math.round((height * scale) / 2 - (baseline - mathAxis * size * scale)) / scale;
 }
+
+/** The middle of the font's capitals and digits, in ems above the baseline: where a mark beside text centres its ink. */
+export const mathAxis = 0.3625;
 
 /**
  * A place from the top (and SHIFT sideways) as layout and transform: layout

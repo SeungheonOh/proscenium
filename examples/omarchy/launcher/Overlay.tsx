@@ -18,6 +18,7 @@ import {
   scale,
   Screen,
   Text,
+  translate,
   tween,
   useRemote,
   type Motion,
@@ -29,6 +30,7 @@ import { config } from "../config.js";
 import { restPointer } from "../Desk.js";
 import { useSession } from "../session.js";
 import { alpha, easeExit, easeOut, scrimBlur, useLook, type Look } from "../style.js";
+import { inkBox, mathAxis } from "../system/glyphs.js";
 import { Card, type CardVariant } from "../ui.js";
 
 /** Omarchy's Style.easeOut, Hyprland's easeOutQuint: what every overlay eases on (style.ts). */
@@ -70,7 +72,10 @@ export interface Metrics {
   /** The submenu mark's column at a row's end, and its inset. */
   trail: number;
   trailInset: number;
-  /** How much of the first row past the fold shows: enough to read as a row cut off. */
+  /**
+   * How much of the first row past the fold shows: its line of text whole, faded, and the row's foot cut off, so it reads
+   * as a row cut off without a line of text sliced through its letters.
+   */
   peek: number;
   /** The space a hairline between this menu's matches and deeper ones takes. */
   divider: number;
@@ -92,7 +97,7 @@ export function metrics(look: Look): Metrics {
     textInset: look.px(18),
     trail: look.px(14),
     trailInset: look.px(8),
-    peek: Math.round(row * 0.55),
+    peek: Math.round(row * 0.76),
     divider: look.px(17),
   };
 }
@@ -262,7 +267,10 @@ interface OverlayProps {
   onClose: () => void;
   /** A press of the secondary button on the card, e.g. to go back a level. */
   onSecondaryPress?: () => void;
-  /** What lies over the whole card, e.g. a question it asks: drawn over its edge too. */
+  /**
+   * A question the card asks (Confirm.tsx), in its place: while it is there the card steps back as a card leaves,
+   * and comes back as it was when the question is answered, so nothing of it shows half-covered around the question.
+   */
   over?: ReactNode;
   /** The card's kind: the menu's unless given; the app grid's is "launcher", a touch see-through when flat. */
   variant?: CardVariant;
@@ -291,6 +299,8 @@ export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "men
   const { color, motion } = look;
   const m = metrics(look);
   const come = leaving ? motion.popupOut : motion.popupIn;
+  const asked = Boolean(over);
+  const back = leaving || asked ? motion.popupOut : motion.popupIn;
   // When the overlay goes, the pointer is in the window under it without having moved: focus
   // stays with the window a launch just opened, or with the one that had it before.
   useLayoutEffect(() => restPointer, []);
@@ -317,14 +327,15 @@ export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "men
         height={frame.height}
         padding={m.pad}
         clip
-        transform={shown}
+        opacity={asked ? 0 : 1}
+        transform={asked ? away : shown}
         initial={{ opacity: 0, transform: away }}
         exit={{ opacity: 0, transform: away, transition: motion.popupOut }}
-        interactive={!leaving}
+        interactive={!leaving && !asked}
         transition={{
           default: overlayMotion.resize,
-          opacity: come,
-          transform: come,
+          opacity: back,
+          transform: back,
           fill: motion.theme,
           border: motion.theme,
         }}
@@ -416,6 +427,23 @@ interface FieldProps {
   onClose: () => void;
 }
 
+/** The back arrow's square: Omarchy's 23-pixel action button, odd so the arrow has as much room each side. */
+function backSlot(look: Look): number {
+  return look.px(22) | 1;
+}
+
+/**
+ * How far the back arrow moves to sit on the search line's middle: its ink centred on the font's mathematical axis
+ * (where a minus sits, between the x-height and the capitals), and across its square, whole pixels.
+ */
+function backNudge(look: Look) {
+  const size = look.type.heading;
+  const box = inkBox("←");
+  if (!box) return translate(0, 0);
+  const across = Math.round(((box.advance - box.right - box.left) / 2) * size);
+  return translate(across, Math.round(((box.top + box.bottom) / 2 - mathAxis) * size));
+}
+
 /**
  * The search line at the top of a card: Omarchy's FilterInput, 16-pixel text
  * on the card with no box of its own, the placeholder in the text's color at
@@ -431,12 +459,19 @@ export function Field({ value, onChange, placeholder, onKey, onTab, onBack, trai
   const field = useRef<TextFieldHandle>(null);
   const mounted = useRef(true);
   const leaving = useLeaving();
+  const gone = useRef(leaving);
+  gone.current = leaving;
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
     };
   }, []);
+  // Leaving, the field lets go of the keyboard, and its caret goes at once: were it taken back, it would come on solid
+  // for the whole of the card's exit.
+  useLayoutEffect(() => {
+    if (leaving) field.current?.blur();
+  }, [leaving]);
   useEscape(() => {
     if (value === "") return false;
     onChange("");
@@ -463,12 +498,19 @@ export function Field({ value, onChange, placeholder, onKey, onTab, onBack, trai
   return (
     <Box height={m.header} flexDirection="row" alignItems="center" gap={space.sm} flexShrink={0}>
       {onBack && (
-        <Pressable onPress={onBack} hitSlop={space.md} style={{ flexShrink: 0, height: m.header, justifyContent: "center" }}>
+        // Omarchy's back button: the arrow in a small square of its own (PanelActionButton), so the caret keeps its
+        // distance; the arrow's ink centred in it, on the line's middle rather than where the font draws it, high.
+        <Pressable onPress={onBack} hitSlop={space.md} style={{ flexShrink: 0, width: backSlot(look), height: m.header, alignItems: "center", justifyContent: "center" }}>
           {({ hovered }) => (
             <Text
               font={look.font}
               size={look.type.heading}
+              // The search line's own line height (the kit's body, 1.5), so the arrow stands on the same baseline.
+              lineHeight={1.5}
+              width={backSlot(look)}
+              align="center"
               color={hovered ? color.current : color.dim}
+              transform={backNudge(look)}
               transition={{ color: look.motion.quick }}
             >
               ←
@@ -483,7 +525,7 @@ export function Field({ value, onChange, placeholder, onKey, onTab, onBack, trai
         onKey={key}
         onFocusChange={(focused) => {
           // Only a press on the card's own padding gets here; the caret stays.
-          if (!focused && mounted.current) field.current?.focus();
+          if (!focused && mounted.current && !gone.current) field.current?.focus();
         }}
         placeholder={placeholder}
         autoFocus

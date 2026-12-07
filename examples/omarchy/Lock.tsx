@@ -497,8 +497,11 @@ const shake = (() => {
   return { transform: values.map((x) => translate(x, 0)), offsets, duration: total / 1000, ease: "linear" as const };
 })();
 
-/** The dot for a character: as wide as Omarchy's 21 pixel "●", 3 pixels apart. */
-const dot = { size: 14, pitch: 16 } as const;
+/**
+ * The dot for a character, as large as Omarchy's 21 pixel "●" draws its ink, with as much space again before the
+ * next: dots that read as separate at a glance, a count rather than a bar.
+ */
+const dot = { size: 12, pitch: 24 } as const;
 
 /**
  * The face of the lock, in the middle of its output: the field where Omarchy

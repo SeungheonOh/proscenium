@@ -22,7 +22,7 @@ import {
   type BatteryReport,
   type PowerProfileInfo,
 } from "../../lib/system/power.js";
-import { alpha, useLook } from "../style.js";
+import { alpha, faint, useLook } from "../style.js";
 import { fixtures } from "../system/fixtures.js";
 import { advance } from "../system/glyphs.js";
 import { Label } from "../ui.js";
@@ -227,7 +227,7 @@ function SaverLine({ label, italic = false, value, onChange, cursor, onHover }: 
   const look = useLook();
   return (
     <Box flexDirection="row" alignItems="center" flexShrink={0} gap={look.space.lg} onPointerEnter={onHover}>
-      <Label role="small" opacity={0.6} italic={italic} flexShrink={1}>
+      <Label role="small" color={faint(look, 1.5)} italic={italic} flexShrink={1}>
         {label}
       </Label>
       <Box flexGrow={1} />

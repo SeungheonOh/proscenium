@@ -18,12 +18,18 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Box, Rect, Screen, Shortcut, Text, instant, scale, useOutputs, type Motion } from "proscenium";
 import type { Level } from "../components/LevelIndicator.js";
-import { useBrightness } from "../lib/system/brightness.js";
 import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
-import { useVolume } from "../lib/system/sound.js";
 import { useSession } from "./session.js";
 import { alpha, faint, useLook, type Look } from "./style.js";
-import { stepBrightness, stepKeyboard, stepVolume, toggleMicrophone, type LevelReading } from "./system/levels.js";
+import {
+  stepBrightness,
+  stepKeyboard,
+  stepVolume,
+  toggleMicrophone,
+  useDisplayBrightness,
+  useOutputVolume,
+  type LevelReading,
+} from "./system/levels.js";
 import { advance, inkShift, inkTop, inkWidth, placed } from "./system/glyphs.js";
 import { Card } from "./ui.js";
 
@@ -139,8 +145,8 @@ type Measures = ReturnType<typeof useMeasures>;
 
 /** The live reading behind flashLevel. */
 function useLive(): Shown | null {
-  const volume = useVolume();
-  const brightness = useBrightness();
+  const volume = useOutputVolume();
+  const brightness = useDisplayBrightness();
   if (liveLevel === "volume" && volume) {
     const percent = Math.round(Math.min(volume.volume, 1) * 100);
     return { kind: "volume", mark: volume.muted || percent === 0 ? marks.volumeMuted : marks.volume, percent, muted: volume.muted };
@@ -349,8 +355,8 @@ function trackOf(media: MediaInfo | null, fallback: string): string {
  * what they show is the world's `<Osd />`, drawn over the lock.
  */
 export function OsdKeys() {
-  const volume = useVolume();
-  const brightness = useBrightness();
+  const volume = useOutputVolume();
+  const brightness = useDisplayBrightness();
   const media = useMedia();
   // Next and Previous wait for the player to say what it went to, a little (Service.qml trackOsdTimer, ten tries).
   const pending = useRef<{ mark: string; label: string; before: string; timer: NodeJS.Timeout } | null>(null);

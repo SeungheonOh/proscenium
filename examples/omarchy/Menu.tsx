@@ -889,6 +889,7 @@ function MenuCard({ route }: { route?: string }) {
         onClose={session.close}
         onBack={depth > 0 ? back : undefined}
         onTab={(by) => {
+          if (confirm.tab()) return;
           if (rows.length > 0) select(movedBy({ kind: "move", by }, Math.max(0, selected), rows.length)!);
         }}
       />

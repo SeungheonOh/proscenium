@@ -12,15 +12,97 @@
  * says null and nothing shows. OMARCHY_OSD_FIXTURE=1 is for tests: every
  * level lives here in memory instead, starting at middling values, so the
  * OSD can be seen without hardware. Nothing is written to the system then.
+ *
+ * The output's volume and the display's brightness are read here by all that
+ * shows them (the bar, the control centre, the OSD): one source, so no two
+ * of them ever disagree. With OMARCHY_FIXTURES the volume is the sample audio
+ * graph's default output, the one the audio panel lists.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
+import { useSyncExternalStore } from "react";
 import { run } from "../../lib/system/source.js";
-import { setBrightness, type BrightnessInfo } from "../../lib/system/brightness.js";
-import { setVolume, toggleMute, type VolumeInfo } from "../../lib/system/sound.js";
+import { setBrightness, useBrightness, type BrightnessInfo } from "../../lib/system/brightness.js";
+import { setVolume, toggleMute, useVolume, type VolumeInfo } from "../../lib/system/sound.js";
+import { defaults, setNodeMuted, setNodeVolume, useAudioGraph } from "./audio.js";
+import { fixtures } from "./fixtures.js";
 
-/** Test fixture levels: on only with OMARCHY_OSD_FIXTURE=1. */
-const fixture = process.env.OMARCHY_OSD_FIXTURE === "1" ? { volume: 50, muted: false, brightness: 60, keyboard: 30, mic: false } : null;
+/** Test fixture levels: on only with OMARCHY_OSD_FIXTURE=1, or with OMARCHY_FIXTURES, whose pictures show them too. */
+const fixture =
+  process.env.OMARCHY_OSD_FIXTURE === "1" || fixtures ? { volume: 50, muted: false, brightness: 60, keyboard: 30, mic: false } : null;
+
+/** What reads a fixture level: told when one changes. */
+const listeners = new Set<() => void>();
+let version = 0;
+const changed = () => {
+  version++;
+  for (const listener of listeners) listener();
+};
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+};
+const useFixtureVersion = () => useSyncExternalStore(subscribe, () => version);
+
+/**
+ * The default output's volume, as everything that shows it reads it. Chosen once: what is set in the environment
+ * never changes while running.
+ */
+export const useOutputVolume: () => VolumeInfo | null = fixtures
+  ? () => {
+      const output = defaults(useAudioGraph()).output;
+      // Where the setters below find it: the default output, which the audio panel can change.
+      if (output) sampleOutput = output.id;
+      return output && { volume: output.volume, muted: output.muted, device: output.label };
+    }
+  : fixture
+    ? () => {
+        useFixtureVersion();
+        return { volume: fixture.volume / 100, muted: fixture.muted, device: "Speakers" };
+      }
+    : useVolume;
+
+/** The default output's id in the sample graph, where the fixtures keep the volume. */
+let sampleOutput: number | null = null;
+
+/** Sets the default output's volume (0..1), unmuting it, wherever the volume lives. */
+export function setOutputVolume(level: number, unmute = true): void {
+  const clamped = Math.min(Math.max(level, 0), 1);
+  if (fixtures && sampleOutput !== null) {
+    setNodeVolume(sampleOutput, clamped);
+    if (unmute) setNodeMuted(sampleOutput, false);
+  } else if (fixture) {
+    fixture.volume = Math.round(clamped * 100);
+    if (unmute) fixture.muted = false;
+    changed();
+  } else setVolume(clamped);
+}
+
+/** Mutes the default output or not, from what it is now (MUTED), wherever the volume lives. */
+export function setOutputMuted(muted: boolean, now: boolean): void {
+  if (muted === now) return;
+  if (fixtures && sampleOutput !== null) setNodeMuted(sampleOutput, muted);
+  else if (fixture) {
+    fixture.muted = muted;
+    changed();
+  } else toggleMute();
+}
+
+/** The display's brightness, as everything that shows it reads it. */
+export const useDisplayBrightness: () => BrightnessInfo | null = fixture
+  ? () => {
+      useFixtureVersion();
+      return { percent: fixture.brightness, device: "sample" };
+    }
+  : useBrightness;
+
+/** Sets the display's brightness (percent), wherever it lives. */
+export function setDisplayBrightness(percent: number): void {
+  if (fixture) {
+    fixture.brightness = Math.min(Math.max(Math.round(percent), 1), 100);
+    changed();
+  } else setBrightness(percent);
+}
 
 export interface LevelReading {
   /** 0..100. */
@@ -30,23 +112,15 @@ export interface LevelReading {
 
 /** The volume after ACTION ("raise", "lower", "+1", "-1", "mute"), from VOLUME as it is now. */
 export function stepVolume(action: "raise" | "lower" | "+1" | "-1" | "mute", volume: VolumeInfo | null): LevelReading | null {
-  if (fixture) {
-    if (action === "mute") fixture.muted = !fixture.muted;
-    else {
-      fixture.volume = Math.max(0, Math.min(100, fixture.volume + stepOf(action)));
-      fixture.muted = false;
-    }
-    return { percent: fixture.volume, muted: fixture.muted || fixture.volume === 0 };
-  }
   if (!volume) return null;
   const current = Math.round(volume.volume * 100);
   if (action === "mute") {
-    toggleMute();
+    setOutputMuted(!volume.muted, volume.muted);
     return { percent: Math.min(current, 100), muted: !volume.muted || current === 0 };
   }
   const next = Math.max(0, Math.min(100, current + stepOf(action)));
-  setVolume(next / 100);
-  if (volume.muted) toggleMute();
+  setOutputVolume(next / 100, false);
+  setOutputMuted(false, volume.muted);
   return { percent: next, muted: next === 0 };
 }
 
@@ -66,13 +140,10 @@ function brightnessTarget(action: "raise" | "lower" | "+1" | "-1" | "max" | "min
 
 /** The display's backlight after ACTION, from BRIGHTNESS as it is now. */
 export function stepBrightness(action: "raise" | "lower" | "+1" | "-1" | "max" | "min", brightness: BrightnessInfo | null): LevelReading | null {
-  if (fixture) {
-    fixture.brightness = brightnessTarget(action, fixture.brightness);
-    return { percent: fixture.brightness };
-  }
   if (!brightness) return null;
   const target = brightnessTarget(action, brightness.percent);
-  setBrightness(target, 1);
+  if (fixture) setDisplayBrightness(target);
+  else setBrightness(target, 1);
   return { percent: target };
 }
 

@@ -313,7 +313,11 @@ export function Notifications() {
   const top = over.length ? Math.max(...over.map((panel) => Math.round(panel.y + panel.height))) + m.edge : barTop;
   const chip = look.px(22) + m.deckGap;
   const room = Math.max(0, Math.min(Math.round(stackShare * (output.height - look.barHeight)), output.height - top - m.edge - chip));
-  const layout = layOut(notices, sizeOf, openDeck, m, room);
+  const capped = layOut(notices, sizeOf, openDeck, m, room);
+  // "+1 more" says less than the card it stands for, in nearly its room: one card waiting is shown instead, past the
+  // stack's share where it must, wherever it fits on the screen.
+  const whole = capped.over === 1 ? layOut(notices, sizeOf, openDeck, m, Math.max(0, output.height - top - m.edge)) : null;
+  const layout = whole && whole.over === 0 ? whole : capped;
 
   // A card that went keeps its last place to leave from, under the ones closing in over it.
   const departures = useRef(new Map<number, Departure>());
@@ -574,34 +578,43 @@ export function Notifications() {
   );
 }
 
-/** How many cards wait below for room, under the last that fits: a tag hung from the right edge. */
+/**
+ * How many cards wait below for room, under the last that fits: a tag hung from the right edge. A card of the stack's
+ * family: the 2-pixel edge of every card, its words in the cards' own face.
+ */
 function More({ count, right, y, motion }: { count: number; right: number; y: number; motion: Motion }) {
   const look = useLook();
-  const label = `+${count} more`;
-  // The shell's font is monospaced: a character is about 0.62 of its size wide.
-  const width = Math.ceil(label.length * look.type.small * 0.62) + 2 * look.size.tooltipPadX;
+  // The cards' face is not monospaced: the card takes its words' width, hung from the right edge of a room wide enough.
+  const room = look.px(160);
   return (
-    <Card
-      variant="tooltip"
-      x={right - width}
+    <Box
+      position="absolute"
+      x={right - room}
       y={y}
-      width={width}
-      height={look.px(22)}
-      paddingX={0}
-      paddingY={0}
-      alignItems="center"
-      justifyContent="center"
+      width={room}
+      flexDirection="row"
+      justifyContent="flex-end"
       interactive={false}
       // It comes down under the last card as the cards above it do, and goes up into it.
       initial={{ opacity: 0, transform: translate(0, -look.px(6)) }}
       exit={{ opacity: 0, transform: translate(0, -look.px(6)), transition: look.motion.notifyOut }}
       transform={translate(0, 0)}
-      transition={{ default: motion, opacity: look.motion.notifyIn, transform: look.motion.notifyIn, fill: look.motion.theme, border: look.motion.theme }}
+      transition={{ default: motion, opacity: look.motion.notifyIn, transform: look.motion.notifyIn }}
     >
-      <Text font={look.font} size={look.type.small} color={look.color.dim} maxLines={1}>
-        {label}
-      </Text>
-    </Card>
+      <Card
+        variant="popup"
+        height={look.px(22)}
+        paddingX={look.size.tooltipPadX}
+        paddingY={0}
+        alignItems="center"
+        justifyContent="center"
+        interactive={false}
+      >
+        <Text font={cardFont(look)} size={look.type.small} color={look.color.dim} maxLines={1}>
+          {`+${count} more`}
+        </Text>
+      </Card>
+    </Box>
   );
 }
 

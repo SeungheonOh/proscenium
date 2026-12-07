@@ -1002,7 +1002,8 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
           y={card.height - cardEdge - below - line}
           width={0}
           height={line}
-          fill={taken.kind === "picture" ? look.color.accent : look.color.red}
+          // A countdown is a value, in the value's ink; a recording's keeps the red of what is armed.
+          fill={taken.kind === "picture" ? look.color.value : look.color.urgent}
           interactive={false}
           initial={{ width: card.width - 2 * (inset + cardEdge) }}
           transition={{ width: tween(cardSeconds[taken.kind], "linear"), fill: look.motion.theme }}
@@ -1093,7 +1094,8 @@ function Chip({ startedAt }: { startedAt: number }) {
         gap: look.space.md,
         cursor: "pointer",
         fill: hovered ? look.color.red : alpha(look.color.red, 0.24),
-        border: { width: 1, color: hovered ? look.color.red : alpha(look.color.red, 0.8) },
+        // A chip is a card: the 2-pixel edge of every card.
+        border: { width: 2, color: hovered ? look.color.red : alpha(look.color.red, 0.8) },
         // It comes down out of the bar's top edge, and goes back up into it.
         initial: { opacity: 0, transform: translate(0, -look.px(8)) },
         exit: { opacity: 0, transform: translate(0, -look.px(8)), transition: look.motion.popupOut },

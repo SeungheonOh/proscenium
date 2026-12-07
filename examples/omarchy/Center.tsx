@@ -16,10 +16,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Box, instant, paintShader, Rect, scale, Screen, tween, useClipboard, useKeyboardGrab, type BoxProps, type Motion, type StageKeyEvent } from "proscenium";
 import { focusNext, focusPrevious, Pressable } from "proscenium/ui";
-import { setBrightness, useBrightness } from "../lib/system/brightness.js";
 import { useTime } from "../lib/system/clock.js";
 import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
-import { setVolume, toggleMute, useVolume } from "../lib/system/sound.js";
 import { stopRecording, useCapture } from "./Capture.js";
 import { openPopup } from "./launcher/actions.js";
 import { lockSession } from "./Lock.js";
@@ -27,6 +25,7 @@ import { IconButton, LevelRow, LevelSlider, volumeGlyph } from "./popups/parts.j
 import { nightKelvin, nightTint, useSession, useSurfaceIs, type PastNotice } from "./session.js";
 import { alpha, iconSize, useLook } from "./style.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
+import { setDisplayBrightness, setOutputMuted, setOutputVolume, useDisplayBrightness, useOutputVolume } from "./system/levels.js";
 import { setWifiEnabled, useNetwork } from "./system/network.js";
 import { useUsage } from "./system/usage.js";
 import { advance } from "./system/glyphs.js";
@@ -204,7 +203,8 @@ function SectionHead({ children, more, onMore }: { children: string; more?: stri
         (onMore ? (
           <Pressable onPress={onMore} focusable hitSlop={6} style={{ cursor: "pointer", marginBottom: look.space.sm }}>
             {({ hovered, focusVisible }) => (
-              <Label role="caption" tone={hovered || focusVisible ? "bright" : "accent"} weight={600}>
+              // A text link of a card: the quiet label ink, full ink under the pointer (the lead's colour roles).
+              <Label role="caption" tone={hovered || focusVisible ? "bright" : "dim"} weight={600}>
                 {more.toUpperCase()}
               </Label>
             )}
@@ -470,7 +470,7 @@ function Past({ notice, now, fresh, onForget }: { notice: PastNotice; now: numbe
           ) : (
             <Box flexDirection="row" alignItems="center" gap={look.space.md} flexShrink={0}>
               {fresh && <Rect width={dot} height={dot} radius={dot / 2} fill={color.current} interactive={false} transition={{ fill: look.motion.theme }} />}
-              <Label role="small" tone="faint">
+              <Label role="small" tone="dim">
                 {ago(notice.at, now)}
               </Label>
             </Box>
@@ -490,16 +490,26 @@ const staggerMost = 0.12;
  * The notifications there have been, the newest first. A row goes as a card
  * does, fading as it closes up, and the rows under it glide up; one that comes
  * while the panel is open opens its place at the top, marked new. Clear takes
- * them all, top first, each a moment after the one above.
+ * them all, top first, each a moment after the one above. Only whole rows are
+ * shown, as many as the screen leaves room for, and a count of the rest under
+ * them: on a short screen the panel's edge never cuts a row. SLACK is how much
+ * shorter the panel is than it may be: the room the list could still take.
  */
-function History({ history, quiet, now }: { history: readonly PastNotice[]; quiet: boolean; now: number }) {
+function History({ history, quiet, now, slack }: { history: readonly PastNotice[]; quiet: boolean; now: number; slack: number }) {
   const session = useSession();
   const look = useLook();
   const row = look.px(40);
+  const countLine = look.px(22);
   // What was there as the panel opened comes with it; what comes later arrives, and stays marked new.
   const known = useRef<Set<number> | null>(null);
   known.current ??= new Set(history.map((notice) => notice.id));
-  const shown = history.slice(0, pastShown);
+  // Measured as it is laid out, and settled before the frame is drawn (onLayout's renders join it): no row is cut first.
+  const [laid, setLaid] = useState<number | null>(null);
+  const room = laid === null ? Infinity : laid + slack;
+  const listed = history.slice(0, pastShown);
+  const fits = listed.length * row <= room && history.length <= pastShown ? listed.length : Math.max(0, Math.floor((room - countLine) / row));
+  const shown = listed.slice(0, fits);
+  const rest = history.length - shown.length;
   // All at once, close behind each other and within a moment, however many.
   const step = shown.length > 1 ? Math.min(0.025, staggerMost / (shown.length - 1)) : 0;
   // Clearing: the rows take their delays first, then go; their room is kept until the last has, and the panel closes
@@ -531,7 +541,14 @@ function History({ history, quiet, now }: { history: readonly PastNotice[]; quie
       </SectionHead>
       {/* The rows' list stays, empty or not, so the last rows to go play their going; it does not clip them, as its
           height closes up at once while they glide and fade (the panel's own edge clips a list too long for it). */}
-      <Box flexDirection="column" flexShrink={1} minHeight={holding} marginLeft={-look.space.lg} marginRight={-look.space.lg}>
+      <Box
+        flexDirection="column"
+        flexShrink={1}
+        minHeight={holding}
+        marginLeft={-look.space.lg}
+        marginRight={-look.space.lg}
+        onLayout={(box) => setLaid(box.height)}
+      >
         {shown.map((notice, index) => {
           const fresh = !known.current!.has(notice.id);
           return (
@@ -550,6 +567,11 @@ function History({ history, quiet, now }: { history: readonly PastNotice[]; quie
           );
         })}
       </Box>
+      {rest > 0 && !holding && (
+        <Box key="rest" height={countLine} flexShrink={0} justifyContent="center">
+          <Label role="small" tone="dim">{`${rest} more`}</Label>
+        </Box>
+      )}
       {history.length === 0 && !holding && (
         <Box
           key="none"
@@ -570,6 +592,42 @@ function History({ history, quiet, now }: { history: readonly PastNotice[]; quie
   );
 }
 
+/**
+ * The sound (and display) section: its own component, so a slider moving re-renders the section and not the panel.
+ */
+function SoundPart() {
+  const session = useSession();
+  const look = useLook();
+  const volume = useOutputVolume();
+  const brightness = useDisplayBrightness();
+  return (
+    <Part order={2}>
+      <Divider />
+      {/* The display's brightness shares the section where there is one: its title says so. */}
+      <SectionHead more="Devices" onMore={() => openPopup(session, look, "audio")}>
+        {brightness ? "Sound & display" : "Sound"}
+      </SectionHead>
+      {volume ? (
+        <LevelRow icon={volumeGlyph(volume.volume, volume.muted)} value={volume.volume} muted={volume.muted} onChange={(level) => setOutputVolume(level, false)} onMute={() => setOutputMuted(!volume.muted, volume.muted)} />
+      ) : (
+        <Label tone="dim">No sound output.</Label>
+      )}
+      {/* A screen with a backlight of its own: its brightness, under the volume and laid out as it is. */}
+      {brightness && (
+        <Box height={look.size.row} marginTop={look.space.sm} flexShrink={0} flexDirection="row" alignItems="center" gap={look.size.controlGap}>
+          <Box width={look.size.control} height={look.size.control} flexShrink={0} alignItems="center" justifyContent="center">
+            <Icon icon="sun" tone="dim" />
+          </Box>
+          <LevelSlider value={brightness.percent / 100} onChange={(level) => setDisplayBrightness(Math.round(level * 100))} />
+          <Label tone="bright" width={Math.ceil("Muted".length * look.type.body * advance) + 1} align="end">
+            {`${brightness.percent}%`}
+          </Label>
+        </Box>
+      )}
+    </Part>
+  );
+}
+
 interface PanelProps {
   usage: ReturnType<typeof useUsage>;
   cpu: readonly number[];
@@ -582,9 +640,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
   const now = useTime();
   const network = useNetwork();
   const bluetooth = useBluetooth();
-  const volume = useVolume();
   const media = useMedia();
-  const brightness = useBrightness();
   const clipboard = useClipboard();
   const { recording } = useCapture();
   const { night, quiet, history, output } = session;
@@ -604,6 +660,8 @@ function Panel({ usage, cpu, memory }: PanelProps) {
   const wifi = network.wifi;
   const gap = look.space.lg;
   const warmRow = look.size.row + gap;
+  const tallest = output.height - look.barHeight - 2 * inset;
+  const [laidHeight, setLaidHeight] = useState(tallest);
 
   return (
     <>
@@ -624,7 +682,8 @@ function Panel({ usage, cpu, memory }: PanelProps) {
         y={look.barHeight + inset}
         width={width}
         // As tall as what it holds, up to the screen's own height.
-        maxHeight={output.height - look.barHeight - 2 * inset}
+        maxHeight={tallest}
+        onLayout={(box) => setLaidHeight(box.height)}
         clip
         originX={1}
         originY={0}
@@ -701,29 +760,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
           </Box>
         </Box>
 
-        <Part order={2}>
-          <Divider />
-          <SectionHead more="Devices" onMore={() => openPopup(session, look, "audio")}>
-            Sound
-          </SectionHead>
-          {volume ? (
-            <LevelRow icon={volumeGlyph(volume.volume, volume.muted)} value={volume.volume} muted={volume.muted} onChange={setVolume} onMute={toggleMute} />
-          ) : (
-            <Label tone="dim">No sound output.</Label>
-          )}
-          {/* A screen with a backlight of its own: its brightness, under the volume and laid out as it is. */}
-          {brightness && (
-            <Box height={look.size.row} marginTop={look.space.sm} flexShrink={0} flexDirection="row" alignItems="center" gap={look.size.controlGap}>
-              <Box width={look.size.control} height={look.size.control} flexShrink={0} alignItems="center" justifyContent="center">
-                <Icon icon="sun" tone="dim" />
-              </Box>
-              <LevelSlider value={brightness.percent / 100} onChange={(level) => setBrightness(Math.round(level * 100))} />
-              <Label tone="bright" width={Math.ceil("Muted".length * look.type.body * advance) + 1} align="end">
-                {`${brightness.percent}%`}
-              </Label>
-            </Box>
-          )}
-        </Part>
+        <SoundPart />
 
         {media && (
           <Part key="playing" order={3}>
@@ -772,7 +809,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
 
         <Part order={5} flexShrink={1}>
           <Divider />
-          <History history={history} quiet={quiet} now={now.getTime()} />
+          <History history={history} quiet={quiet} now={now.getTime()} slack={tallest - laidHeight} />
         </Part>
       </Card>
     </>

@@ -119,8 +119,9 @@ export function ListRow({ icon, iconFont, image, label, detail, selected, submen
           font={look.font}
           size={look.type.heading}
           width={m.trail}
-          color={tone}
-          opacity={submenu ? 0.36 : 0}
+          // Omarchy's "›" at 36% of the row's ink, but at the quiet ink, which keeps 3:1 on the card where 36% does not.
+          color={selected ? tone : color.quiet}
+          opacity={submenu ? 1 : 0}
           maxLines={1}
           flexShrink={0}
           marginLeft={m.labelGap}

@@ -73,7 +73,7 @@ function setLevel(node: AudioNode, level: number, max = 1): void {
 
 const nudge = (node: AudioNode, by: number, max = 1) => setLevel(node, Math.round((node.volume + by) * 20) / 20, max);
 
-/** A level's own row: the slider inset in a cursor-lit strip (Omarchy's slider row). */
+/** A level's own row: the slider inset in a cursor-lit strip (Omarchy's slider row), the wash of every row, no ring. */
 function LevelStrip({ node, cursor, onHover }: { node: AudioNode; cursor: boolean; onHover: () => void }) {
   const look = useLook();
   const { color } = look;
@@ -86,7 +86,6 @@ function LevelStrip({ node, cursor, onHover }: { node: AudioNode; cursor: boolea
       paddingX={look.space.md}
       radius={look.radius}
       fill={cursor ? color.fillHover : alpha(color.text, 0)}
-      border={{ width: 1, color: cursor ? color.lineHover : alpha(color.text, 0) }}
       onPointerEnter={onHover}
       transition={{ default: look.motion.control }}
     >
@@ -128,7 +127,6 @@ function StreamRow({ stream, cursor, onHover }: { stream: AudioNode; cursor: boo
       paddingY={look.space.xl / 2}
       radius={look.radius}
       fill={cursor ? color.fillHover : alpha(color.text, 0)}
-      border={{ width: 1, color: cursor ? color.lineHover : alpha(color.text, 0) }}
       onPointerEnter={onHover}
       transition={{ default: look.motion.control }}
     >
@@ -140,11 +138,11 @@ function StreamRow({ stream, cursor, onHover }: { stream: AudioNode; cursor: boo
           cursor="pointer"
           onPointerDown={() => setNodeMuted(stream.id, !stream.muted)}
         >
-          <Icon icon={stream.muted ? "volumeMute" : "volumeHigh"} opacity={stream.muted ? 0.5 : 1} />
+          <Icon icon={stream.muted ? "volumeMute" : "volumeHigh"} color={stream.muted ? color.quiet : undefined} />
         </Box>
         <Label flexShrink={1}>{stream.detail ? `${stream.label} · ${stream.detail}` : stream.label}</Label>
         <Box flexGrow={1} />
-        <Label role="caption" weight={700} color={faint(look, 1.5)} width={look.px(36)} align="end" opacity={stream.muted ? 0.5 : 1}>
+        <Label role="caption" weight={700} color={stream.muted ? color.quiet : faint(look, 1.5)} width={look.px(36)} align="end">
           {percent(stream.volume)}
         </Label>
       </Box>

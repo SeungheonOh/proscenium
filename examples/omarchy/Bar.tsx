@@ -45,9 +45,8 @@ import {
   type StageWheelEvent,
   type TextProps,
 } from "proscenium";
-import { useBattery } from "../lib/system/battery.js";
+import { useBattery, type BatteryInfo } from "../lib/system/battery.js";
 import { run } from "../lib/system/source.js";
-import { setVolume, toggleMute, useVolume } from "../lib/system/sound.js";
 import { useMeta } from "../meta/MetaProvider.js";
 import { canvasButton, useLanded } from "./Canvas.js";
 import { RecordingChip, recordingChipWidth, toggleCapture, useCapture } from "./Capture.js";
@@ -59,8 +58,9 @@ import { isoWeek, monthNames, weekdayIndex, weekdayNames } from "./popups/calend
 import { panelAnchors, prebuildPanels } from "./popups/parts.js";
 import { useSession, useSurfaceIs, type PopupId } from "./session.js";
 import { alpha, mix, useLook, type Look } from "./style.js";
-import { defaults, useAudioGraph } from "./system/audio.js";
+import { useAudioGraph } from "./system/audio.js";
 import { fixtures } from "./system/fixtures.js";
+import { setOutputMuted, setOutputVolume, useOutputVolume } from "./system/levels.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
 import { advance, fitGlyph, inkTop } from "./system/glyphs.js";
 import { useKept } from "./system/kept.js";
@@ -457,7 +457,8 @@ function BarTip({ tip, screen }: { tip: Tip; screen: number }) {
   const look = useLook();
   const { size } = look;
   const width = Math.ceil(textWidth(tip.text, look.type.body)) + 2 * size.tooltipPadX;
-  const x = Math.round(Math.min(Math.max(tip.x - width / 2, size.barEdge), screen - width - size.barEdge));
+  // Kept off the screen's sides by the edge margin of every card that hangs from an edge, its line on a window's border.
+  const x = Math.round(Math.min(Math.max(tip.x - width / 2, size.edgeMargin), screen - width - size.edgeMargin));
   return (
     <Card
       variant="tooltip"
@@ -621,15 +622,10 @@ function speakerGlyph(volume: number, muted: boolean, device: string): GlyphName
  * button unmute. It is never dimmed: the speaker's own glyph says muted.
  */
 /**
- * The output's volume as the bar shows it: the system's; with OMARCHY_FIXTURES, the sample graph's default output,
- * which the audio panel shows too, so the two never disagree. Chosen once: `fixtures` never changes while running.
+ * The output's volume as the bar shows it: the one every surface reads (system/levels.ts), so the bar, the audio
+ * panel, the control centre and the OSD never disagree. Chosen once: `fixtures` never changes while running.
  */
-const useBarVolume: () => { volume: number; muted: boolean; device: string } | null = fixtures
-  ? () => {
-      const output = defaults(useAudioGraph()).output;
-      return output && { volume: output.volume, muted: output.muted, device: output.label };
-    }
-  : () => useKept("volume", useVolume());
+const useBarVolume: () => ReturnType<typeof useOutputVolume> = fixtures ? useOutputVolume : () => useKept("volume", useOutputVolume());
 
 const AudioItem = memo(function AudioItem(place: StatusProps) {
   const volume = useBarVolume();
@@ -642,15 +638,16 @@ const AudioItem = memo(function AudioItem(place: StatusProps) {
       onPress={popup.toggle}
       onSecondaryPress={() => {
         if (!volume) return;
-        toggleMute();
+        setOutputMuted(!volume.muted, volume.muted);
         void run("wpctl", ["set-mute", "@DEFAULT_AUDIO_SOURCE@", volume.muted ? "0" : "1"]);
       }}
       onWheel={(event) => {
         if (!volume) return;
-        setVolume(Math.round((volume.volume + (event.delta < 0 ? 0.05 : -0.05)) * 20) / 20);
+        setOutputVolume(Math.round((volume.volume + (event.delta < 0 ? 0.05 : -0.05)) * 20) / 20, false);
         flashLevel("volume");
       }}
       onHover={setNear}
+      tip={!volume ? "No sound output" : volume.muted ? "Muted" : `Volume ${Math.round(volume.volume * 100)}%`}
     >
       <BarIcon icon={volume ? speakerGlyph(volume.volume, volume.muted, volume.device) : "speakerMuted"} />
       {near && <GraphProbe />}
@@ -685,7 +682,7 @@ const NetworkItem = memo(function NetworkItem(place: StatusProps) {
       {...place}
       open={popup.open}
       onPress={popup.toggle}
-      tip={network.connectivity === "portal" ? "Sign in to this network" : restricted ? "Limited internet access" : undefined}
+      tip={network.connectivity === "portal" ? "Sign in to this network" : restricted ? "Limited internet access" : link ? link.name : "Not connected"}
     >
       <BarIcon icon={icon} color={restricted ? look.color.barActive : undefined} />
     </Item>
@@ -707,7 +704,9 @@ const BluetoothItem = memo(function BluetoothItem(place: StatusProps) {
       tip={
         connected.length > 0
           ? connected.map((device) => (device.battery === null ? device.name : `${device.name} ${device.battery}%`)).join(" · ")
-          : undefined
+          : on
+            ? "Bluetooth on"
+            : "Bluetooth off"
       }
     >
       <BarIcon icon={!on ? "bluetoothOff" : connected.length > 0 ? "bluetoothConnected" : "bluetooth"} />
@@ -786,7 +785,7 @@ const BatteryItem = memo(function BatteryItem({ showPercent, onTogglePercent, ..
   const label = `${percent}%`;
   const size = look.px(percentSize);
   return (
-    <Item {...place} open={popup.open} onPress={popup.toggle} onSecondaryPress={onTogglePercent}>
+    <Item {...place} open={popup.open} onPress={popup.toggle} onSecondaryPress={onTogglePercent} tip={batteryTip(battery)}>
       <Text font={look.font} size={fit.size} x={fit.x} y={fit.y} color={look.color.text} maxLines={1} interactive={false}>
         {character}
       </Text>
@@ -798,6 +797,14 @@ const BatteryItem = memo(function BatteryItem({ showPercent, onTogglePercent, ..
     </Item>
   );
 });
+
+/** What the battery's item tells under the pointer, as every status item tells its state: the charge, and the time. */
+function batteryTip({ percent, charging, pluggedIn, full, minutes }: BatteryInfo): string {
+  const time = minutes === null ? null : minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
+  if (charging) return time ? `${percent}% · ${time} to full` : `${percent}% · Charging`;
+  if (pluggedIn) return full || percent >= 99 ? `${percent}% · Fully charged` : `${percent}% · Plugged in`;
+  return time ? `${percent}% · ${time} left` : `${percent}%`;
+}
 
 /**
  * Omarchy's low-battery warning: once the battery is at or under 10% and
@@ -895,15 +902,22 @@ const revealHold = 120;
  * Omarchy's indicators (widgets/Indicators.qml), left of the clock: a state
  * that is on shows as its glyph, and the ones that are off come out at 45%
  * while the pointer is on the group, to be turned on from here. Each keeps a
- * 21-pixel slot whether seen or not, the ones on nearest the clock, so nothing
- * on the bar moves as they come and go.
+ * slot whether seen or not, the ones on nearest the clock, so nothing on the
+ * bar moves as they come and go. The slots are the status icons' (barSlot),
+ * and the last stands from the clock's text as they stand from each other:
+ * one rhythm of ink and space across the bar, however long the day's name.
  */
-function Indicators({ right, list }: { right: number; list: readonly Indicator[] }) {
+function Indicators({ clock, list }: { clock: { left: number; width: number; format: string }; list: readonly Indicator[] }) {
   const look = useLook();
-  const { height } = useContext(BarContext);
+  const { height, scale } = useContext(BarContext);
   const [revealed, setRevealed] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const slot = look.size.barIndicatorSlot;
+  const time = useClock(/s/.test(clock.format.replace(/'[^']*'/g, "")));
+  // Where the clock's text starts (BarLabel centres it in the clock's room), less the space an icon's ink keeps in
+  // its slot: the last indicator's ink then ends an icon's gap (slot less ink) short of the text.
+  const textLeft = clock.left + Math.round((clock.width / 2 - textWidth(clockText(time, clock.format), look.type.body) / 2) * scale) / scale;
+  const right = Math.round(textLeft - (slot - look.size.barIcon) / 2);
   const order = [...list.filter((each) => !each.active), ...list.filter((each) => each.active)];
   const left = right - order.length * slot;
   const hover = (over: boolean) => {
@@ -1231,7 +1245,7 @@ export function Bar() {
                   <CanvasGlyph on={workspaces.canvas} />
                 </Item>
 
-                <Indicators right={clockLeft} list={indicators} />
+                <Indicators clock={{ left: clockLeft, width: clock, format: shownFormat }} list={indicators} />
                 <Item
                   x={clockLeft}
                   width={clock}

@@ -205,10 +205,17 @@ export function PickList<T>({
     scrollBy(by, event.localY);
   };
 
-  // Rows near the ones shown; a view either side covers any glide.
+  // Rows near the ones shown; a view either side covers any glide. A list that opens first builds only the rows in
+  // view, which is all its first frame shows, and the rest a moment later.
+  const [wide, setWide] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setWide(true), 0);
+    return () => clearTimeout(timer);
+  }, []);
   const near = (index: number) => {
     const top = layout.tops[index]!;
-    return top + layout.heights[index]! >= s - height && top <= s + 2 * height;
+    const bottom = top + layout.heights[index]!;
+    return wide ? bottom >= s - height && top <= s + 2 * height : bottom >= s && top <= s + height;
   };
   const fade = (index: number) => {
     const top = layout.tops[index]! - s;

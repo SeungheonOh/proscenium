@@ -197,6 +197,9 @@ struct input {
     int idle_watch_count;
     struct wl_event_source *idle_timer;
     bool idle_armed, idle_inhibited;
+    /* A shown window inhibits idling; the director does, for what inhibits it outside
+     * Wayland (an application's ScreenSaver inhibit). Either is IDLE_INHIBITED. */
+    bool windows_inhibit, director_inhibits;
     struct wl_listener new_inhibitor;
 
     struct vec shortcuts; /* struct shortcut */
@@ -912,6 +915,7 @@ void input_release_director(struct server *server) {
     input_grab_keyboard(server, false);
     in->idle_watch_count = 0;
     arm_idle(server);
+    input_inhibit_idle(server, false);
     configure_defaults(server);
 }
 
@@ -1628,28 +1632,32 @@ bool input_send_keys(struct server *server, struct window *window, const char *k
      * locked, so Caps Lock changes nothing. */
     struct wlr_keyboard_modifiers sent = {.depressed = mask, .group = layout};
     uint32_t keycode = code - 8;
-    /* A client that has the keyboard hears the key between two changes of modifiers. One that
-     * has not, or that holds the key already and would hear it pressed twice, gets the
-     * keyboard for it alone, with nothing held, and gives it back. */
-    bool held = false;
-    for (size_t i = 0; i < keyboard->num_keycodes; i++)
-        held = held || keyboard->keycodes[i] == keycode;
-    bool visit = seat->keyboard_state.focused_surface != window->surface || held;
-    if (visit) {
+    uint32_t time = time_msec();
+    if (seat->keyboard_state.focused_surface == window->surface) {
+        /* A client that has the keyboard hears the key between two changes of modifiers, and
+         * keeps it: leaving and entering again would offer it the selection anew, and a
+         * paste it began would be dropped. A key it was told is held, and that is the one
+         * sent, is released first; its own release later goes to no one. A key a shortcut
+         * took was never sent. */
+        VEC_FOR(&input_of(server)->pressed, struct pressed_key, held) {
+            if (held->keycode != keycode || held->shortcut || held->grabbed || held->held_back)
+                continue;
+            wlr_seat_keyboard_send_key(seat, time, keycode, WL_KEYBOARD_KEY_STATE_RELEASED);
+            held->held_back = true;
+        }
+        wlr_seat_keyboard_send_modifiers(seat, &sent);
+        wlr_seat_keyboard_send_key(seat, time, keycode, WL_KEYBOARD_KEY_STATE_PRESSED);
+        wlr_seat_keyboard_send_key(seat, time, keycode, WL_KEYBOARD_KEY_STATE_RELEASED);
+        wlr_seat_keyboard_send_modifiers(seat, &keyboard->modifiers);
+    } else {
+        /* One that has not gets the keyboard for the key alone, told of nothing held, and
+         * whoever has it gets it back, told what is held now. */
         wlr_seat_keyboard_clear_focus(seat);
         wlr_seat_keyboard_enter(seat, window->surface, NULL, 0, &sent);
-    } else {
-        wlr_seat_keyboard_send_modifiers(seat, &sent);
-    }
-    uint32_t time = time_msec();
-    wlr_seat_keyboard_send_key(seat, time, keycode, WL_KEYBOARD_KEY_STATE_PRESSED);
-    wlr_seat_keyboard_send_key(seat, time, keycode, WL_KEYBOARD_KEY_STATE_RELEASED);
-    if (visit) {
-        /* Whoever has the keyboard gets it back, told what is held now. */
+        wlr_seat_keyboard_send_key(seat, time, keycode, WL_KEYBOARD_KEY_STATE_PRESSED);
+        wlr_seat_keyboard_send_key(seat, time, keycode, WL_KEYBOARD_KEY_STATE_RELEASED);
         wlr_seat_keyboard_clear_focus(seat);
         keyboard_sync_focus(server);
-    } else {
-        wlr_seat_keyboard_send_modifiers(seat, &keyboard->modifiers);
     }
     wake_window(server, window);
     return true;
@@ -1729,6 +1737,13 @@ static void idle_restart(struct server *server, bool input) {
 /* Any input from the seat's devices. */
 static void input_activity(struct server *server) {
     idle_restart(server, true);
+    outputs_wake(server);
+}
+
+/* A key, button or finger let go: activity, which wakes no output, as letting go of the key
+ * that powered them off would at once. */
+static void input_release_activity(struct server *server) {
+    idle_restart(server, true);
 }
 
 bool input_watch_idle(struct server *server, const struct json_value *seconds,
@@ -1763,7 +1778,7 @@ static void send_idle_inhibited(struct server *server) {
     struct message message;
     message_begin(&message, "idle-inhibited");
     json_key(&message.writer, "inhibited");
-    json_bool(&message.writer, input_of(server)->idle_inhibited);
+    json_bool(&message.writer, input_of(server)->windows_inhibit);
     message_send(server, &message, NULL);
 }
 
@@ -1783,11 +1798,15 @@ void input_check_idle_inhibitors(struct server *server, struct wlr_idle_inhibito
         }
         if (shown) inhibited = true;
     }
+    if (inhibited != in->windows_inhibit) {
+        in->windows_inhibit = inhibited;
+        send_idle_inhibited(server);
+    }
+    inhibited = inhibited || in->director_inhibits;
     if (inhibited == in->idle_inhibited) return;
     in->idle_inhibited = inhibited;
     wlr_idle_notifier_v1_set_inhibited(server->idle_notifier, inhibited);
-    send_idle_inhibited(server);
-    /* Inhibited, nothing idles; let go, idle starts counting from now. */
+    /* Inhibited, nothing idles; let go, idle starts counting from now, as after input. */
     idle_restart(server, false);
 }
 
@@ -1810,7 +1829,14 @@ static void handle_new_inhibitor(struct wl_listener *listener, void *data) {
 
 void input_describe_idle(struct server *server, struct json_writer *writer) {
     json_key(writer, "idle-inhibited");
-    json_bool(writer, input_of(server)->idle_inhibited);
+    json_bool(writer, input_of(server)->windows_inhibit);
+}
+
+void input_inhibit_idle(struct server *server, bool inhibit) {
+    struct input *in = input_of(server);
+    if (!in || in->director_inhibits == inhibit) return;
+    in->director_inhibits = inhibit;
+    input_check_idle_inhibitors(server, NULL);
 }
 
 /* Settings. */
@@ -1983,7 +2009,8 @@ static void handle_key(struct wl_listener *listener, void *data) {
                                                                 layout, 0, &base);
         for (int i = 0; i < base_count && match_count < 16; i++) match[match_count++] = base[i];
     }
-    input_activity(server);
+    if (pressed) input_activity(server);
+    else input_release_activity(server);
     if (pressed && switch_terminal(server, syms, count)) {
         struct pressed_key *key = vec_push(&input_of(server)->pressed);
         *key = (struct pressed_key){.keycode = event->keycode, .held_back = true};
@@ -2565,9 +2592,10 @@ static void handle_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_button);
     struct wlr_pointer_button_event *event = data;
     stop_touch_fling(input_of(server));
-    input_activity(server);
-    input_of(server)->key_hidden = false;
     bool pressed = event->state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (pressed) input_activity(server);
+    else input_release_activity(server);
+    input_of(server)->key_hidden = false;
     if (pressed) notify_watcher(server, "button", NULL, event->button);
     if (drag_active(server)) {
         wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
@@ -3404,7 +3432,7 @@ static void handle_touch_motion(struct wl_listener *listener, void *data) {
 
 static void handle_touch_up(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_touch_up);
-    input_activity(server);
+    input_release_activity(server);
     struct input *in = input_of(server);
     struct wlr_touch_up_event *event = data;
     struct touch_slot *slot = find_touch_slot(in, event->touch_id);

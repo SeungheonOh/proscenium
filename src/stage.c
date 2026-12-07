@@ -242,6 +242,8 @@ void stage_reindex(struct server *server) {
 
 void director_detached(struct server *server, bool was_active) {
     input_release_director(server);
+    /* Outputs a director powered off and that it would have woken come on at any input. */
+    server->wake_on_input = true;
     remote_identity(server, NULL, NULL);
     if (was_active) {
         windows_sync_fallback(server);

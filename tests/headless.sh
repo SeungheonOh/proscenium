@@ -15,7 +15,8 @@ set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${PROSCENIUM_TEST_SCRATCH:-}" ]; then
     # Unix socket paths are short, so the scratch directory lives right under /tmp.
-    scratch=$(mktemp -d /tmp/prosc-XXXXXX)
+    # TAG=name puts the name in the directory, so that whoever shares the machine can tell their runs apart.
+    scratch=$(mktemp -d "/tmp/prosc-${TAG:+$TAG-}XXXXXX")
     mkdir -p "$scratch/run" "$scratch/state" "$scratch/config" "$scratch/pictures"
     chmod 700 "$scratch/run"
     export PROSCENIUM_TEST_SCRATCH="$scratch" XDG_RUNTIME_DIR="$scratch/run" XDG_STATE_HOME="$scratch/state"

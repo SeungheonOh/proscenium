@@ -25,7 +25,9 @@ export type Feature =
   | "window-pid" // windows' `pid` and `xwayland`
   | "key-codes" // shortcut keys `code:N`, and Shift chords matching the key's own keysym
   | "session-lock" // `session-lock`, the welcome's `locked`, shortcuts' `whileLocked`
-  | "send-keys"; // `send-keys` and `keys-sent`
+  | "send-keys" // `send-keys` and `keys-sent`
+  | "idle-inhibit" // `idle-inhibit`
+  | "output-power"; // `output-power`, and outputs' `power`
 
 
 /** FNV-1a: a short, stable id for some wire content. */
@@ -72,6 +74,8 @@ export interface WireOutput {
   height: number;
   scale: number;
   "work-area": WireRect;
+  /** Missing from compositors without "output-power", where outputs are always on. */
+  power?: boolean;
 }
 
 export interface WireFocus {
@@ -263,6 +267,8 @@ export type ClientMessage =
       numlock?: boolean }
   /** Thresholds of seconds without input to be told `idle` of; replaces those before. */
   | { type: "idle-watch"; seconds: number[] }
+  | { type: "idle-inhibit"; inhibit: boolean }
+  | { type: "output-power"; output: string | null; on: boolean; "wake-on-input": boolean }
   | { type: "inject"; window: number; events: readonly InjectedPointer[] }
   /** While GRAB, keys no shortcut takes come as `key` messages instead of reaching clients. */
   | { type: "grab-keyboard"; grab: boolean }

@@ -44,6 +44,9 @@ bool input_watch_idle(struct server *server, const struct json_value *seconds,
 /* Idle inhibitors or the windows showing them changed; LEAVING is one going away. */
 struct wlr_idle_inhibitor_v1;
 void input_check_idle_inhibitors(struct server *server, struct wlr_idle_inhibitor_v1 *leaving);
+/* The director inhibits idling, or lets go, as a window's inhibitor does: idle counts from
+ * when the last inhibitor lets go. A director that goes away lets go. */
+void input_inhibit_idle(struct server *server, bool inhibit);
 /* The welcome's idle fields. */
 void input_describe_idle(struct server *server, struct json_writer *writer);
 

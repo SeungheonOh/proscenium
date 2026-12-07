@@ -307,7 +307,7 @@ static void send_welcome(struct director *director) {
     static const char *const features[] = {
         "resize-border", "exit-transition", "set-input",    "idle",
         "warp-window",   "window-pid",      "key-codes",    "session-lock",
-        "send-keys",
+        "send-keys",     "idle-inhibit",    "output-power",
     };
     json_key(w, "features");
     json_array_begin(w);
@@ -674,6 +674,31 @@ static bool inject(struct server *server, const struct json_value *message,
     return ok;
 }
 
+/* {"type": "output-power", "output": name or null for all, "on": bool, "wake-on-input":
+ * bool}: DPMS. With wake-on-input (the default) any input powers the outputs on again in the
+ * compositor, a frame later, and goes where it would have gone. */
+static bool output_power(struct server *server, const struct json_value *message,
+                         struct protocol_error *error) {
+    const struct json_value *on = json_get(message, "on");
+    if (!on || (on->type != JSON_TRUE && on->type != JSON_FALSE))
+        return protocol_fail(error, "output-power requires a boolean on.");
+    const struct json_value *wake = json_get(message, "wake-on-input");
+    if (wake && wake->type != JSON_TRUE && wake->type != JSON_FALSE && wake->type != JSON_NULL)
+        return protocol_fail(error, "output-power's wake-on-input is a boolean.");
+    const struct json_value *name = json_get(message, "output");
+    struct output *output = NULL;
+    if (name && name->type != JSON_NULL) {
+        if (name->type != JSON_STRING)
+            return protocol_fail(error, "output-power's output is a name.");
+        output = output_by_name(server, name->string.chars);
+        /* One unplugged meanwhile has nothing to power. */
+        if (!output) return true;
+    }
+    server->wake_on_input = !wake || wake->type != JSON_FALSE;
+    outputs_set_power(server, output, on->type == JSON_TRUE);
+    return true;
+}
+
 /* {"type": "send-keys", "id": n, "key": keysym, "modifiers": [...], "window": id}: a key
  * pressed and released for the focused window or WINDOW. Answered with `keys-sent`, which
  * carries the error if the keys could not be sent. */
@@ -796,6 +821,14 @@ static bool dispatch(struct director *director, const struct json_value *message
     }
     if (json_is_string(type, "send-keys")) return send_keys(director, message, error);
     if (json_is_string(type, "set-input")) return input_configure(server, message, error);
+    if (json_is_string(type, "output-power")) return output_power(server, message, error);
+    if (json_is_string(type, "idle-inhibit")) {
+        const struct json_value *inhibit = json_get(message, "inhibit");
+        if (!inhibit || (inhibit->type != JSON_TRUE && inhibit->type != JSON_FALSE))
+            return protocol_fail(error, "idle-inhibit requires a boolean inhibit.");
+        input_inhibit_idle(server, inhibit->type == JSON_TRUE);
+        return true;
+    }
     if (json_is_string(type, "idle-watch"))
         return input_watch_idle(server, json_get(message, "seconds"), error);
     if (json_is_string(type, "remote-identity")) return remote_identity(server, message, error);

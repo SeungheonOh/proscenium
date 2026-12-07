@@ -22,6 +22,7 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_output_power_management_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/util/addon.h>
 #include <wlr/util/log.h>
@@ -305,6 +306,8 @@ void output_describe(struct output *output, struct json_writer *w) {
     json_number(w, output->height);
     json_key(w, "scale");
     json_number(w, output->wlr_output->scale);
+    json_key(w, "power");
+    json_bool(w, output->wlr_output->enabled);
     /* The logical area left after reservations such as a bar. */
     json_key(w, "work-area");
     json_object_begin(w);
@@ -387,9 +390,10 @@ static void render_frame(struct output *output);
 static void start_frame(struct output *output);
 
 /* Whether the frame shown last still waits for its flip. An output that keeps its own beat
- * has no flip to wait for: its backend's frame event is only a coarse timer. */
+ * has no flip to wait for: its backend's frame event is only a coarse timer. Nor has one
+ * powered off, whose flip may never come: frames drawn for it are dropped at once. */
 static bool flip_pending(struct output *output) {
-    return !output->timed && output->wlr_output->frame_pending;
+    return !output->timed && output->wlr_output->enabled && output->wlr_output->frame_pending;
 }
 
 /* Whether another frame may start building. Without a render thread, one at a time once
@@ -953,6 +957,88 @@ static void output_changed(struct output *output) {
     output_request_frame(output);
 }
 
+/*
+ * Power.
+ *
+ * An output powered off is disabled, as DPMS turns a panel off, and keeps its mode: its size
+ * and place in the row stay, so windows and the world lay out as before. It starts no frames
+ * (output_request_frame, and every timer that starts one, look at enabled); frames on their
+ * way are dropped at their commit, and nothing wanted is left latched, so no timer runs for
+ * it. Powered on, the commit event repaints it whole. A commit that fails either way is tried
+ * again, 50 ms later and twice that after each failure, a second at most, for as long as it
+ * fails: a panel must never stay dark while input it would wake for is let through.
+ */
+
+static void apply_power(struct output *output);
+
+static int power_timer_fired(void *data) {
+    apply_power(data);
+    return 0;
+}
+
+static void apply_power(struct output *output) {
+    struct wlr_output *wlr_output = output->wlr_output;
+    bool on = !output->power_off;
+    if (wlr_output->enabled == on || output->closing) {
+        output->power_failures = 0;
+        return;
+    }
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, on);
+    bool committed = wlr_output_commit_state(wlr_output, &state);
+    wlr_output_state_finish(&state);
+    if (committed) {
+        wlr_log(WLR_INFO, "output %s: powered %s", output_name(output), on ? "on" : "off");
+        output->power_failures = 0;
+        /* Off, nothing stays wanted, and frames drawn are dropped now rather than shown
+         * stale at power on; on, the commit event asks for a whole new frame. */
+        if (!on) {
+            output->frame_requested = output->next_frame = false;
+            commit_ready(output);
+        }
+        return;
+    }
+    int delay = MIN(50 << MIN(output->power_failures, 5), 1000);
+    if (output->power_failures++ % 10 == 0)
+        wlr_log(WLR_ERROR, "output %s: powering %s failed (%d in a row), again in %d ms",
+                output_name(output), on ? "on" : "off", output->power_failures, delay);
+    if (!output->power_timer)
+        output->power_timer =
+            wl_event_loop_add_timer(output->server->loop, power_timer_fired, output);
+    if (output->power_timer) wl_event_source_timer_update(output->power_timer, delay);
+}
+
+void outputs_set_power(struct server *server, struct output *output, bool on) {
+    struct output *each;
+    wl_list_for_each(each, &server->outputs, link) {
+        if (output && each != output) continue;
+        each->power_off = !on;
+        apply_power(each);
+    }
+}
+
+void outputs_wake(struct server *server) {
+    if (!server->wake_on_input) return;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output->power_off) continue;
+        output->power_off = false;
+        apply_power(output);
+    }
+}
+
+/* wlr-output-power-management: a client such as an idle daemon powers an output. */
+static void handle_output_power_set_mode(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, output_power_set_mode);
+    const struct wlr_output_power_v1_set_mode_event *event = data;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->wlr_output == event->output)
+            outputs_set_power(server, output, event->mode == ZWLR_OUTPUT_POWER_V1_MODE_ON);
+    }
+}
+
 static void handle_request_state(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, request_state);
     const struct wlr_output_event_request_state *event = data;
@@ -990,6 +1076,8 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
     if (output->beat_fd >= 0) close(output->beat_fd);
     if (output->commit_source) wl_event_source_remove(output->commit_source);
     if (output->commit_fd >= 0) close(output->commit_fd);
+    if (output->power_timer) wl_event_source_remove(output->power_timer);
+    output->power_timer = NULL;
     output->pace_timer = output->idle_frame = output->beat_source = output->commit_source = NULL;
     output->beat_fd = output->commit_fd = -1;
     output->commit_due = false;
@@ -1139,8 +1227,13 @@ void outputs_init(struct server *server) {
     settle_setting();
     server->new_output.notify = handle_new_output;
     wl_signal_add(&server->backend->events.new_output, &server->new_output);
+    server->wake_on_input = true;
+    server->output_power = wlr_output_power_manager_v1_create(server->wl_display);
+    server->output_power_set_mode.notify = handle_output_power_set_mode;
+    wl_signal_add(&server->output_power->events.set_mode, &server->output_power_set_mode);
 }
 
 void outputs_finish(struct server *server) {
     wl_list_remove(&server->new_output.link);
+    wl_list_remove(&server->output_power_set_mode.link);
 }

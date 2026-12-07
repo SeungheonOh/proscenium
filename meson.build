@@ -142,9 +142,21 @@ sources = files(
   'src/xwayland.c',
 )
 
+# Server headers of protocols wlroots implements and leaves the header of to us.
+wayland_scanner = find_program('wayland-scanner', native: true)
+server_protocols = []
+foreach name : ['wlr-output-power-management-unstable-v1']
+  server_protocols += custom_target(
+    name + '-protocol.h',
+    input: 'protocols' / name + '.xml',
+    output: name + '-protocol.h',
+    command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+  )
+endforeach
+
 executable(
   'proscenium',
-  sources, remote_page, remote_client_js, remote_icon_192, remote_icon_512,
+  sources, server_protocols, remote_page, remote_client_js, remote_icon_192, remote_icon_512,
   include_directories: include_directories('web'),
   dependencies: compositor_deps,
   install: true,
@@ -216,7 +228,6 @@ executable(
 
 # proscenium-drive plays scripted input into headless sessions (tests/headless.sh).
 wayland_client = dependency('wayland-client')
-wayland_scanner = find_program('wayland-scanner', native: true)
 drive_protocols = []
 foreach name : ['wlr-virtual-pointer-unstable-v1', 'virtual-keyboard-unstable-v1']
   xml = 'tests/protocols' / name + '.xml'

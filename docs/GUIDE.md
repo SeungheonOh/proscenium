@@ -370,7 +370,8 @@ Hooks and actions:
 | `useWindows()` | Mapped windows `{ id, title, appId, mapped, width, height, parent, minWidth, minHeight, maxWidth, maxHeight, pid, xwayland }`, creation order. `parent` is the window a dialog belongs to; the limits are the sizes the client accepts, 0 for none; `pid` is the client's process (an X11 window's as it names it, 0 when unknown), and `xwayland` marks X11 clients. |
 | `useWindowIds()` | The ids of `useWindows()`: a new array only when a window maps or unmaps, so memoized children keep still. |
 | `useWindow(id)`, `useFocusedWindow(seat?)`, `useModifiers(seat?)` | Compositor state; components re-render only when it changes. `useModifiers` lists the modifiers held, e.g. to end a switcher when they are let go. |
-| `useOutputs()` | Outputs with their size, scale and `workArea` (what the world's `Reserve`s leave). |
+| `useOutputs()` | Outputs with their size, scale, `workArea` (what the world's `Reserve`s leave) and `power` (false while powered off). |
+| `setOutputPower(output \| undefined, on, { wakeOnInput }?)` | Powers an output, or all, off or on as DPMS does, e.g. some seconds after locking: the panel goes dark and keeps its size and place, so nothing lays out anew, and draws nothing until it is on. With `wakeOnInput` (the default) the compositor powers the outputs on at a key press, pointer motion, click, wheel, touch or gesture, a frame later, and the input still goes where it would have (as Hyprland's `key_press_enables_dpms` and `mouse_move_enables_dpms`); letting go of a key does not wake them. A director that goes away leaves them to wake at any input. Clients can power outputs too, through wlr-output-power-management (as `wlopm` does). Returns false where there is no `"output-power"`. |
 | `useCamera(output?)`, `getCamera(output?)`, `moveCamera(move, options?)` | Where a camera is headed, subscribed or once; move it from code. |
 | `useClipboard()`, `copyData(mime, data)` | Text copied this session, newest first (memory only), and `copy(text)`; `copyData` puts any data on the clipboard, e.g. a screenshot as `image/png`. |
 | `usePersistentState(key, initial)`, `usePersistentReducer(key, reducer, initial)` | `useState` and `useReducer` that survive hot reloads, remounts and restarts (saved as JSON in `$XDG_STATE_HOME/proscenium/<world name>.json`). |
@@ -380,7 +381,8 @@ Hooks and actions:
 | `focus(id \| null)`, `close(id)`, `launch(command)` | Keyboard focus, polite close, start a client on this display. |
 | `warpPointer(output, x, y)`, `warpPointer(window)` | Moves the pointer to a point of an output, or to the middle of where a window is headed (nothing, when the pointer is in its box already): e.g. after focusing by keyboard, as Hyprland does. What the pointer is over now is entered and left as after motion, with `event.warped`, and hovered, so focus-follows-mouse agrees; nothing hears `onPointerMove`, as the user did not move the mouse. A capture or native drag under way follows it as motion. |
 | `setInput(settings)` | How input behaves: `repeatRate` (keys a second, 0 for none) and `repeatDelay` (ms) of held keys, for clients and `repeat` shortcuts alike; `hideCursorOnKey` (a key hides the cursor until the pointer moves); touchpads' `naturalScroll`, `scrollFactor`, `tapToClick` and `clickfinger` (two fingers click right, three middle); `numlock` (keyboards start with Num Lock on). Each setting given replaces what was set; the rest keep theirs, by default 33 a second after 500 ms, natural scrolling and tap to click, and the cursor shown. A director that goes away takes its settings with it. |
-| `useFeature(name)`, `hasFeature(name)` | Whether the compositor connected to can do something added after protocol 3 first shipped (`"resize-border"`, `"exit-transition"`, `"set-input"`, `"idle"`, `"warp-window"`, `"window-pid"`, `"key-codes"`, `"session-lock"`, `"send-keys"`), so a world runs on an older one too: there the SDK leaves out what it lacks, and the world may offer something else. False until the compositor welcomes the director. |
+| `useFeature(name)`, `hasFeature(name)` | Whether the compositor connected to can do something added after protocol 3 first shipped (`"resize-border"`, `"exit-transition"`, `"set-input"`, `"idle"`, `"warp-window"`, `"window-pid"`, `"key-codes"`, `"session-lock"`, `"send-keys"`, `"idle-inhibit"`, `"output-power"`), so a world runs on an older one too: there the SDK leaves out what it lacks, and the world may offer something else. False until the compositor welcomes the director. |
+| `useIdleInhibit(active)` | Inhibits idling while `active`, as a window's idle inhibitor does, for what inhibits it outside Wayland: e.g. an application holding a ScreenSaver inhibit over D-Bus. `useIdle` counts from when the last inhibitor, a window's or the world's, lets go, so a film that ends does not lock the screen at once. Needs `"idle-inhibit"`. |
 | `useIdle(seconds)`, `useIdleInhibited()` | True once that long has passed without input from the seat's devices while no shown window inhibits idling, false at the next input, e.g. to lock the screen; and whether a shown window inhibits it now, as a video player does while it plays. The compositor keeps the time: an idle session sends nothing. |
 | `injectPointer(window, events)` | Pointer events straight to a window, shown or not, the pointer itself untouched: `{ motion: [x, y] }` in the window's logical pixels, `{ button, pressed }` (evdev codes), `{ wheel: notches }`. A press focuses the window; the window keeps drawing a while after, so no events at all wakes it, e.g. after keys. For agents at the computer. |
 | `useKeyboardGrab(handler \| null)` | Holds the keyboard while a handler is given: keys no `Shortcut` takes come to it (`key`, `text`, `code`, `pressed`, `repeat`, `modifiers`) instead of windows and pages, which lose keyboard focus meanwhile. The latest grab holds it until it lets go. For dialogs, overviews and world-drawn text fields. |
@@ -643,10 +645,12 @@ director that goes away gives the keyboard back. Ctrl+Alt+F1 to F12 switch
 virtual terminals on a real seat before anything else hears of them, locked or
 not, grabbed or not.
 
-`sendKeys` goes to its window whatever holds the keyboard: the window gets the
-keyboard for that one key if it does not have it (or already thinks the key
-held), and gives it back. So a picker may let go of its grab and paste in one
-handler. It is sent after the messages of the handlers and effects of the same
+`sendKeys` goes to its window whatever holds the keyboard. A window that has
+the keyboard keeps it, so a paste it starts is not interrupted, and a shortcut
+may send keys on press: the key that fired it was never sent to the window,
+and a key the window was told is held is released first. A window that has not
+gets the keyboard for that one key and gives it back. So a picker may let go
+of its grab and paste in one handler. It is sent after the messages of the handlers and effects of the same
 turn, so a `focus()` made there first decides the window. `useInput` only listens: what
 it hears still reaches its target, and nothing waits for the director.
 

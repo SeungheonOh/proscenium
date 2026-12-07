@@ -51,17 +51,182 @@ function escapeHtml(text: string): string {
 }
 
 function stripOuterMath(raw: string): string {
-  let s = raw.trim();
-  if (s.startsWith("$$") && s.endsWith("$$") && s.length >= 4) s = s.slice(2, -2).trim();
-  else if (s.startsWith("\\[") && s.endsWith("\\]") && s.length >= 4) s = s.slice(2, -2).trim();
+  const s = raw.trim();
+  if (s.startsWith("$$") && s.endsWith("$$") && s.length >= 4) {
+    const inner = s.slice(2, -2);
+    if (!inner.includes("$$")) return inner.trim();
+  } else if (s.startsWith("\\[") && s.endsWith("\\]") && s.length >= 4) {
+    const inner = s.slice(2, -2);
+    if (!inner.includes("\\[") && !inner.includes("\\]")) return inner.trim();
+  }
   return s;
 }
 
+const LATEX_N_COMMANDS = new Set([
+  "nLeftarrow",
+  "nLeftrightarrow",
+  "nRightarrow",
+  "nVDash",
+  "nVdash",
+  "nabla",
+  "natnums",
+  "natural",
+  "ncong",
+  "ne",
+  "nearrow",
+  "neg",
+  "negmedspace",
+  "negthickspace",
+  "negthinspace",
+  "neq",
+  "newcommand",
+  "newenvironment",
+  "newline",
+  "newpage",
+  "nexists",
+  "ngeq",
+  "ngeqq",
+  "ngeqslant",
+  "ngtr",
+  "ni",
+  "nleftarrow",
+  "nleftrightarrow",
+  "nleq",
+  "nleqq",
+  "nleqslant",
+  "nless",
+  "nmid",
+  "nobreak",
+  "nobreakspace",
+  "noexpand",
+  "noindent",
+  "nolimits",
+  "nonumber",
+  "normalsize",
+  "not",
+  "notag",
+  "notin",
+  "notni",
+  "nparallel",
+  "nprec",
+  "npreceq",
+  "nrightarrow",
+  "nshortmid",
+  "nshortparallel",
+  "nsim",
+  "nsubseteq",
+  "nsubseteqq",
+  "nsucc",
+  "nsucceq",
+  "nsupseteq",
+  "nsupseteqq",
+  "ntriangleleft",
+  "ntrianglelefteq",
+  "ntriangleright",
+  "ntrianglerighteq",
+  "nu",
+  "null",
+  "nulldelimiterspace",
+  "number",
+  "nvDash",
+  "nvdash",
+  "nwarrow",
+]);
+
 export function fixOverEscapedLatex(source: string): string {
-  if (/\\\\[A-Za-z]{2,}/.test(source) && !/(?<!\\)\\[A-Za-z]{2,}/.test(source)) {
-    return source.replace(/\\\\(?=[A-Za-z]{2,})/g, "\\");
+  let s = source.replace(/\\\\r\\\\n/g, "\n").replace(/(?<!\\)\\r\\n/g, "\n");
+  const isOverEscaped = /\\\\[A-Za-z]{2,}/.test(s) && !/(?<!\\)\\[A-Za-z]{2,}/.test(s);
+  if (isOverEscaped) {
+    s = s.replace(/\\\\(?=[A-Za-z]{2,}|[\[\](){},;:! ])/g, "\\");
+    s = s.replace(/\\\\n(?![A-Za-z])/g, "\n");
   }
-  return source;
+  s = s.replace(/(?:\\\\n){2,}/g, "\n\n");
+  s = s.replace(/(?<!\\)(?:\\n){2,}/g, "\n\n");
+  s = s.replace(/(?<!\\)\\n([A-Za-z]*)/g, (match, letters: string) => {
+    if (!letters) return "\n";
+    if (LATEX_N_COMMANDS.has("n" + letters)) return match;
+    return "\n" + letters;
+  });
+  return s.replace(/\r\n?/g, "\n");
+}
+
+export function normalizeMarkdownLatex(source: string): string {
+  if (!source.includes("\n") && !source.includes("\r")) {
+    return fixOverEscapedLatex(source);
+  }
+  const codePattern = /(```[\s\S]*?```|`[^`\n]+`)/g;
+  let out = "";
+  let lastIdx = 0;
+  for (const match of source.matchAll(codePattern)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIdx) {
+      out += fixOverEscapedLatex(source.slice(lastIdx, idx));
+    }
+    out += match[0];
+    lastIdx = idx + match[0].length;
+  }
+  if (lastIdx < source.length) {
+    out += fixOverEscapedLatex(source.slice(lastIdx));
+  }
+  return out;
+}
+
+export function splitTopLevelMathParagraphs(tex: string): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  let braceDepth = 0;
+  let envDepth = 0;
+  let i = 0;
+
+  while (i < tex.length) {
+    const ch = tex[i];
+    if (ch === "\\") {
+      const next = tex[i + 1];
+      if (next === "\\" || next === "{" || next === "}") {
+        i += 2;
+        continue;
+      }
+      if (tex.startsWith("\\begin{", i)) {
+        envDepth++;
+        const close = tex.indexOf("}", i + 7);
+        i = close !== -1 ? close + 1 : i + 7;
+        continue;
+      }
+      if (tex.startsWith("\\end{", i)) {
+        if (envDepth > 0) envDepth--;
+        const close = tex.indexOf("}", i + 5);
+        i = close !== -1 ? close + 1 : i + 5;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (braceDepth > 0) braceDepth--;
+      i++;
+      continue;
+    }
+    if (ch === "\n" && braceDepth === 0 && envDepth === 0) {
+      const blank = /^\n(?:[ \t]*\n)+/.exec(tex.slice(i));
+      if (blank) {
+        const chunk = tex.slice(start, i).trim();
+        if (chunk) chunks.push(chunk);
+        i += blank[0].length;
+        start = i;
+        continue;
+      }
+    }
+    i++;
+  }
+
+  const tail = tex.slice(start).trim();
+  if (tail) chunks.push(tail);
+  return chunks.length > 0 ? chunks : [tex.trim()];
 }
 
 export function looksLikeMixedProseAndMath(raw: string): boolean {
@@ -89,6 +254,13 @@ function renderTex(source: string, displayMode: boolean): string {
   }
 }
 
+function renderDisplayMath(source: string): string {
+  const clean = stripOuterMath(fixOverEscapedLatex(source));
+  const chunks = splitTopLevelMathParagraphs(clean).filter(Boolean);
+  if (chunks.length === 0) return "";
+  return chunks.map((chunk) => `<div class="vc-math-block">${renderTex(chunk, true)}</div>`).join("");
+}
+
 const blockMathExt: TokenizerAndRendererExtension = {
   name: "vcBlockMath",
   level: "block",
@@ -100,33 +272,34 @@ const blockMathExt: TokenizerAndRendererExtension = {
     return Math.min(a, b);
   },
   tokenizer(src) {
-    const dollar = /^\$\$\n?([\s\S]+?)\n?\$\$(?:\n|$)/.exec(src);
+    const dollar = /^\$\$[ \t]*\r?\n?([\s\S]+?)\r?\n?[ \t]*\$\$[ \t]*(?:\r?\n|$)/.exec(src);
     if (dollar) return { type: "vcBlockMath", raw: dollar[0], text: dollar[1] };
-    const bracket = /^\\\[\n?([\s\S]+?)\n?\\\](?:\n|$)/.exec(src);
+    const bracket = /^\\\[[ \t]*\r?\n?([\s\S]+?)\r?\n?[ \t]*\\\][ \t]*(?:\r?\n|$)/.exec(src);
     if (bracket) return { type: "vcBlockMath", raw: bracket[0], text: bracket[1] };
     return undefined;
   },
-  renderer: (token) => `<div class="vc-math-block">${renderTex(String(token.text ?? ""), true)}</div>`,
+  renderer: (token) => renderDisplayMath(String(token.text ?? "")),
 };
 
 const inlineMathExt: TokenizerAndRendererExtension = {
   name: "vcInlineMath",
   level: "inline",
   start: (src) => {
-    const a = src.indexOf("$");
-    const b = src.indexOf("\\(");
-    if (a === -1) return b;
-    if (b === -1) return a;
-    return Math.min(a, b);
+    const indices = [src.indexOf("$"), src.indexOf("\\("), src.indexOf("\\[")].filter((idx) => idx !== -1);
+    return indices.length > 0 ? Math.min(...indices) : -1;
   },
   tokenizer(src) {
+    const midDollar = /^\$\$([\s\S]+?)\$\$/.exec(src);
+    if (midDollar) return { type: "vcInlineMath", raw: midDollar[0], text: midDollar[1], display: true };
+    const midBracket = /^\\\[([\s\S]+?)\\\]/.exec(src);
+    if (midBracket) return { type: "vcInlineMath", raw: midBracket[0], text: midBracket[1], display: true };
     const dollar = /^\$(?!\s)((?:\\.|[^\\$\n])+?)(?<!\s)\$(?!\d)/.exec(src);
-    if (dollar) return { type: "vcInlineMath", raw: dollar[0], text: dollar[1] };
-    const paren = /^\\\(((?:\\.|[^\n])+?)\\\)/.exec(src);
-    if (paren) return { type: "vcInlineMath", raw: paren[0], text: paren[1] };
+    if (dollar) return { type: "vcInlineMath", raw: dollar[0], text: dollar[1], display: false };
+    const paren = /^\\\(((?:\\[^)]|[^\\\n])+?)\\\)/.exec(src);
+    if (paren) return { type: "vcInlineMath", raw: paren[0], text: paren[1], display: false };
     return undefined;
   },
-  renderer: (token) => renderTex(String(token.text ?? ""), false),
+  renderer: (token) => renderTex(String(token.text ?? ""), Boolean(token.display)),
 };
 
 const marked = new Marked({ gfm: true, breaks: false });
@@ -136,7 +309,7 @@ marked.use({
     code({ text, lang }) {
       const language = (lang ?? "").trim().split(/\s+/)[0].toLowerCase();
       if (language === "math" || language === "latex") {
-        return `<div class="vc-math-block">${renderTex(text, true)}</div>`;
+        return renderDisplayMath(text);
       }
       if (language === "mermaid") {
         return `<div class="vc-mermaid" data-kind="mermaid">${escapeHtml(text)}</div>`;
@@ -166,9 +339,9 @@ export function renderCardHtml(card: VoiceUiCard): string {
   if (card.kind === "math") {
     const normalized = fixOverEscapedLatex(card.content);
     if (looksLikeMixedProseAndMath(normalized)) {
-      return sanitize(marked.parse(normalized, { async: false }));
+      return sanitize(marked.parse(normalizeMarkdownLatex(card.content), { async: false }));
     }
-    return sanitize(`<div class="vc-math-block">${renderTex(normalized, true)}</div>`);
+    return sanitize(renderDisplayMath(normalized));
   }
   if (card.kind === "code") {
     const lang = escapeHtml(card.language ?? "");
@@ -177,7 +350,7 @@ export function renderCardHtml(card: VoiceUiCard): string {
   if (card.kind === "html") {
     return sanitize(card.content);
   }
-  return sanitize(marked.parse(fixOverEscapedLatex(card.content), { async: false }));
+  return sanitize(marked.parse(normalizeMarkdownLatex(card.content), { async: false }));
 }
 
 const pageStyles = `

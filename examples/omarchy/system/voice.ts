@@ -229,9 +229,14 @@ if (runtime.ultra) {
 }
 
 function stripMathDelimiters(raw: string): string {
-  let s = raw.trim();
-  if (s.startsWith("$$") && s.endsWith("$$") && s.length >= 4) s = s.slice(2, -2).trim();
-  else if (s.startsWith("\\[") && s.endsWith("\\]") && s.length >= 4) s = s.slice(2, -2).trim();
+  const s = raw.trim();
+  if (s.startsWith("$$") && s.endsWith("$$") && s.length >= 4) {
+    const inner = s.slice(2, -2);
+    if (!inner.includes("$$")) return inner.trim();
+  } else if (s.startsWith("\\[") && s.endsWith("\\]") && s.length >= 4) {
+    const inner = s.slice(2, -2);
+    if (!inner.includes("\\[") && !inner.includes("\\]")) return inner.trim();
+  }
   return s;
 }
 

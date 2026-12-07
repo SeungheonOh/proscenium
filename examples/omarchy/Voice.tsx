@@ -597,6 +597,7 @@ function SpokenHud({
               focusable={false}
               interactive
               transition={{ height: look.motion.resize }}
+              onError={({ message }) => console.error("[voice richCard]", message)}
               onMessage={(name, val) => {
                 if (name === "resize" && typeof val === "number" && Number.isFinite(val) && val > 0) {
                   setRichHeight(Math.ceil(val));

@@ -57,8 +57,26 @@ function stripOuterMath(raw: string): string {
   return s;
 }
 
+export function fixOverEscapedLatex(source: string): string {
+  if (/\\\\[A-Za-z]{2,}/.test(source) && !/(?<!\\)\\[A-Za-z]{2,}/.test(source)) {
+    return source.replace(/\\\\(?=[A-Za-z]{2,})/g, "\\");
+  }
+  return source;
+}
+
+export function looksLikeMixedProseAndMath(raw: string): boolean {
+  if (/\$\$[\s\S]+?\$\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]|\$(?!\s)[^$\n]+(?<!\s)\$/.test(raw)) {
+    return true;
+  }
+  const withoutMacros = raw
+    .replace(/\\(?:text|textrm|textbf|mathit|mathrm|operatorname|begin|end)\{[^}]*\}/g, " ")
+    .replace(/\\[A-Za-z]+/g, " ");
+  return /\b[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){3,}\b/.test(withoutMacros);
+}
+
 function renderTex(source: string, displayMode: boolean): string {
-  const clean = displayMode ? stripOuterMath(source) : source.trim();
+  const fixed = fixOverEscapedLatex(source);
+  const clean = displayMode ? stripOuterMath(fixed) : fixed.trim();
   try {
     return katex.renderToString(clean, {
       displayMode,
@@ -144,9 +162,13 @@ function loadMermaid(mode: "dark" | "light") {
 
 let diagramSeq = 0;
 
-function renderCardHtml(card: VoiceUiCard): string {
+export function renderCardHtml(card: VoiceUiCard): string {
   if (card.kind === "math") {
-    return sanitize(`<div class="vc-math-block">${renderTex(card.content, true)}</div>`);
+    const normalized = fixOverEscapedLatex(card.content);
+    if (looksLikeMixedProseAndMath(normalized)) {
+      return sanitize(marked.parse(normalized, { async: false }));
+    }
+    return sanitize(`<div class="vc-math-block">${renderTex(normalized, true)}</div>`);
   }
   if (card.kind === "code") {
     const lang = escapeHtml(card.language ?? "");
@@ -155,7 +177,7 @@ function renderCardHtml(card: VoiceUiCard): string {
   if (card.kind === "html") {
     return sanitize(card.content);
   }
-  return sanitize(marked.parse(card.content, { async: false }));
+  return sanitize(marked.parse(fixOverEscapedLatex(card.content), { async: false }));
 }
 
 const pageStyles = `

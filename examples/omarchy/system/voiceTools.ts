@@ -905,10 +905,20 @@ export function startVoiceDesktopServer(): { socketPath: string; stop: () => voi
           try {
             const req = JSON.parse(line) as { name?: string; args?: Record<string, unknown> };
             const res = await executeVoiceTool(req.name ?? "", req.args ?? {}, { sendVisualFrame: () => {} });
-            if (!conn.destroyed) conn.write(JSON.stringify(res) + "\n");
+            if (!conn.destroyed && conn.writable) {
+              try {
+                conn.write(JSON.stringify(res) + "\n");
+              } catch {
+                // ignore closing socket
+              }
+            }
           } catch (err) {
-            if (!conn.destroyed) {
-              conn.write(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) + "\n");
+            if (!conn.destroyed && conn.writable) {
+              try {
+                conn.write(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) + "\n");
+              } catch {
+                // ignore closing socket
+              }
             }
           }
         })();

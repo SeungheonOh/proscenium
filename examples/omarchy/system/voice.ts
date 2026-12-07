@@ -853,23 +853,23 @@ if (demoEnv) {
       const now = Date.now();
       startSyntheticDemoWave("speaking");
       voiceStore.update({
-        userTranscript: "Show me the Gaussian integral and Euler's identity.",
-        assistantTranscript: "Here is the Gaussian integral alongside Euler's identity.",
+        userTranscript: "State the Riemann hypothesis.",
+        assistantTranscript: "Every non-trivial zero of the Riemann zeta function has real part one-half.",
         uiCards: [
           {
             id: 1,
             kind: "math",
-            title: "Gaussian Integral",
-            content: String.raw`\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi} \qquad\text{and}\qquad e^{i\pi} + 1 = 0`,
-            caption: "Exact closed-form evaluation in Cartesian & polar coordinates.",
+            title: "Riemann Hypothesis",
+            content: String.raw`\zeta(s) = \sum_{n=1}^{\infty} \frac{1}{n^s} = 0 \implies \operatorname{Re}(s) = \frac{1}{2}`,
+            caption: "For all non-trivial zeros (0 < Re(s) < 1) of the analytically continued zeta function.",
             at: now - 1000,
           },
           {
             id: 2,
-            kind: "markdown",
-            title: "Key Identities",
+            kind: "math",
+            title: "Formal Statement",
             content:
-              "For a normal distribution with variance $\\sigma^2$:\n\n| Identity | Expression |\n| --- | --- |\n| Standard Normal PDF | $f(x) = \\frac{1}{\\sqrt{2\\pi}\\sigma} e^{-x^2/(2\\sigma^2)}$ |\n| Euler's Formula | $e^{i\\theta} = \\cos\\theta + i\\sin\\theta$ |",
+              "For all non-trivial zeros of $\\zeta(s)$ (not the trivial zeros at $s = -2, -4, -6, \\dots$), the real part satisfies $\\operatorname{Re}(s) = \\frac{1}{2}$.",
             at: now,
           },
         ],

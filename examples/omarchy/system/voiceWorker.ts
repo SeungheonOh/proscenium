@@ -369,6 +369,8 @@ export class VoiceWorkerManager {
       env: { ...process.env, OMARCHY_VOICE_WORKER_SOCK: sockPath },
     });
     this.proc = child;
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
 
     let lineBuf = "";
     let stderr = "";

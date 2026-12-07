@@ -116,10 +116,12 @@ const speakerBackends: readonly { cmd: string; args: readonly string[] }[] = [
 function terminate(child: ChildProcess | null): void {
   if (!child) return;
   try {
-    child.stdout?.removeAllListeners();
-    child.stderr?.removeAllListeners();
-    child.stdin?.removeAllListeners();
-    child.stdin?.end();
+    child.stdin?.on("error", () => {});
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
+    child.stdout?.removeAllListeners("data");
+    child.stderr?.removeAllListeners("data");
+    child.stdin?.destroy();
   } catch {
     // ignore closed pipes
   }
@@ -176,6 +178,8 @@ export class MicStream {
     let sawAudio = false;
     const child = spawn(spec.cmd, [...spec.args], { stdio: ["ignore", "pipe", "pipe"] });
     this.child = child;
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (this.closed || this.child !== child) return;
@@ -316,7 +320,7 @@ export class SpeakerStream {
   write(pcm24k: Buffer): void {
     if (this.closed || pcm24k.byteLength === 0) return;
     const proc = this.ensureProcess();
-    if (proc?.stdin && !proc.stdin.destroyed) {
+    if (proc?.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
       try {
         proc.stdin.write(pcm24k);
       } catch {

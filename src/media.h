@@ -300,7 +300,8 @@ struct media_image {
     struct media_pixels pixels;
     /* A vector image, rasterized at the size it is drawn at (media_image_want). */
     bool scalable;
-    /* Pixels along the longest side of the last decode, and of the one wanted next. */
+    /* Pixels along the longest side of the last decode, and of the one wanted next (0: a
+     * raster image whole). */
     int raster_size, size;
     /* Counts decodes delivered: a new one is new pixels to show. */
     uint64_t generation;
@@ -321,10 +322,17 @@ struct media_image {
  */
 bool media_decode_image(const char *path, struct media_pixels *pixels, int *width, int *height,
                         char **error);
-/* The same, a vector image SIZE pixels along its longest side (0: as above); SCALABLE, when
- * not NULL, says whether it is one. */
-bool media_decode_image_at(const char *path, int size, struct media_pixels *pixels, int *width,
-                           int *height, bool *scalable, char **error);
+/* The same, SIZE pixels along its longest side (0: as above): a vector image rasterized at
+ * it, a raster image scaled down to it or to FLOOR, whichever is larger, never up; SCALABLE,
+ * when not NULL, says whether it is a vector image. */
+bool media_decode_image_at(const char *path, int size, int floor, struct media_pixels *pixels,
+                           int *width, int *height, bool *scalable, char **error);
+/*
+ * Pixels along the longest side a raster image is never decoded smaller than, but for one
+ * smaller itself: the screen's, so an image a world keeps loaded in a box too small to see,
+ * ready to show large, shows sharp at once. Decodes queued from now on use it.
+ */
+void media_set_raster_floor(struct media *media, int pixels);
 /* Pixels to rasterize a vector image at to draw it NEED pixels along its longest side: a
  * quarter more, in half-octave steps, so a hover scaling it up a little draws it sharp. */
 int media_vector_size(double need);
@@ -333,13 +341,13 @@ int media_vector_size(double need);
  * or when the file changed since it was last acquired. A relative path fails.
  */
 struct media_image *media_image_acquire(struct media *media, const char *path);
-/* The same, a vector image first rasterized to be drawn NEED pixels along its longest side,
- * or as media_decode_image has it for 0. */
+/* The same, first decoded to be drawn NEED pixels along its longest side (media_vector_size,
+ * a raster image no larger than it is), or as media_decode_image has it for 0. */
 struct media_image *media_image_acquire_at(struct media *media, const char *path, double need);
 /*
- * IMAGE is drawn NEED pixels along its longest side. A vector image rasterized smaller is
- * decoded again, larger (media_vector_size); its texture shows meanwhile. Never smaller:
- * shown at once at several sizes, or now and then, it keeps the largest.
+ * IMAGE is drawn NEED pixels along its longest side. One decoded smaller is decoded again,
+ * larger (media_vector_size, a raster image up to its own size); its texture shows meanwhile.
+ * Never smaller: shown at once at several sizes, or now and then, it keeps the largest.
  */
 void media_image_want(struct media_image *image, double need);
 /* Drop a reference; the last one forgets the image, cancelling its decode. */

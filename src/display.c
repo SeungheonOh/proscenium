@@ -2147,8 +2147,28 @@ static void add_surface_once(struct vec *surfaces, struct wlr_surface *surface) 
     *(struct wlr_surface **)vec_push(surfaces) = surface;
 }
 
+struct shader_start {
+    struct renderer *renderer;
+    struct render_shader *shader;
+};
+
+static void run_shader_start(void *data) {
+    struct shader_start *start = data;
+    render_shader_start(start->renderer, start->shader);
+}
+
 void display_prepare_shader(struct server *server, struct shader *shader) {
-    if (!shader->program) shader->program = render_shader_create(shader);
+    if (shader->program) return;
+    shader->program = render_shader_create(shader);
+    /* Its build starts now, behind what the renderer has to do already, not at first use. */
+    if (!server->renderer) return;
+    if (server->render_thread) {
+        struct shader_start *start = xcalloc(1, sizeof *start);
+        *start = (struct shader_start){server->renderer, shader->program};
+        render_thread_queue(server->render_thread, run_shader_start, free, start);
+    } else if (server_gl_current(server)) {
+        render_shader_start(server->renderer, shader->program);
+    }
 }
 
 /* What the renderer draws RECORDED of SET with, into OUT; NULL without a shader or its
@@ -3077,8 +3097,10 @@ static void run_uploads(void *data) {
     glBindFramebuffer(GL_FRAMEBUFFER, scratch->framebuffer);
     render_begin_frame(renderer, 1, 1);
     VEC_FOR(&job->uploads, struct content_upload, upload) {
-        struct render_raster *raster =
-            upload->kind == CONTENT_RASTER ? render_slot_raster(renderer, upload->slot) : NULL;
+        bool whole = upload->kind == CONTENT_RASTER ||
+                     (upload->kind == CONTENT_RASTER_ROWS &&
+                      upload->y + upload->rows >= upload->pixels.height);
+        struct render_raster *raster = whole ? render_slot_raster(renderer, upload->slot) : NULL;
         if (!raster) continue;
         struct box box = {0, 0, 1, 1};
         struct render_report report = {0};

@@ -270,7 +270,10 @@ struct server {
     struct wl_list windows;   /* struct window */
     /* Windows with a commit held back, oldest first; the timer lets one go when no frame
      * comes to. */
-    struct wl_list held_commits; /* struct window.held_link */
+    struct wl_list held_commits;
+    /* Large rasters going up a slice a frame (content.c). */
+    struct wl_list slicing;
+    struct wl_event_source *slice_timer; /* struct window.held_link */
     struct wl_event_source *held_timer;
     struct wl_list keyboards; /* struct keyboard */
     struct wl_list xsurfaces; /* struct xsurface */

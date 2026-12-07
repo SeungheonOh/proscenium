@@ -285,7 +285,7 @@ The module's default export is the root component. Host components:
 | `Rect` | A group drawing a rounded box: `fill` (color or gradient), `radius`, `border`, `shadow`, `blur` (frosted glass), `clip`, `draggable`; pointer handlers. |
 | `Box` | A `Rect` that lays out its children with flexbox; see [Layout](#layout). `Spacer` takes up the free space in a row or column. |
 | `Text` | Text laid out by Pango: `<Text size={14} weight="bold">Hello {name}</Text>`. `font`, `color`, `italic`, `markup` (Pango markup), `width` with `align` and `maxLines`, `lineHeight`; `onMeasure` reports its size. A `Text` inside another styles its part, as in React Native: `<Text>Saved <Text weight="bold">3</Text> files</Text>`. |
-| `Image` | A decoded image file (PNG, JPEG, WebP, GIF, SVG, ...): `src`, `fit` (`fill`, `contain`, `cover`) plus the `Rect` box props; `onLoad` reports its natural size. `import photo from "./photo.jpg"` gives a `src`. Vector images are rasterized at the size they are drawn. `preload` keeps the picture loaded while the node is mounted, drawn or not, and `<Preload sources={paths} size={48} />` keeps pictures nothing shows yet, so they draw in their first frame. |
+| `Image` | A decoded image file (PNG, JPEG, WebP, GIF, SVG, ...): `src`, `fit` (`fill`, `contain`, `cover`) plus the `Rect` box props; `onLoad` reports its natural size. `import photo from "./photo.jpg"` gives a `src`. Vector images are rasterized at the size they are drawn; a raster image larger than the screen is decoded no larger than it is drawn, nor than the screen (a quarter more, in half-octave steps), and again larger, up to its own size, when it is drawn larger, as a camera zooms in. `preload` keeps the picture loaded while the node is mounted, drawn or not, and `<Preload sources={paths} size={48} />` keeps pictures nothing shows yet, so they draw in their first frame. |
 | `Web` | A page rendered by Chromium: a React DOM module, an HTML file, a built app directory or a URL. See [Web pages](#web-pages). |
 | `Background` | Infinite plane with `fill` and a `dots`/`lines` grid; `pan` makes dragging or scrolling it pan the camera, with momentum. |
 | `Screen` | Children in an output's logical pixels, unaffected by the camera: HUDs, bars, launchers. |
@@ -1074,6 +1074,16 @@ committed.
   needed again, or a refresh later when no frame comes; windows shown first.
   So when every tile resizes at once, as one opens or leaves, the copies are
   spread over frames instead of stopping them for tens of milliseconds.
+- A picture is copied into a texture as soon as it is decoded, before a frame
+  shows it; one of more than 2 MiB a slice of rows at a time, one slice just
+  after each frame starts drawing, so no frame waits behind a copy of tens of
+  milliseconds. A picture with nothing of it on screen yet is shown, and its
+  load reported, once its texture is whole; one decoded again larger keeps
+  showing the smaller meanwhile.
+- A shader's programs start building as the director defines it, on the
+  driver's threads (`KHR_parallel_shader_compile`), so by its first use, which
+  waits for them to be ready rather than draw a node without its shader, they
+  mostly are.
 - An item a pass reached that drew nothing (a surface without a texture, a
   raster gone, an effect without its target) is repainted in the next frames,
   then every half second while it stays as it is, and logged; however many

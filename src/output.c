@@ -29,6 +29,7 @@
 #include <wlr/util/region.h>
 #include <wlr/util/transform.h>
 
+#include "content.h"
 #include "display.h"
 #include "input.h"
 #include "render.h"
@@ -947,6 +948,7 @@ static void render_frame(struct output *output) {
     if (again) output_request_frame(output);
     display_draw(frame, frame_finished, output);
     windows_frame_started(server);
+    content_frame_started(server);
 }
 
 static void handle_present(struct wl_listener *listener, void *data) {

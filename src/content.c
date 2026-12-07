@@ -164,6 +164,8 @@ static void text_done(void *data, struct media_text_raster raster, const char *e
 struct raster_entry {
     uint64_t key, family;
     double scale, used, lifetime;
+    /* Its texture is still going up a slice at a time, with none of KEY's to draw meanwhile. */
+    bool filling;
 };
 
 /* Put PIXELS in SLOT for KEY, by an upload the next frame takes; PIXELS go with it. */
@@ -547,23 +549,130 @@ static void report_to_node(struct node *node, void *data) {
 
 static uint64_t image_slot(const struct media_image *image);
 
+struct serial_report {
+    struct server *server;
+    uint64_t serial;
+};
+
+/* The load of the image of a serial, to the nodes that still show it: the image may be gone. */
+static void report_serial_to_node(struct node *node, void *data) {
+    struct serial_report *report = data;
+    struct image_cache *cache = node->kind == KIND_IMAGE ? node->cache : NULL;
+    if (!cache || !cache->image || cache->image->serial != report->serial) return;
+    cache->reported = cache->image;
+    report_image(report->server, node, cache->image);
+}
+
+/*
+ * A texture copied up in one go keeps the render thread from the frames behind it for as
+ * long as the copy takes: 13 ms for a 2896x1630 picture on a laptop GPU. One larger than
+ * SLICE_BYTES goes up instead a slice of rows at a time, one slice just after each frame
+ * starts drawing, where the thread has most of a refresh before it is needed again, or every
+ * SLICE_IDLE_MS while no frame is drawn. Its slot keeps drawing what it had meanwhile, a
+ * smaller picture of the same image, and an image with none to show is not shown, nor its
+ * load reported, until its texture is whole: a world that waits for onLoad to show it
+ * finds it there.
+ */
+#define SLICE_BYTES (2 << 20)
+#define SLICE_IDLE_MS 4
+
+struct slicing {
+    struct wl_list link; /* server->slicing */
+    uint64_t slot, serial;
+    struct media_pixels pixels;
+    int next_row, rows;
+    bool report;
+};
+
+static void slice_next(struct server *server) {
+    if (wl_list_empty(&server->slicing)) return;
+    struct slicing *slicing = wl_container_of(server->slicing.next, slicing, link);
+    int height = slicing->pixels.height;
+    int rows = MIN(slicing->rows, height - slicing->next_row);
+    bool last = slicing->next_row + rows >= height;
+    struct vec uploads;
+    vec_init(&uploads, sizeof(struct content_upload));
+    struct content_upload *upload = vec_push(&uploads);
+    *upload = (struct content_upload){.kind = CONTENT_RASTER_ROWS, .slot = slicing->slot,
+                                      .pixels = slicing->pixels, .format = GL_RGBA,
+                                      .y = slicing->next_row, .rows = rows};
+    /* Only the last slice frees the pixels, once its upload is done. */
+    if (last) slicing->pixels = (struct media_pixels){0};
+    else upload->pixels.owner = NULL, upload->pixels.release = NULL;
+    slicing->next_row += rows;
+    display_upload(server, &uploads);
+    vec_finish(&uploads);
+    if (last) {
+        struct raster_entry *entry = raster_entry(server, slicing->slot);
+        if (entry && entry->key == slicing->serial) entry->filling = false;
+        if (trace_motion())
+            wlr_log(WLR_INFO, "trace: raster %" PRIu64 " whole at=%.4f", slicing->serial,
+                    now_seconds());
+        struct serial_report report = {server, slicing->serial};
+        bool reported = slicing->report;
+        wl_list_remove(&slicing->link);
+        free(slicing);
+        if (reported) scene_for_each(&server->scene, report_serial_to_node, &report);
+        scene_changed(server);
+    }
+    if (!wl_list_empty(&server->slicing))
+        wl_event_source_timer_update(server->slice_timer, SLICE_IDLE_MS);
+}
+
+static int slice_due(void *data) {
+    slice_next(data);
+    return 0;
+}
+
+void content_frame_started(struct server *server) {
+    slice_next(server);
+}
+
+static void upload_sliced(struct server *server, struct media_image *image, bool first) {
+    uint64_t slot = image_slot(image);
+    struct raster_entry *entry = raster_entry(server, slot);
+    bool shown = entry && entry->key == image->serial && !entry->filling;
+    if (!entry) {
+        entry = xcalloc(1, sizeof *entry);
+        idmap_put(&server->rasters, (int64_t)slot, entry);
+    }
+    *entry = (struct raster_entry){image->serial, 0, 1, now_seconds(), MEDIA_IMAGE_LIFETIME,
+                                   !shown};
+    struct slicing *slicing = xcalloc(1, sizeof *slicing);
+    int stride = image->pixels.width * 4;
+    *slicing = (struct slicing){.slot = slot, .serial = image->serial, .pixels = image->pixels,
+                                .rows = MAX(1, SLICE_BYTES / stride), .report = first};
+    image->pixels = (struct media_pixels){0};
+    wl_list_insert(server->slicing.prev, &slicing->link);
+    if (!server->slice_timer)
+        server->slice_timer = wl_event_loop_add_timer(server->loop, slice_due, server);
+    wl_event_source_timer_update(server->slice_timer, SLICE_IDLE_MS);
+}
+
 static void image_done(void *data, struct media_image *image, bool first) {
     struct server *server = data;
     /* Uploaded as soon as decoded, so the frame that first shows it has nothing to wait for;
      * one with a larger raster replaces the texture shown meanwhile. */
+    bool sliced = false;
     if (image->state == MEDIA_IMAGE_DECODED && image->pixels.data) {
         if (trace_motion())
             wlr_log(WLR_INFO, "trace: image %s decoded at %dx%d, uploaded", image->path,
                     image->pixels.width, image->pixels.height);
-        struct vec uploads;
-        vec_init(&uploads, sizeof(struct content_upload));
-        install_raster(server, &uploads, image_slot(image), image->serial, 0, 1,
-                       MEDIA_IMAGE_LIFETIME, &image->pixels, GL_RGBA);
+        sliced = (int64_t)image->pixels.width * image->pixels.height * 4 > SLICE_BYTES &&
+                 image->pixels.stride == image->pixels.width * 4;
+        if (sliced) {
+            upload_sliced(server, image, first);
+        } else {
+            struct vec uploads;
+            vec_init(&uploads, sizeof(struct content_upload));
+            install_raster(server, &uploads, image_slot(image), image->serial, 0, 1,
+                           MEDIA_IMAGE_LIFETIME, &image->pixels, GL_RGBA);
+            display_upload(server, &uploads);
+            vec_finish(&uploads);
+        }
         media_image_uploaded(image);
-        display_upload(server, &uploads);
-        vec_finish(&uploads);
     }
-    if (first || image->state == MEDIA_IMAGE_FAILED) {
+    if ((first && !sliced) || image->state == MEDIA_IMAGE_FAILED) {
         struct image_report report = {server, image};
         scene_for_each(&server->scene, report_to_node, &report);
     }
@@ -571,12 +680,24 @@ static void image_done(void *data, struct media_image *image, bool first) {
 }
 
 /* Device pixels along the longest side NODE's box takes on the densest output: what a
- * vector image is first rasterized for, before a frame draws it; 0 for a box not sized. */
+ * image is first decoded for, before a frame draws it; 0 for a box not sized. */
 static double sized_pixels(struct server *server, const struct node *node) {
     double scale = 1;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) scale = fmax(scale, output->wlr_output->scale);
     return fmax(node_number(node, PROP_WIDTH, 0), node_number(node, PROP_HEIGHT, 0)) * scale;
+}
+
+/* Device pixels along the longest side of the largest output, the least a raster image is
+ * decoded at (media_set_raster_floor), as a quarter more in half-octave steps. */
+static int screen_pixels(struct server *server) {
+    double longest = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        struct wlr_output *wlr = output->wlr_output;
+        longest = fmax(longest, fmax(wlr->width, wlr->height));
+    }
+    return longest > 0 ? media_vector_size(longest) : 0;
 }
 
 struct media_image *content_image(struct server *server, struct node *node) {
@@ -591,6 +712,7 @@ struct media_image *content_image(struct server *server, struct node *node) {
         media_image_current(cache->image))
         return cache->image;
     if (cache->image) media_image_release(cache->image);
+    media_set_raster_floor(server->media, screen_pixels(server));
     cache->image = path ? media_image_acquire_at(server->media, path, sized_pixels(server, node))
                         : NULL;
     return cache->image;
@@ -598,7 +720,7 @@ struct media_image *content_image(struct server *server, struct node *node) {
 
 void content_image_drawn(struct media_image *image, struct box quad, const double uv[8],
                          double scale) {
-    if (!image->scalable || !media_image_loaded(image)) return;
+    if (!media_image_loaded(image)) return;
     /* The whole picture's size on screen: the box shows only part of it when it covers. */
     double across = fabs(uv[2] - uv[0]), down = fabs(uv[5] - uv[1]);
     double width = quad.width * scale / fmax(across, 1e-3);
@@ -615,6 +737,8 @@ static uint64_t image_slot(const struct media_image *image) {
 bool content_image_shown(struct server *server, struct media_image *image) {
     if (!media_image_loaded(image)) return false;
     struct raster_entry *entry = raster_entry(server, image_slot(image));
+    /* Still going up, with nothing of it to draw meanwhile: as good as not decoded yet. */
+    if (entry && entry->key == image->serial && entry->filling) return false;
     bool has_texture = entry && entry->key == image->serial;
     if (has_texture) entry->used = now_seconds();
     return media_image_show(image, has_texture);
@@ -649,6 +773,11 @@ void content_apply_uploads(struct renderer *renderer, const struct vec *uploads)
         case CONTENT_RASTER:
             render_install_raster(renderer, upload->slot, upload->pixels.data,
                                   upload->pixels.width, upload->pixels.height, upload->format);
+            break;
+        case CONTENT_RASTER_ROWS:
+            render_install_raster_rows(renderer, upload->slot, upload->pixels.data,
+                                       upload->pixels.width, upload->pixels.height, upload->y,
+                                       upload->rows, upload->format);
             break;
         case CONTENT_GLYPH:
             render_atlas_upload(renderer, upload->page, upload->x, upload->y, upload->pixels.width,
@@ -879,6 +1008,7 @@ static int media_ready(int fd, uint32_t mask, void *data) {
 }
 
 void content_init(struct server *server) {
+    wl_list_init(&server->slicing);
     idmap_init(&server->text_jobs);
     idmap_init(&server->rasters);
     vec_init(&server->pending_uploads, sizeof(struct content_upload));
@@ -891,6 +1021,14 @@ void content_init(struct server *server) {
 }
 
 void content_finish(struct server *server) {
+    struct slicing *slicing, *next;
+    wl_list_for_each_safe(slicing, next, &server->slicing, link) {
+        media_pixels_finish(&slicing->pixels);
+        wl_list_remove(&slicing->link);
+        free(slicing);
+    }
+    if (server->slice_timer) wl_event_source_remove(server->slice_timer);
+    server->slice_timer = NULL;
     size_t index = 0;
     int64_t slot;
     void *value;

@@ -709,6 +709,46 @@ The compositor's features the world relies on (`session-lock`, `idle`,
 `idle-inhibit`, `output-power`, `warp-window`, `set-input`, `Reserve`, pointer,
 wheel and gesture bindings) are described in [`docs/GUIDE.md`](../../docs/GUIDE.md).
 
+## Performance
+
+How long the world (this node process) is busy between an input and the commit
+that answers it. Measured on 2026-12-07 on a headless output at 1920×1200, 60 Hz
+(one frame is 16.7 ms), with `PROSCENIUM_TRACE_DIRECTOR`; "warm" is the median of
+nine repeats after the first.
+
+| Interaction | First time | Warm |
+|---|---|---|
+| Menu open / close | 38 / 13 ms | 22 / 11 ms |
+| App grid open | 35 ms | 17 ms |
+| Clipboard open | 7 ms | 5 ms |
+| Emoji open | 38 ms | 23 ms |
+| Keys list open | 13 ms | 11 ms |
+| Panel open, by key / by click | 23 / 8 ms | 14 / 6 ms |
+| Notification arrives | 7 ms | 4 ms |
+| Themes list open | 62 ms | 45 ms |
+| Control center open | 41 ms | 45 ms |
+| Arrow key in the themes list, to its frame | | 5–19 ms |
+| Workspace switch | 29 ms | 21 ms |
+| Canvas, in / out | 33 / 22 ms | 20 / 23 ms |
+| New terminal / closing it | 15 / 36 ms | 15 / 20 ms |
+| Float, fullscreen | 8–14 ms | 8–10 ms |
+| Pointer event while dragging a border / a lifted window / a slider | | 0.4 / 0.1 / 0.1 ms |
+
+What is still over a frame, and why:
+
+- **Themes list** draws about 700 nodes, every row twice for its cross-fade. Showing
+  only the rows in view would bring it down.
+- **Control center** draws about 440 nodes, 80 of them meter bars.
+- **Workspace and canvas switches** lay the whole room out again.
+- **Menu and emoji** are at the cost of creating their nodes and laying them out
+  (about 1 µs per layout property, 3 µs per measured text).
+- A theme change re-styles about 500 nodes: 27–35 ms warm, 57 ms the first time.
+  The pickers move the highlight at once and preview the theme only after the
+  selection has rested for 100 ms.
+
+The menu is not kept mounted between opens: its entrance plays when its nodes are
+created, its query resets and its keyboard grab exists only while it is shown.
+
 ## Known limits
 
 - No layer-shell clients: this compositor does not serve them, so Omarchy's

@@ -28,6 +28,7 @@ import {
   tween,
   useCamera,
   usePersistentState,
+  useWindow,
   Window,
   type OutputInfo,
   type Rectangle,
@@ -96,6 +97,8 @@ export interface Canvas {
   send: (window: number) => void;
   /** Puts windows of the canvas at new boxes, on top of the others. */
   place: (boxes: Iterable<readonly [number, Rectangle]>) => void;
+  /** Gives WINDOW of the canvas the size its client settled on, where it lies, at its height among the others. */
+  fit: (window: number, width: number, height: number) => void;
   /**
    * The next window to open on the canvas is put down with its top left corner AT, or as near as is clear,
    * rather than in the middle of the view: for one opened about something lying there.
@@ -403,6 +406,9 @@ export function CanvasProvider({ children }: { children: ReactNode }) {
         return [...next];
       });
     },
+    fit(window, width, height) {
+      setPlaced((before) => before.map(([id, box]) => (id === window ? [id, { ...box, width, height }] : [id, box])));
+    },
     expect(at) {
       // A window that takes longer than this to open was not that one.
       expected.current = { ...at, until: performance.now() + 8000 };
@@ -459,6 +465,34 @@ function ViewKeeper({ output, onSettle }: { output: string; onSettle: (view: Vie
   return null;
 }
 
+/** How long a floating window's box keeps its size before the size its client draws at rest is taken as its own. */
+const ownSizeWait = 200;
+/** How far, at most, a client may keep from the size it was given for its box to follow it: a terminal's whole cells. */
+const ownSizeSlack = 48;
+
+/**
+ * A floating window whose client settles on a size a little off its box's, as a terminal keeps to whole cells once it
+ * is no longer tiled: the box takes the client's size, by its top left corner, as Hyprland's floating windows do, so
+ * the frame is drawn at its own pixels in a border that fits it, rather than stretched to the box. Only once the box
+ * has kept its size a moment, so a client still catching up with a new size is not taken at its old one.
+ */
+export function OwnSize({ id, box, onSize }: { id: number; box: Rectangle; onSize: (width: number, height: number) => void }) {
+  const drawn = useWindow(id);
+  const [width, height] = [drawn?.width ?? 0, drawn?.height ?? 0];
+  const sized = `${box.width}x${box.height}`;
+  const since = useRef({ sized, at: performance.now() });
+  if (since.current.sized !== sized) since.current = { sized, at: performance.now() };
+  const report = useRef(onSize);
+  report.current = onSize;
+  useEffect(() => {
+    const off = Math.abs(width - box.width) + Math.abs(height - box.height);
+    if (width <= 0 || height <= 0 || off === 0 || Math.abs(width - box.width) > ownSizeSlack || Math.abs(height - box.height) > ownSizeSlack) return;
+    const timer = setTimeout(() => report.current(width, height), Math.max(since.current.at + ownSizeWait - performance.now(), 0) + 30);
+    return () => clearTimeout(timer);
+  }, [width, height, sized]);
+  return null;
+}
+
 /**
  * One over the canvas's zoom, in half steps, for what must keep its width on
  * screen however far out the view is: it follows the camera here, alone, and
@@ -501,10 +535,16 @@ export function CanvasWindows() {
   const fades = canvasFades(look);
 
   // The canvas gives the keyboard back to the window that last had it there; with that one gone, to the top one.
+  // Coming on screen it is given the keyboard by MetaProvider's enter, by the same rule: not twice, in a race.
   const last = useRef<number | null>(null);
   if (focused !== null && members.includes(focused)) last.current = focused;
+  const wasOn = useRef(on);
+  const arriving = useRef(false);
   useEffect(() => {
-    if (!on || anyOpen || (focused !== null && members.includes(focused))) return;
+    if (wasOn.current !== on) arriving.current = on;
+    wasOn.current = on;
+    if (focused !== null && members.includes(focused)) arriving.current = false;
+    if (!on || anyOpen || arriving.current || (focused !== null && members.includes(focused))) return;
     const next = last.current !== null && members.includes(last.current) ? last.current : members.toSorted((a, b) => boxes.get(b)!.order - boxes.get(a)!.order)[0];
     if (next !== undefined) focus(next);
   }, [on, focused, membersKey, anyOpen]);
@@ -598,6 +638,8 @@ export function CanvasWindows() {
             />
           );
         })}
+      {/* At rest on the canvas, a window whose client keeps to a size of its own (whole cells) is given it. */}
+      {on && held === null && members.map((id) => <OwnSize key={`size:${id}`} id={id} box={boxOf(id)} onSize={(width, height) => canvas.fit(id, width, height)} />)}
       {/* The marked windows, lights travelling around their edges. */}
       {on && members.filter((id) => selected.has(id)).map((id) => <Marked key={`marked:${id}`} box={id === held && heldAt ? { ...boxOf(id), ...heldAt } : boxOf(id)} moving={held !== null} />)}
       <Screen>

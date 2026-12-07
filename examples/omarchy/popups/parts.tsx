@@ -8,7 +8,7 @@
  */
 
 import { Children, createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Box, Group, Rect, scale, Text, translate, tween, useOutputs, type StageKeyEvent } from "proscenium";
+import { Box, effectShader, Group, Rect, scale, Text, translate, tween, useOutputs, type StageKeyEvent } from "proscenium";
 import { Pressable, ScrollView, type ScrollViewHandle } from "proscenium/ui";
 import { config } from "../config.js";
 import type { PopupId } from "../session.js";
@@ -268,13 +268,57 @@ export function PanelSwitch({ value, onChange, cursor, onHover }: { value: boole
 export function PanelScroll({ maxHeight, children }: { maxHeight: number; children: ReactNode }) {
   // Measured in the commit that lays it out, so the first frame already has its height.
   const [height, setHeight] = useState(0);
+  const view = Math.min(height, maxHeight);
+  const edges = useEdgeFade(height, view);
   return (
-    <ScrollView height={Math.min(height, maxHeight)} flexShrink={0}>
+    <ScrollView height={view} flexShrink={0} onScroll={edges.onScroll} shaders={edges.shaders}>
       <Box flexDirection="column" flexShrink={0} onLayout={(box) => setHeight(box.height)}>
         {children}
       </Box>
     </ScrollView>
   );
+}
+
+/**
+ * A list's content fading out over REACH pixels at an edge it is cut at, so a list that scrolls shows there is more
+ * that way: TOP while scrolled down, BOTTOM while there is more below. Content is premultiplied, so the whole of it,
+ * ink and fills, fades alike, onto the card's glass.
+ */
+const edgeFade = effectShader({
+  uniforms: { top: 1, bottom: 1 },
+  reads: { local: true },
+  gate: ["top", "bottom"],
+  source: `vec4 effect(vec2 position) {
+  float above = top > 0.0 ? smoothstep(0.0, top, position.y) : 1.0;
+  float below = bottom > 0.0 ? smoothstep(0.0, bottom, size.y - position.y) : 1.0;
+  return content(position) * above * below;
+}`,
+});
+
+/**
+ * The edge fade of a scroll view CONTENT tall shown VIEW tall: its shader use, and the scroll handler that tells it
+ * which edges have more beyond them. Nothing is drawn offscreen while it all fits (the gate).
+ */
+function useEdgeFade(content: number, view: number) {
+  const look = useLook();
+  const [offset, setOffset] = useState(0);
+  const most = Math.max(0, content - view);
+  const reach = look.px(20);
+  // Only whether an edge has more beyond it renders again, not every step of a scroll.
+  const [above, below] = [Math.min(offset, most) > 0.5, Math.min(offset, most) < most - 0.5];
+  return {
+    onScroll: (at: number) => {
+      if (at > 0.5 !== above || at < most - 0.5 !== below) setOffset(at);
+    },
+    shaders: [
+      {
+        id: "edges",
+        shader: edgeFade,
+        uniforms: { top: above ? reach : 0, bottom: below ? reach : 0 },
+        transition: look.motion.quick,
+      },
+    ],
+  };
 }
 
 /** Text whose letters stand LETTERS pixels apart (Omarchy's letter-spacing on its small-caps labels). */
@@ -603,6 +647,25 @@ interface PanelListProps {
 }
 
 /**
+ * How tall a list of ITEMS (starting at TOPS, CONTENT tall in all) is in MAX HEIGHT: all of it when it fits, and
+ * otherwise it ends three quarters into a row, never on a row's edge, so the eye can tell there is more below (the
+ * launcher's lists fold alike). A section's title is never what peeks: the row after it does.
+ */
+function folded(items: { height: number }[], tops: number[], content: number, maxHeight: number): number {
+  if (content <= maxHeight) return content;
+  const tallest = Math.max(...items.map((item) => item.height));
+  let best = 0;
+  for (let index = 1; index < items.length; index++) {
+    const item = items[index]!;
+    // Rows only: a title is half a row or less.
+    if (item.height * 2 <= tallest) continue;
+    const peek = Math.round(item.height * 0.76);
+    if (tops[index]! + peek <= maxHeight) best = tops[index]! + peek;
+  }
+  return best > 0 ? best : maxHeight;
+}
+
+/**
  * Items that scroll past MAX HEIGHT, keeping the cursor's row in view as the
  * keys walk it. Its height is the items', so the card grows to it smoothly
  * as rows arrive.
@@ -618,9 +681,10 @@ export function PanelList({ items, gap, maxHeight, cursor, keys = false, childre
     content += item.height + gap;
   }
   content = Math.max(0, content - gap);
-  const height = Math.min(content, maxHeight);
+  const height = folded(items, tops, content, maxHeight);
   const index = cursor === null ? -1 : items.findIndex((item) => item.key === cursor);
-  const scrolls = content > maxHeight;
+  const scrolls = content > height;
+  const edges = useEdgeFade(content, height);
   // Back to the top once it all fits again (a password prompt put away), so nothing stays half cut off.
   useEffect(() => {
     if (!scrolls && offset.current > 0) scroller.current?.scrollTo(0);
@@ -647,7 +711,11 @@ export function PanelList({ items, gap, maxHeight, cursor, keys = false, childre
       ref={scroller}
       height={height}
       flexShrink={0}
-      onScroll={(at) => (offset.current = at)}
+      onScroll={(at) => {
+        offset.current = at;
+        edges.onScroll(at);
+      }}
+      shaders={edges.shaders}
       contentStyle={{ flexDirection: "column", gap }}
     >
       {/* An item that grows (a password asked for) or goes moves those below it along with the card's height. */}

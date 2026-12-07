@@ -44,7 +44,7 @@ import { hyprWorkspace, reduceWorld, type World, type WorldAction } from "../met
 import { workspaceFocus } from "../niri/model.js";
 import type { NiriAction } from "../niri/state.js";
 import { backgroundAfter, backgroundFailed, backgroundRead, backgroundsOf, currentLayers, subscribeLayers, wantBackground, wipe, wipeMotion, wipeSeconds } from "./backgrounds.js";
-import { CanvasProvider, canvasZoom, useCanvas } from "./Canvas.js";
+import { CanvasProvider, canvasZoom, OwnSize, useCanvas } from "./Canvas.js";
 import { dockSlotOf, MinimizedContext, peekDock, type Minimized } from "./dockModel.js";
 import { config } from "./config.js";
 import { cancelGrouping, shownBoxes } from "./Grouping.js";
@@ -488,6 +488,8 @@ interface TileProps {
   phone: boolean;
   box: Rectangle;
   floating: boolean;
+  /** Floating, but laid out by its box with the border inside, as tiles are: a strip's floating windows. */
+  outer?: boolean;
   fullscreen: boolean;
   focused: boolean;
   /** Out of sight: a column of a strip past its workspace's edge while windows travel in. */
@@ -545,6 +547,8 @@ interface TileProps {
   onResizeEnd: (event: StageResizeEvent) => void;
   onFullscreen: (value: boolean) => void;
   onActivate: () => void;
+  /** Floating and at rest: told the size its client settles on when that is not quite its box's (`OwnSize`). */
+  onOwnSize?: ((width: number, height: number) => void) | null;
 }
 
 /**
@@ -562,7 +566,7 @@ const Tile = memo(function Tile(props: TileProps) {
   const borderWidth = fullscreen || bleed || props.noBorder ? 0 : config.border;
   // A tile's border is drawn inside its box, as Hyprland reserves it, so the gaps show whole: 10 px of wallpaper
   // between two borders and from the screen's edge. A floating window's border is around it, as there.
-  const framed = !floating && borderWidth > 0;
+  const framed = (!floating || Boolean(props.outer)) && borderWidth > 0;
   const box = framed ? inset(props.box, borderWidth) : props.box;
   const from = props.from && framed ? inset(props.from, borderWidth) : props.from;
   // A new window pops in as Omarchy's does, scale and fade together, with no wait, while the tiles making room
@@ -756,6 +760,7 @@ const Tile = memo(function Tile(props: TileProps) {
         onFullscreenRequest={({ value }) => props.onFullscreen(Boolean(value))}
         onActivateRequest={props.onActivate}
       />
+      {props.onOwnSize && <OwnSize id={id} box={box} onSize={props.onOwnSize} />}
       {(growth.current || backed) && (
         <Beside
           id={id}
@@ -811,23 +816,54 @@ function Beside(props: {
   }
   const { width, height } = since === null ? live : held.current;
   const [across, down] = [Math.max(box.width, from.width), Math.max(box.height, from.height)];
+  // Getting smaller, once the client has drawn the new size, its frame fades in over the last while the box still closes
+  // in on it: past the new frame only the last one is left there, fading out, so the window's ground comes in as it goes.
+  const shrinking = since !== null && drawn !== null && ((live.width < from.width && box.width < from.width) || (live.height < from.height && box.height < from.height));
+  const shrunk = useRef<{ at: number; animation: Animation | undefined } | null>(null);
+  if (!shrinking) shrunk.current = null;
+  else if (!shrunk.current) shrunk.current = { at: performance.now(), animation: groundIn(motion, since, performance.now(), props.ownAlpha ? config.terminalOpacity : 1) };
   if (since === null && reached) return null;
   const ground = { fill: alpha(look.color.background, props.ownAlpha ? config.terminalOpacity : 1), interactive: false, transition: { default: instant, fill: look.motion.theme } };
+  const fading = fade.current?.animation;
+  const coming = shrunk.current?.animation;
   return (
-    <Group
-      {...box}
-      initial={from}
-      radius={props.radius}
-      clip
-      opacity={props.alpha}
-      interactive={false}
-      transition={{ default: motion, opacity: instant }}
-      animate={fade.current?.animation && withOpacity(fade.current.animation, props.alpha)}
-    >
-      {width < across && <Rect key="right" x={width} y={0} width={across - width} height={down} {...ground} />}
-      {height < down && <Rect key="below" x={0} y={height} width={Math.min(width, across)} height={down - height} {...ground} />}
+    <Group {...box} initial={from} radius={props.radius} clip opacity={props.alpha} interactive={false} transition={{ default: motion, opacity: instant }}>
+      {width < across && <Rect key="right" x={width} y={0} width={across - width} height={down} {...ground} animate={fading} />}
+      {height < down && <Rect key="below" x={0} y={height} width={Math.min(width, across)} height={down - height} {...ground} animate={fading} />}
+      {shrinking && live.width < from.width && (
+        <Rect key="past-right" x={live.width} y={0} width={from.width - live.width} height={from.height} {...ground} opacity={coming ? 0 : 1} animate={coming} />
+      )}
+      {shrinking && live.height < from.height && (
+        <Rect key="past-below" x={0} y={live.height} width={Math.min(live.width, from.width)} height={from.height - live.height} {...ground} opacity={coming ? 0 : 1} animate={coming} />
+      )}
     </Group>
   );
+}
+
+/**
+ * How the ground past a window's new, smaller frame comes in, NOW, the box having set out on MOTION at SINCE: as the last
+ * frame fades out there (`groundFade`'s timing), so the two together stay as dense as the window's own ground at
+ * opacity A: a ground at G over a frame at A(1 - F) is that dense for G = (1 - (1 - A) / (1 - A F)) / A.
+ */
+function groundIn(motion: Motion, since: number, now: number, a: number): Animation | undefined {
+  if (motion.type !== "tween" || !motion.ease) return { opacity: [0, 1], duration: 0.12, ease: "linear", key: now };
+  const ease = motion.ease;
+  const duration = motion.duration;
+  const start = Math.min(Math.max((now - since) / 1000, 0), duration);
+  const left = duration - start;
+  if (left < 0.02) return { opacity: [1, 1], duration: 0.02, ease: "linear", key: now };
+  const at = (time: number) => bezierAt(ease, Math.min(time / duration, 1));
+  const before = at(start);
+  const steps = 10;
+  const opacity: number[] = [];
+  const offsets: number[] = [];
+  for (let step = 0; step <= steps; step++) {
+    const way = before >= 1 ? 1 : (at(start + (left * step) / steps) - before) / (1 - before);
+    const shown = 1 - (1 - way) ** 3;
+    opacity.push(step === steps ? 1 : Math.min(1, Math.max(0, (1 - (1 - a) / (1 - a * shown)) / a)));
+    offsets.push(step / steps);
+  }
+  return { opacity, offsets, duration: left, ease: "linear", key: now };
 }
 
 /**
@@ -937,7 +973,11 @@ function tile(state: HyprState, area: Rectangle, present: ReadonlySet<number>, f
     });
   } else {
     // Hyprland's dwindle tree (or master), Omarchy's gaps: gaps_in on each side between windows, gaps_out at the edges.
-    for (const [id, box] of tileWorkspace(state, hyprWorkspace, windows, area, { gap: config.gapsIn * 2, outer: config.gapsOut })) boxes.set(id, box);
+    // A window fullscreen keeps its place among them, as in the tree, so the others stay where they are under it rather
+    // than closing up behind it as it grows, and are where they were as it leaves.
+    const full = state.fullscreen;
+    const laid = full !== null && present.has(full) && state.workspaces[full] === hyprWorkspace && !state.floating[full] ? state.order.filter((id) => id === full || windows.includes(id)) : windows;
+    for (const [id, box] of tileWorkspace(state, hyprWorkspace, laid, area, { gap: config.gapsIn * 2, outer: config.gapsOut })) boxes.set(id, box);
   }
   for (const id of windows) {
     const box = state.floating[id];
@@ -1184,6 +1224,8 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   const ghosts = useRef(new Map<number, { box: Rectangle; until: number }>());
   const lastBoxes = useRef(new Map<number, Rectangle>());
   const lastMembers = useRef(members);
+  const lastTiled = useRef(new Set<number>());
+  const lastWorld = useRef(world);
   const now = performance.now();
   for (const id of lastMembers.current) {
     const box = lastBoxes.current.get(id);
@@ -1203,7 +1245,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
     if (carried.has(id) || outputs.some((output) => enteredRoom(output) === to)) continue;
     const there = rectOf(to);
     const [dx, dy] = [Math.sign(there.x - rect.x), Math.sign(there.y - rect.y)];
-    const framed = !floatsIn(saved, id) && config.border > 0 && id !== full;
+    const framed = (!floatsIn(saved, id) || saved.kind === "niri") && config.border > 0 && id !== full;
     // On screen, the workspace's own terms are the screen's.
     const from = box;
     const shifted = { ...from, x: from.x + dx * Math.round(size.width / 10), y: from.y + dy * Math.round(size.height / 10) };
@@ -1221,14 +1263,29 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   // Where a tile left on screen, minimized or sent away, the windows left grow over its place on their own motion, and
   // it goes faster: until they are there, the window's own ground holds the place under them, so it shows no bare
   // wallpaper between them and it.
-  const vacated = useRef(new Map<number, { box: Rectangle; count: number; until: number }>());
+  const vacated = useRef(new Map<number, { box: Rectangle; count: number; until: number; moved?: boolean }>());
+  const vacatedFor = () => now + (vacatedGround(look.motion.window).duration ?? 0) * 1000 + 30;
   for (const id of lastMembers.current) {
     const box = lastBoxes.current.get(id);
     if (!box || members.includes(id) || !present.has(id) || !shown || fading || floatsIn(saved, id) || id === full) continue;
     if (!members.some((other) => !floatsIn(saved, other))) continue;
-    vacated.current.set(id, { box, count: ++vacatedCount, until: now + (vacatedGround(look.motion.window).duration ?? 0) * 1000 + 30 });
+    vacated.current.set(id, { box, count: ++vacatedCount, until: vacatedFor() });
   }
-  for (const [id, place] of vacated.current) if (members.includes(id) || place.until <= now) vacated.current.delete(id);
+  // So too where a tile goes to another place among them (a swap, or the tiles laid out again around one floated,
+  // fullscreen or gone): the windows coming the other way cross on their way, and its place would open meanwhile.
+  const maxed = world.kind === "hypr" ? world.state.maximized : null;
+  for (const id of members) {
+    const was = lastBoxes.current.get(id);
+    const box = boxes.get(id);
+    if (!was || !box || !shown || fading || drag || area.width < 720 || id === settling || isFloating(id) || id === full || id === maxed) continue;
+    const across = Math.max(0, Math.min(was.x + was.width, box.x + box.width) - Math.max(was.x, box.x));
+    const down = Math.max(0, Math.min(was.y + was.height, box.y + box.height) - Math.max(was.y, box.y));
+    if (across * down >= (was.width * was.height) / 2) continue;
+    // A floating window tiled again flies from where it floated, over the tiles, to a place made for it: that one is held.
+    const tiled = lastTiled.current.has(id);
+    if (tiled || floatsIn(lastWorld.current, id)) vacated.current.set(id, { box: tiled ? was : box, count: ++vacatedCount, until: vacatedFor(), moved: true });
+  }
+  for (const [id, place] of vacated.current) if ((members.includes(id) && !place.moved) || place.until <= now) vacated.current.delete(id);
   const [, setVacatedTick] = useState(0);
   const vacatedUntil = Math.min(...[...vacated.current.values()].map((place) => place.until));
   useEffect(() => {
@@ -1238,6 +1295,8 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   }, [vacatedUntil]);
   lastMembers.current = members;
   lastBoxes.current = boxes;
+  lastWorld.current = world;
+  lastTiled.current = new Set([...boxes.keys()].filter((id) => !isFloating(id) && id !== full && id !== maxed && id !== liftedTile));
   const [, setGhostTick] = useState(0);
   const ghostKey = [...ghosts.current.keys()].join();
   useEffect(() => {
@@ -1270,8 +1329,19 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   // state when it is let go of, so a drag re-lays this workspace alone, frame by frame.
   const minimum = tileMinimum(infos);
   const structure = `${saved.kind}:${layoutOf(saved)}:${membersKey}`;
-  const floatAction = (window: number, box: Rectangle): WorldAction =>
-    saved.kind === "hypr" ? { kind: "hypr", action: { type: "float", window, box } } : { kind: "niri", action: { type: "placeFloating", window, ...box } };
+  // A strip lays out its floating windows by their outer boxes, as its tiles, so a window keeps its size floated and
+  // tiled again: they are drawn with the border inside (Tile's `outer`), and what is done to one, inside it, is told out.
+  const padOf = (id: number) => {
+    if (world.kind !== "niri" || config.border <= 0 || id === fullscreen || !isFloating(id)) return 0;
+    const info = infos.get(id);
+    return info && resolveRules(info, meta.state.tags?.[id] ?? []).noBorder ? 0 : config.border;
+  };
+  /** WINDOW floating at BOX, its window's own (inside the border). */
+  const floatAction = (window: number, box: Rectangle): WorldAction => {
+    if (saved.kind === "hypr") return { kind: "hypr", action: { type: "float", window, box } };
+    const pad = padOf(window);
+    return { kind: "niri", action: { type: "placeFloating", window, x: box.x - pad, y: box.y - pad, width: box.width + 2 * pad, height: box.height + 2 * pad } };
+  };
   /** Shows ACTIONS done on the world G began from. */
   function preview(g: Gesture, actions: WorldAction[]) {
     g.actions = actions;
@@ -1420,14 +1490,22 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   const tiledOrder = world.kind === "hypr" ? workspaceWindows(world.state, hyprWorkspace, present) : [];
   const orderKey = tiledOrder.join();
   const lastFocused = useRef<number | null>(null);
+  // Coming onto the screen it gets the keyboard where it was left there (MetaProvider's enter): until that lands, a
+  // keyboard with no window is that on its way, not a window here closing, and no neighbour is chosen for it.
+  const wasEntered = useRef(entered);
+  const coming = useRef(false);
   const keepFocus = (overlay: boolean) => {
+    if (wasEntered.current !== entered) coming.current = entered;
+    wasEntered.current = entered;
     if (!entered || overlay || world.kind !== "hypr") return;
     if (focused !== null) {
       const index = tiledOrder.indexOf(focused);
       if (index >= 0) lastIndex.current = index;
       lastFocused.current = focused;
+      if (members.includes(focused)) coming.current = false;
       return;
     }
+    if (coming.current) return;
     // A window that is closing lets go of the keyboard a moment before it goes: it is not given it back, or the
     // keyboard would be sent to a window gone by the time it gets there.
     const open = tiledOrder.filter((id) => id !== lastFocused.current);
@@ -1557,7 +1635,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
     }
     if (!moved(dragStart.current, { x, y })) return;
     if (world.kind === "hypr") hyprAct({ type: "float", window: id, box: { ...box, x, y } });
-    else niriAct({ type: "placeFloating", window: id, x, y });
+    else niriAct({ type: "placeFloating", window: id, x: x - padOf(id), y: y - padOf(id) });
   }
 
   // The lines between the tiles as they show, while the workspace is the one on screen and no window covers them.
@@ -1691,6 +1769,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
               id={id}
               box={box}
               floating={isFloating(id)}
+              outer={padOf(id) > 0}
               fullscreen={id === fullscreen}
               focused={id === focused}
               // Columns that end off the workspace stay unseen while the clip is let go.
@@ -1726,6 +1805,11 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
                   : niriAct({ type: "fullscreen", window: id, value })
               }
               onActivate={() => reveal(id)}
+              onOwnSize={
+                live && isFloating(id) && !drag && id !== lifted && id !== fullscreen
+                  ? (width, height) => act(room, floatAction(id, { x: box.x + padOf(id), y: box.y + padOf(id), width, height }))
+                  : null
+              }
               fromDock={cameFrom.has(id) && fromDock.has(id)}
               ride={rides.current.get(id)?.motion ?? null}
               under={(fullscreen !== null || maximized !== null) && id !== fullscreen && id !== maximized && !isFloating(id) && !pinned.includes(id)}
@@ -1806,6 +1890,16 @@ export const DeskRooms = memo(function DeskRooms() {
         })}
       </Group>
       <Carried />
+      {process.env.FIXG_DBG ? <DbgSizes /> : null}
     </>
   );
 });
+
+// FIXG-DEBUG (temporary)
+import { useWindows as fixgUseWindows } from "proscenium";
+function DbgSizes() {
+  const list = fixgUseWindows();
+  const key = list.map((w) => `${w.id}:${w.width}x${w.height}`).join(" ");
+  useEffect(() => console.error(`[fixg] sizes ${key} at=${(performance.now() / 1000).toFixed(3)}`), [key]);
+  return null;
+}

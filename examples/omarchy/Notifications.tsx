@@ -134,6 +134,9 @@ function deckOf(notice: Notice): string {
   return notice.app && notice.app !== "notify-send" ? `app:${notice.app}` : `card:${notice.id}`;
 }
 
+// Made once: a formatter costs milliseconds to make, which toLocaleDateString pays on every call.
+const weekdayFormat = new Intl.DateTimeFormat("en", { weekday: "short" });
+
 /** "", then minutes, then the time, then "yesterday", then the day (Toast.qml ago()). */
 function ago(at: number, now: number): string {
   const seconds = Math.max(0, (now - at) / 1000);
@@ -143,7 +146,7 @@ function ago(at: number, now: number): string {
   if (new Date(now).toDateString() === then.toDateString())
     return `${String(then.getHours()).padStart(2, "0")}:${String(then.getMinutes()).padStart(2, "0")}`;
   if (new Date(now - 86400000).toDateString() === then.toDateString()) return "yesterday";
-  return then.toLocaleDateString("en", { weekday: "short" });
+  return weekdayFormat.format(then);
 }
 
 /** Where a card goes, from Layout.js compute(). */

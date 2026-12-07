@@ -21,6 +21,8 @@ export interface NiriState {
   refloat: number[];
   /** Where windows last floated, to float there again. */
   floated: Record<number, { x: number; y: number; width: number; height: number }>;
+  /** The width of the column a window floated out of, to tile at again: floating and back keeps its tile. */
+  tiled?: Record<number, Width>;
   /** A window lifted out of the layout by a drag, and its column's width to drop it with. */
   held: { window: number; width: Width; fullWidth: boolean } | null;
 }
@@ -323,6 +325,9 @@ class Draft {
     for (const window of windows) if (!known.has(window)) this.addWindow(window);
     for (const key of Object.keys(state.floated)) {
       if (!present.has(Number(key))) delete state.floated[Number(key)];
+    }
+    for (const key of Object.keys(state.tiled ?? {})) {
+      if (!present.has(Number(key))) delete state.tiled![Number(key)];
     }
   }
 
@@ -815,12 +820,15 @@ class Draft {
       const box = floaterBox(floater!, this.env);
       this.state.floated[found.window] = box;
       const at = workspace.columns.length ? workspace.active + 1 : 0;
-      this.addColumn(workspace, at, newColumn(found.window, { fixed: box.width }), focused, output);
+      const width = this.state.tiled?.[found.window] ?? { fixed: box.width };
+      if (this.state.tiled) delete this.state.tiled[found.window];
+      this.addColumn(workspace, at, newColumn(found.window, width), focused, output);
       if (focused || !workspace.floating.length) workspace.floatingActive = false;
       return;
     }
     const box = this.renderedBox(found.window)!;
     const remembered = this.state.floated[found.window];
+    this.state.tiled = { ...this.state.tiled, [found.window]: structuredClone(workspace.columns[found.column]!.width) };
     const width = remembered?.width ?? box.width;
     const height = remembered?.height ?? box.height;
     const x = remembered?.x ?? box.x + 50;

@@ -240,7 +240,13 @@ export function Popups() {
 
   // The rest are built hidden: one at a time once startup is over, or all at once when the pointer comes to the bar.
   useEffect(() => {
-    const add = (ids: PopupId[]) => setBuilt((now) => [...now, ...ids.filter((id) => !now.includes(id))]);
+    // The same array when they are all built already: a new one would draw every panel again each time the pointer
+    // comes to the bar.
+    const add = (ids: PopupId[]) =>
+      setBuilt((now) => {
+        const fresh = ids.filter((id) => !now.includes(id));
+        return fresh.length === 0 ? now : [...now, ...fresh];
+      });
     panelPrebuild.all = () => add(prebuildOrder);
     const timers: ReturnType<typeof setTimeout>[] = [];
     prebuildOrder.forEach((id, index) => timers.push(setTimeout(() => add([id]), prebuildDelayMilliseconds + index * prebuildStepMilliseconds)));

@@ -184,7 +184,9 @@ const graph = keptSource<AudioGraph>("audio", { ready: false, outputs: [], input
   return follow("pw-mon", ["-N"], (line) => {
     if (/^(added|changed|removed):/.test(line)) refresh();
   });
-});
+  // The bar's speaker reads it while the pointer rests there, so the panel opens with it fresh: kept following for a
+  // minute after, so passing over the bar again and again does not start pw-mon and pw-dump each time.
+}, undefined, fixtures ? undefined : 60_000);
 
 /** The devices and the applications playing; empty until read (`ready`), and without PipeWire. */
 export function useAudioGraph(active = true): AudioGraph {

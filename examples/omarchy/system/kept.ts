@@ -27,18 +27,49 @@ class KeptSource<T> extends Source<T> {
 }
 
 /**
+ * FEED, started a moment after it is first asked for rather than in the commit that asks, and kept running for LINGER
+ * milliseconds after its last reader goes: starting one spawns a process, which holds the director's loop for some
+ * milliseconds, and a reader that comes and goes with the pointer (a bar item's hover) would otherwise pay it every time.
+ */
+function lingering<T>(feed: (source: Source<T>) => () => void, linger: number): (source: Source<T>) => () => void {
+  let stop: (() => void) | null = null;
+  let starting: NodeJS.Timeout | null = null;
+  let stopping: NodeJS.Timeout | null = null;
+  return (source) => {
+    if (stopping) clearTimeout(stopping);
+    stopping = null;
+    if (!stop && !starting)
+      starting = setTimeout(() => {
+        starting = null;
+        stop = feed(source);
+      }, 0);
+    return () => {
+      stopping = setTimeout(() => {
+        stopping = null;
+        if (starting) clearTimeout(starting);
+        starting = null;
+        stop?.();
+        stop = null;
+      }, linger);
+    };
+  };
+}
+
+/**
  * A Source called NAME, started from what the last one of that name held.
  * SETTLE takes out of a kept value what was only under way when it was held
- * (a scan, a connection being made), which a reload ends.
+ * (a scan, a connection being made), which a reload ends. With LINGER, its feed
+ * starts just after it is asked for and runs on that long after it is last read.
  */
 export function keptSource<T>(
   name: string,
   initial: T,
   feed: (source: Source<T>) => () => void,
   settle: (value: T) => T = (value) => value,
+  linger?: number,
 ): Source<T> {
   if (known.has(name)) known.set(name, settle(known.get(name) as T));
-  return new KeptSource(name, initial, feed);
+  return new KeptSource(name, initial, linger === undefined ? feed : lingering(feed, linger));
 }
 
 const loaded = Date.now();

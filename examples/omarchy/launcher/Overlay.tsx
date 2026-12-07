@@ -432,6 +432,11 @@ function backSlot(look: Look): number {
   return look.px(22) | 1;
 }
 
+/** The height of the search field's line: its text's size at the kit's body line height, as the field rounds it. */
+function fieldLine(look: Look): number {
+  return Math.round(look.type.heading * 1.5);
+}
+
 /**
  * How far the back arrow moves to sit on the search line's middle: its ink centred on the font's mathematical axis
  * (where a minus sits, between the x-height and the capitals), and across its square, whole pixels.
@@ -502,19 +507,22 @@ export function Field({ value, onChange, placeholder, onKey, onTab, onBack, trai
         // distance; the arrow's ink centred in it, on the line's middle rather than where the font draws it, high.
         <Pressable onPress={onBack} hitSlop={space.md} style={{ flexShrink: 0, width: backSlot(look), height: m.header, alignItems: "center", justifyContent: "center" }}>
           {({ hovered }) => (
-            <Text
-              font={look.font}
-              size={look.type.heading}
-              // The search line's own line height (the kit's body, 1.5), so the arrow stands on the same baseline.
-              lineHeight={1.5}
-              width={backSlot(look)}
-              align="center"
-              color={hovered ? color.current : color.dim}
-              transform={backNudge(look)}
-              transition={{ color: look.motion.quick }}
-            >
-              ←
-            </Text>
+            // The arrow at the top of a strip as tall as the field's line (the kit's body, 1.5), as the field sets its
+            // text, so both stand on one baseline: a single line's own box is only the font's height, and centred on
+            // its own it lands a pixel and a half lower.
+            <Box width={backSlot(look)} height={fieldLine(look)}>
+              <Text
+                font={look.font}
+                size={look.type.heading}
+                width={backSlot(look)}
+                align="center"
+                color={hovered ? color.current : color.dim}
+                transform={backNudge(look)}
+                transition={{ color: look.motion.quick }}
+              >
+                ←
+              </Text>
+            </Box>
           )}
         </Pressable>
       )}

@@ -117,6 +117,8 @@ function Password({ wrong: refused, onJoin, onCancel }: { wrong: boolean; onJoin
       paddingTop={look.space.sm}
       paddingBottom={look.size.rowGap}
       initial={{ opacity: 0 }}
+      // Put away (Escape, ✕, a join), it leaves as a popup does rather than in one frame.
+      exit={{ opacity: 0, transition: look.motion.popupOut }}
       transition={{ opacity: look.motion.popupIn }}
     >
       <Box flexGrow={1} flexShrink={1} flexBasis={0} marginRight={look.space.md}>
@@ -139,7 +141,8 @@ function Password({ wrong: refused, onJoin, onCancel }: { wrong: boolean; onJoin
             border: { width: 1, color: wrong ? color.urgent : focused ? color.lineHover : color.line },
           })}
           textStyle={{ color: color.text }}
-          placeholderStyle={{ color: wrong ? color.urgent : faint(look, 1.5) }}
+          // Clear of the caret, which stands on the first letter's place (as the search line's placeholder).
+          placeholderStyle={{ color: wrong ? color.urgent : faint(look, 1.5), marginLeft: 2 + look.space.sm }}
         />
       </Box>
       <ActionButton icon={revealed ? "eyeOff" : "eye"} onPress={() => setRevealed(!revealed)} />
@@ -175,7 +178,9 @@ function NetworkRow({ point, list, portal, cursor, asking, onPress, onForget, on
   const showForget = forgettable && (lit || overForget);
   const end: PanelGlyph | null = showForget ? "closeCircle" : point.secured ? "lock" : null;
   return (
-    <Box flexDirection="column" flexShrink={0}>
+    // The password's line opens and closes in step with the rows below making room or closing up, cut at its edge, so a
+    // prompt on its way out is covered rather than overlapped.
+    <Box flexDirection="column" flexShrink={0} clip transition={{ height: look.motion.resize }}>
       <PanelRow
         icon={point.active && portal ? "wifiLimited" : wifiIcons[signalLevel(point.signal)]!}
         iconColor={ink}

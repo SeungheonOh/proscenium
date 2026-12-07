@@ -1,48 +1,75 @@
 /**
- * The network: what the machine is connected by, the Wi-Fi switch, and the
- * networks in reach. A press on a saved or an open network connects; a secured
- * one not yet saved asks for its password in place.
+ * The network, after Omarchy's network panel: what the machine is on in the
+ * header (its name with the band or the wire's speed, a status that wanders
+ * through phrases while connected, the Wi-Fi switch); how it is doing (ping,
+ * loss, traffic) and its IP address and gateway, either of which a press
+ * copies; then the networks in reach, the KNOWN ones first and the OTHER ones
+ * after, in a list that scrolls. A press joins a network, or leaves the one in
+ * use; a secured one not yet known asks for its password in place; the ✕ at
+ * a known one's end, Delete or `x` forgets it; `w` turns Wi-Fi on or off.
  */
 
-import { useState } from "react";
-import { Box } from "proscenium";
-import { ScrollView, TextField } from "proscenium/ui";
+import { useContext, useEffect, useState } from "react";
+import { Box, launch, useClipboard } from "proscenium";
+import { TextField } from "proscenium/ui";
 import { useSession } from "../session.js";
-import { alpha, useLook } from "../style.js";
+import { useLook } from "../style.js";
 import {
   connectWifi,
+  disconnectWifi,
+  forgetWifi,
   setWifiEnabled,
   signalLevel,
   useNetwork,
+  useTraffic,
   useWifiList,
   type AccessPoint,
-  type Link,
+  type Traffic,
+  type WifiList,
 } from "../system/network.js";
-import { Button, Divider, Icon, innerRadius, Label, SectionLabel, Toggle, type GlyphName } from "../ui.js";
-import { IconButton, Note, PopupCard, PopupRow, PopupTitle } from "./parts.js";
+import { Label, type GlyphName } from "../ui.js";
+import {
+  ActionButton,
+  darker,
+  InfoPair,
+  Note,
+  PanelHeader,
+  PanelList,
+  PanelLive,
+  PanelRow,
+  PanelSwitch,
+  SectionHeader,
+  Separator,
+  usePanelCursor,
+  type CursorTarget,
+  type PanelCursor,
+  type PanelGlyph,
+} from "./parts.js";
+
+const phrases = ["Wiring bits", "Handling packets", "Sorting frames", "Hauling bytes", "Routing crumbs", "Counting collisions", "Bending light"];
+const phraseSeconds = 2.8;
 
 const wifiIcons: readonly GlyphName[] = ["wifi0", "wifi1", "wifi2", "wifi3", "wifi4"];
 
-/** Rows the list of networks shows before it scrolls. */
-const listRows = 7;
+/** Where the browser is sent to sign in to a captive portal: plain HTTP, so the portal can redirect it (Omarchy's). */
+const portalCheck = "http://ping.omacom.io/nm-check.txt";
 
-/** A connection that is up: its name, and under it its address and interface. */
-function LinkLine({ link, level, online }: { link: Link; level: number; online: boolean }) {
-  const look = useLook();
-  const facts = [link.address ?? "No address yet", link.device, online ? null : "no internet"].filter(Boolean).join(" · ");
-  return (
-    <Box height={look.px(38)} flexShrink={0} flexDirection="row" alignItems="center" gap={look.space.xl}>
-      <Icon icon={link.kind === "ethernet" ? "ethernet" : wifiIcons[level]!} size={18} tone={online ? "accent" : "yellow"} />
-      <Box flexDirection="column" flexShrink={1} gap={look.space.xxs}>
-        <Label role="subtitle" tone="bright" weight={600}>
-          {link.kind === "ethernet" ? "Ethernet" : link.name}
-        </Label>
-        <Label role="small" tone="dim">
-          {facts}
-        </Label>
-      </Box>
-    </Box>
-  );
+function bytes(value: number | null): string {
+  if (value === null) return "--";
+  if (value < 1024) return `${Math.round(value)} B`;
+  if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`;
+  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MB`;
+  return `${(value / 1024 ** 3).toFixed(2)} GB`;
+}
+
+const rate = (value: number | null) => (value === null ? "--" : `${bytes(value)}/s`);
+
+/** The line under a network's name: what is under way for it, or that it is the one in use. */
+function statusOf(point: AccessPoint, list: WifiList, portal: boolean): string | undefined {
+  if (list.busy?.ssid === point.ssid) return { connect: "Connecting…", disconnect: "Disconnecting…", forget: "Forgetting…" }[list.busy.doing];
+  if (list.failed?.ssid === point.ssid) return list.failed.reason;
+  if (point.active) return portal ? "Sign-in required" : "Connected";
+  return undefined;
 }
 
 /** A dot for each character typed: what a password shows as unless it is revealed. */
@@ -60,13 +87,11 @@ function unmasked(password: string, shown: string): string {
   return password.slice(0, before) + shown.slice(before, shown.length - after) + password.slice(password.length - after);
 }
 
-interface PasswordProps {
-  point: AccessPoint;
-  onJoin: (password: string) => void;
-}
+/** How tall the password's line is under its row, with the room above and below it. */
+const promptHeight = (look: ReturnType<typeof useLook>) => look.size.control + look.size.rowGap + look.space.sm;
 
-/** The password of a network being joined for the first time: Return or the button connects. */
-function Password({ point, onJoin }: PasswordProps) {
+/** The password of a network joined for the first time, under its row: Return or ✓ joins, ✕ puts it away. */
+function Password({ onJoin, onCancel }: { onJoin: (password: string) => void; onCancel: () => void }) {
   const look = useLook();
   const { color } = look;
   const [password, setPassword] = useState("");
@@ -74,129 +99,347 @@ function Password({ point, onJoin }: PasswordProps) {
   // WPA passwords are 8 characters at least.
   const valid = password.length >= 8;
   return (
-    <Box flexDirection="row" flexShrink={0} gap={look.size.controlGap} paddingY={look.space.sm} paddingX={look.size.rowPadX}>
-      <Box flexGrow={1} flexShrink={1} flexBasis={0}>
+    <Box
+      height={promptHeight(look)}
+      flexDirection="row"
+      alignItems="center"
+      flexShrink={0}
+      gap={look.space.xxs}
+      paddingX={look.space.xl}
+      paddingTop={look.space.sm}
+      paddingBottom={look.size.rowGap}
+      initial={{ opacity: 0 }}
+      transition={{ opacity: look.motion.popupIn }}
+    >
+      <Box flexGrow={1} flexShrink={1} flexBasis={0} marginRight={look.space.md}>
         <TextField
           value={revealed ? password : mask.repeat(password.length)}
           onChangeText={(text) => setPassword(revealed ? text : unmasked(password, text))}
           onSubmit={() => valid && onJoin(password)}
-          placeholder={`Password for ${point.ssid}`}
+          placeholder="Passphrase"
           autoFocus
+          width="100%"
           style={({ focused }) => ({
             height: look.size.control,
-            paddingX: look.size.controlPadX,
+            paddingX: look.size.controlGap,
             paddingY: (look.size.control - Math.round(look.type.body * 1.5)) / 2,
-            radius: innerRadius(look),
+            radius: look.radius,
             fill: color.fill,
-            border: { width: 1, color: focused ? color.accent : alpha(color.text, 0.25) },
+            border: { width: 1, color: focused ? color.lineHover : color.line },
           })}
-          textStyle={{ color: color.bright }}
-          placeholderStyle={{ color: color.dim }}
+          textStyle={{ color: color.text }}
+          placeholderStyle={{ color: darker(color.text, 1.5) }}
         />
       </Box>
-      <IconButton icon="eye" off={!revealed} onPress={() => setRevealed(!revealed)} />
-      <Button label="Join" primary disabled={!valid} onPress={() => onJoin(password)} />
+      <ActionButton icon={revealed ? "eyeOff" : "eye"} onPress={() => setRevealed(!revealed)} />
+      <ActionButton icon="check" disabled={!valid} onPress={() => onJoin(password)} />
+      <ActionButton icon="close" iconSize={11} onPress={onCancel} />
     </Box>
   );
 }
 
-export function NetworkPopup({ anchor }: { anchor: number }) {
-  const look = useLook();
-  const { notify } = useSession();
-  const network = useNetwork();
-  const adapter = network.wifi;
-  const listed = Boolean(adapter?.enabled);
-  // The network whose password is being asked for, by name.
-  const [asking, setAsking] = useState<string | null>(null);
+interface NetworkRowProps {
+  point: AccessPoint;
+  list: WifiList;
+  portal: boolean;
+  cursor: PanelCursor;
+  asking: boolean;
+  onPress: () => void;
+  onForget: () => void;
+  onJoin: (password: string) => void;
+  onCancel: () => void;
+}
 
-  if (!network.ready) return null;
+function NetworkRow({ point, list, portal, cursor, asking, onPress, onForget, onJoin, onCancel }: NetworkRowProps) {
+  const look = useLook();
+  const { color } = look;
+  const [overForget, setOverForget] = useState(false);
+  const lit = cursor.at === point.ssid;
+  const busy = list.busy?.ssid === point.ssid;
+  const failed = list.failed?.ssid === point.ssid;
+  const status = asking ? undefined : statusOf(point, list, portal);
+  const ink = failed || (point.active && portal) ? color.red : point.active || busy ? color.text : darker(color.text, 1.5);
+  const forgettable = point.known && list.busy === null;
+  // A lock says the network wants a password; on a known one the pointer turns it into Forget.
+  const showForget = forgettable && (lit || overForget);
+  const end: PanelGlyph | null = showForget ? "closeCircle" : point.secured ? "lock" : null;
   return (
-    <PopupCard anchor={anchor}>
-      {!network.managed ? (
-        <>
-          <PopupTitle title="Network" />
-          <Note>NetworkManager is not running.</Note>
-        </>
-      ) : network.links.length > 0 ? (
-        network.links.map((link) => <LinkLine key={link.device} link={link} level={adapter?.level ?? 0} online={network.online} />)
-      ) : (
-        <>
-          <PopupTitle title="Not connected" />
-          {!adapter && <Note>Plug in a network cable to connect.</Note>}
-        </>
-      )}
-      {adapter && (
-        <>
-          <Divider margin={look.space.md} />
-          <PopupTitle
-            title="Wi-Fi"
-            trailing={
-              <Toggle
-                value={adapter.enabled}
-                onChange={async (on) => {
-                  const outcome = await setWifiEnabled(on);
-                  if (!outcome.ok) notify({ icon: "wifiOff", title: `Could not turn Wi-Fi ${on ? "on" : "off"}`, body: outcome.error });
-                }}
-              />
-            }
-          />
-          {listed ? <Networks asking={asking} setAsking={setAsking} /> : <Note>Wi-Fi is off.</Note>}
-        </>
-      )}
-    </PopupCard>
+    <Box flexDirection="column" flexShrink={0}>
+      <PanelRow
+        icon={point.active && portal ? "wifiLimited" : wifiIcons[signalLevel(point.signal)]!}
+        iconColor={ink}
+        label={point.ssid || "Hidden"}
+        status={status}
+        statusColor={ink}
+        pending={busy}
+        height={rowHeight(look)}
+        padX={look.space.xl}
+        gap={look.space.xl}
+        cursor={lit && !overForget}
+        current={point.active}
+        disabled={list.busy !== null && !busy}
+        onHover={() => cursor.set(point.ssid)}
+        onPress={asking || busy ? undefined : onPress}
+        trailing={
+          end && (
+            <Box width={look.px(23)} alignItems="center" flexShrink={0}>
+              {showForget ? (
+                <ActionButton
+                  icon="closeCircle"
+                  danger
+                  iconSize={13}
+                  color={color.red}
+                  cursor={overForget}
+                  onHover={(hovered) => {
+                    setOverForget(hovered);
+                    if (hovered) cursor.set(point.ssid);
+                  }}
+                  onPress={onForget}
+                />
+              ) : (
+                <Label role="subtitle" color={darker(color.text, 1.4)}>
+                  {"\u{f033e}"}
+                </Label>
+              )}
+            </Box>
+          )
+        }
+      />
+      {asking && <Password onJoin={onJoin} onCancel={onCancel} />}
+    </Box>
   );
 }
 
-interface NetworksProps {
-  asking: string | null;
-  setAsking: (ssid: string | null) => void;
+const rowHeight = (look: ReturnType<typeof useLook>) => look.px(40);
+
+/** Ping, loss, traffic, address and gateway, two pairs a line (Omarchy's details grid). */
+function Details({ traffic, address, gateway }: { traffic: Traffic; address: string | null; gateway: string | null }) {
+  const look = useLook();
+  const { copy } = useClipboard();
+  const { notify } = useSession();
+  const lossy = traffic.loss !== null && traffic.loss > 0;
+  const copyable = (label: string, value: string | null) => (value ? () => {
+    copy(value);
+    notify({ icon: "copy", title: `${label} copied`, body: value });
+  } : undefined);
+  const lines: [string, string, string?, (() => void)?][][] = [
+    [
+      ["Ping", traffic.ping === null ? (traffic.loss === null ? "--" : "Timeout") : `${traffic.ping} ms`, lossy ? look.color.red : undefined],
+      ["Packet Loss", traffic.loss === null ? "--" : `${Math.round(traffic.loss * 100)}%`, lossy ? look.color.red : undefined],
+    ],
+    [
+      ["Receiving", rate(traffic.receiving)],
+      ["Sending", rate(traffic.sending)],
+    ],
+    [
+      ["Downloaded", bytes(traffic.received)],
+      ["Uploaded", bytes(traffic.sent)],
+    ],
+    [
+      ["IP Address", address ?? "--", undefined, copyable("IP address", address)],
+      ["Gateway", gateway ?? "--", undefined, copyable("Gateway", gateway)],
+    ],
+  ];
+  return (
+    <Box flexDirection="column" flexShrink={0} gap={look.size.labelGap}>
+      {lines.map((line) => (
+        <Box key={line[0]![0]} flexDirection="row" gap={look.px(20)} flexShrink={0}>
+          {line.map(([label, value, tone, onPress]) => (
+            <InfoPair key={label} label={label} value={value} valueColor={tone} onPress={onPress} half />
+          ))}
+        </Box>
+      ))}
+    </Box>
+  );
 }
 
-/** The networks in reach, read while this shows. */
-function Networks({ asking, setAsking }: NetworksProps) {
+export function NetworkPopup() {
   const look = useLook();
-  const { notify } = useSession();
-  const list = useWifiList();
+  const { color } = look;
+  const { notify, close } = useSession();
+  const live = useContext(PanelLive);
+  const network = useNetwork();
+  const adapter = network.wifi;
+  const link = network.links[0] ?? null;
+  const portal = network.connectivity === "portal";
+  const restricted = link !== null && (portal || network.connectivity === "limited");
+  const traffic = useTraffic(link?.device ?? null);
+  const [phrase, setPhrase] = useState(0);
+  // The network whose password is being asked for, by name.
+  const [asking, setAsking] = useState<string | null>(null);
+  useEffect(() => {
+    if (!link) return;
+    const timer = setInterval(() => setPhrase((index) => index + 1), phraseSeconds * 1000);
+    return () => clearInterval(timer);
+  }, [Boolean(link)]);
+
+  async function wifi(on: boolean) {
+    const outcome = await setWifiEnabled(on);
+    if (!outcome.ok) notify({ icon: "wifiOff", title: `Could not turn Wi-Fi ${on ? "on" : "off"}`, body: outcome.error });
+  }
+
+  const listed = Boolean(adapter?.enabled);
+  const list = useWifiListWhile(listed);
+  const networks = listed ? list.networks : [];
 
   async function join(point: AccessPoint, password?: string) {
     setAsking(null);
     const outcome = await connectWifi(point, password);
-    if (!outcome.ok) notify({ icon: "wifiOff", title: `Could not join ${point.ssid}`, body: outcome.error });
+    if (!outcome.ok) {
+      notify({ icon: "wifiOff", title: `Could not join ${point.ssid}`, body: outcome.error });
+      // A wrong password asks again, as Omarchy's prompt reopens.
+      if (point.secured && !point.known) setAsking(point.ssid);
+    }
   }
-
   function press(point: AccessPoint) {
-    if (point.known || !point.secured) void join(point);
+    if (point.active) void disconnectWifi(point);
+    else if (point.known || !point.secured) void join(point);
+    // A network that wants a login the shell cannot ask for (802.1X) is left to the system's tools.
+    else if (point.enterprise) notify({ icon: "wifiOff", title: `${point.ssid} needs a sign-in`, body: "Join enterprise networks with nmtui." });
     else setAsking(asking === point.ssid ? null : point.ssid);
   }
 
-  if (!list.ready) return <Note>Looking for networks…</Note>;
-  if (list.networks.length === 0) return <Note>No networks in reach.</Note>;
-  const rows = list.networks.length + (asking ? 1.5 : 0);
+  const targets: CursorTarget[] = [
+    ...(adapter ? [{ key: "header", activate: () => void wifi(!adapter.enabled) }] : []),
+    ...(portal ? [{ key: "portal", activate: () => signIn() }] : []),
+    ...networks.map((point) => ({
+      key: point.ssid,
+      activate: () => list.busy === null && asking !== point.ssid && press(point),
+      remove: point.known ? () => list.busy === null && void forgetWifi(point) : undefined,
+    })),
+  ];
+  const cursor = usePanelCursor(targets, (event) => {
+    if (event.key !== "w" || !adapter) return false;
+    void wifi(!adapter.enabled);
+    return true;
+  });
+
+  function signIn() {
+    launch(["omarchy-network-captive-portal", portalCheck]);
+    close();
+  }
+
+  const name = link ? (link.kind === "ethernet" ? "Ethernet" : link.name || "Wi-Fi") : network.managed ? "Disconnected" : "No connection";
+  const title = link?.detail ? `${name} (${link.detail})` : name;
+  const status = !network.ready
+    ? ""
+    : !network.managed
+      ? "NetworkManager is not running"
+      : list.busy?.doing === "connect"
+        ? "Connecting…"
+        : restricted
+          ? portal
+            ? ""
+            : "Limited internet access"
+          : link
+            ? phrases[phrase % phrases.length]!
+            : "Not connected";
+  const icon: PanelGlyph = link
+    ? link.kind === "ethernet"
+      ? restricted
+        ? "ethernetLimited"
+        : "ethernet"
+      : restricted
+        ? "wifiLimited"
+        : wifiIcons[adapter?.level ?? 0]!
+    : "wifiDisconnected";
+
+  // Known networks, then the others, each under its title, in one list that scrolls.
+  const items: { key: string; height: number; node: React.ReactNode }[] = [];
+  const titleHeight = Math.round(look.type.caption * 1.3) + Math.ceil(look.type.caption * 0.15);
+  for (const [known, title] of [
+    [true, "Known networks"],
+    [false, "Other networks"],
+  ] as const) {
+    const group = networks.filter((point) => point.known === known);
+    if (group.length === 0) continue;
+    const top = items.length > 0 ? look.space.lg : 0;
+    items.push({
+      key: `title-${known}`,
+      height: titleHeight + top,
+      node: (
+        <Box key={`title-${known}`} paddingTop={top}>
+          <SectionHeader title={title} />
+        </Box>
+      ),
+    });
+    for (const point of group) {
+      const open = asking === point.ssid;
+      items.push({
+        key: point.ssid,
+        height: rowHeight(look) + (open ? promptHeight(look) : 0),
+        node: (
+          <NetworkRow
+            key={point.ssid}
+            point={point}
+            list={list}
+            portal={portal}
+            cursor={cursor}
+            asking={open && live}
+            onPress={() => press(point)}
+            onForget={() => void forgetWifi(point)}
+            onJoin={(password) => void join(point, password)}
+            onCancel={() => setAsking(null)}
+          />
+        ),
+      });
+    }
+  }
+
   return (
-    <>
-      <SectionLabel>Networks</SectionLabel>
-      <ScrollView height={Math.min(rows, listRows) * look.size.row} flexShrink={0}>
-        {list.networks.map((point) => {
-          const joining = list.joining === point.ssid;
-          // A network that wants a login the shell cannot ask for is listed, and says why it cannot be pressed.
-          const closed = point.enterprise && !point.known && !point.active;
-          return (
-            <Box key={point.ssid} flexDirection="column" flexShrink={0}>
-              <PopupRow
-                icon={wifiIcons[signalLevel(point.signal)]}
-                label={point.ssid}
-                detail={point.active ? "Connected" : closed ? "Enterprise" : point.known ? "Saved" : undefined}
-                pending={joining ? "Joining…" : undefined}
-                selected={point.active}
-                disabled={closed || (list.joining !== null && !joining)}
-                trailing={point.secured && !point.active ? <Icon icon="lock" size={12} tone="dim" /> : undefined}
-                onPress={point.active || joining ? undefined : () => press(point)}
-              />
-              {asking === point.ssid && <Password point={point} onJoin={(password) => void join(point, password)} />}
-            </Box>
-          );
-        })}
-      </ScrollView>
-    </>
+    <Box flexDirection="column" gap={look.space.xxl}>
+      <PanelHeader
+        icon={icon}
+        iconOff={!network.managed}
+        iconTone={restricted ? color.red : undefined}
+        title={title}
+        status={status}
+        statusTone={restricted ? color.red : undefined}
+        statusKey={link && !restricted ? phrase : status}
+        trailing={
+          adapter ? (
+            <PanelSwitch value={adapter.enabled} onChange={(on) => void wifi(on)} cursor={cursor.keyboard && cursor.at === "header"} onHover={() => cursor.set("header")} />
+          ) : undefined
+        }
+      />
+      {portal && <PortalButton cursor={cursor.at === "portal"} onHover={() => cursor.set("portal")} onPress={signIn} />}
+      {link && <Details traffic={traffic} address={link.address} gateway={link.gateway} />}
+      {adapter && <Separator />}
+      {adapter && !adapter.enabled && <Note>Wi-Fi is off.</Note>}
+      {listed && list.scanning && <SectionHeader title="Scanning Wi-Fi…" />}
+      {listed && items.length > 0 && (
+        <PanelList items={items} gap={look.space.sm} maxHeight={look.px(252)} cursor={cursor.at}>
+          {items.map((item) => item.node)}
+        </PanelList>
+      )}
+      {listed && list.ready && !list.scanning && items.length === 0 && <Note>No networks in reach.</Note>}
+      {!adapter && network.managed && !link && <Note>Plug in a network cable to connect.</Note>}
+    </Box>
+  );
+}
+
+/** The Wi-Fi networks in reach, read only while Wi-Fi is on: a list read with it off would only say so. */
+function useWifiListWhile(on: boolean): WifiList {
+  const list = useWifiList();
+  return on ? list : { ...list, scanning: false };
+}
+
+/** The way to sign in to a captive portal: a full-width red button (Omarchy's "Sign into network"). */
+function PortalButton({ cursor, onHover, onPress }: { cursor: boolean; onHover: () => void; onPress: () => void }) {
+  const look = useLook();
+  const { color } = look;
+  return (
+    <PanelRow
+      icon="web"
+      iconColor={color.red}
+      label="Sign into network"
+      height={look.size.control + 2 * look.space.xl - look.space.lg}
+      padX={look.size.controlPadX}
+      gap={look.space.md}
+      cursor={cursor}
+      current
+      onHover={onHover}
+      onPress={onPress}
+    />
   );
 }

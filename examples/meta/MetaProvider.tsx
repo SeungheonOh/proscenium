@@ -24,6 +24,7 @@ import { cardOf } from "../deck/DeckProvider.js";
 import { deckTable } from "../deck/layout.js";
 import type { Direction } from "../lib/geometry.js";
 import type { WindowEnv } from "../niri/model.js";
+import type { Gaps } from "../hypr/dwindle.js";
 import { roomRect, roomSize, type Size } from "./geometry.js";
 import {
   initialMetaState,
@@ -43,6 +44,7 @@ import {
   type RoomEnv,
   type World,
   type WorldAction,
+  type WindowRule,
 } from "./worlds.js";
 
 export interface MetaContextValue {
@@ -129,8 +131,17 @@ function windowEnv(window: WindowInfo): WindowEnv {
   };
 }
 
+interface MetaProviderProps {
+  children: ReactNode;
+  gap?: number;
+  /** The gaps hypr rooms tile with; the hypr world's own without. */
+  tiling?: Gaps;
+  /** The world's window rules (worlds.ts), consulted as each window first comes. */
+  rules?: (window: WindowInfo) => WindowRule | null;
+}
+
 /** Owns the meta world's state and shares it, with its actions, through `useMeta`. */
-export function MetaProvider({ children }: { children: ReactNode }) {
+export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps) {
   const list = useWindows();
   const outputs = useOutputs();
   const focused = useFocusedWindow();
@@ -139,8 +150,9 @@ export function MetaProvider({ children }: { children: ReactNode }) {
   const state = useMemo(() => normalizeMeta(saved), [saved]);
 
   const main = outputs[0];
-  const size = useMemo(() => roomSize(main), [main?.width, main?.height]);
-  const area = useMemo(() => main?.workArea ?? { x: 0, y: 0, ...size }, [size, main?.workArea]);
+  // GAP, if given, is the space a world keeps between its rooms, in place of roomGap's.
+  const size = useMemo(() => (gap === undefined ? roomSize(main) : { ...roomSize(main), gap }), [main?.width, main?.height, gap]);
+  const area = useMemo(() => main?.workArea ?? { x: 0, y: 0, width: size.width, height: size.height }, [size, main?.workArea]);
   const table = useMemo(() => deckTable(area), [area]);
   const ids = list.map((window) => window.id);
   const idsKey = ids.join();
@@ -153,16 +165,29 @@ export function MetaProvider({ children }: { children: ReactNode }) {
       [window.id, window.minWidth, window.minHeight, window.maxWidth, window.maxHeight, window.parent].join(":"),
     )
     .join();
+  // The windows focused most recently, the latest first: a new tile splits the one focused last in its room.
+  const recent = useRef<number[]>([]);
+  if (focused !== null && recent.current[0] !== focused) {
+    recent.current = [focused, ...recent.current.filter((id) => id !== focused)].slice(0, 64);
+  }
+  const rulesRef = useRef(rules);
+  rulesRef.current = rules;
   const room = roomInfo(size, area);
   const current: RoomEnv = {
     room,
     outputs: [room],
     windows: Object.fromEntries(list.map((window) => [window.id, windowEnv(window)])),
+    recent: recent.current,
+    gaps: tiling,
+    rule: (id) => {
+      const info = windows.get(id);
+      return info && rulesRef.current ? rulesRef.current(info) : null;
+    },
   };
   // Actions take the environment current when they are sent; rendering, the one laid out by.
   const envRef = useRef(current);
   envRef.current = current;
-  const env = useMemo(() => current, [limitsKey, size, area]);
+  const env = useMemo(() => current, [limitsKey, size, area, tiling?.gap, tiling?.outer]);
 
   const dispatch = useCallback(
     (action: MetaAction) => send({ ...action, env: envRef.current } as EnvMetaAction),

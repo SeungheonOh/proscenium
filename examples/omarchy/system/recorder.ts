@@ -11,6 +11,11 @@
  * A picture of more than 2560x1440 pixels is halved each way, so a 4K screen
  * at scale 2 is recorded at 1920x1080: a size whose pictures can be read,
  * handed over and encoded as fast as the rate asks.
+ *
+ * Sound is Omarchy's choice of none, the desktop's (what the default output
+ * plays), or the desktop's and the microphone's mixed into one track, as
+ * Omarchy mixes them "since separate tracks only play one at a time in most
+ * players". ffmpeg reads both from PulseAudio (PipeWire's, on Omarchy).
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -26,6 +31,18 @@ export interface Clip {
   pictures: number;
   frames: number;
 }
+
+/** What is heard in a recording, besides the screen: the default output, the default input. */
+export type AudioSource = "desktop" | "microphone";
+
+/** The PulseAudio source each is read from. */
+const pulseSource: Record<AudioSource, string> = { desktop: "@DEFAULT_MONITOR@", microphone: "@DEFAULT_SOURCE@" };
+
+/** How long a recording with sound is given to fail at the start, which a missing sound server makes it do, in milliseconds. */
+const soundCheck = 500;
+
+/** A recording that could not open its sound: started again without it, its caller says so. */
+export class SoundUnavailable extends Error {}
 
 export interface Recording {
   /** When it started, as `performance.now()` gives it. */
@@ -61,11 +78,12 @@ function halved(pixels: Uint8Array, width: number, height: number): Uint8Array {
 }
 
 /**
- * Starts recording SOURCE into the MP4 at PATH. FILTER is an ffmpeg video
- * filter put on every frame, e.g. to take the night light's warmth back out.
- * Rejects when the first picture or ffmpeg fails.
+ * Starts recording SOURCE into the MP4 at PATH, with the sound of AUDIO.
+ * FILTER is an ffmpeg video filter put on every frame, e.g. to take the night
+ * light's warmth back out. Rejects when the first picture or ffmpeg fails, and
+ * with `SoundUnavailable` when the sound cannot be read.
  */
-export async function startRecording(source: ShareSource, path: string, filter?: string): Promise<Recording> {
+export async function startRecording(source: ShareSource, path: string, filter?: string, audio: readonly AudioSource[] = []): Promise<Recording> {
   await mkdir(dirname(path), { recursive: true });
   const first = await screenshot(source);
   const halve = first.width * first.height > mostPixels;
@@ -76,9 +94,16 @@ export async function startRecording(source: ShareSource, path: string, filter?:
     [
       "-v", "error", "-y",
       "-f", "rawvideo", "-pix_fmt", "rgba", "-video_size", `${width}x${height}`, "-framerate", String(recordingRate), "-i", "pipe:0",
+      ...audio.flatMap((each) => ["-f", "pulse", "-i", pulseSource[each]]),
+      // Two sources are mixed into one track, each at its own level.
+      ...(audio.length > 1 ? ["-filter_complex", `${audio.map((_, index) => `[${index + 1}:a]`).join("")}amix=inputs=${audio.length}:duration=longest:normalize=0[a]`] : []),
+      ...(audio.length > 0 ? ["-map", "0:v", "-map", audio.length > 1 ? "[a]" : "1:a"] : []),
       // H.264 wants even sides.
       "-vf", ["pad=ceil(iw/2)*2:ceil(ih/2)*2", ...(filter ? [filter] : [])].join(","),
-      "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+      "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+      // The sound ends with the picture: the sound sources would go on for ever.
+      ...(audio.length > 0 ? ["-c:a", "aac", "-b:a", "160k", "-shortest"] : []),
+      "-movflags", "+faststart",
       path,
     ],
     { stdio: ["pipe", "ignore", "ignore"] },
@@ -97,7 +122,8 @@ export async function startRecording(source: ShareSource, path: string, filter?:
     const due = Math.floor(((performance.now() - startedAt) * recordingRate) / 1000) + 1;
     while (frames < due && !failed && !stopped) {
       frames++;
-      if (!encoder.stdin!.write(pixels)) await once(encoder.stdin!, "drain");
+      // An encoder that has ended drains nothing: that is waited for too.
+      if (!encoder.stdin!.write(pixels)) await Promise.race([once(encoder.stdin!, "drain"), done]);
     }
   }
   const loop = (async () => {
@@ -117,6 +143,17 @@ export async function startRecording(source: ShareSource, path: string, filter?:
       if (wait > 1) await new Promise((resolve) => setTimeout(resolve, wait));
     }
   })();
+
+  if (audio.length > 0) {
+    // Without a sound server ffmpeg gives up at once: the caller starts over without sound. The
+    // pictures go in from the start meanwhile, so the sound keeps time with them.
+    const early = await Promise.race([done.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), soundCheck))]);
+    if (early) {
+      stopped = true;
+      await loop;
+      throw new SoundUnavailable(`${audio.join(" and ")} audio`);
+    }
+  }
 
   return {
     startedAt,

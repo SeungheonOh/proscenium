@@ -20,15 +20,17 @@
 import { Bar } from "./omarchy/Bar.js";
 import { CanvasWindows, SentToCanvas } from "./omarchy/Canvas.js";
 import { Capture } from "./omarchy/Capture.js";
+import { Clipboard } from "./omarchy/Clipboard.js";
 import { Center, NightLight } from "./omarchy/Center.js";
 import { Desk, DeskCamera, DeskRooms } from "./omarchy/Desk.js";
 import { DevShots } from "./omarchy/Dev.js";
 import { Dock } from "./omarchy/Dock.js";
+import { Emojis } from "./omarchy/Emojis.js";
 import { GroupSelection } from "./omarchy/Grouping.js";
 import { Hotkeys } from "./omarchy/Hotkeys.js";
 import { Keys } from "./omarchy/Keys.js";
 import { Launcher } from "./omarchy/Launcher.js";
-import { Lock } from "./omarchy/Lock.js";
+import { Guarded, Lock } from "./omarchy/Lock.js";
 import { Menu } from "./omarchy/Menu.js";
 import { Notifications } from "./omarchy/Notifications.js";
 import { PaperDesk, PaperGround, PaperTools } from "./omarchy/Paper.js";
@@ -42,32 +44,37 @@ export { remoteIdentity } from "./omarchy/system/remote.js";
 export default function Omarchy() {
   return (
     <Session>
-      <Desk>
-        <PaperDesk>
-          <DeskCamera />
-          <PaperGround>
-            <CanvasWindows />
-          </PaperGround>
-          <GroupSelection />
-          <DeskRooms />
-          <SwitchEffects />
-          <Bar />
-          <SentToCanvas />
-          <Dock />
-          <PaperTools />
-          <Popups />
-          <Center />
-          <Menu />
-          <Launcher />
-          <Hotkeys />
-          <Notifications />
-          <Capture />
-          <Keys />
-          <Lock />
-          <NightLight />
-          <DevShots />
-        </PaperDesk>
-      </Desk>
+      {/* A part of the shell that fails while locked takes only itself down, never the lock (Lock.tsx). */}
+      <Guarded>
+        <Desk>
+          <PaperDesk>
+            <DeskCamera />
+            <PaperGround>
+              <CanvasWindows />
+            </PaperGround>
+            <GroupSelection />
+            <DeskRooms />
+            <SwitchEffects />
+            <Bar />
+            <SentToCanvas />
+            <Dock />
+            <PaperTools />
+            <Popups />
+            <Center />
+            <Menu />
+            <Launcher />
+            <Hotkeys />
+            <Clipboard />
+            <Emojis />
+            <Notifications />
+            <Capture />
+            <Keys />
+            <DevShots />
+          </PaperDesk>
+        </Desk>
+      </Guarded>
+      <Lock />
+      <NightLight />
     </Session>
   );
 }

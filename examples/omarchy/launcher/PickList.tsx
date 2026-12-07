@@ -1,22 +1,68 @@
 /**
- * The list under a field: rows of one height, one of them selected. The
- * selection is a single highlight that slides between rows; the list scrolls
- * by whole rows to keep it in view, so a row is never cut at an edge once
- * things are at rest. The pointer selects what it moves over and activates what
- * it presses; the wheel and a finger scroll.
+ * The list under a search line, as Omarchy's menu draws it: rows 3 apart, one
+ * of them selected, a hairline before the rows found deeper than the menu
+ * that is open. The selection is one highlight that glides between rows. A
+ * list longer than its card ends mid-row, the next row peeking past the fold,
+ * and scrolls to keep the selection in view with a peeking neighbour on the
+ * side it travels to; rows cut at an edge fade, as under Omarchy's scrims. The
+ * pointer selects what it moves over and activates what it presses; the wheel
+ * and a finger scroll.
  */
 
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { Box, Group, instant, Rect, type StagePointerEvent, type StageWheelEvent } from "proscenium";
-import { useLook } from "../style.js";
-import { innerRadius } from "../ui.js";
-import { rowHeight, useInkMotion } from "./Overlay.js";
+import { alpha, useLook } from "../style.js";
+import { metrics, overlayMotion, useInkMotion, useLeaving, type Metrics } from "./Overlay.js";
+
+/** Where each row of a list starts, where the hairline goes (-1 for none), and how tall it all is. */
+export interface ListLayout {
+  tops: number[];
+  heights: number[];
+  divider: number;
+  total: number;
+}
+
+/** The layout of rows HEIGHTS tall, with the hairline before row DIVIDER (or none). */
+export function layoutRows(heights: readonly number[], divider: number, m: Metrics): ListLayout {
+  const tops: number[] = [];
+  let y = 0;
+  let line = -1;
+  heights.forEach((height, index) => {
+    if (index > 0) y += m.gap;
+    if (index === divider && index > 0) {
+      line = y + Math.floor(m.divider / 2);
+      y += m.divider;
+    }
+    tops.push(y);
+    y += height;
+  });
+  return { tops, heights: [...heights], divider: line, total: y };
+}
+
+/**
+ * How tall a list of LAYOUT is in AVAILABLE pixels (Menu.qml foldedListHeight):
+ * all of it when it fits, and otherwise it ends mid-row, the next row peeking,
+ * never even on a row's edge, so the eye can tell there is more below.
+ */
+export function foldHeight(layout: ListLayout, available: number, m: Metrics): number {
+  const count = layout.tops.length;
+  if (count === 0) return m.row;
+  if (layout.total <= available) return layout.total;
+  const bottom = (index: number) => layout.tops[index]! + layout.heights[index]!;
+  let full = 0;
+  while (full < count && bottom(full) <= available) full++;
+  while (full > 1 && bottom(full - 1) + m.gap + m.peek > available) full--;
+  if (full < 1) return Math.max(available, m.row);
+  return bottom(full - 1) + m.gap + m.peek;
+}
 
 export interface PickListProps<T> {
   items: readonly T[];
   keyOf: (item: T) => string;
   /** One row's content, laid out in a row as wide as the list. Keep it the same function between renders. */
   renderRow: (item: T, selected: boolean) => ReactNode;
+  layout: ListLayout;
+  /** The selected row; -1 for none. */
   selected: number;
   /** The pointer or the wheel chose another row. */
   onSelect: (index: number) => void;
@@ -25,17 +71,12 @@ export interface PickListProps<T> {
   /** A press of the secondary button. */
   onSecondaryPress?: () => void;
   width: number;
-  /** Rows shown at once, at most. */
-  rows: number;
+  /** The list's height on the card. */
+  height: number;
   /** Changes when the items are another list altogether (a new query): the list then starts over without gliding. */
   resetKey?: string;
   /** Shown but not to be touched: the pointer goes through it. */
   inert?: boolean;
-}
-
-/** The first row to show so that SELECTED sits in the middle of ROWS, where the list allows. */
-function centered(selected: number, count: number, rows: number): number {
-  return Math.max(0, Math.min(count - rows, selected - Math.floor((rows - 1) / 2)));
 }
 
 interface SlotProps<T> {
@@ -44,11 +85,12 @@ interface SlotProps<T> {
   y: number;
   width: number;
   height: number;
+  /** How much of it shows: rows cut at an edge fade. */
+  opacity: number;
   renderRow: (item: T, selected: boolean) => ReactNode;
 }
 
-function Slot<T>({ item, selected, y, width, height, renderRow }: SlotProps<T>) {
-  const look = useLook();
+function Slot<T>({ item, selected, y, width, height, opacity, renderRow }: SlotProps<T>) {
   return (
     <Box
       x={0}
@@ -57,9 +99,8 @@ function Slot<T>({ item, selected, y, width, height, renderRow }: SlotProps<T>) 
       height={height}
       flexDirection="row"
       alignItems="center"
-      gap={look.space.lg}
-      paddingX={look.size.rowPadX}
-      transition={instant}
+      opacity={opacity}
+      transition={{ default: instant, opacity: overlayMotion.scroll }}
     >
       {renderRow(item, selected)}
     </Box>
@@ -68,115 +109,157 @@ function Slot<T>({ item, selected, y, width, height, renderRow }: SlotProps<T>) 
 
 const MemoSlot = memo(Slot) as typeof Slot;
 
+/** Where the list scrolled to S must be for row INDEX to show, with a peeking neighbour on either side where there is one. */
+function reveal(layout: ListLayout, index: number, s: number, view: number, m: Metrics): number {
+  const count = layout.tops.length;
+  if (index < 0 || index >= count) return s;
+  const most = Math.max(0, layout.total - view);
+  const top = layout.tops[index]!;
+  const bottom = top + layout.heights[index]!;
+  const reach = m.peek + m.gap;
+  let next = s;
+  if (bottom > next + view) next = bottom - view;
+  if (top < next) next = top;
+  if (index < count - 1 && bottom + reach > next + view) next = Math.min(bottom + reach - view, most);
+  if (index > 0 && top - reach < next) next = Math.max(top - reach, 0);
+  return Math.max(0, Math.min(most, next));
+}
+
 export function PickList<T>({
   items,
   keyOf,
   renderRow,
+  layout,
   selected,
   onSelect,
   onActivate,
   onSecondaryPress,
   width,
-  rows,
+  height,
   resetKey = "",
   inert = false,
 }: PickListProps<T>) {
   const look = useLook();
-  const { color, motion } = look;
+  const leaving = useLeaving();
+  const { color } = look;
+  const m = metrics(look);
   const ink = useInkMotion();
   const count = items.length;
-  const visible = Math.max(1, Math.min(rows, count));
-  const row = rowHeight(look);
-  const height = visible * row;
-  const last = Math.max(0, count - visible);
+  const most = Math.max(0, layout.total - height);
 
-  // The first row shown. It follows the selection, and the wheel moves it.
-  const [top, setTop] = useState(() => centered(selected, count, visible));
-  let first = Math.max(0, Math.min(last, top));
-  if (selected < first) first = Math.max(0, selected);
-  else if (selected > first + visible - 1) first = Math.min(last, selected - visible + 1);
-  if (first !== top) setTop(first);
-
-  // What was last shown, to tell a step from a leap: a leap does not glide past rows that are not there.
-  const was = useRef({ first, selected, resetKey, visible });
+  // How far the list is scrolled, in pixels. It follows the selection, and the wheel moves it.
+  const [scroll, setScroll] = useState(() => reveal(layout, selected, 0, height, m));
+  const was = useRef({ selected, resetKey, count, height, scroll });
   const fresh = was.current.resetKey !== resetKey;
-  const leap = fresh || Math.abs(first - was.current.first) > visible;
-  const hop = fresh || Math.abs(selected - was.current.selected) > visible;
-  // Rows that went are gone at once, so the list is shorter at once; rows that came are uncovered as it grows.
-  const resize = visible < was.current.visible ? instant : { default: motion.layout };
+  let s = Math.max(0, Math.min(most, scroll));
+  if (fresh) s = reveal(layout, selected, 0, height, m);
+  else if (selected !== was.current.selected || count !== was.current.count || height !== was.current.height) {
+    s = reveal(layout, selected, s, height, m);
+  }
+  if (s !== scroll) setScroll(s);
+  // A leap does not glide past rows that are not there.
+  const leap = fresh || Math.abs(s - was.current.scroll) > height;
+  const hop = fresh || leap;
   useEffect(() => {
-    was.current = { first, selected, resetKey, visible };
+    was.current = { selected, resetKey, count, height, scroll: s };
   });
 
   const [pressed, setPressed] = useState<number | null>(null);
   const pointer = useRef({ x: NaN, y: NaN });
   const travel = useRef(0);
 
-  const indexAt = (event: StagePointerEvent) =>
-    Math.max(0, Math.min(count - 1, first + Math.floor(event.localY / row)));
+  /** The row at Y in the list's content, or the nearest one. */
+  const rowAt = (y: number) => {
+    let found = 0;
+    for (let index = 0; index < count; index++) {
+      if (layout.tops[index]! <= y) found = index;
+      else break;
+    }
+    return found;
+  };
+  const indexAt = (event: StagePointerEvent) => rowAt(event.localY + s);
 
-  /** Scrolls BY rows; the selection goes to the row that comes under the pointer, LINE rows down the view. */
-  const scrollBy = (by: number, line: number) => {
-    const next = Math.max(0, Math.min(last, first + by));
-    if (next === first) return;
-    setTop(next);
-    const under = Math.min(count - 1, next + Math.max(0, Math.min(visible - 1, line)));
-    if (under !== selected) onSelect(under);
+  const scrollBy = (by: number, localY: number) => {
+    const next = Math.max(0, Math.min(most, s + by));
+    if (next === s) return;
+    setScroll(next);
+    // The selection goes to the row that comes under the pointer.
+    const under = rowAt(localY + next);
+    if (under !== selected) {
+      was.current = { ...was.current, selected: under };
+      onSelect(under);
+    }
   };
 
   const onWheel = (event: StageWheelEvent) => {
     if (event.orientation !== "vertical") return;
     event.stopPropagation();
-    const line = Math.floor(event.localY / row);
     if (event.source === "wheel") {
-      scrollBy(Math.sign(event.delta) * 3, line);
+      scrollBy(Math.sign(event.delta) * 3 * (m.row + m.gap), event.localY);
       return;
     }
-    // A finger or a touchpad: whole rows as their travel adds up.
     travel.current += event.delta;
-    const by = Math.trunc(travel.current / row);
+    const by = Math.trunc(travel.current);
     if (by === 0) return;
-    travel.current -= by * row;
-    scrollBy(by, line);
+    travel.current -= by;
+    scrollBy(by, event.localY);
   };
 
-  // Rows near the ones shown; a page either side covers any glide.
-  const from = count > 3 * visible ? Math.max(0, first - visible) : 0;
-  const to = count > 3 * visible ? Math.min(count, first + 2 * visible) : count;
+  // Rows near the ones shown; a view either side covers any glide.
+  const near = (index: number) => {
+    const top = layout.tops[index]!;
+    return top + layout.heights[index]! >= s - height && top <= s + 2 * height;
+  };
+  const fade = (index: number) => {
+    const top = layout.tops[index]! - s;
+    const bottom = top + layout.heights[index]!;
+    const tall = layout.heights[index]! + m.peek;
+    if (bottom > height + 0.5) return Math.max(0.2, Math.min(1, (height - top) / tall));
+    if (top < -0.5) return Math.max(0.2, Math.min(1, bottom / tall));
+    return 1;
+  };
 
-  const thumb = Math.max(look.px(16), Math.round((height * visible) / Math.max(1, count)));
-  const gutter = Math.round((look.size.popupPad - look.px(2)) / 2);
-
+  const glide = leaving ? instant : overlayMotion.glide;
   return (
-    <Box width={width} height={height} flexShrink={0} transition={resize}>
-      <Box position="absolute" x={0} y={0} width={width} height={height} clip transition={resize}>
-        <Group position="absolute" x={0} y={-first * row} transition={leap ? instant : { default: motion.layout }}>
-          {count > 0 && (
-            <Rect
-              x={0}
-              y={selected * row}
-              width={width}
-              height={row}
-              radius={innerRadius(look)}
-              fill={pressed === selected ? color.fillPressed : color.fillHover}
-              border={{ width: 1, color: color.lineHover }}
-              transition={{ default: hop ? instant : motion.quick, fill: ink, border: motion.theme }}
-            />
-          )}
-          {items.slice(from, to).map((item, offset) => (
+    <Box width={width} height={height} flexShrink={0} clip transition={{ default: overlayMotion.resize }}>
+      <Group position="absolute" x={0} y={-s} transition={hop ? instant : { default: overlayMotion.scroll }}>
+        {layout.divider >= 0 && (
+          <Rect
+            x={look.px(4)}
+            y={layout.divider}
+            width={width - 2 * look.px(4)}
+            height={1}
+            fill={alpha(color.text, 0.2)}
+            transition={{ default: instant, fill: look.motion.theme }}
+          />
+        )}
+        {count > 0 && selected >= 0 && selected < count && (
+          <Rect
+            x={0}
+            y={layout.tops[selected]!}
+            width={width}
+            height={layout.heights[selected]!}
+            radius={look.radius}
+            fill={pressed === selected ? color.fillPressed : color.fillHover}
+            transition={{ default: hop ? instant : glide, width: instant, fill: ink }}
+          />
+        )}
+        {items.map((item, index) =>
+          near(index) ? (
             <MemoSlot
               key={keyOf(item)}
               item={item}
-              selected={from + offset === selected}
-              y={(from + offset) * row}
+              selected={index === selected}
+              y={layout.tops[index]!}
               width={width}
-              height={row}
+              height={layout.heights[index]!}
+              opacity={fade(index)}
               renderRow={renderRow}
             />
-          ))}
-        </Group>
-      </Box>
-      {count > 0 && !inert && (
+          ) : null,
+        )}
+      </Group>
+      {count > 0 && !inert && !leaving && (
         <Group
           position="absolute"
           x={0}
@@ -210,17 +293,6 @@ export function PickList<T>({
             if (inside && indexAt(event) === pressed) onActivate(pressed);
           }}
           onWheel={onWheel}
-        />
-      )}
-      {count > visible && (
-        <Rect
-          position="absolute"
-          x={width + gutter}
-          y={Math.round(((height - thumb) * first) / last)}
-          width={look.px(2)}
-          height={thumb}
-          fill={color.faint}
-          transition={{ default: leap ? instant : motion.layout, fill: motion.theme }}
         />
       )}
     </Box>

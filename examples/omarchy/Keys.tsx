@@ -4,26 +4,33 @@
  */
 
 import { useEffect, useRef } from "react";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { close, crossfade, focus, GestureBinding, launch, PointerBinding, Shortcut, WheelBinding, type Rectangle } from "proscenium";
-import { MediaKeys } from "../components/MediaKeys.js";
 import type { HyprAction } from "../hypr/state.js";
 import { directions, neighbour, type Direction } from "../lib/geometry.js";
 import { useMeta } from "../meta/MetaProvider.js";
 import type { NiriAction } from "../niri/state.js";
 import { config } from "./config.js";
+import { toggleBar } from "./Bar.js";
 import { useCanvas } from "./Canvas.js";
-import { shoot, toggleCapture } from "./Capture.js";
+import { captureText, pickColor, shoot, toggleCapture } from "./Capture.js";
 import { useWorkspaces } from "./Desk.js";
 import { cancelGrouping, useMarking } from "./Grouping.js";
-import { stripOf } from "./layouts.js";
+import { layoutGlyphs, nextLayout, stripOf, useSetLayout, type Layout } from "./layouts.js";
+import { nextBackground, pickBackground } from "./backgrounds.js";
+import { resolveRules, windowAlpha } from "./rules.js";
+import { notify } from "./system/notifications.js";
 import { installed } from "./launcher/actions.js";
+import { overlayEscape } from "./launcher/Overlay.js";
 import { lockSession, useLocked } from "./Lock.js";
-import { Osd } from "./Osd.js";
+import { OsdKeys } from "./Osd.js";
+import { togglePanel, togglePanelAt } from "./popups/Popups.js";
 import { usePaperBoxes, usePaperEscape } from "./Paper.js";
 import { useSession, type Surface } from "./session.js";
 import { themeFade } from "./style.js";
-import { floatingAppId, isTerminal, openTerminal, recolorTerminals } from "./terminal.js";
-import { themes } from "./themes.js";
+import { isTerminal, openTerminal, recolorTerminals } from "./terminal.js";
 
 export interface Binding {
   keys: string;
@@ -34,26 +41,35 @@ export interface Binding {
 /** Every key the shell binds, as the hotkeys list shows them. */
 export const bindings: readonly Binding[] = [
   { keys: "Super+Return", label: "Terminal", group: "Launch" },
-  { keys: "Super+Space", label: "Launch an application", group: "Launch" },
-  { keys: "Super+Alt+Space", label: "Omarchy menu", group: "Launch" },
+  { keys: "Super+Space", label: "Omarchy menu", group: "Launch" },
+  { keys: "Super+Alt+Space", label: "Launch an application", group: "Launch" },
   { keys: "Super+Ctrl+V", label: "Clipboard history", group: "Launch" },
-  { keys: "Super+Shift+B", label: "Browser", group: "Launch" },
+  { keys: "Super+Shift+Return", label: "Browser; Super+Shift+B too", group: "Launch" },
   { keys: "Super+Shift+F", label: "Files", group: "Launch" },
 
-  { keys: "Super+W", label: "Close window", group: "Windows" },
+  { keys: "Super+W", label: "Close window; Super+Q too", group: "Windows" },
+  { keys: "Ctrl+Alt+Delete", label: "Close all windows", group: "Windows" },
   { keys: "Super+Arrows", label: "Focus the window that way", group: "Windows" },
   { keys: "Super+Shift+Arrows", label: "Swap, or carry to the next workspace", group: "Windows" },
-  { keys: "Super+F", label: "Fullscreen; on the canvas, fly to the window", group: "Windows" },
+  { keys: "Alt+Tab", label: "Next window; Shift for the previous", group: "Windows" },
+  { keys: "Super+J", label: "Toggle window split", group: "Windows" },
   { keys: "Super+T", label: "Float or tile", group: "Windows" },
-  { keys: "Super+J", label: "Layout: dwindle, master or scroll", group: "Windows" },
+  { keys: "Super+F", label: "Fullscreen; on the canvas, fly to the window", group: "Windows" },
+  { keys: "Super+Ctrl+F", label: "Tiled fullscreen", group: "Windows" },
+  { keys: "Super+Alt+F", label: "Full width", group: "Windows" },
+  { keys: "Super+O", label: "Pop window out (float & pin)", group: "Windows" },
+  { keys: "Super+Minus / Equal", label: "Resize: Shift up and down, Alt a little, Ctrl a lot", group: "Windows" },
+  { keys: "Super+Alt+Home", label: "Save window width; Super+Home restores it", group: "Windows" },
+  { keys: "Super+Backspace", label: "Window transparency", group: "Windows" },
+  { keys: "Super+L", label: "Workspace layout: tiling, master, scrolling; Alt back", group: "Windows" },
   { keys: "Super+R", label: "Scroll: next column width", group: "Windows" },
-  { keys: "Super+Comma", label: "Scroll: take the next window in", group: "Windows" },
-  { keys: "Super+Period", label: "Scroll: push the last window out", group: "Windows" },
+  { keys: "Super+[ / ]", label: "Scroll: take the next window in / push the last out", group: "Windows" },
   { keys: "Super+Drag", label: "Move; right button resizes", group: "Windows" },
 
-  { keys: "Super+1…9", label: "Go to workspace", group: "Workspaces" },
-  { keys: "Super+Shift+1…9", label: "Send window to workspace", group: "Workspaces" },
+  { keys: "Super+1…9, 0", label: "Go to workspace", group: "Workspaces" },
+  { keys: "Super+Shift+1…0", label: "Move window to workspace; Alt: silently", group: "Workspaces" },
   { keys: "Super+Tab", label: "Next workspace; Shift for the previous", group: "Workspaces" },
+  { keys: "Super+Ctrl+Tab", label: "Former workspace", group: "Workspaces" },
   { keys: "Super+Scroll", label: "Next or previous workspace", group: "Workspaces" },
 
   { keys: "Super+S", label: "Out to the canvas, and back", group: "Canvas" },
@@ -63,17 +79,44 @@ export const bindings: readonly Binding[] = [
   { keys: "Super+Drag", label: "From the ground: select, to copy, send to Claude or group", group: "Canvas" },
   { keys: "Super+P", label: "Draw on the canvas, and put the paper away", group: "Canvas" },
 
-  { keys: "Super+Ctrl+Shift+Space", label: "Themes", group: "Shell" },
-  { keys: "Super+Ctrl+Space", label: "Next theme", group: "Shell" },
+  { keys: "Super+Ctrl+T", label: "Themes; Super+Ctrl+Shift+Space too", group: "Shell" },
+  { keys: "Super+Ctrl+Space", label: "Next background; Super+Ctrl+W too", group: "Shell" },
   { keys: "Super+K", label: "This list", group: "Shell" },
+  { keys: "Super+Escape", label: "System menu", group: "Shell" },
+  { keys: "Super+Ctrl+E", label: "Emoji picker", group: "Shell" },
   { keys: "Super+Ctrl+L", label: "Lock", group: "Shell" },
+  { keys: "Super+Ctrl+A / B / N / P", label: "Audio, Bluetooth, network, power panels; Super+Ctrl+1…9 by place", group: "Shell" },
+  { keys: "Super+Ctrl+Alt+D", label: "Calendar", group: "Shell" },
+  { keys: "Super+Shift+Space", label: "Hide or show the bar", group: "Shell" },
   { keys: "Super+N", label: "Control center", group: "Shell" },
+  { keys: "Super+Comma", label: "Act on the newest notification, or dismiss it", group: "Shell" },
+  { keys: "Super+Alt+Comma", label: "Dismiss the newest notification; Shift for all", group: "Shell" },
+  { keys: "Super+Ctrl+Comma", label: "Notifications by keyboard", group: "Shell" },
+  { keys: "Super+Shift+Alt+Comma", label: "The last notifications again", group: "Shell" },
+  { keys: "Super+Ctrl+Alt+Comma", label: "Silence notifications", group: "Shell" },
   { keys: "Print", label: "Picture of an area or a window; Shift+Print the screen", group: "Shell" },
-  { keys: "Super+Print", label: "Record the screen, and stop", group: "Shell" },
+  { keys: "Alt+Print", label: "Record the screen, and stop", group: "Shell" },
+  { keys: "Super+Print", label: "Color picker", group: "Shell" },
+  { keys: "Super+Ctrl+Print", label: "Extract text (OCR) from an area", group: "Shell" },
   { keys: "Escape", label: "Close what is open", group: "Shell" },
 ];
 
-const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+/** Super+1 to Super+9, and Super+0 for workspace 10, by their keys. */
+const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+const numberKey = (number: number) => String(number % 10);
+/** Omarchy's keyboard resize: Super+minus and Super+equal move an edge 100 px, with Alt 25 and with Ctrl 300; Shift is vertical. */
+const resizeSteps = [
+  { modifier: "", px: 100 },
+  { modifier: "Alt+", px: 25 },
+  { modifier: "Ctrl+", px: 300 },
+] as const;
+/** Omarchy's pop-out (omarchy-hyprland-window-pop): 1300 by 900, centered. */
+const popSize = { width: 1300, height: 900 };
+/** Where Omarchy keeps saved window widths (omarchy-hyprland-window-width). */
+const widthsDirectory = join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local/state"), "omarchy/windows");
+const layoutMessages: Record<Layout, string> = { dwindle: "tiling", master: "master", scroll: "scrolling" };
+/** The layout notification on screen, which the next press replaces. */
+let layoutNotice: number | null = null;
 /** Omarchy moves by the arrow keys; H, J, K and L are bound to other things. */
 const arrows = ["Left", "Right", "Up", "Down"];
 /** A pinch that ends below this scale goes out to the canvas. */
@@ -88,7 +131,7 @@ export function Keys() {
   const session = useSession();
   const workspaces = useWorkspaces();
   const { state, dispatch, boxes, focused, activeRoom, keyRoom, rectOf, enter, bump, act, worldOf, windows } = meta;
-  const { theme, setTheme, toggle, surface } = session;
+  const { theme, toggle, surface } = session;
   const paperEscape = usePaperEscape();
   const paperBoxes = usePaperBoxes();
   const swipe = useRef({ dx: 0, dy: 0 });
@@ -97,6 +140,7 @@ export function Keys() {
   // On a numbered workspace; the canvas has keys and gestures of its own.
   const inRoom = activeRoom !== null && !canvas.on;
   const locked = useLocked();
+  const setLayout = useSetLayout();
 
   // A new theme recolors the terminals already open. A terminal changes color in one frame,
   // so the compositor is asked to fade each from the frame it shows now, along with the desk.
@@ -110,28 +154,46 @@ export function Keys() {
     recolorTerminals(theme);
   }, [theme]);
 
-  // Terminals asked to float (About, a quick command) open centered instead of tiled.
+  // Windows Omarchy's rules float (rules.ts) open centered at their size on a strip too; a tiling workspace
+  // floats them as they come (MetaProvider's rules).
   const floated = useRef(new Set<number>());
   useEffect(() => {
     for (const [id, info] of windows) {
-      if (info.appId !== floatingAppId || floated.current.has(id)) continue;
       const room = state.roomOf[id];
-      if (room === undefined) continue;
+      if (floated.current.has(id) || room === undefined) continue;
       floated.current.add(id);
-      const width = Math.min(meta.area.width - 80, 760);
-      const height = Math.min(meta.area.height - 80, 470);
-      const box = {
-        x: meta.area.x + (meta.area.width - width) / 2,
-        y: meta.area.y + (meta.area.height - height) / 2,
-        width,
-        height,
-      };
-      if (worldOf(room).kind === "niri") {
-        act(room, { kind: "niri", action: { type: "toggleFloating", window: id } });
-        act(room, { kind: "niri", action: { type: "placeFloating", window: id, ...box } });
-      } else act(room, { kind: "hypr", action: { type: "float", window: id, box } });
+      const rule = resolveRules(info);
+      if (worldOf(room).kind !== "niri" || !rule.float || rule.tile) continue;
+      const size = rule.size?.(meta.size) ?? { width: info.width, height: info.height };
+      const box = centered(meta.area, size);
+      act(room, { kind: "niri", action: { type: "toggleFloating", window: id } });
+      act(room, { kind: "niri", action: { type: "placeFloating", window: id, ...box } });
     }
   }, [windows, state.roomOf]);
+
+  // A pinned window (popped out with Super+O, or picture-in-picture) is on every workspace: it comes along to the
+  // one on screen, where it was, and keeps the keyboard if it had it.
+  const pinned = canvas.rooms.flatMap(({ id }) => {
+    const world = worldOf(id);
+    return world.kind === "hypr" ? world.state.pinned.map((window) => [window, id] as const) : [];
+  });
+  const focusBefore = useRef<{ room: number | null; window: number | null }>({ room: activeRoom, window: focused });
+  useEffect(() => {
+    const before = focusBefore.current;
+    if (before.room === activeRoom) before.window = focused;
+  }, [focused]);
+  useEffect(() => {
+    const had = focusBefore.current.window;
+    focusBefore.current = { room: activeRoom, window: focused };
+    if (!inRoom || worldOf(activeRoom).kind !== "hypr") return;
+    for (const [window, room] of pinned) {
+      const box = hyprState(room)?.floating[window];
+      if (room === activeRoom || !box) continue;
+      dispatch({ type: "move", window, room: activeRoom });
+      hypr(activeRoom, { type: "pin", window, box });
+      if (window === had) focus(window);
+    }
+  }, [activeRoom, inRoom, pinned.join()]);
 
   const onFocused = (action: (window: number) => void) => () => {
     if (focused !== null) action(focused);
@@ -257,8 +319,167 @@ export function Keys() {
     }
     const current = room !== undefined ? hyprState(room) : null;
     if (room === undefined || !current) return;
+    if (current.floating[window]) {
+      hypr(room, { type: "float", window, box: null });
+      return;
+    }
+    // Floating again it takes the place it last floated in; first time, it floats where its tile was.
+    const box = current.lastFloating[window] ?? (boxes.has(window) ? inset(boxes.get(window)!, config.border) : null);
+    if (box) hypr(room, { type: "float", window, box });
+  }
+
+  /** The hypr world of WINDOW's room, on a workspace (not the canvas), and the room. */
+  const tilingOf = (window: number) => {
+    const room = state.roomOf[window];
+    const current = room !== undefined && room !== canvas.room ? hyprState(room) : null;
+    return room !== undefined && current ? { room, current } : null;
+  };
+
+  /** Omarchy's full width (Hyprland's maximized): the work area inside the outer gap, the bar kept. */
+  function toggleMaximized(window: number) {
+    const room = state.roomOf[window];
+    if (room !== undefined && room !== canvas.room && worldOf(room).kind === "niri") {
+      niri(room, { type: "maximizeColumn", window });
+      return;
+    }
+    const tiling = tilingOf(window);
+    if (tiling) hypr(tiling.room, { type: "maximize", window: tiling.current.maximized === window ? null : window });
+  }
+
+  /** Omarchy's tiled fullscreen: the window is told it is fullscreen, and keeps its tile. */
+  function toggleTiledFullscreen(window: number) {
+    const tiling = tilingOf(window);
+    if (tiling) hypr(tiling.room, { type: "clientFullscreen", window, value: !tiling.current.clientFullscreen.includes(window) });
+  }
+
+  /** Omarchy's pop-out: floating at 1300 by 900, centered, above the rest and on every workspace; again, back in its tile. */
+  function togglePop(window: number) {
+    const tiling = tilingOf(window);
+    if (!tiling) return;
+    const { room, current } = tiling;
+    if (current.pinned.includes(window)) {
+      hypr(room, { type: "pin", window, box: null });
+      dispatch({ type: "tag", window, tag: "pop", on: false });
+      return;
+    }
+    hypr(room, { type: "pin", window, box: centered(meta.area, popSize) });
+    dispatch({ type: "tag", window, tag: "pop", on: true });
+  }
+
+  /** Omarchy's keyboard resize: the window's edge moves DX right and DY down, as Hyprland's resizeactive. */
+  function resizeBy(window: number, dx: number, dy: number) {
+    const room = state.roomOf[window];
+    if (room === undefined || room === canvas.room) return;
+    if (worldOf(room).kind === "niri") {
+      // On a strip the column's width changes, as Hyprland's scrolling layout does it.
+      const box = boxes.get(window);
+      if (dx !== 0 && box) niri(room, { type: "resizeColumn", window, width: Math.max(120, box.width + dx) });
+      if (dy !== 0 && box) niri(room, { type: "resizeTile", window, height: Math.max(80, box.height + dy) });
+      return;
+    }
+    const current = hyprState(room);
+    const floating = current?.floating[window];
+    if (floating) {
+      // A floating window keeps its top left.
+      hypr(room, { type: "float", window, box: { ...floating, width: Math.max(80, floating.width + dx), height: Math.max(60, floating.height + dy) } });
+      return;
+    }
+    hypr(room, { type: "resize", window, dx, dy });
+  }
+
+  /** The file Omarchy keeps WINDOW's width in, for the workspace it is on. */
+  function widthFile(window: number): { file: string; key: string; workspace: number } | null {
+    const info = windows.get(window);
+    const room = state.roomOf[window];
+    const workspace = room !== undefined ? workspaces.list.find((each) => each.id === room)?.number : undefined;
+    const key = info?.appId || info?.title;
+    if (!key || workspace === undefined) return null;
+    return { file: join(widthsDirectory, `workspace-${workspace}-${key}`.replaceAll("/", "_").replaceAll("\n", "_") + ".width"), key, workspace };
+  }
+
+  /** A window's width as Hyprland reports it: a tile's, inside its border. */
+  const clientWidth = (window: number) => {
     const box = boxes.get(window);
-    hypr(room, { type: "float", window, box: current.floating[window] || !box ? null : inset(box) });
+    if (!box) return null;
+    return hyprState(state.roomOf[window]!)?.floating[window] ? box.width : box.width - 2 * config.border;
+  };
+
+  function saveWidth(window: number) {
+    const place = widthFile(window);
+    const width = clientWidth(window);
+    if (!place || width === null) return;
+    mkdirSync(widthsDirectory, { recursive: true });
+    writeFileSync(place.file, `${Math.round(width)}\n`);
+    session.notify({ icon: "layoutDwindle", title: `Saved width for ${place.key} on workspace ${place.workspace}`, body: "Restore using Super + Home on this workspace." });
+  }
+
+  function restoreWidth(window: number) {
+    const place = widthFile(window);
+    const width = clientWidth(window);
+    if (!place || width === null) return;
+    let saved: number;
+    try {
+      saved = Number(readFileSync(place.file, "utf8").trim());
+    } catch {
+      saved = NaN;
+    }
+    if (!Number.isFinite(saved) || saved <= 0) {
+      session.notify({ icon: "layoutDwindle", title: `No saved width found for ${place.key} on workspace ${place.workspace}`, body: "Use Super + Alt + Home to save one for this workspace." });
+      return;
+    }
+    const room = state.roomOf[window]!;
+    const current = hyprState(room);
+    const box = boxes.get(window)!;
+    const delta = saved - width;
+    if (!current || current.floating[window]) {
+      resizeBy(window, delta, 0);
+      return;
+    }
+    // The edge that can move: a tile at the work area's left edge grows to the right, any other to the left.
+    const atLeft = box.x <= meta.area.x + config.gapsOut + 1;
+    hypr(room, atLeft ? { type: "resize", window, dx: delta, dy: 0, edges: { right: true } } : { type: "resize", window, dx: -delta, dy: 0, edges: { left: true } });
+  }
+
+  /** Omarchy's transparency toggle: a whole window turns see-through (0.985, 0.96 unfocused); a see-through one, whole, and back. */
+  function toggleTransparency(window: number) {
+    const info = windows.get(window);
+    if (!info) return;
+    const tags = state.tags?.[window] ?? [];
+    if (windowAlpha(info, tags, true) === 1 && !tags.includes("opaque")) {
+      dispatch({ type: "tag", window, tag: "transparent", on: true });
+      dispatch({ type: "tag", window, tag: "opaque", on: false });
+    } else dispatch({ type: "tag", window, tag: "opaque" });
+  }
+
+  /** Alt+Tab: the next window of the workspace on screen, tiled or floating, in the order they came, round again. */
+  function cycleWindows(by: number) {
+    const room = inRoom ? activeRoom : keyRoom;
+    if (room === null) return;
+    const list = meta.windowsOf(room);
+    if (list.length === 0) return;
+    const at = focused !== null ? list.indexOf(focused) : -1;
+    const next = list[(((at + by) % list.length) + list.length) % list.length]!;
+    if (next === focused) return;
+    if (worldOf(room).kind === "niri") niri(room, { type: "activate", window: next });
+    focus(next);
+  }
+
+  /** Ctrl+Alt+Delete: every window asked to close, and back to workspace 1. */
+  function closeAll() {
+    for (const id of windows.keys()) close(id);
+    workspaces.go(1);
+  }
+
+  /** The workspace's layout, the next one along (Alt: the one before), said in a notification as Omarchy does. */
+  function cycleLayout(step: number) {
+    const room = keyRoom;
+    if (room === null || room === canvas.room) return;
+    const from = workspaces.layout;
+    if (!from) return;
+    const to = nextLayout(from, step);
+    setLayout(room, to);
+    // One notification, replaced on every press, so cycling leaves the current one.
+    layoutNotice = notify({ icon: layoutGlyphs[to], title: `Workspace layout set to ${layoutMessages[to]}` }, { replaces: layoutNotice ?? undefined });
   }
 
   function toggleFullscreen(window: number) {
@@ -276,11 +497,6 @@ export function Keys() {
     hypr(room, { type: "fullscreen", window: current.fullscreen === window ? null : window });
   }
 
-  function nextTheme() {
-    const index = themes.findIndex((each) => each.id === theme.id);
-    setTheme(themes[(index + 1) % themes.length]!.id);
-  }
-
   const open = (next: Surface) => () => toggle(next);
   // With something open over the desktop, keys for windows wait; keys for workspaces put it away and go.
   const windowKey = (action: () => void) => () => {
@@ -290,11 +506,12 @@ export function Keys() {
     if (surface) session.close();
     action();
   };
-  /** Sends WINDOW to workspace NUMBER, making it if it is the next, and follows it there, as Omarchy does. */
-  function send(window: number, number: number) {
+  /** Sends WINDOW to workspace NUMBER, making it if there are fewer, and follows it there, as Omarchy does; or not, SILENTLY. */
+  function send(window: number, number: number, silently = false) {
     const room = workspaces.ensure(number);
     if (room === null || state.roomOf[window] === room) return;
     dispatch({ type: "move", window, room });
+    if (silently) return;
     enter(room);
     focus(window);
   }
@@ -302,16 +519,23 @@ export function Keys() {
   const onStrip = (action: NiriAction) => () => {
     if (keyRoom !== null && worldOf(keyRoom).kind === "niri") niri(keyRoom, action);
   };
-  const order = (room: number) => canvas.rooms.findIndex((each) => each.id === room);
+  /** To the workspace numbered BY on from the one on screen, empty or not, as Omarchy's swipes go: not past 1 or 10. */
+  const stepNumber = (by: number) => {
+    const at = workspaces.list.find((each) => each.active)?.number;
+    if (at !== undefined && at + by >= 1 && at + by <= 10) workspaces.go(at + by);
+  };
 
   // Locked, no key or binding of the shell reaches the desktop; the media keys still work, as under Omarchy's lock.
-  if (locked) return <MediaKeys indicator={Osd} />;
+  if (locked) return <OsdKeys />;
   return (
     <>
-      <MediaKeys indicator={Osd} />
+      <OsdKeys />
       <Shortcut keys="Print" onPress={() => toggleCapture(session, "picture")} />
       <Shortcut keys="Shift+Print" onPress={() => void shoot(session, null)} />
-      <Shortcut keys="Super+Print" onPress={() => toggleCapture(session, "recording")} />
+      {/* Omarchy's Alt+Print records; its Super+Print picks a color and Super+Ctrl+Print reads text, both in the viewfinder. */}
+      <Shortcut keys="Alt+Print" onPress={() => toggleCapture(session, "recording")} />
+      <Shortcut keys="Super+Print" onPress={() => pickColor(session)} />
+      <Shortcut keys="Super+Ctrl+Print" onPress={() => captureText(session)} />
       <Shortcut keys="Super+N" onPress={open({ kind: "center" })} />
 
       <PointerBinding button="right" modifiers="super" action="resize" />
@@ -324,13 +548,8 @@ export function Keys() {
             fingers={2}
             onEnd={({ scale, cancelled }) => !cancelled && scale < pinchOut && workspaces.toggleCanvas()}
           />
-          <WheelBinding
-            modifiers="super"
-            onWheel={({ delta }) => {
-              const next = canvas.rooms[order(activeRoom) + Math.sign(delta)];
-              if (next) enter(next.id);
-            }}
-          />
+          {/* As Omarchy's Super+wheel: the next workspace that exists down, the one before up, round again. */}
+          <WheelBinding modifiers="super" onWheel={({ delta }) => workspaces.step(Math.sign(delta))} />
           <GestureBinding
             gesture="swipe"
             fingers={3}
@@ -342,16 +561,36 @@ export function Keys() {
             onEnd={({ cancelled }) => {
               const { dx, dy } = swipe.current;
               if (cancelled || Math.max(Math.abs(dx), Math.abs(dy)) < swipeThreshold) return;
-              // Content follows the fingers: a swipe left brings in what is to the right.
-              const direction: Direction = Math.abs(dx) > Math.abs(dy) ? [-Math.sign(dx), 0] : [0, -Math.sign(dy)];
-              const here = roomBoxes(activeRoom);
-              const next = focused !== null && here.has(focused) ? neighbour(here, focused, direction) : null;
-              // On a phone windows page side by side, so a swipe goes to the next window first.
-              if (meta.area.width < 720 && next !== null) focus(next);
-              else {
-                const room = roomToward(activeRoom, direction);
-                if (room !== null) enter(room);
+              if (Math.abs(dx) > Math.abs(dy)) {
+                // On a phone windows page side by side, so a swipe goes to the next window first, content following
+                // the fingers.
+                const here = roomBoxes(activeRoom);
+                const next = focused !== null && here.has(focused) ? neighbour(here, focused, [-Math.sign(dx), 0]) : null;
+                if (meta.area.width < 720 && next !== null) focus(next);
+                // As Omarchy's: left goes to the workspace numbered one before, right to the one after, empty or not.
+                else stepNumber(Math.sign(dx));
+                return;
               }
+              // Down opens the Omarchy menu. Up is Omarchy's console, which this desktop has yet to have.
+              if (dy > 0) toggle({ kind: "menu" });
+            }}
+          />
+          <GestureBinding
+            gesture="swipe"
+            fingers={4}
+            onBegin={() => (swipe.current = { dx: 0, dy: 0 })}
+            onUpdate={({ dx, dy }) => {
+              swipe.current.dx += dx;
+              swipe.current.dy += dy;
+            }}
+            onEnd={({ cancelled }) => {
+              const { dx, dy } = swipe.current;
+              if (cancelled || Math.max(Math.abs(dx), Math.abs(dy)) < swipeThreshold || focused === null) return;
+              // Four fingers take the window along to the workspace before or after; down makes it fullscreen.
+              if (Math.abs(dx) > Math.abs(dy)) {
+                const at = workspaces.list.find((each) => each.active)?.number;
+                if (at !== undefined && at + Math.sign(dx) >= 1) send(focused, at + Math.sign(dx));
+              } else if (dy > 0) toggleFullscreen(focused);
             }}
           />
         </>
@@ -366,30 +605,62 @@ export function Keys() {
 
       <Shortcut keys="Super+Return" onPress={() => openTerminal(theme)} />
       <Shortcut keys="Super+Shift+B" onPress={() => launch([installed(config.browser)])} />
+      <Shortcut keys="Super+Shift+Return" onPress={() => launch([installed(config.browser)])} />
       <Shortcut keys="Super+Shift+F" onPress={() => launch([installed(config.files)])} />
-      <Shortcut keys="Super+Space" onPress={open({ kind: "launcher", mode: "apps" })} />
-      <Shortcut keys="Super+Alt+Space" onPress={open({ kind: "menu" })} />
+      <Shortcut keys="Super+Space" onPress={open({ kind: "menu" })} />
+      <Shortcut keys="Super+Alt+Space" onPress={open({ kind: "launcher", mode: "apps" })} />
       <Shortcut keys="Super+Ctrl+V" onPress={open({ kind: "launcher", mode: "clipboard" })} />
       <Shortcut keys="Super+Ctrl+Shift+Space" onPress={open({ kind: "launcher", mode: "themes" })} />
-      <Shortcut keys="Super+Ctrl+Space" onPress={nextTheme} />
+      <Shortcut keys="Super+Ctrl+T" onPress={open({ kind: "launcher", mode: "themes" })} />
+      {/* Omarchy's background picker; until there is one of pictures, the next background. The next theme is in the menu. */}
+      <Shortcut keys="Super+Ctrl+Space" onPress={() => pickBackground(session)} />
+      <Shortcut keys="Super+Ctrl+W" onPress={() => nextBackground(session)} />
+      {/* TODO(menu): open at the System section once the menu takes a starting place. */}
+      <Shortcut keys="Super+Escape" onPress={open({ kind: "menu", route: "system" })} />
       <Shortcut keys="Super+K" onPress={open({ kind: "hotkeys" })} />
+      <Shortcut keys="Super+Ctrl+E" onPress={open({ kind: "emoji" })} />
       <Shortcut keys="Super+Ctrl+L" onPress={lockSession} />
+      {(["A", "B", "N", "P"] as const).map((key, index) => <Shortcut key={key} keys={`Super+Ctrl+${key}`} onPress={() => togglePanel(session, (["audio", "bluetooth", "network", "power"] as const)[index])} />)}
+      <Shortcut keys="Super+Ctrl+Alt+D" onPress={() => togglePanel(session, "clock")} />
+      {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((place) => <Shortcut key={place} keys={`Super+Ctrl+${place}`} onPress={() => togglePanelAt(session, place)} />)}
+      <Shortcut keys="Super+Shift+Space" onPress={toggleBar} />
       {marking ? (
         // A selection on the canvas is let go first, with the paper out too; with none Escape is the focused window's.
         <Shortcut keys="Escape" onPress={cancelGrouping} />
       ) : surface ? (
-        <Shortcut keys="Escape" onPress={surface.kind === "paper" ? paperEscape : session.close} />
+        <Shortcut keys="Escape" onPress={surface.kind === "paper" ? paperEscape : () => overlayEscape() || session.close()} />
       ) : null}
 
       <Shortcut keys="Super+W" onPress={windowKey(onFocused(close))} />
+      <Shortcut keys="Super+Q" onPress={windowKey(onFocused(close))} />
+      <Shortcut keys="Ctrl+Alt+Delete" onPress={workspaceKey(closeAll)} />
       <Shortcut keys="Super+F" onPress={windowKey(onFocused(toggleFullscreen))} />
+      <Shortcut keys="Super+Ctrl+F" onPress={windowKey(onFocused(toggleTiledFullscreen))} />
+      <Shortcut keys="Super+Alt+F" onPress={windowKey(onFocused(toggleMaximized))} />
       <Shortcut keys="Super+T" onPress={windowKey(onFocused(toggleFloating))} />
-      <Shortcut keys="Super+J" onPress={windowKey(workspaces.cycleLayout)} />
+      <Shortcut keys="Super+O" onPress={windowKey(onFocused(togglePop))} />
+      <Shortcut keys="Super+J" onPress={windowKey(onFocused((window) => tilingOf(window) && hypr(tilingOf(window)!.room, { type: "toggleSplit", window })))} />
+      <Shortcut keys="Super+L" onPress={windowKey(() => cycleLayout(1))} />
+      <Shortcut keys="XF86Display" onPress={windowKey(() => cycleLayout(1))} />
+      <Shortcut keys="Super+Alt+L" onPress={windowKey(() => cycleLayout(-1))} />
+      <Shortcut keys="Super+Backspace" onPress={windowKey(onFocused(toggleTransparency))} />
+      <Shortcut keys="Super+Alt+Home" onPress={windowKey(onFocused(saveWidth))} />
+      <Shortcut keys="Super+Home" onPress={windowKey(onFocused(restoreWidth))} />
+      <Shortcut keys="Alt+Tab" onPress={windowKey(() => cycleWindows(1))} />
+      <Shortcut keys="Alt+Shift+Tab" onPress={windowKey(() => cycleWindows(-1))} />
+      {resizeSteps.map(({ modifier, px }) => [
+        <Shortcut key={`wider-${px}`} keys={`Super+${modifier}minus`} onPress={windowKey(onFocused((window) => resizeBy(window, -px, 0)))} />,
+        <Shortcut key={`narrower-${px}`} keys={`Super+${modifier}equal`} onPress={windowKey(onFocused((window) => resizeBy(window, px, 0)))} />,
+        <Shortcut key={`up-${px}`} keys={`Super+Shift+${modifier}minus`} onPress={windowKey(onFocused((window) => resizeBy(window, 0, -px)))} />,
+        <Shortcut key={`down-${px}`} keys={`Super+Shift+${modifier}equal`} onPress={windowKey(onFocused((window) => resizeBy(window, 0, px)))} />,
+      ])}
       <Shortcut keys="Super+R" onPress={windowKey(onStrip({ type: "presetWidth", direction: 1 }))} />
-      <Shortcut keys="Super+Comma" onPress={windowKey(onStrip({ type: "consume" }))} />
-      <Shortcut keys="Super+Period" onPress={windowKey(onStrip({ type: "expel" }))} />
+      {/* Omarchy gives Super+Comma to notifications: the strip takes its windows in and out with the brackets. */}
+      <Shortcut keys="Super+bracketleft" onPress={windowKey(onStrip({ type: "consume" }))} />
+      <Shortcut keys="Super+bracketright" onPress={windowKey(onStrip({ type: "expel" }))} />
       <Shortcut keys="Super+Tab" onPress={workspaceKey(() => workspaces.step(1))} />
       <Shortcut keys="Super+Shift+Tab" onPress={workspaceKey(() => workspaces.step(-1))} />
+      <Shortcut keys="Super+Ctrl+Tab" onPress={workspaceKey(workspaces.former)} />
       <Shortcut keys="Super+S" onPress={workspaceKey(workspaces.toggleCanvas)} />
       <Shortcut keys="Super+Alt+S" onPress={windowKey(onFocused(canvas.send))} />
       {canvas.on && <Shortcut keys="Super+0" onPress={windowKey(() => canvas.showAll(paperBoxes()))} />}
@@ -403,11 +674,19 @@ export function Keys() {
       />
 
       {numbers.map((number) => [
-        <Shortcut key={`go-${number}`} keys={`Super+${number}`} onPress={workspaceKey(() => workspaces.go(number))} />,
+        // On the canvas Super+0 shows everything on it instead.
+        number === 10 && canvas.on ? null : (
+          <Shortcut key={`go-${number}`} keys={`Super+${numberKey(number)}`} onPress={workspaceKey(() => workspaces.go(number))} />
+        ),
         <Shortcut
           key={`send-${number}`}
-          keys={`Super+Shift+${number}`}
+          keys={`Super+Shift+${numberKey(number)}`}
           onPress={windowKey(onFocused((window) => send(window, number)))}
+        />,
+        <Shortcut
+          key={`send-silently-${number}`}
+          keys={`Super+Shift+Alt+${numberKey(number)}`}
+          onPress={windowKey(onFocused((window) => send(window, number, true)))}
         />,
       ])}
       {arrows.map((key) => [key, directions[key]!] as const).map(([key, direction]) => [
@@ -422,8 +701,14 @@ export function Keys() {
   );
 }
 
-/** A tile's box drawn in a little, for a window that leaves the tiling to float where it was. */
-function inset(box: Rectangle): Rectangle {
-  const by = 24;
+/** BOX drawn in by BY on every side: a tile's window inside its border, which floating draws around it. */
+function inset(box: Rectangle, by: number): Rectangle {
   return { x: box.x + by, y: box.y + by, width: box.width - 2 * by, height: box.height - 2 * by };
+}
+
+/** A box of SIZE centered in AREA, as large as fits. */
+function centered(area: Rectangle, size: { width: number; height: number }): Rectangle {
+  const width = Math.round(Math.min(size.width, area.width));
+  const height = Math.round(Math.min(size.height, area.height));
+  return { x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height };
 }

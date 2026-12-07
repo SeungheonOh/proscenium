@@ -6,10 +6,10 @@
  */
 
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { translate } from "proscenium";
+import { scale, translate } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useSession, type SessionValue } from "./session.js";
-import { alpha, useLook, type Look } from "./style.js";
+import { alpha, mix, useLook, type Look } from "./style.js";
 import { Icon, Label } from "./ui.js";
 
 /** The timer under way: when it is up, as `Date.now()` counts, and how long it was set for, in seconds. */
@@ -106,7 +106,7 @@ function Chip({ timer }: { timer: Timer }) {
   return (
     <Pressable
       onPress={() => session.toggle({ kind: "center" })}
-      style={({ hovered }) => ({
+      style={({ hovered, pressed }) => ({
         height: look.barHeight - 2 * look.px(4),
         width: timerChipWidth(look, timer),
         flexShrink: 0,
@@ -116,16 +116,18 @@ function Chip({ timer }: { timer: Timer }) {
         justifyContent: "center",
         gap: look.space.sm,
         cursor: "pointer",
-        fill: hovered ? color.fillSelected : alpha(color.background, 0.55),
-        border: { width: 1, color: hovered ? color.lineHover : alpha(color.text, 0.3) },
+        // A chip of the bar's own: its background, a hairline, and the controls' washes over them.
+        fill: pressed ? mix(color.background, color.text, 0.22) : hovered ? mix(color.background, color.text, 0.08) : alpha(color.background, 0.55),
+        border: { width: 1, color: hovered || pressed ? color.lineHover : alpha(color.text, 0.3) },
+        transform: [translate(0, 0), scale(pressed ? 0.97 : 1)],
         // It comes down out of the bar's top edge, and goes back up into it.
-        initial: { opacity: 0, transform: translate(0, -look.px(8)) },
-        exit: { opacity: 0, transform: translate(0, -look.px(8)) },
-        transition: { default: look.motion.quick, opacity: look.motion.popup, transform: look.motion.popup },
+        initial: { opacity: 0, transform: [translate(0, -look.px(8)), scale(1)] },
+        exit: { opacity: 0, transform: [translate(0, -look.px(8)), scale(1)] },
+        transition: { default: look.motion.control, opacity: look.motion.popupIn, transform: look.motion.popupIn },
       })}
     >
       <Icon icon="timer" size={11} tone="accent" />
-      <Label role="small" tone="bright" weight={600}>
+      <Label role="small" weight={600}>
         {text}
       </Label>
     </Pressable>

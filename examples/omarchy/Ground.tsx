@@ -9,6 +9,8 @@
 
 import { useSyncExternalStore } from "react";
 import { Background, type StagePointerEvent } from "proscenium";
+import { pickBackground } from "./backgrounds.js";
+import { useSession } from "./session.js";
 import { groundDot, groundGap, groundLight } from "./shaders.js";
 import { alpha, mix, useLook, type Look } from "./style.js";
 
@@ -44,8 +46,12 @@ interface GroundProps {
   onPointerDown?: (event: StagePointerEvent) => void;
 }
 
+/** Linux's code for the right button. */
+const rightButton = 273;
+
 export function Ground({ canvas, onPointerDown }: GroundProps) {
   const look = useLook();
+  const session = useSession();
   const ring = useSyncExternalStore(subscribe, () => pulse);
   return (
     <Background
@@ -60,7 +66,14 @@ export function Ground({ canvas, onPointerDown }: GroundProps) {
       }
       pan={canvas}
       cursor={canvas ? "grab" : undefined}
-      onPointerDown={canvas ? onPointerDown : undefined}
+      onPointerDown={(event) => {
+        if (canvas) onPointerDown?.(event);
+        // On a workspace's empty desktop, as on Omarchy's: a double press picks a background, a double right press a theme.
+        else if (event.clickCount === 2 && !session.surface) {
+          if (event.button === rightButton) session.open({ kind: "launcher", mode: "themes" });
+          else pickBackground(session);
+        }
+      }}
       transition={{ fill: look.motion.theme }}
     />
   );

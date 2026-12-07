@@ -1,9 +1,10 @@
-import { dwindle, masterStack, type OutputInfo, type Rectangle } from "proscenium";
-import type { HyprState } from "./state.js";
+import { masterStack, type OutputInfo, type Rectangle } from "proscenium";
+import { layout as layoutTree, type Gaps } from "./dwindle.js";
+import { normalizeHypr, type HyprState } from "./state.js";
 
 export const workspaceNumbers = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
-const gaps = { gap: 10, outer: 18 };
+const defaultGaps: Gaps = { gap: 10, outer: 18 };
 
 /** A window's box in its output's logical pixels, and that output. */
 export type PlacedBox = Rectangle & { output: OutputInfo };
@@ -32,21 +33,53 @@ export function workspaceWindows(
   );
 }
 
+/**
+ * Where WORKSPACE's tiled windows (of WINDOWS, its windows) go in AREA, its
+ * work area: dwindle's tree, or master's order; a maximized one fills the work
+ * area inside the outer gap.
+ */
+export function tileWorkspace(
+  saved: HyprState,
+  workspace: number,
+  windows: readonly number[],
+  area: Rectangle,
+  gaps: Gaps = defaultGaps,
+): Map<number, Rectangle> {
+  const state = normalizeHypr(saved);
+  const tiled = windows.filter((id) => !state.floating[id]);
+  const boxes = new Map<number, Rectangle>();
+  if (state.layouts[workspace] === "master") {
+    for (const { key, ...box } of masterStack(tiled, area, gaps)) boxes.set(key, box);
+  } else {
+    // A window fullscreen keeps its place in the tree, so the others keep theirs under it.
+    const placed = layoutTree(state.trees[workspace] ?? null, area, gaps);
+    for (const id of tiled) {
+      const box = placed.get(id);
+      if (box) boxes.set(id, box);
+    }
+  }
+  const { maximized } = state;
+  if (maximized !== null && windows.includes(maximized)) {
+    const { outer } = gaps;
+    boxes.set(maximized, { x: area.x + outer, y: area.y + outer, width: area.width - 2 * outer, height: area.height - 2 * outer });
+  }
+  return boxes;
+}
+
 /** Boxes for the windows on every shown workspace. */
 export function placeWindows(
-  state: HyprState,
+  saved: HyprState,
   outputs: readonly OutputInfo[],
   present: ReadonlySet<number>,
+  gaps: Gaps = defaultGaps,
 ): Map<number, PlacedBox> {
+  const state = normalizeHypr(saved);
   const boxes = new Map<number, PlacedBox>();
   for (const output of outputs) {
     const workspace = shownWorkspace(state, outputs, output);
     const windows = workspaceWindows(state, workspace, present);
-    const layout = state.layouts[workspace] === "master" ? masterStack : dwindle;
-    const tiled = windows.filter((id) => !state.floating[id]);
-
-    for (const { key, ...box } of layout(tiled, output.workArea, gaps)) {
-      boxes.set(key, { ...box, output });
+    for (const [id, box] of tileWorkspace(state, workspace, windows, output.workArea, gaps)) {
+      boxes.set(id, { ...box, output });
     }
     for (const id of windows) {
       const box = state.floating[id];

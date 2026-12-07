@@ -26,7 +26,8 @@ channel, as Omarchy's own commands tell them, and elsewhere the system's name.
   workspaces are never a canvas.
 - **A workspace tiles the way you want it to.** `Super+J` turns it from dwindle to
   master to a scrolling strip of columns (as in niri) and back, and the windows
-  glide to their new places. The bar names the layout, and a click there changes it.
+  glide to their new places. As on Omarchy's bar, the workspace in view shows its
+  layout's mark in place of its number, and a click there changes it.
 - **The canvas is paper.** `Super+P` takes out an [Excalidraw](https://excalidraw.com)
   page under its windows: sketch, point, write, in the theme's own inks.
 - **What is on the canvas can be selected.** `Super+drag` a box from the ground,
@@ -51,11 +52,20 @@ channel, as Omarchy's own commands tell them, and elsewhere the system's name.
   turn, `genie` draws it into its foot, and `pop` is Omarchy's own. Or put GLSL
   there instead of a name and save: the next window uses it
   ([`effects.ts`](effects.ts) says what a shader is given).
+- **Workspaces slide, fade or just change.** The workspaces lie edge to edge in
+  a grid, three to a row, and `workspaceMotion: "slide"` flies the camera
+  across them: one continuous surface, every workspace it passes over in
+  sight, a little longer for a longer way, and a change that interrupts
+  another carries on from where and how fast the camera is. `"fade"` keeps the
+  camera still and crossfades to the next workspace in a fifth of a second;
+  `"none"` changes at once, as Omarchy's own Hyprland does
+  (`OMARCHY_WORKSPACE_MOTION` for one run).
 - **A change of place can have an effect.** `workspaceEffect` (`glitch`, `pixel`,
-  `dither`, `tape`, `slats`, `prism`, `facet`, `ripple`) plays over the slide
-  to another workspace, and `canvasEffect` (`dots`, `warp`, `swirl`, `tube`,
-  `ripple`, `facet`, `pixel`, `dither`) over the zoom out to the canvas and
-  back; the plain slide and zoom are the defaults. These too can be GLSL in the
+  `dither`, `tape`, `slats`, `prism`, `facet`, `ripple`) plays over that
+  change; over a fade or no motion the workspace changes under the effect, at
+  its height. `canvasEffect` (`dots`, `warp`, `swirl`, `tube`, `ripple`,
+  `facet`, `pixel`, `dither`) plays over the zoom out to the canvas and back.
+  `"none"` and the plain zoom are the defaults. These too can be GLSL in the
   config. `effectSpeed` plays all of them, and the camera's flight with them,
   slower or faster: 0.5 is half speed, to look at one (`OMARCHY_EFFECT_SPEED`
   for one run).
@@ -80,6 +90,9 @@ channel, as Omarchy's own commands tell them, and elsewhere the system's name.
   the desktop follows: windows glide to the new gaps, corners and borders retune.
   Themes are Omarchy's own palettes ([`themes.ts`](themes.ts)); a theme change
   recolors running terminals too.
+  `glass` and `depth` there choose frosted, shadowed surfaces or Omarchy's flat
+  opaque ones; `barBackground` the bar's glass, clear or solid; `reducedMotion`
+  turns every animation off.
 - **A phone gets a phone's desktop.** Start with `--remote PORT` and open the
   address in a browser: on a narrow or touch device the bar grows, a dock appears
   at the thumb, and windows page one at a time. The page is "Omarchy Remote" in

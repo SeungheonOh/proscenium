@@ -1,17 +1,24 @@
 /**
- * What the launcher, the menu and the hotkeys list stand on: a card in the
- * middle of the screen over a scrim, and a field that holds the keyboard while
- * the card is open. The field's keys go to the surface first, so the arrows
- * move its selection while everything else types.
+ * What the menu, the launcher, the clipboard, the emoji picker and the keys
+ * stand on: Omarchy's keyboard card (plugins/menu/Menu.qml) over a scrim, with
+ * a search line that holds the keyboard while the card is open. The line's
+ * keys go to the surface first, so the arrows move its selection while
+ * everything else types.
+ *
+ * A card opens centred on the screen. The first keystroke or step into a
+ * submenu freezes its top edge, as Omarchy's does: from then on it grows and
+ * shrinks downward only, and never past the height it had then, so nothing
+ * under the eye moves while a list changes length.
  */
 
-import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   Box,
-  instant,
   Rect,
   scale,
   Screen,
+  Text,
+  tween,
   useRemote,
   type Motion,
   type StageKeyEvent,
@@ -22,61 +29,83 @@ import { config } from "../config.js";
 import { restPointer } from "../Desk.js";
 import { useSession } from "../session.js";
 import { alpha, useLook, type Look } from "../style.js";
-import { Card, Icon, type GlyphName } from "../ui.js";
-import { useInks } from "./ink.js";
+import { Card } from "../ui.js";
 
-/** Where an overlay's card goes, and how tall it may get. */
-export interface OverlayFrame {
-  x: number;
-  y: number;
-  width: number;
-  maxHeight: number;
-}
-
-/** A row of a list in an overlay: Omarchy's row, or a finger's height on a phone. */
-export function rowHeight(look: Look): number {
-  return look.touch ? look.px(34) : look.size.row;
-}
-
-/** The field's height at the top of a card. */
-export function fieldHeight(look: Look): number {
-  return look.touch ? look.px(34) : look.size.control;
-}
-
-/** Between the field and what is under it. */
-export function fieldGap(look: Look): number {
-  return look.space.md;
-}
-
-/** The width, at font size 12, of the cards that list things under a field: applications, clips, themes. */
-export const listWidth = 460;
-
-/** The rows of the tallest list card, the one every list card's top edge is set by. */
-const tallestList = 14;
+/** Omarchy's Style.easeOut, Hyprland's easeOutQuint: what every overlay eases on. */
+export const easeOut: [number, number, number, number] = [0.23, 1, 0.32, 1];
 
 /**
- * The frame of a card WIDTH wide (at font size 12). A list card hangs from the
- * top edge the tallest of them has when centered under the bar, and grows
- * downward only: the launcher, the clipboard, the themes and the menu all open
- * with their field in the same place, and none moves as its list changes. A
- * card that is a sheet instead (the keys) gives the height it RESTs at and is
- * centered by it. No card reaches under the bar, off the screen or behind a
- * phone's keyboard. A screen narrower than the card gets it edge to edge, less
- * the margins; under a finger it hangs from just below the bar, clear of the
- * keyboard that comes up from the bottom.
+ * How the keyboard overlays move: they arrive in 180 ms and leave in 120,
+ * which never holds up what comes next; the card's height follows its list in
+ * 200 ms (Ui/KeyboardPanel.qml), and the selection glides between rows fast
+ * enough to keep up with a held key.
  */
-export function useOverlayFrame(width: number, rest?: number): OverlayFrame {
-  const look = useLook();
-  const { output } = useSession();
-  const remote = useRemote();
-  const margin = look.px(config.gapsOut);
-  const top = look.barHeight + margin;
-  const bottom = output.height - remote.keyboardHeight - margin;
-  const room = Math.max(0, bottom - top);
-  const wide = Math.min(look.px(width), output.width - 2 * margin);
-  const tall = rest ?? cardChrome(look) + fieldHeight(look) + fieldGap(look) + tallestList * rowHeight(look);
-  const y = look.touch ? top : top + Math.round((room - Math.min(tall, room)) / 2);
-  return { x: Math.round((output.width - wide) / 2), y, width: wide, maxHeight: bottom - y };
+export const overlayMotion = {
+  enter: tween(0.18, easeOut),
+  leave: tween(0.12, easeOut),
+  resize: tween(0.2, easeOut),
+  glide: tween(0.14, easeOut),
+  scroll: tween(0.2, easeOut),
+} as const;
+
+/**
+ * Omarchy's sizes for a keyboard overlay, at font size 12 (Menu.qml:136-148):
+ * 50-pixel rows 3 apart (58 with a line under the label), an 18-pixel icon in a
+ * 36-pixel slot 8 in from the row's edge, the search line 34 tall and 6 above
+ * the list, all inside 18 of padding and a 2-pixel edge.
+ */
+export interface Metrics {
+  row: number;
+  detailRow: number;
+  gap: number;
+  header: number;
+  headerGap: number;
+  pad: number;
+  border: number;
+  iconSlot: number;
+  iconInset: number;
+  labelGap: number;
+  /** Where a row without an icon starts its text. */
+  textInset: number;
+  /** The submenu mark's column at a row's end, and its inset. */
+  trail: number;
+  trailInset: number;
+  /** How much of the first row past the fold shows: enough to read as a row cut off. */
+  peek: number;
+  /** The space a hairline between this menu's matches and deeper ones takes. */
+  divider: number;
+}
+
+export function metrics(look: Look): Metrics {
+  const row = look.px(50);
+  return {
+    row,
+    detailRow: look.px(58),
+    gap: look.space.xs,
+    header: look.px(34),
+    headerGap: look.space.md,
+    pad: look.size.panelPad,
+    border: Math.max(1, look.px(2)),
+    iconSlot: look.px(36),
+    iconInset: look.px(8),
+    labelGap: look.px(6),
+    textInset: look.px(18),
+    trail: look.px(14),
+    trailInset: look.px(8),
+    peek: Math.round(row * 0.55),
+    divider: look.px(17),
+  };
+}
+
+/** The height a card's padding and search line add to its list. */
+export function cardChrome(look: Look): number {
+  const m = metrics(look);
+  return 2 * m.pad + m.header + m.headerGap;
+}
+
+/** The placeholder's ink, and an empty state's: the text color, faded as Omarchy fades it. */
+export function placeholderInk(look: Look): string {
+  return alpha(look.color.text, 0.58);
 }
 
 /**
@@ -94,30 +123,29 @@ export function useInkMotion(): Motion {
   return themed ? look.motion.theme : look.motion.quick;
 }
 
-/** The width of the icon column of rows and of the field. */
-export function iconCell(look: Look): number {
-  return Math.round(look.px(14) * 1.25);
+// ---------------------------------------------------------------- leaving
+
+const LeavingContext = createContext(false);
+
+/** Whether the overlay this is in is on its way out: drawn one last time, gone for input. */
+export function useLeaving(): boolean {
+  return useContext(LeavingContext);
 }
 
-/** The height a card's padding adds to its content. */
-export function cardChrome(look: Look): number {
-  return 2 * look.size.popupPad;
-}
-
-const shown = scale(1);
-const away = scale(0.97);
-
-interface OverlayProps {
-  frame: OverlayFrame;
-  onClose: () => void;
-  /** A press of the secondary button on the card, e.g. to go back a level. */
-  onSecondaryPress?: () => void;
-  /**
-   * The card takes its new height at once in this render instead of easing to
-   * it: for a list that just lost rows, which are gone at once too.
-   */
-  snap?: boolean;
-  children: ReactNode;
+/**
+ * Shows CHILDREN while OPEN. When OPEN turns false they are drawn once more,
+ * leaving, with the motions an exit takes, and removed in the same commit: the
+ * compositor plays the exit with those motions, and the keyboard and the
+ * pointer are the desktop's again in the very frame the overlay starts to go.
+ */
+export function Presence({ open, children }: { open: boolean; children: ReactNode }) {
+  const [shown, setShown] = useState(open);
+  if (open && !shown) setShown(true);
+  useLayoutEffect(() => {
+    if (!open && shown) setShown(false);
+  }, [open, shown]);
+  if (!shown) return null;
+  return <LeavingContext.Provider value={!open}>{children}</LeavingContext.Provider>;
 }
 
 /**
@@ -128,20 +156,138 @@ export function OverlayLayer({ children }: { children: ReactNode }) {
   return <Screen>{children}</Screen>;
 }
 
+// ---------------------------------------------------------------- escape
+
+/** The open overlay's answers to Escape, newest last: a question it asks comes before what was typed. */
+const escapes: (() => boolean)[] = [];
+
 /**
- * The scrim and the card, inside an OverlayLayer. Mounted while its surface is
- * open: it fades and scales in, and out the same way when removed. A press on
- * the scrim closes; the keyboard is held for as long as it is mounted.
+ * Escape for the open overlay, before it is closed: true if the overlay used
+ * the key, e.g. to clear what was typed or to answer a question it asked.
+ * Keys.tsx's Escape asks this first, as Omarchy's overlays clear their filter
+ * before they close.
  */
-export function Overlay({ frame, onClose, onSecondaryPress, snap = false, children }: OverlayProps) {
+export function overlayEscape(): boolean {
+  for (let at = escapes.length - 1; at >= 0; at--) if (escapes[at]!()) return true;
+  return false;
+}
+
+/** Makes HANDLER the open overlay's answer to Escape while the caller is mounted. */
+export function useEscape(handler: () => boolean): void {
+  const latest = useRef(handler);
+  latest.current = handler;
+  useLayoutEffect(() => {
+    const entry = () => latest.current();
+    escapes.push(entry);
+    return () => {
+      const at = escapes.indexOf(entry);
+      if (at >= 0) escapes.splice(at, 1);
+    };
+  }, []);
+}
+
+// ---------------------------------------------------------------- placement
+
+/** Where an overlay's card goes, in the screen's logical pixels. */
+export interface OverlayFrame {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** The margin an overlay keeps from the screen's edges: Omarchy's gapsOut. */
+function margin(look: Look): number {
+  return Math.max(look.px(5), Math.round(look.px(config.gapsOut) / 2));
+}
+
+export interface ListFrame {
+  frame: OverlayFrame;
+  /** The list's height: all of its rows, or as many as fit with the next one peeking. */
+  list: number;
+  /** Fixes the card's top edge and its tallest list where they are now. */
+  freeze: () => void;
+}
+
+/**
+ * The frame of a card WIDTH wide (at font size 12) holding a list under its
+ * search line, CHROME more than the list. LIST gives the list's height for the
+ * room there is, AVAILABLE pixels. The card opens centred on the screen; once
+ * frozen, its top edge stays and its list is no taller than it was then. A
+ * list never takes more than 70% of the screen: a taller card reads as a page.
+ */
+export function useListFrame(width: number, chrome: number, list: (available: number) => number): ListFrame {
   const look = useLook();
   const { output } = useSession();
+  const remote = useRemote();
+  const edge = margin(look);
+  const floor = look.barHeight + edge;
+  const bottom = output.height - remote.keyboardHeight - edge;
+  const [frozen, setFrozen] = useState<{ top: number; cap: number } | null>(null);
+  const top = frozen?.top ?? floor;
+  let available = Math.min(bottom - top - chrome, Math.round(output.height * 0.7));
+  if (frozen) available = Math.min(available, frozen.cap);
+  const height = list(Math.max(0, available));
+  const card = chrome + height;
+  const centred = Math.max(floor, Math.round((output.height - card) / 2));
+  const y = frozen?.top ?? (look.touch ? floor : Math.min(centred, Math.max(floor, bottom - card)));
+  const wide = Math.min(look.px(width), output.width - 2 * edge);
+  const now = useRef({ y, height });
+  now.current = { y, height };
+  return {
+    frame: { x: Math.round((output.width - wide) / 2), y, width: wide, height: card },
+    list: height,
+    freeze: () => setFrozen((was) => was ?? { top: now.current.y, cap: now.current.height }),
+  };
+}
+
+/** The frame of a card of a fixed size (at font size 12), centred, no larger than the screen allows. */
+export function useFixedFrame(width: number, height: number): OverlayFrame {
+  const look = useLook();
+  const { output } = useSession();
+  const remote = useRemote();
+  const edge = margin(look);
+  const floor = look.barHeight + edge;
+  const bottom = output.height - remote.keyboardHeight - edge;
+  const wide = Math.min(look.px(width), output.width - 2 * edge);
+  const tall = Math.min(look.px(height), bottom - floor);
+  const y = Math.max(floor, Math.min(Math.round((output.height - tall) / 2), bottom - tall));
+  return { x: Math.round((output.width - wide) / 2), y, width: wide, height: tall };
+}
+
+// ---------------------------------------------------------------- the card
+
+interface OverlayProps {
+  frame: OverlayFrame;
+  onClose: () => void;
+  /** A press of the secondary button on the card, e.g. to go back a level. */
+  onSecondaryPress?: () => void;
+  /** What lies over the whole card, e.g. a question it asks: drawn over its edge too. */
+  over?: ReactNode;
+  children: ReactNode;
+}
+
+const shown = scale(1);
+const away = scale(0.97);
+
+/**
+ * The scrim and the card, inside an OverlayLayer and a Presence. It arrives
+ * fading and growing from 97%, and leaves the same way, faster; it is usable
+ * from its first frame and out of the way from the first frame it leaves. A
+ * press on the scrim closes; the keyboard is held for as long as it is open.
+ */
+export function Overlay({ frame, onClose, onSecondaryPress, over, children }: OverlayProps) {
+  const look = useLook();
+  const leaving = useLeaving();
+  const { output } = useSession();
   const { color, motion } = look;
+  const m = metrics(look);
+  const come = leaving ? overlayMotion.leave : overlayMotion.enter;
   // When the overlay goes, the pointer is in the window under it without having moved: focus
   // stays with the window a launch just opened, or with the one that had it before.
   useLayoutEffect(() => restPointer, []);
-  return (
-    <FocusScope trap>
+  const body = (
+    <>
       {/* One scrim for every overlay: when one surface opens another, it stays as it is. The desktop under it goes a little out of focus, and the card is what is read. */}
       <Rect
         layoutId="omarchy.scrim"
@@ -151,7 +297,8 @@ export function Overlay({ frame, onClose, onSecondaryPress, snap = false, childr
         blur={6}
         initial={{ opacity: 0 }}
         exit={{ opacity: 0 }}
-        transition={{ default: motion.popup, fill: motion.theme }}
+        interactive={!leaving}
+        transition={{ default: come, fill: motion.theme }}
         onPointerDown={onClose}
       />
       <Card
@@ -159,15 +306,18 @@ export function Overlay({ frame, onClose, onSecondaryPress, snap = false, childr
         x={frame.x}
         y={frame.y}
         width={frame.width}
-        maxHeight={frame.maxHeight}
+        height={frame.height}
+        padding={m.pad}
+        border={{ width: m.border, color: color.menuBorder }}
         clip
         transform={shown}
         initial={{ opacity: 0, transform: away }}
         exit={{ opacity: 0, transform: away }}
+        interactive={!leaving}
         transition={{
-          default: snap ? instant : motion.layout,
-          opacity: motion.popup,
-          transform: motion.popup,
+          default: overlayMotion.resize,
+          opacity: come,
+          transform: come,
           fill: motion.theme,
           border: motion.theme,
         }}
@@ -178,35 +328,36 @@ export function Overlay({ frame, onClose, onSecondaryPress, snap = false, childr
       >
         {children}
       </Card>
-    </FocusScope>
+      {over}
+    </>
   );
+  // Leaving, it holds nothing: the keyboard goes back to the desktop in this frame.
+  return leaving ? body : <FocusScope trap>{body}</FocusScope>;
 }
+
+// ---------------------------------------------------------------- keys
 
 /** Which way a key moves a list's selection, and how. */
 export type ListKey =
-  | { kind: "move"; by: number; wrap: boolean }
+  | { kind: "move"; by: number }
   | { kind: "page"; by: number }
   | { kind: "edge"; end: boolean }
   | { kind: "activate" };
 
 /**
- * What a key means to a list under a field: Up and Down (Ctrl+P and Ctrl+N)
- * move by one, Page Up and Page Down by a page, Ctrl+Home and Ctrl+End go to
- * the ends, Return activates. A held key stops at the ends; a fresh press
- * wraps around.
+ * What a key means to a list under a search line, as Omarchy's menu reads it:
+ * Up and Down (and Ctrl+P, Ctrl+N) move by one and wrap at the ends, Page Up
+ * and Page Down by six, Ctrl+Home and Ctrl+End go to the ends, Return
+ * activates.
  */
 export function listKey(event: StageKeyEvent): ListKey | null {
   const control = event.modifiers.includes("control");
   const letter = control ? event.key.toLowerCase() : "";
   if (event.modifiers.includes("alt") || event.modifiers.includes("logo")) return null;
-  if (event.key === "Down" || event.key === "KP_Down" || letter === "n") {
-    return { kind: "move", by: 1, wrap: !event.repeat };
-  }
-  if (event.key === "Up" || event.key === "KP_Up" || letter === "p") {
-    return { kind: "move", by: -1, wrap: !event.repeat };
-  }
-  if (event.key === "Next" || event.key === "Page_Down") return { kind: "page", by: 1 };
-  if (event.key === "Prior" || event.key === "Page_Up") return { kind: "page", by: -1 };
+  if (event.key === "Down" || event.key === "KP_Down" || letter === "n") return { kind: "move", by: 1 };
+  if (event.key === "Up" || event.key === "KP_Up" || letter === "p") return { kind: "move", by: -1 };
+  if (event.key === "Next" || event.key === "Page_Down" || event.key === "KP_Next") return { kind: "page", by: 6 };
+  if (event.key === "Prior" || event.key === "Page_Up" || event.key === "KP_Prior") return { kind: "page", by: -6 };
   if (control && event.key === "Home") return { kind: "edge", end: false };
   if (control && event.key === "End") return { kind: "edge", end: true };
   if (event.key === "Return" || event.key === "KP_Enter") return { kind: "activate" };
@@ -218,18 +369,18 @@ export function isModifier(key: string): boolean {
   return /^(Shift|Control|Alt|Meta|Super|Hyper)_[LR]$|^ISO_Level\d|^Caps_Lock$/.test(key);
 }
 
-/** The index a list key leads to from SELECTED, among COUNT rows of which PAGE show at once; null to activate. */
-export function movedBy(key: ListKey, selected: number, count: number, page: number): number | null {
+/** The index a list key leads to from SELECTED among COUNT rows; null to activate. */
+export function movedBy(key: ListKey, selected: number, count: number): number | null {
   if (key.kind === "activate") return null;
   if (count === 0) return 0;
   const last = count - 1;
   if (key.kind === "edge") return key.end ? last : 0;
-  if (key.kind === "page") return Math.max(0, Math.min(last, selected + key.by * Math.max(1, page - 1)));
-  const next = selected + key.by;
-  if (next < 0) return key.wrap ? last : 0;
-  if (next > last) return key.wrap ? 0 : last;
-  return next;
+  if (key.kind === "page") return Math.max(0, Math.min(last, selected + key.by));
+  return (((selected + key.by) % count) + count) % count;
 }
+
+/** Whether the key is Escape. */
+const isEscape = (event: StageKeyEvent) => event.key === "Escape";
 
 /**
  * A place Tab lands on only to be turned into a move of the selection: the
@@ -245,52 +396,86 @@ function TabStop({ onTab }: { onTab: () => void }) {
 }
 
 interface FieldProps {
-  icon: GlyphName;
-  /** Pressing the icon, e.g. an arrow that goes back. */
-  onIconPress?: () => void;
   value: string;
   onChange: (text: string) => void;
   placeholder: string;
   /** A key before the field types it; true if the surface used it. */
   onKey: (event: StageKeyEvent) => boolean;
   /** Tab and Shift+Tab: 1 and -1. */
-  onTab: (by: number) => void;
-  /** At the field's right end: an action of the surface. */
+  onTab?: (by: number) => void;
+  /** Shows Omarchy's back arrow before the line, which this runs. */
+  onBack?: () => void;
+  /** At the line's right end: an action of the surface. */
   trailing?: ReactNode;
+  /** Closes the overlay, for an Escape that reaches the field with nothing to clear. */
+  onClose: () => void;
 }
 
 /**
- * The field at the top of a card: an icon in the rows' icon column, then what
- * is typed. It takes the keyboard when it appears and keeps it: a press
- * elsewhere on the card does not take the caret away.
+ * The search line at the top of a card: Omarchy's FilterInput, 16-pixel text
+ * on the card with no box of its own, the placeholder in the text's color at
+ * 0.58. It takes the keyboard when it appears and keeps it: a press elsewhere
+ * on the card does not take the caret away. Ctrl+U clears it and
+ * Ctrl+Backspace takes a word; Escape clears it first and closes only when
+ * there is nothing left to clear.
  */
-export function Field({ icon, onIconPress, value, onChange, placeholder, onKey, onTab, trailing }: FieldProps) {
+export function Field({ value, onChange, placeholder, onKey, onTab, onBack, trailing, onClose }: FieldProps) {
   const look = useLook();
-  const inks = useInks();
-  const { color, space, size } = look;
+  const { color, space } = look;
+  const m = metrics(look);
   const field = useRef<TextFieldHandle>(null);
   const mounted = useRef(true);
+  const leaving = useLeaving();
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
     };
   }, []);
+  useEscape(() => {
+    if (value === "") return false;
+    onChange("");
+    return true;
+  });
   const tab = (by: number) => {
-    onTab(by);
+    onTab?.(by);
     field.current?.focus();
   };
-  const text = { font: look.font, size: look.type.body, transition: { color: look.motion.theme } };
+  const key = (event: StageKeyEvent) => {
+    if (leaving) return true;
+    if (isEscape(event)) {
+      if (!overlayEscape()) onClose();
+      return true;
+    }
+    const control = event.modifiers.includes("control");
+    if (control && !event.modifiers.includes("shift") && event.key.toLowerCase() === "u") {
+      if (value !== "") onChange("");
+      return true;
+    }
+    return onKey(event);
+  };
+  const text = { font: look.font, size: look.type.heading, transition: { color: look.motion.theme } };
   return (
-    <Box height={fieldHeight(look)} flexDirection="row" alignItems="center" gap={space.lg} paddingX={size.rowPadX} flexShrink={0}>
-      <Pressable onPress={onIconPress} disabled={!onIconPress} hitSlop={space.md} style={{ flexShrink: 0 }}>
-        {({ hovered }) => <Icon icon={icon} color={hovered ? color.bright : inks.hint} />}
-      </Pressable>
+    <Box height={m.header} flexDirection="row" alignItems="center" gap={space.sm} flexShrink={0}>
+      {onBack && (
+        <Pressable onPress={onBack} hitSlop={space.md} style={{ flexShrink: 0, height: m.header, justifyContent: "center" }}>
+          {({ hovered }) => (
+            <Text
+              font={look.font}
+              size={look.type.heading}
+              color={hovered ? color.accent : alpha(color.text, 0.55)}
+              transition={{ color: look.motion.quick }}
+            >
+              ←
+            </Text>
+          )}
+        </Pressable>
+      )}
       <TextField
         ref={field}
         value={value}
         onChangeText={onChange}
-        onKey={onKey}
+        onKey={key}
         onFocusChange={(focused) => {
           // Only a press on the card's own padding gets here; the caret stays.
           if (!focused && mounted.current) field.current?.focus();
@@ -306,13 +491,50 @@ export function Field({ icon, onIconPress, value, onChange, placeholder, onKey, 
           fill: alpha(color.text, 0),
           border: { width: 0, color: alpha(color.text, 0) },
         }}
-        textStyle={{ ...text, color: color.bright }}
+        textStyle={{ ...text, color: color.text }}
         // Clear of the caret, which stands on the first letter's place.
-        placeholderStyle={{ ...text, color: inks.hint, marginLeft: look.px(3) }}
+        placeholderStyle={{ ...text, color: placeholderInk(look), marginLeft: look.px(3) }}
       />
-      <TabStop onTab={() => tab(1)} />
-      <TabStop onTab={() => tab(-1)} />
+      {onTab && <TabStop onTab={() => tab(1)} />}
+      {onTab && <TabStop onTab={() => tab(-1)} />}
       {trailing}
     </Box>
   );
+}
+
+/**
+ * What a list shows with no rows (Menu.qml:1927-1951): Omarchy's 󰈉 in the
+ * accent over a line of text, centred in HEIGHT.
+ */
+export function EmptyState({ text, width, height, glyph = "󰈉" }: { text: string; width: number; height: number; glyph?: string }) {
+  const look = useLook();
+  return (
+    <Box width={width} height={height} flexShrink={0} flexDirection="column" alignItems="center" justifyContent="center" gap={look.px(8)}>
+      <Text
+        font={look.font}
+        size={look.type.displayLarge}
+        color={alpha(look.color.accent, 0.8)}
+        maxLines={1}
+        transition={{ color: look.motion.theme }}
+      >
+        {glyph}
+      </Text>
+      <Text
+        font={look.font}
+        size={look.type.title}
+        color={alpha(look.color.text, 0.7)}
+        width={width}
+        align="center"
+        maxLines={1}
+        transition={{ color: look.motion.theme }}
+      >
+        {text}
+      </Text>
+    </Box>
+  );
+}
+
+/** The empty state's height: Omarchy's glyph and line with room around them. */
+export function emptyHeight(look: Look): number {
+  return look.px(84);
 }

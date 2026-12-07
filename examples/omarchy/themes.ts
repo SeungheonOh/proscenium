@@ -38,6 +38,12 @@ export interface Palette {
   /** Hyprland's window borders, where a theme sets them: the accent and a grey otherwise. */
   activeBorder?: Paint;
   inactiveBorder?: Paint;
+  /**
+   * Whether those borders are the windows' alone: set by the theme's
+   * hyprland.lua rather than its colors.toml, which Omarchy's shell reads, so
+   * popups keep the accent's edge and menus the text color's.
+   */
+  windowBordersOnly?: boolean;
 }
 
 export const themes: readonly Palette[] = [
@@ -179,7 +185,7 @@ export const themes: readonly Palette[] = [
     muted: "#304860", red: "#4d86b0", yellow: "#6fa4c9", green: "#5e95bc", cyan: "#b4e4f6", blue: "#6fb8e3",
     magenta: "#8bc9eb", brightRed: "#73a6cb", brightYellow: "#9dcae5", brightGreen: "#86b7d8",
     brightCyan: "#d1eef8", brightBlue: "#f2fcff", brightMagenta: "#b1d8ee",
-    orange: "#8bc9eb",
+    orange: "#8bc9eb", activeBorder: "#f2fcff", inactiveBorder: "#30486099", windowBordersOnly: true,
   },
   {
     id: "jade-horse", name: "Jade Horse", mode: "dark",

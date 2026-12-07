@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -82,10 +83,23 @@ export function HyprProvider({ children }: { children: ReactNode }) {
     }
   }, [windowOutput]);
 
+  // The windows focused most recently, the latest first: a new tile splits the one focused last.
+  const recent = useRef<number[]>([]);
+  if (focused !== null && recent.current[0] !== focused) {
+    recent.current = [focused, ...recent.current.filter((id) => id !== focused)].slice(0, 64);
+  }
+
   // Until the compositor says hello there is nothing to prune against.
   useEffect(() => {
     if (instance !== null)
-      dispatch({ type: "sync", windows, workspace: currentWorkspace, instance });
+      dispatch({
+        type: "sync",
+        windows,
+        workspace: currentWorkspace,
+        instance,
+        recent: recent.current,
+        area: focusOutput?.workArea,
+      });
   }, [windows, instance]);
 
   const switchTo = useCallback(

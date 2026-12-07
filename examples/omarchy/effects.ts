@@ -428,9 +428,17 @@ export interface WindowEffects {
   settled: number;
   /** Motions for its `transition`. */
   transition: Record<string, Motion>;
+  /** Motions for its `transition` while it is new, over those; and once it has settled, which it goes with. */
+  arrive: Record<string, Motion>;
+  depart: Record<string, Motion>;
+  /** How its opacity moves at rest: what a window going fades with, at once for a shader that has it go. */
+  fadeOut: Motion;
 }
 
 const popped: AnimatedValues = { opacity: 0, transform: scale(0.87) };
+/** Omarchy's pop: windowsIn "popin 87%", 328 ms on easeOutQuint, and windowsOut, 119 ms linear. */
+const popIn = tween(0.328, [0.23, 1, 0.32, 1]);
+const popOut = tween(0.119, "linear");
 
 /** The effects config.ts names for a window's coming and going, unless the environment names others. */
 export function chosenEffects(config: { openEffect: WindowEffect; closeEffect: WindowEffect }): { open: WindowEffect; close: WindowEffect } {
@@ -451,7 +459,20 @@ export function effectSpeed(config: { effectSpeed: number }): number {
  */
 export function windowEffects(look: Look, open: WindowEffect, close: WindowEffect, margin = 0, delay = 0, speed = 1): WindowEffects {
   const [coming, going] = [kindOf(open), kindOf(close)];
-  if (!coming && !going) return { shaders: undefined, initial: popped, exit: popped, appear: null, settle: null, settled: 0, transition: {} };
+  if (!coming && !going) {
+    return {
+      shaders: undefined,
+      initial: popped,
+      exit: popped,
+      appear: null,
+      settle: null,
+      settled: 0,
+      transition: {},
+      arrive: { transform: popIn },
+      depart: { transform: popOut },
+      fadeOut: look.motion.fadeOut,
+    };
+  }
   const played = delay + (coming?.open ?? 0) / speed;
   const use: Shading = {
     id: "fx",
@@ -476,6 +497,9 @@ export function windowEffects(look: Look, open: WindowEffect, close: WindowEffec
     settle: coming ? tween(0.28, "ease-out", { delay: played }) : null,
     settled: coming ? played + 0.4 : 0,
     transition: going ? { blur: instant } : {},
+    arrive: coming ? {} : { transform: popIn },
+    depart: going ? {} : { transform: popOut },
+    fadeOut: going ? instant : look.motion.fadeOut,
   };
 }
 

@@ -4,11 +4,14 @@
 Omarchy (github.com/basecamp/omarchy, MIT) is the look the world follows; nothing
 of it is kept in this repository. From a pinned commit come its mark (logo.svg and
 the block-drawn icon.txt that `fastfetch` prints), the one-glyph font its bar and
-fastfetch use for that mark, and its fastfetch configuration. Each theme's first
-wallpaper comes from github.com/omacom/omarchy-themes-backgrounds, where Omarchy
-keeps them; see that repository for whose pictures they are. They are saved as
-JPEGs no wider than a 4K screen, since most are WebP, which gdk-pixbuf decodes
-only where its WebP loader is installed. JetBrainsMono Nerd Font, Omarchy's
+fastfetch use for that mark, and its fastfetch configuration. Each theme's
+wallpapers, all of them, in Omarchy's order, come from
+github.com/omacom/omarchy-themes-backgrounds, where Omarchy keeps them; see that
+repository for whose pictures they are. They go in backgrounds/THEME/, as JPEGs
+no wider than a 4K screen, since most are WebP, which gdk-pixbuf decodes only
+where its WebP loader is installed. A theme whose pictures an installed Omarchy
+already has (in /usr/share/omarchy/themes/THEME/backgrounds) is skipped: the
+world reads those in place. JetBrainsMono Nerd Font, Omarchy's
 default, comes from Nerd Fonts (OFL). The mark is also drawn, with Pillow, as
 the icons the world gives its remote view (remote-icon-192.png and -512.png).
 
@@ -19,6 +22,7 @@ with no pictures, and text falls back to the system's monospace font.
   scripts/fetch-omarchy                 fetch everything
   scripts/fetch-omarchy --install-fonts also copy the fonts to
                                         ~/.local/share/fonts/proscenium-omarchy
+  scripts/fetch-omarchy --into DIR      fetch into DIR rather than the assets
 """
 import io
 import json
@@ -52,6 +56,10 @@ ICON_MARK = 0.56
 
 here = pathlib.Path(__file__).resolve().parent
 assets = here.parent / 'examples' / 'omarchy' / 'assets'
+if '--into' in sys.argv:
+    assets = pathlib.Path(sys.argv[sys.argv.index('--into') + 1]).resolve()
+# Where an installed Omarchy keeps its themes' pictures, which the world reads in place.
+INSTALLED = pathlib.Path('/usr/share/omarchy/themes')
 
 
 def fetch(url):
@@ -68,15 +76,16 @@ def save(url, path):
     path.write_bytes(fetch(url))
 
 
-def picture(url, theme, suffix):
-    """A theme's wallpaper as backgrounds/THEME.jpg; as fetched, without Pillow to convert it."""
-    target = assets / 'backgrounds' / f'{theme}.jpg'
+def picture(url, theme, name):
+    """A theme's wallpaper NAME as backgrounds/THEME/NAME.jpg; as fetched, without Pillow to convert it."""
+    stem = pathlib.Path(name).stem
+    target = assets / 'backgrounds' / theme / f'{stem}.jpg'
     if target.exists():
         return
     try:
         from PIL import Image
     except ImportError:
-        save(url, assets / 'backgrounds' / f'{theme}{suffix}')
+        save(url, assets / 'backgrounds' / theme / name)
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     print(f'  {target.relative_to(assets)}')
@@ -116,17 +125,21 @@ def main():
         name = f'JetBrainsMonoNerdFont-{style}.ttf'
         save(f'{NERD}/{style}/{name}', assets / 'fonts' / name)
 
-    # The first picture of each theme, by name: Omarchy numbers them in the order it offers them.
+    # Every picture of each theme, by name: Omarchy numbers them in the order it offers them, and
+    # cycles through all of them, its own mark's picture too. What is in a folder below them, its
+    # intros and videos, it leaves out.
     tree = json.loads(fetch(f'https://api.github.com/repos/{BACKGROUNDS}/git/trees/HEAD?recursive=1'))
     commit = tree['sha']
-    first = {}
+    pictures = {}
     for entry in sorted(tree['tree'], key=lambda entry: entry['path']):
         theme, _, name = entry['path'].partition('/')
-        if name and '/' not in name and name.lower().endswith(PICTURES) and not name.startswith('omarchy.'):
-            first.setdefault(theme, name)
-    for theme, name in first.items():
-        picture(f'https://raw.githubusercontent.com/{BACKGROUNDS}/{commit}/{theme}/{name}', theme,
-                pathlib.Path(name).suffix.lower())
+        if name and '/' not in name and name.lower().endswith(PICTURES):
+            pictures.setdefault(theme, []).append(name)
+    for theme, names in pictures.items():
+        if (INSTALLED / theme / 'backgrounds').is_dir():
+            continue
+        for name in names:
+            picture(f'https://raw.githubusercontent.com/{BACKGROUNDS}/{commit}/{theme}/{name}', theme, name)
 
     if '--install-fonts' in sys.argv:
         target = pathlib.Path.home() / '.local/share/fonts/proscenium-omarchy'

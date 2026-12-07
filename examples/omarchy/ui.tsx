@@ -5,19 +5,33 @@
  * so the bar, its popups, the menu and the launcher read as one hand.
  */
 
-import { memo, useMemo, type ReactNode } from "react";
-import { Box, Rect, Text, translate, useOutputs, type BoxProps, type TextProps } from "proscenium";
+import { memo, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Box,
+  Group,
+  instant,
+  Rect,
+  scale,
+  Text,
+  translate,
+  useOutputs,
+  type BoxProps,
+  type LayoutBox,
+  type Paint,
+  type StagePointerEvent,
+  type TextProps,
+} from "proscenium";
 import {
   createTheme,
   darkTheme,
   lightTheme,
   Pressable,
-  Slider as KitSlider,
   ThemeProvider,
+  useFocusable,
   type Theme,
 } from "proscenium/ui";
 import { frosted } from "./shaders.js";
-import { alpha, useLook, type Look } from "./style.js";
+import { alpha, mix, useLook, type Look } from "./style.js";
 import { inkShift } from "./system/glyphs.js";
 
 /** Nerd Font glyphs the shell uses, by what they mean. */
@@ -88,6 +102,10 @@ export const glyph = {
   palette: "\u{f03d8}",
   image: "\u{f02e9}",
   camera: "\u{f0100}",
+  /** Omarchy's capture menu: Color, Text and QR Code. */
+  eyedropper: "\u{f00c9}",
+  textScan: "\u{f0d11}",
+  qrcode: "\u{f0432}",
   cog: "\u{f0493}",
   info: "\u{f02fc}",
   book: "\u{f00ba}",
@@ -97,9 +115,11 @@ export const glyph = {
   lock: "\u{f033e}",
   logout: "\u{f0343}",
   restart: "\u{f0709}",
-  layoutDwindle: "\u{ebeb}",
+  // Omarchy's workspace marks: a square tiles, a circle scrolls; the master layout's quilt is proscenium's own.
+  layoutDwindle: "\u{f14fb}",
   layoutMaster: "\u{f0574}",
-  layoutScroll: "\u{f0576}",
+  layoutScroll: "\u{f0765}",
+  layoutFloating: "\u{f0536}",
   reload: "\u{f0450}",
   remote: "\u{f0318}",
   grid: "\u{f0570}",
@@ -134,6 +154,20 @@ export const glyph = {
   pause: "\u{f03e4}",
   next: "\u{f04ad}",
   previous: "\u{f04ae}",
+  // The bar as Omarchy draws it: the output's volume in Font Awesome's speakers, which read as the same size as
+  // the other icons where Material's look small, the network's limited states, and the indicators.
+  speakerHigh: "\u{f028}",
+  speakerMedium: "\u{f027}",
+  speakerLow: "\u{f026}",
+  speakerMuted: "\u{eee8}",
+  wifiDisconnected: "\u{f092e}",
+  wifiLimited: "\u{f0929}",
+  ethernetLimited: "\u{f0202}",
+  nightLight: "\u{f050e}",
+  silence: "\u{f009b}",
+  recordScreen: "\u{f0ec2}",
+  stayAwake: "\u{ef59}",
+  lightning: "\u{f140b}",
 } as const;
 
 export type GlyphName = keyof typeof glyph;
@@ -212,36 +246,55 @@ export function innerRadius(look: Look): number {
   return Math.round(look.radius * 0.6);
 }
 
+export type CardVariant = "popup" | "menu" | "launcher" | "tooltip";
+
 interface CardProps extends BoxProps {
   /**
-   * "popup": what drops from the bar, edged with the window border. "menu": the
-   * menu, the launcher and their kin, edged with the text color. "tooltip": a
-   * popup's small kin, edged as one with a line half as heavy.
+   * "popup": what drops from the bar, and notifications, edged with the window
+   * border. "menu": the menu, the clipboard and their kin, edged as Omarchy's
+   * active-border-foreground, the text color unless the theme has a border of
+   * its own. "launcher": the same, a touch see-through when flat. "tooltip": a
+   * small label edged as a menu, with a line half as heavy.
    */
-  variant?: "popup" | "menu" | "tooltip";
+  variant?: CardVariant;
+}
+
+/** How opaque each kind of card is when flat (config.glass off), after Omarchy's shell.toml. */
+const flatAlpha: Record<CardVariant, number> = { popup: 1, menu: 1, launcher: 0.95, tooltip: 0.97 };
+
+/** The edge of a card of VARIANT: 2 pixels, as Omarchy's popups and menus; a tooltip's 1. */
+export function cardBorder(look: Look, variant: CardVariant): { width: number; color: Paint } {
+  const { color } = look;
+  if (variant === "popup") return { width: 2, color: color.popupBorder };
+  return { width: variant === "tooltip" ? 1 : 2, color: color.foregroundBorder };
 }
 
 /**
- * A surface floating over the desktop: the background color, a border, a shadow. Lays out as a column.
- * A popup or a menu is frosted: what is behind it shows through the background color as soft color, as
- * under Hyprland's blur. A card given a `fill` of its own is filled with that and is not.
+ * A surface floating over the desktop: the background color, a border and a
+ * soft shadow (`look.elevation`). Lays out as a column. With config.glass on, a
+ * popup, a menu or the launcher is frosted: what is behind it shows through the
+ * background color as soft color, as under Hyprland's blur; off, it is
+ * Omarchy's flat card. A card given a `fill` of its own is filled with that and
+ * is not frosted.
  */
 export function Card({ variant = "popup", children, shaders, ...props }: CardProps) {
   const look = useLook();
   const { color } = look;
-  const border =
-    variant === "menu" ? { width: 1, color: color.menuBorder } : { width: variant === "popup" ? 2 : 1, color: color.popupBorder };
-  const glass = variant !== "tooltip" && props.fill === undefined;
+  const glass = look.glass && variant !== "tooltip" && props.fill === undefined;
   const frost = useMemo(() => frosted(look), [look]);
+  const tooltip = variant === "tooltip";
   return (
     <Box
       flexDirection="column"
-      fill={glass ? alpha(color.background, 0) : alpha(color.background, 0.97)}
+      fill={glass ? alpha(color.background, 0) : alpha(color.background, flatAlpha[variant])}
       shaders={glass ? [frost, ...(shaders ?? [])] : shaders}
       radius={look.radius}
-      border={border}
-      shadow={{ color: color.shadow, blur: variant === "tooltip" ? 12 : 40, y: variant === "tooltip" ? 4 : 16 }}
-      padding={variant === "tooltip" ? look.space.md : look.size.popupPad}
+      border={cardBorder(look, variant)}
+      shadow={(tooltip ? look.elevation.tooltip : look.elevation.card) ?? { color: alpha(color.background, 0), blur: 0 }}
+      padding={tooltip ? undefined : look.size.popupPad}
+      // A tooltip's text keeps Omarchy's 10 and 7 pixels from its outer edge, the line included.
+      paddingX={tooltip ? look.size.tooltipPadX - 1 : undefined}
+      paddingY={tooltip ? look.size.tooltipPadY - 1 : undefined}
       transition={{ default: look.motion.layout, fill: look.motion.theme, border: look.motion.theme }}
       {...props}
     >
@@ -275,7 +328,7 @@ interface RowProps {
   detail?: string;
   /** At the row's end: a shortcut, a chevron, a switch. */
   trailing?: ReactNode;
-  /** The keyboard's choice, or the thing that is on: accent text on a wash, a hairline around. */
+  /** The keyboard's choice, or the thing that is on: accent text on the hover wash, as Omarchy's menu marks it. */
   selected?: boolean;
   disabled?: boolean;
   onPress?: () => void;
@@ -283,7 +336,11 @@ interface RowProps {
   width?: BoxProps["width"];
 }
 
-/** One row of a menu or a popup's list: icon, label, detail, and something at the end. */
+/**
+ * One row of a menu or a popup's list: icon, label, detail, and something at
+ * the end. Under the pointer or the keyboard it takes the 8% wash; held, 22%;
+ * no border in any state, and the card's own corners.
+ */
 export const Row = memo(function Row({
   icon,
   iconTone,
@@ -310,12 +367,11 @@ export const Row = memo(function Row({
         alignItems: "center",
         gap: space.lg,
         paddingX: size.rowPadX,
-        radius: innerRadius(look),
+        radius: look.radius,
         fill: pressed ? color.fillPressed : selected || hovered ? color.fillHover : alpha(color.text, 0),
-        border: { width: 1, color: selected ? color.lineHover : alpha(color.text, 0) },
         cursor: onPress && !disabled ? "pointer" : undefined,
         opacity: disabled ? 0.45 : 1,
-        transition: { default: look.motion.quick },
+        transition: { default: look.motion.control, fill: look.motion.control },
       })}
     >
       {icon && <Glyph icon={icon} tone={selected ? "accent" : (iconTone ?? "text")} />}
@@ -339,53 +395,70 @@ interface ButtonProps {
   onPress?: () => void;
   /** Filled with the accent: the one thing a surface most wants pressed. */
   primary?: boolean;
-  /** On, for a button that toggles: a stronger wash. */
+  /** On, for a button that toggles: the selected wash and bold text, in the text color as Omarchy's. */
   active?: boolean;
   disabled?: boolean;
+  /** Reachable with Tab, and pressed with Space or Return. */
+  focusable?: boolean;
   flexGrow?: number;
   width?: BoxProps["width"];
 }
 
-/** A control: a 4% wash with a hairline, or the accent when primary. */
-export function Button({ label, icon, onPress, primary = false, active = false, disabled = false, flexGrow, width }: ButtonProps) {
+/**
+ * A control after Omarchy's Ui/Button: a 4% wash with a 40% hairline at rest,
+ * 8% and a lighter line under the pointer or the keyboard, 22% held, and the
+ * selected 18% wash without a line when active; the accent only when primary.
+ * Held, it gives to 0.97 of its size.
+ */
+export function Button({ label, icon, onPress, primary = false, active = false, disabled = false, focusable = false, flexGrow, width }: ButtonProps) {
   const look = useLook();
   const { color, space, size } = look;
-  const ink = primary ? "onAccent" : active ? "accent" : "text";
+  const ink = primary ? "onAccent" : "text";
   return (
     <Pressable
       onPress={onPress}
       disabled={disabled}
-      style={({ hovered, pressed }) => ({
-        height: size.control,
-        width,
-        flexGrow,
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: space.md,
-        paddingX: label ? size.controlPadX : 0,
-        minWidth: size.control,
-        radius: innerRadius(look),
-        fill: primary
-          ? pressed
-            ? alpha(color.accent, 0.8)
-            : color.accent
-          : pressed
-            ? color.fillPressed
-            : active
-              ? color.fillSelected
-              : hovered
+      focusable={focusable}
+      style={({ hovered, pressed, focusVisible }) => {
+        const hot = hovered || focusVisible;
+        return {
+          height: size.control,
+          width,
+          flexGrow,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: space.md,
+          paddingX: label ? size.controlPadX : 0,
+          minWidth: size.control,
+          radius: look.radius,
+          fill: primary
+            ? pressed
+              ? alpha(color.accent, 0.8)
+              : hot
+                ? alpha(color.accent, 0.9)
+                : color.accent
+            : pressed
+              ? color.fillPressed
+              : hot
                 ? color.fillHover
-                : color.fill,
-        border: { width: 1, color: primary ? color.accent : hovered ? color.lineHover : alpha(color.text, 0.25) },
-        cursor: disabled ? undefined : "pointer",
-        opacity: disabled ? 0.45 : 1,
-        transition: { default: look.motion.quick },
-      })}
+                : active
+                  ? color.fillSelected
+                  : color.fill,
+          border: {
+            width: 1,
+            color: primary ? color.accent : hot ? color.lineHover : active ? color.fillSelected : color.line,
+          },
+          transform: scale(pressed ? 0.97 : 1),
+          cursor: disabled ? undefined : "pointer",
+          opacity: disabled ? 0.45 : 1,
+          transition: { default: look.motion.control, transform: look.motion.press },
+        };
+      }}
     >
       {icon && <Glyph icon={icon} tone={ink} />}
       {label && (
-        <Label tone={ink} weight={primary ? 600 : 400}>
+        <Label tone={ink} weight={primary || active ? 600 : 400}>
           {label}
         </Label>
       )}
@@ -393,65 +466,206 @@ export function Button({ label, icon, onPress, primary = false, active = false, 
   );
 }
 
-/** An on/off switch: a square track whose block slides across, filled with the accent when on. */
-export function Toggle({ value, onChange, disabled = false }: { value: boolean; onChange?: (value: boolean) => void; disabled?: boolean }) {
+interface ToggleProps {
+  value: boolean;
+  onChange?: (value: boolean) => void;
+  disabled?: boolean;
+  /** Reachable with Tab, and flipped with Space or Return. */
+  focusable?: boolean;
+}
+
+/**
+ * An on/off switch after Omarchy's Ui/ToggleSwitch: a 42 by 22 track whose
+ * 16-pixel knob slides across. Off, a 4% wash with a hairline and a knob a
+ * shade darker than the text; on, the selected 18% wash and the knob in the
+ * text color: the text color, never the accent. Under the pointer a ring
+ * stands 6 pixels out from it, outside its own room, so nothing moves.
+ * Square, or a capsule where the theme rounds its corners.
+ */
+export function Toggle({ value, onChange, disabled = false, focusable = false }: ToggleProps) {
   const look = useLook();
-  const { color } = look;
-  const height = look.px(16);
-  const width = look.px(30);
-  const knob = height - 6;
+  const { color, size } = look;
+  const { toggleWidth: width, toggleHeight: height, toggleKnob: knob } = size;
+  const inset = Math.round((height - knob) / 2);
+  const ring = look.px(6);
+  const round = look.radius > 0;
   return (
     <Pressable
       onPress={() => onChange?.(!value)}
       disabled={disabled}
-      hitSlop={6}
-      style={({ hovered }) => ({
+      focusable={focusable}
+      hitSlop={ring}
+      style={{
         width,
         height,
-        radius: look.radius,
-        fill: value ? color.accent : hovered ? color.fillHover : color.fill,
-        border: { width: 1, color: value ? color.accent : color.line },
-        cursor: "pointer",
+        flexShrink: 0,
+        radius: round ? height / 2 : 0,
+        fill: value ? color.fillSelected : color.fill,
+        // On, the wash runs to the edge, as Omarchy's selected state has no line: the line takes the wash's color.
+        border: { width: 1, color: value ? color.fillSelected : color.line },
         opacity: disabled ? 0.45 : 1,
-        transition: { default: look.motion.quick },
-      })}
+        transition: { default: look.motion.control },
+      }}
     >
-      <Rect
-        x={value ? width - knob - 3 : 3}
-        y={3}
-        width={knob}
-        height={knob}
-        radius={look.radius}
-        fill={value ? color.onAccent : color.text}
-        transition={{ default: look.motion.layout }}
-        interactive={false}
-      />
+      {({ hovered, focusVisible }) => (
+        <>
+          <Rect
+            position="absolute"
+            x={-ring}
+            y={-ring}
+            width={width + 2 * ring}
+            height={height + 2 * ring}
+            radius={round ? height / 2 + ring : 0}
+            fill={alpha(color.text, 0)}
+            border={{ width: 1, color: alpha(color.text, hovered || focusVisible ? 0.25 : 0) }}
+            transition={{ default: look.motion.control }}
+            interactive={false}
+          />
+          <Rect
+            position="absolute"
+            x={value ? width - knob - inset : inset}
+            y={inset}
+            width={knob}
+            height={knob}
+            radius={round ? knob / 2 : 0}
+            fill={value ? color.text : mix(color.text, "#000000", 0.2)}
+            transition={{ default: look.motion.control }}
+            interactive={false}
+          />
+        </>
+      )}
     </Pressable>
   );
 }
 
-/** A value along a thin square track, dragged or clicked. */
-export function Slider({ value, onChange, width, max = 1 }: { value: number; onChange?: (value: number) => void; width: number; max?: number }) {
+interface SliderProps {
+  /** 0..MAX. */
+  value: number;
+  onChange?: (value: number) => void;
+  /** Its width; the room it is given when unset. */
+  width?: number;
+  max?: number;
+  /** One step of the arrow keys and of the wheel, as a share of MAX: 5% unless given. */
+  step?: number;
+  /** Draws the fill faint where it is: a muted level. */
+  off?: boolean;
+  disabled?: boolean;
+  focusable?: boolean;
+}
+
+/**
+ * A value along a track after Omarchy's Ui/PanelSlider: a 4-pixel rounded
+ * track in the text color at 18%, filled with the text color up to a round
+ * 14-pixel knob, which swells a little under the pointer. Dragged, clicked,
+ * scrolled over, or stepped with the arrow keys when focused. Set from
+ * elsewhere, the fill and knob glide there; dragged, they follow at once. The
+ * knob and the fill's end sit on whole pixels.
+ */
+export function Slider({ value, onChange, width, max = 1, step = 0.05, off = false, disabled = false, focusable = true }: SliderProps) {
   const look = useLook();
-  const { color } = look;
+  const { color, size } = look;
+  const [box, setBox] = useState<LayoutBox | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const latest = useRef({ value, onChange, max });
+  latest.current = { value, onChange, max };
+  const set = (next: number) => {
+    const clamped = Math.min(Math.max(next, 0), latest.current.max);
+    if (clamped !== latest.current.value) latest.current.onChange?.(clamped);
+  };
+  const nudge = (by: number) => set(Math.round((latest.current.value / latest.current.max + by) / step) * step * latest.current.max);
+  const focus = useFocusable({
+    disabled: disabled || !focusable,
+    onKeyDown: (event) => {
+      if (!event.pressed) return false;
+      const by = { Left: -step, Down: -step, Right: step, Up: step }[event.key];
+      if (by !== undefined) nudge(by);
+      else if (event.key === "Home") set(0);
+      else if (event.key === "End") set(latest.current.max);
+      else return false;
+      return true;
+    },
+  });
+  const height = size.sliderHeight;
+  const knob = size.sliderKnob;
+  const track = size.sliderTrack;
+  const device = useOutputs()[0]?.scale ?? 1;
+  const whole = (length: number) => Math.round(length * device) / device;
+  const span = Math.max((width ?? box?.width ?? 0) - knob, 0);
+  const fraction = Math.min(Math.max(value / (max || 1), 0), 1);
+  const at = whole(fraction * span);
+  const pick = (event: StagePointerEvent) => set(((event.localX - knob / 2) / Math.max(span, 1)) * latest.current.max);
+  const motion = dragging ? instant : look.motion.slider;
+  const hot = !disabled && (dragging || hovered || focus.focusVisible);
+  const trackTop = Math.round((height - track) / 2);
   return (
-    <KitSlider
-      value={value}
-      max={max}
-      onValueChange={onChange}
+    <Box
       width={width}
-      railStyle={{ fill: color.fillSelected, radius: look.radius, height: look.px(4) }}
-      fillStyle={{ fill: color.accent, radius: look.radius, height: look.px(4) }}
-      thumbStyle={({ hovered, dragging }) => ({
-        fill: color.bright,
-        radius: look.radius,
-        border: { width: 0 },
-        shadow: { blur: 0, color: "#00000000" },
-        transform: undefined,
-        width: look.px(dragging || hovered ? 6 : 4),
-        height: look.px(14),
-      })}
-    />
+      flexGrow={width === undefined ? 1 : 0}
+      flexShrink={width === undefined ? 1 : 0}
+      flexBasis={width === undefined ? 0 : undefined}
+      height={height}
+      opacity={disabled ? 0.45 : 1}
+      onLayout={width === undefined ? setBox : undefined}
+    >
+      <Rect position="absolute" x={knob / 2} y={trackTop} width={span} height={track} radius={track / 2} fill={color.fillSelected} />
+      <Rect
+        position="absolute"
+        x={knob / 2}
+        y={trackTop}
+        width={at}
+        height={track}
+        radius={track / 2}
+        fill={color.text}
+        opacity={off ? 0.35 : 1}
+        transition={{ default: motion, fill: look.motion.theme, opacity: look.motion.control }}
+      />
+      <Rect
+        position="absolute"
+        x={at}
+        y={Math.round((height - knob) / 2)}
+        width={knob}
+        height={knob}
+        radius={knob / 2}
+        fill={off ? mix(color.text, color.background, 0.45) : color.text}
+        border={{ width: look.px(2), color: color.background }}
+        transform={scale(hot ? 1.15 : 1)}
+        opacity={span > 0 ? 1 : 0}
+        transition={{ default: motion, transform: look.motion.dim, fill: look.motion.control, border: look.motion.theme, opacity: instant }}
+        interactive={false}
+      />
+      <Group
+        position="absolute"
+        x={0}
+        y={0}
+        width="100%"
+        height="100%"
+        scrollAxis="none"
+        cursor={disabled ? undefined : "pointer"}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+        onPointerDown={
+          disabled
+            ? undefined
+            : (event) => {
+                focus.markPressed();
+                if (focusable) focus.focus("pointer");
+                setDragging(true);
+                pick(event);
+              }
+        }
+        onPointerMove={dragging ? pick : undefined}
+        onPointerUp={() => setDragging(false)}
+        onWheel={
+          disabled
+            ? undefined
+            : (event) => {
+                event.stopPropagation();
+                nudge(event.delta < 0 ? step : -step);
+              }
+        }
+      />
+    </Box>
   );
 }
 

@@ -1,14 +1,39 @@
 /**
- * Sound: the output's volume, which device sound goes to, the applications
- * playing with a volume each, and the microphone where there is one.
+ * Audio, after Omarchy's audio panel: the output's icon and its loudness in a
+ * word, with a switch that mutes and unmutes everything; then OUTPUT, its
+ * level and the devices sound can go to; INPUT, the microphone's level and
+ * the devices it can come from; and SOURCES, each application playing with
+ * its own level. A press on a device makes it the one in use; `m` mutes what
+ * the cursor is on; the arrows walk the rows and move a level.
  */
 
 import { Box } from "proscenium";
-import { setVolume, toggleMute, useVolume } from "../../lib/system/sound.js";
-import { useLook } from "../style.js";
-import { setDefaultNode, setNodeMuted, setNodeVolume, useAudioGraph, type AudioNode } from "../system/audio.js";
-import { Divider, Icon, Label, SectionLabel, type GlyphName } from "../ui.js";
-import { LevelRow, Note, PopupCard, PopupRow, usePopupKeys, volumeGlyph } from "./parts.js";
+import { alpha, useLook } from "../style.js";
+import {
+  anyAudible,
+  defaults,
+  setAllMuted,
+  setDefaultNode,
+  setNodeMuted,
+  setNodeVolume,
+  useAudioGraph,
+  type AudioNode,
+} from "../system/audio.js";
+import { Icon, Label, Slider, type GlyphName } from "../ui.js";
+import {
+  darker,
+  Note,
+  PanelHeader,
+  PanelRow,
+  PanelScroll,
+  PanelSwitch,
+  SectionHeader,
+  Separator,
+  usePanelCursor,
+  volumeGlyph,
+  type CursorTarget,
+  type PanelCursor,
+} from "./parts.js";
 
 const deviceIcons: Record<AudioNode["kind"], GlyphName> = {
   speaker: "speaker",
@@ -18,111 +43,200 @@ const deviceIcons: Record<AudioNode["kind"], GlyphName> = {
   application: "volumeHigh",
 };
 
-/** The devices of one direction: the default one marked, a press on another makes it the default. */
-function Devices({ devices }: { devices: AudioNode[] }) {
-  return devices.map((device) => (
-    <PopupRow
-      key={device.id}
-      icon={deviceIcons[device.kind]}
-      label={device.label}
-      selected={device.isDefault}
-      trailing={device.isDefault ? <Icon icon="check" tone="accent" /> : undefined}
-      onPress={device.isDefault ? undefined : () => setDefaultNode(device.id)}
-    />
-  ));
+/** The output's loudness in a word, as Omarchy's audio panel says it (outputVolumeName). */
+function mood(volume: number, muted: boolean): string {
+  if (muted) return "Muted";
+  const percent = Math.round(volume * 100);
+  if (percent === 0) return "Silenced";
+  if (percent >= 100) return "Concert hall";
+  if (percent >= 85) return "Party mode";
+  if (percent >= 70) return "Cranked up";
+  if (percent >= 50) return "Steady groove";
+  if (percent >= 30) return "Easy listening";
+  if (percent >= 15) return "Murmur";
+  return "Whisper";
 }
 
-/** An application playing: what it is and what it plays, over its own volume. */
-function Stream({ stream }: { stream: AudioNode }) {
+const percent = (volume: number) => `${Math.round(volume * 100)}%`;
+/** One step of the arrow keys on a level. */
+const step = 0.05;
+/** A stream's level goes past full, as Omarchy's (to 150%). */
+const streamMax = 1.5;
+
+/** Sets NODE's level, unmuting it: whoever moves a level means to hear it. */
+function setLevel(node: AudioNode, level: number, max = 1): void {
+  if (node.muted) setNodeMuted(node.id, false);
+  setNodeVolume(node.id, level, max);
+}
+
+const nudge = (node: AudioNode, by: number, max = 1) => setLevel(node, Math.round((node.volume + by) * 20) / 20, max);
+
+/** A level's own row: the slider inset in a cursor-lit strip (Omarchy's slider row). */
+function LevelStrip({ node, cursor, onHover }: { node: AudioNode; cursor: boolean; onHover: () => void }) {
   const look = useLook();
+  const { color } = look;
   return (
-    <Box flexDirection="column" flexShrink={0}>
-      <Box height={look.px(20)} flexDirection="row" alignItems="center" gap={look.space.lg}>
-        <Label flexShrink={0}>{stream.label}</Label>
-        <Label role="small" tone="dim" flexShrink={1}>
-          {stream.detail}
-        </Label>
-      </Box>
-      <LevelRow
-        icon={volumeGlyph(stream.volume, stream.muted)}
-        value={stream.volume}
-        muted={stream.muted}
-        onChange={(level) => setNodeVolume(stream.id, level)}
-        onMute={(muted) => setNodeMuted(stream.id, muted)}
-      />
+    <Box
+      height={look.size.sliderHeight + look.size.controlGap}
+      flexShrink={0}
+      flexDirection="row"
+      alignItems="center"
+      paddingX={look.space.md}
+      radius={look.radius}
+      fill={cursor ? color.fillHover : alpha(color.text, 0)}
+      border={{ width: 1, color: cursor ? color.lineHover : alpha(color.text, 0) }}
+      onPointerEnter={onHover}
+      transition={{ default: look.motion.control }}
+    >
+      <Slider value={node.volume} onChange={(level) => setLevel(node, level)} off={node.muted} focusable={false} />
     </Box>
   );
 }
 
-export function AudioPopup({ anchor }: { anchor: number }) {
+/** A device sound can go to, or come from: lit by the cursor, washed and bold when in use. */
+function DeviceRow({ node, cursor, onHover }: { node: AudioNode; cursor: boolean; onHover: () => void }) {
   const look = useLook();
-  const volume = useVolume();
-  const graph = useAudioGraph();
-  const input = graph.inputs.find((device) => device.isDefault) ?? graph.inputs[0];
+  return (
+    <PanelRow
+      icon={deviceIcons[node.kind]}
+      iconSlot={look.px(22)}
+      label={node.label}
+      strong={node.isDefault}
+      height={look.size.row}
+      padX={look.space.md}
+      gap={look.space.lg}
+      cursor={cursor}
+      current={node.isDefault}
+      onHover={onHover}
+      onPress={() => setDefaultNode(node.id)}
+    />
+  );
+}
 
-  usePopupKeys((event) => {
-    if (!event.pressed || !volume) return false;
-    const by = { Up: 0.05, Right: 0.05, Down: -0.05, Left: -0.05 }[event.key];
-    if (by !== undefined) {
-      // A level set from here unmutes, as the slider's does.
-      if (volume.muted) toggleMute();
-      setVolume(Math.round((volume.volume + by) * 20) / 20);
-    }
-    else if (event.key === "m") toggleMute();
-    else return false;
+/** An application playing: its mute, its name and level, over its own slider. */
+function StreamRow({ stream, cursor, onHover }: { stream: AudioNode; cursor: boolean; onHover: () => void }) {
+  const look = useLook();
+  const { color } = look;
+  return (
+    <Box
+      flexShrink={0}
+      flexDirection="column"
+      gap={look.space.xxs}
+      paddingX={look.space.md}
+      paddingY={look.space.xl / 2}
+      radius={look.radius}
+      fill={cursor ? color.fillHover : alpha(color.text, 0)}
+      border={{ width: 1, color: cursor ? color.lineHover : alpha(color.text, 0) }}
+      onPointerEnter={onHover}
+      transition={{ default: look.motion.control }}
+    >
+      <Box flexDirection="row" alignItems="center" gap={look.space.lg} height={look.px(18)}>
+        <Box
+          width={look.px(22)}
+          alignItems="center"
+          flexShrink={0}
+          cursor="pointer"
+          onPointerDown={() => setNodeMuted(stream.id, !stream.muted)}
+        >
+          <Icon icon={stream.muted ? "volumeMute" : "volumeHigh"} opacity={stream.muted ? 0.5 : 1} />
+        </Box>
+        <Label flexShrink={1}>{stream.detail ? `${stream.label} · ${stream.detail}` : stream.label}</Label>
+        <Box flexGrow={1} />
+        <Label role="caption" weight={700} color={darker(color.text, 1.5)} width={look.px(36)} align="end" opacity={stream.muted ? 0.5 : 1}>
+          {percent(stream.volume)}
+        </Label>
+      </Box>
+      <Slider value={stream.volume} max={streamMax} onChange={(level) => setLevel(stream, level, streamMax)} off={stream.muted} focusable={false} />
+    </Box>
+  );
+}
+
+/** A direction's section: its title with the level's percent, the level, its devices. */
+function Direction({ title, node, devices, prefix, cursor }: { title: string; node: AudioNode | null; devices: AudioNode[]; prefix: string; cursor: PanelCursor }) {
+  const look = useLook();
+  return (
+    <Box flexDirection="column" flexShrink={0} gap={look.space.md}>
+      <SectionHeader title={title} value={node ? percent(node.volume) : "–"} valueOff={node?.muted} />
+      {node && <LevelStrip node={node} cursor={cursor.at === `${prefix}-level`} onHover={() => cursor.set(`${prefix}-level`)} />}
+      {devices.map((device) => (
+        <DeviceRow key={device.id} node={device} cursor={cursor.at === `${prefix}:${device.id}`} onHover={() => cursor.set(`${prefix}:${device.id}`)} />
+      ))}
+    </Box>
+  );
+}
+
+export function AudioPopup() {
+  const look = useLook();
+  const audio = useAudioGraph();
+  const { output, input } = defaults(audio);
+  const audible = anyAudible(audio);
+
+  const targets: CursorTarget[] = [
+    { key: "header", activate: () => setAllMuted(audio, audible) },
+    ...(output ? [{ key: "output-level", adjust: (by: number) => nudge(output, by * step) }] : []),
+    ...audio.outputs.map((node) => ({ key: `output:${node.id}`, activate: () => setDefaultNode(node.id) })),
+    ...(input ? [{ key: "input-level", adjust: (by: number) => nudge(input, by * step) }] : []),
+    ...audio.inputs.map((node) => ({ key: `input:${node.id}`, activate: () => setDefaultNode(node.id) })),
+    ...audio.streams.map((node) => ({
+      key: `stream:${node.id}`,
+      adjust: (by: number) => nudge(node, by * step, streamMax),
+      activate: () => setNodeMuted(node.id, !node.muted),
+    })),
+  ];
+  const cursor = usePanelCursor(targets, (event) => {
+    if (event.key !== "m" || !cursor.at) return false;
+    // `m` mutes the level of the section the cursor is in.
+    const stream = audio.streams.find((node) => cursor.at === `stream:${node.id}`);
+    const node = stream ?? (cursor.at.startsWith("input") ? input : output);
+    if (node) setNodeMuted(node.id, !node.muted);
     return true;
   });
 
+  // The card's room, less its padding and border, as Omarchy's caps the audio panel at 560.
+  const room = look.px(560) - 2 * look.size.popupPad - 4;
   return (
-    <PopupCard anchor={anchor}>
-      <SectionLabel>Output</SectionLabel>
-      {volume ? (
-        <LevelRow
-          icon={volumeGlyph(volume.volume, volume.muted)}
-          value={volume.volume}
-          muted={volume.muted}
-          onChange={setVolume}
-          onMute={toggleMute}
+    <PanelScroll maxHeight={room}>
+      <Box flexDirection="column" gap={look.space.xxxl}>
+        <PanelHeader
+          icon={output ? volumeGlyph(output.volume, output.muted) : "volumeOff"}
+          iconOff={!output || output.muted}
+          title="Audio"
+          status={output ? mood(output.volume, output.muted) : audio.ready ? "No output" : ""}
+          trailing={
+            output || input ? (
+              <PanelSwitch
+                value={audible}
+                onChange={() => setAllMuted(audio, audible)}
+                cursor={cursor.keyboard && cursor.at === "header"}
+                onHover={() => cursor.set("header")}
+              />
+            ) : undefined
+          }
         />
-      ) : (
-        <Note>No sound output.</Note>
-      )}
-      {graph.outputs.length > 0 && (
-        <Box flexDirection="column" marginTop={look.space.sm}>
-          <Devices devices={graph.outputs} />
-        </Box>
-      )}
-
-      {graph.streams.length > 0 && (
-        <>
-          <Divider />
-          <SectionLabel>Playing</SectionLabel>
-          <Box flexDirection="column" gap={look.space.sm}>
-            {graph.streams.map((stream) => (
-              <Stream key={stream.id} stream={stream} />
-            ))}
-          </Box>
-        </>
-      )}
-
-      {input && (
-        <>
-          <Divider />
-          <SectionLabel>Input</SectionLabel>
-          <LevelRow
-            icon={input.muted ? "microphoneOff" : "microphone"}
-            value={input.volume}
-            muted={input.muted}
-            onChange={(level) => setNodeVolume(input.id, level)}
-            onMute={(muted) => setNodeMuted(input.id, muted)}
-          />
-          {graph.inputs.length > 1 && (
-            <Box flexDirection="column" marginTop={look.space.sm}>
-              <Devices devices={graph.inputs} />
+        <Separator />
+        {audio.ready && audio.outputs.length === 0 ? (
+          <Note>No sound devices. Is PipeWire running?</Note>
+        ) : (
+          <Direction title="Output" node={output} devices={audio.outputs} prefix="output" cursor={cursor} />
+        )}
+        {audio.inputs.length > 0 && (
+          <>
+            <Separator />
+            <Direction title="Input" node={input} devices={audio.inputs} prefix="input" cursor={cursor} />
+          </>
+        )}
+        {audio.streams.length > 0 && (
+          <>
+            <Separator />
+            <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
+              <SectionHeader title="Sources" />
+              {audio.streams.map((stream) => (
+                <StreamRow key={stream.id} stream={stream} cursor={cursor.at === `stream:${stream.id}`} onHover={() => cursor.set(`stream:${stream.id}`)} />
+              ))}
             </Box>
-          )}
-        </>
-      )}
-    </PopupCard>
+          </>
+        )}
+      </Box>
+    </PanelScroll>
   );
 }

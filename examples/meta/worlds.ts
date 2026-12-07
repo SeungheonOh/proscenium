@@ -7,10 +7,11 @@
 
 import type { OutputInfo, Rectangle } from "proscenium";
 import { cardOf } from "../deck/DeckProvider.js";
-import { hyprReducer, initialHyprState, type HyprAction, type HyprState } from "../hypr/state.js";
+import { hyprReducer, initialHyprState, normalizeHypr, type HyprAction, type HyprState } from "../hypr/state.js";
+import type { Gaps } from "../hypr/dwindle.js";
 import { placeWindows, workspaceWindows } from "../hypr/tiling.js";
 import { handReducer, initialHandState, type HandAction, type HandState } from "../lib/hand.js";
-import { floaterBox, placeTiles, type Env } from "../niri/model.js";
+import { floaterBox, placeTiles, type Env, type WindowEnv } from "../niri/model.js";
 import {
   allWindows,
   focusedWindow,
@@ -36,9 +37,34 @@ export type WorldAction =
   | { kind: "niri"; action: NiriAction }
   | { kind: "deck"; action: HandAction };
 
+/**
+ * What a world's rules say of a new window, as Hyprland's window rules do:
+ * whether it floats (dialogs and fixed-size windows do by themselves) or is
+ * kept tiled whatever it is, at what size and where, and whether it is pinned.
+ */
+type Extent = { width: number; height: number };
+
+export interface WindowRule {
+  float?: boolean;
+  tile?: boolean;
+  /** Its size, given the screen's (the room's). */
+  size?: (screen: Extent) => Extent;
+  /** Where its top left goes, in the room's terms, given its size, the work area and the screen; centered in the work area otherwise. */
+  at?: (size: Extent, area: Rectangle, screen: Extent) => { x: number; y: number };
+  pin?: boolean;
+}
+
 /** A room as its world sees it: its only output, and every window's size limits. */
 export interface RoomEnv extends Env {
   room: OutputInfo;
+  /** The windows most recently focused, the latest first: a new tile splits the focused one. */
+  recent?: readonly number[];
+  /** The world's rules for a window, consulted as it first comes. */
+  rule?: (window: number) => WindowRule | null;
+  /** Where a window that floated in another room floats on coming here. */
+  carried?: Record<number, Rectangle>;
+  /** The gaps hypr rooms tile with, where the world keeps its own. */
+  gaps?: Gaps;
 }
 
 /** The output a room is to its world. */
@@ -71,7 +97,46 @@ export function nextKind(kind: Kind): Kind {
 export function normalizeWorld(world: World | undefined): World {
   if (!world || !kinds.includes(world.kind)) return emptyWorld("hypr");
   if (world.kind === "niri" && !world.state?.monitors) return { kind: "niri", state: normalizeState(world.state) };
+  if (world.kind === "hypr") {
+    // Saved before trees: the windows tile as they did, each splitting the one before.
+    const state = normalizeHypr(world.state);
+    return state === world.state ? world : { kind: "hypr", state };
+  }
   return world;
+}
+
+/** Whether a window is a dialog or of one size only: those float by themselves on Hyprland. */
+function floatsItself(window: WindowEnv): boolean {
+  const fixed = window.minWidth > 0 && window.minWidth === window.maxWidth && window.minHeight > 0 && window.minHeight === window.maxHeight;
+  return window.parent != null || fixed;
+}
+
+/**
+ * Where WINDOW, new to a hypr room, floats by the rules and by what it is, or
+ * null to tile it: a rule's size, else its own, within the work area; a
+ * rule's place, else centered over the window it belongs to, else in the
+ * work area. PARENTS gives the boxes of windows already there.
+ */
+function newFloatBox(window: number, env: RoomEnv, parents: () => ReadonlyMap<number, Rectangle>): { box: Rectangle; pin: boolean } | null {
+  const info = env.windows[window];
+  const rule = env.rule?.(window) ?? null;
+  if (!info || rule?.tile) return null;
+  if (!rule?.float && !floatsItself(info)) return null;
+  const area = env.room.workArea;
+  const limit = (value: number, min: number, max: number, room: number) =>
+    Math.round(Math.min(Math.max(value, min || 1, 1), max || Infinity, room));
+  const screen = { width: env.room.width, height: env.room.height };
+  const size = rule?.size?.(screen);
+  const width = limit(size?.width ?? (info.width || 640), info.minWidth, info.maxWidth, area.width);
+  const height = limit(size?.height ?? (info.height || 480), info.minHeight, info.maxHeight, area.height);
+  const parent = info.parent != null ? parents().get(info.parent) : undefined;
+  const around = rule?.at ? null : (parent ?? area);
+  const spot = rule?.at
+    ? rule.at({ width, height }, area, screen)
+    : { x: around!.x + (around!.width - width) / 2, y: around!.y + (around!.height - height) / 2 };
+  const x = Math.round(Math.min(Math.max(spot.x, area.x), area.x + area.width - width));
+  const y = Math.round(Math.min(Math.max(spot.y, area.y), area.y + area.height - height));
+  return { box: { x, y, width, height }, pin: Boolean(rule?.pin) };
 }
 
 /** The windows among WINDOWS that are cards: the deck deals dialogs onto their windows' cards. */
@@ -106,8 +171,27 @@ export function syncWorld(world: World, windows: readonly number[], instance: st
   if (inStep) return world;
   switch (world.kind) {
     case "hypr": {
-      const action = { type: "sync", windows, workspace: hyprWorkspace, instance } as const;
-      return { kind: "hypr", state: hyprReducer(world.state, action) };
+      // A new window floats where the rules or what it is say, or where it floated in the room it came from.
+      const fresh = world.state.instance === instance ? members.filter((id) => !known.has(id)) : [...members];
+      const float: Record<number, Rectangle> = {};
+      const pin: number[] = [];
+      let boxes: Map<number, Rectangle> | null = null;
+      const parents = () => (boxes ??= new Map([...placeWindows(world.state, [env.room], new Set(windows), env.gaps)].map(([id, box]) => [id, box])));
+      for (const id of fresh) {
+        const carried = env.carried?.[id];
+        if (carried) {
+          float[id] = carried;
+          continue;
+        }
+        const placed = newFloatBox(id, env, parents);
+        if (!placed) continue;
+        float[id] = placed.box;
+        if (placed.pin) pin.push(id);
+      }
+      const action = { type: "sync", windows, workspace: hyprWorkspace, instance, float, recent: env.recent, area: env.room.workArea } as const;
+      let state = hyprReducer(world.state, action);
+      for (const window of pin) state = hyprReducer(state, { type: "pin", window, box: float[window]! });
+      return { kind: "hypr", state };
     }
     case "niri":
       return { kind: "niri", state: niriReducer(world.state, { type: "sync", windows, instance, env }) };
@@ -118,8 +202,11 @@ export function syncWorld(world: World, windows: readonly number[], instance: st
 
 /** WORLD after ACTION, if ACTION is for its kind. */
 export function reduceWorld(world: World, action: WorldAction, env: RoomEnv): World {
-  if (world.kind === "hypr" && action.kind === "hypr")
-    return { kind: "hypr", state: hyprReducer(world.state, action.action) };
+  if (world.kind === "hypr" && action.kind === "hypr") {
+    // A window tiled again splits the focused one, measured in the room's work area, unless the action says otherwise.
+    const placed = { recent: env.recent, area: env.room.workArea, ...action.action } as HyprAction;
+    return { kind: "hypr", state: hyprReducer(world.state, placed) };
+  }
   if (world.kind === "niri" && action.kind === "niri")
     return { kind: "niri", state: niriReducer(world.state, { ...action.action, env } as EnvAction) };
   if (world.kind === "deck" && action.kind === "deck")
@@ -160,7 +247,7 @@ export function worldBoxes(world: World, env: RoomEnv, present: ReadonlySet<numb
   const boxes = new Map<number, Rectangle>();
   switch (world.kind) {
     case "hypr":
-      for (const [id, { x, y, width, height }] of placeWindows(world.state, [env.room], present))
+      for (const [id, { x, y, width, height }] of placeWindows(world.state, [env.room], present, env.gaps))
         boxes.set(id, { x, y, width, height });
       break;
     case "niri": {

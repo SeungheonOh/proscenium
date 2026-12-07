@@ -30,8 +30,9 @@ export function layoutOf(world: World): Layout {
   return world.kind === "hypr" && world.state.layouts[hyprWorkspace] === "master" ? "master" : "dwindle";
 }
 
-export function nextLayout(layout: Layout): Layout {
-  return layouts[(layouts.indexOf(layout) + 1) % layouts.length]!;
+/** The layout STEP along from LAYOUT, round again past the ends: Super+L forward, Super+Alt+L back. */
+export function nextLayout(layout: Layout, step = 1): Layout {
+  return layouts[(((layouts.indexOf(layout) + step) % layouts.length) + layouts.length) % layouts.length]!;
 }
 
 /** The niri workspace a scroll room shows. */

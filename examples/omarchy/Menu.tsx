@@ -1,382 +1,744 @@
 /**
- * The Omarchy menu (Super+Alt+Space, or the mark in the bar): Omarchy's menu
- * of menus, with the entries that do something on this desktop. Return goes
- * into a submenu or runs an entry, Right only goes into a submenu, Left or
- * Backspace goes back up, and typing searches everything under the menu that
- * is open. A row ends with the way into its submenu, or with the keys that do
- * the same without the menu. An entry that cannot be taken back asks first.
+ * The Omarchy menu (Super+Space, or the mark in the bar): Omarchy 4.0's menu
+ * of menus (default/omarchy/omarchy-menu.jsonc), by its names, glyphs and
+ * order, each entry doing on this desktop what it does under Hyprland, and
+ * none that would do nothing here. Typing searches everything under the menu
+ * that is open, and at the top the installed applications too, so the menu is
+ * also the launcher. Return or Right runs an entry or goes into a submenu;
+ * Left, or Backspace with nothing typed, goes back; Escape clears what was
+ * typed, then closes. Holding Alt shows Reboot to BIOS in place of Reboot. An
+ * entry that cannot be taken back asks first.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Box, Group, instant, type StageKeyEvent } from "proscenium";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { Box, Group, launch, tween, useModifiers, usePersistentState, type StageKeyEvent } from "proscenium";
+import { launchApplication } from "../lib/system/applications.js";
 import { quit } from "../lib/system/session.js";
-import { bound, hasAbout, nextTheme, openPopup, showAbout, takeScreenshot } from "./launcher/actions.js";
+import { stopRecording, useCapture } from "./Capture.js";
+import { useConfirm, type Confirm } from "./Confirm.js";
+import { hasAbout, showAbout, takeScreenshot } from "./launcher/actions.js";
 import { useDeskActions, type DeskActions } from "./launcher/desk.js";
-import { score } from "./launcher/fuzzy.js";
+import { hasCommand, holds, omarchyPath, onAnswers, answer, openWebApp, refresh, run, runInTerminal } from "./launcher/omarchy.js";
 import {
   cardChrome,
+  easeOut,
+  EmptyState,
+  emptyHeight,
   Field,
-  fieldGap,
-  fieldHeight,
-  isModifier,
   listKey,
+  metrics,
   movedBy,
   Overlay,
   OverlayLayer,
-  rowHeight,
-  useInkMotion,
-  useOverlayFrame,
+  overlayMotion,
+  Presence,
+  useListFrame,
 } from "./launcher/Overlay.js";
-import { useInks } from "./launcher/ink.js";
-import { PickList } from "./launcher/PickList.js";
-import { layoutGlyphs, layoutNames, layouts } from "./layouts.js";
+import { foldHeight, layoutRows, PickList } from "./launcher/PickList.js";
+import { Held } from "./launcher/Picker.js";
+import { ListRow } from "./launcher/Row.js";
+import { useInstalled, useRememberLaunch, type Application } from "./Launcher.js";
+import { type Layout } from "./layouts.js";
 import { lockSession } from "./Lock.js";
 import { useSession, type SessionValue } from "./session.js";
 import { useLook, type Look } from "./style.js";
-import { inkWidth } from "./system/glyphs.js";
-import { glyph, Icon, Keys, Label, type GlyphName } from "./ui.js";
+import { glyph } from "./ui.js";
 
-interface Entry {
-  id: string;
-  label: string;
-  icon: GlyphName;
-  /** Other words a search finds it by. */
-  keywords?: readonly string[];
-  /** A submenu's entries. */
-  children?: readonly Entry[];
-  /** What an entry that is not a submenu does. */
-  run?: (session: SessionValue, look: Look, desk: DeskActions) => void;
-  /** The keys that do the same, shown beside it. */
-  keys?: string;
-  /** Whether it is the one of its menu in effect, which a check marks. */
-  checked?: (desk: DeskActions) => boolean;
-  /** Whether there is something for it to act on; always, unless given. */
-  when?: (desk: DeskActions) => boolean;
-  /** It cannot be taken back: the first Return asks, a second one runs it. */
-  confirm?: boolean;
+/** What an entry's actions and conditions are given. */
+interface Context {
+  session: SessionValue;
+  look: Look;
+  desk: DeskActions;
+  confirm: Confirm;
+  /** The bar's backdrop (Bar.tsx), as Menu Bar › Bar Background sets it. */
+  backdrop: string;
+  setBackdrop: (backdrop: string) => void;
+  recording: boolean;
 }
 
+interface Entry {
+  /** Omarchy's id: its last part is searched as a name too. */
+  id: string;
+  label: string;
+  icon: string;
+  /** The font of ICON when it is not the shell's: Omarchy's mark. */
+  iconFont?: string;
+  /** The search line's title while the submenu is open, if not its label. */
+  title?: string;
+  /** Other names a search finds it by. */
+  aliases?: readonly string[];
+  /** Words a search finds it by, whole. */
+  description?: string;
+  children?: readonly Entry[];
+  run?: (context: Context) => void;
+  /** Whether it shows. */
+  when?: (context: Context) => boolean;
+  /** Whether it is the one of its menu in effect: a " ✓" after its label. */
+  checked?: (context: Context) => boolean;
+  /** What shows in its place while Alt is held. */
+  alt?: Entry;
+  /** The menu's card is 520 wide, for its long labels. */
+  wide?: boolean;
+  /** An installed application, found by a search from the top. */
+  application?: Application;
+}
+
+/** Omarchy's mark font, for the glyphs of its own things. */
+const markFont = "omarchy";
+
+/** A shell condition, asked in the background whenever the menu opens. */
+const conditions = new Set<string>();
+function shell(command: string, guess = false): () => boolean {
+  conditions.add(command);
+  return () => holds(command, guess);
+}
+/** Whether the shell COMMAND printed TEXT. */
+function says(command: string, text: string): () => boolean {
+  conditions.add(command);
+  return () => answer(command) === text;
+}
+
+const withOmarchy = () => omarchyPath !== null;
+
+/** Closes the menu, then runs ACTION. */
+const then =
+  (action: (context: Context) => void) =>
+  (context: Context): void => {
+    context.session.close();
+    action(context);
+  };
+
+/** An entry that asks before it runs, in Omarchy's ConfirmDialog. */
+const asking =
+  (message: string, confirm: string, action: (context: Context) => void) =>
+  (context: Context): void =>
+    context.confirm.ask({ message, confirm, run: () => then(action)(context) });
+
+/** Runs a command of Omarchy's in a floating terminal that waits at its end. */
+const terminal =
+  (command: string, title: string) =>
+  ({ session }: Context): void =>
+    runInTerminal(session, command, title);
+
+const layoutEntry = (layout: Layout, id: string, label: string, icon: string): Entry => ({
+  id: `appearance.workspace-layout.${id}`,
+  label,
+  icon,
+  checked: ({ desk }) => desk.layout === layout,
+  run: then(({ desk }) => desk.setLayout(layout)),
+});
+
+const backdropEntry = (backdrop: string, id: string, label: string, icon: string): Entry => ({
+  id: `appearance.top-bar.background.${id}`,
+  label,
+  icon,
+  checked: (context) => context.backdrop === backdrop,
+  run: (context) => context.setBackdrop(backdrop),
+});
+
+const dnsEntry = (name: string, icon: string, when?: () => boolean): Entry => ({
+  id: `setup.network.dns.${name.toLowerCase()}`,
+  label: name,
+  icon,
+  when,
+  checked: says("omarchy-dns", name),
+  run: name === "Custom" ? terminal("omarchy-dns Custom", "DNS") : then(() => run(`omarchy-dns ${name}`)),
+});
+
+const channelEntry = (id: string, label: string, icon: string): Entry => ({
+  id: `update.channel.${id}`,
+  label,
+  icon,
+  checked: says("omarchy-channel-current", id),
+  run: terminal(`omarchy-channel-set ${id}`, "Channel"),
+});
+
+const securityEntry = (id: string, label: string, icon: string, command: string, when?: () => boolean): Entry => ({
+  id: `setup.security.${id}`,
+  label,
+  icon,
+  when: when ?? withOmarchy,
+  run: terminal(command, label),
+});
+
+const restartEntry = (id: string, label: string, icon: string): Entry => ({
+  id: `update.hardware.${id}`,
+  label,
+  icon,
+  run: terminal(`omarchy-restart-${id}`, `Restart ${label}`),
+});
+
 /**
- * Omarchy's menu (default/omarchy/omarchy-menu.jsonc), in its order and by its
- * names, less what has nothing to act on here: Install, Remove and Update
- * manage Arch packages, and most of Setup edits Hyprland's files.
+ * Omarchy's menu, less what has nothing to act on here. Install and Remove
+ * manage packages by the hundred and are left to Omarchy's own menu; Font,
+ * Icons, the Dock, Windows, Branding, Animations, Transcode, Share, Hardware,
+ * Speed Test, Screensaver, Snapshots, and the Text, QR and Color captures all
+ * drive Hyprland or Quickshell. Draw on the Canvas is the canvas's own.
  */
 const root: Entry = {
   id: "root",
-  label: "Menu",
-  icon: "omarchy",
+  label: "Go",
+  icon: "",
   children: [
     {
       id: "apps",
       label: "Apps",
-      icon: "apps",
-      keywords: ["applications", "launcher"],
-      keys: bound("Super+Space"),
-      run: (session) => session.open({ kind: "launcher", mode: "apps" }),
+      icon: "\u{f003b}",
+      aliases: ["app", "applications"],
+      run: (context) => context.session.open({ kind: "launcher", mode: "apps" }),
     },
     {
       id: "appearance",
       label: "Appearance",
-      icon: "palette",
-      keywords: ["style"],
+      icon: "\u{f03d8}",
+      aliases: ["style"],
       children: [
         {
           id: "appearance.theme",
           label: "Theme",
-          icon: "palette",
-          keywords: ["themes", "colors"],
-          keys: bound("Super+Ctrl+Shift+Space"),
-          run: (session) => session.open({ kind: "launcher", mode: "themes" }),
+          icon: "\u{f0e0c}",
+          aliases: ["theme", "themes"],
+          run: (context) => context.session.open({ kind: "launcher", mode: "themes" }),
         },
         {
-          id: "appearance.next-theme",
-          label: "Next Theme",
-          icon: "next",
-          keys: bound("Super+Ctrl+Space"),
-          run: (session) => {
-            session.close();
-            nextTheme(session);
-          },
+          id: "appearance.top-bar",
+          label: "Menu Bar",
+          icon: "\u{f035c}",
+          children: [
+            {
+              id: "appearance.top-bar.background",
+              label: "Bar Background",
+              icon: "\u{f00b5}",
+              children: [
+                backdropEntry("opaque", "opaque", "Opaque Bar", "\u{f0764}"),
+                backdropEntry("glass", "glassy", "Glassy Bar", "\u{f00b5}"),
+                backdropEntry("clear", "clear", "Clear Bar", "\u{f0763}"),
+              ],
+            },
+          ],
         },
         {
           id: "appearance.workspace-layout",
           label: "Workspace Layout",
-          icon: "grid",
-          keywords: ["tiling", "windows"],
-          when: (desk) => desk.layout !== null,
-          children: layouts.map((layout) => ({
-            id: `appearance.workspace-layout.${layout}`,
-            label: layoutNames[layout],
-            icon: layoutGlyphs[layout],
-            checked: (desk) => desk.layout === layout,
-            run: (session, _look, desk) => {
-              session.close();
-              desk.setLayout(layout);
-            },
-          })),
+          icon: "\u{f10ac}",
+          when: ({ desk }) => desk.layout !== null,
+          children: [
+            layoutEntry("dwindle", "dwindle", "Tiling", "\u{f14fb}"),
+            layoutEntry("master", "master", "Master", "\u{f0574}"),
+            layoutEntry("scroll", "scrolling", "Scrolling", "\u{f0765}"),
+          ],
         },
       ],
     },
     {
       id: "trigger",
       label: "Trigger",
-      icon: "rocket",
+      icon: "\u{f14de}",
       children: [
+        {
+          id: "trigger.toggle",
+          label: "Toggle",
+          icon: "\u{f050e}",
+          aliases: ["toggle", "toggles"],
+          children: [
+            {
+              id: "trigger.toggle.notifications-on",
+              label: "Notifications On",
+              icon: "\u{f009b}",
+              when: ({ session }) => session.quiet,
+              run: ({ session }) => session.setQuiet(false),
+            },
+            {
+              id: "trigger.toggle.notifications-off",
+              label: "Silence Notifications",
+              icon: "\u{f009b}",
+              when: ({ session }) => !session.quiet,
+              run: ({ session }) => session.setQuiet(true),
+            },
+            {
+              id: "trigger.toggle.nightlight-on",
+              label: "Nightlight On",
+              icon: "\u{f050e}",
+              when: ({ session }) => !session.night.on,
+              run: ({ session }) => session.setNight({ ...session.night, on: true }),
+            },
+            {
+              id: "trigger.toggle.nightlight-off",
+              label: "Nightlight Off",
+              icon: "\u{f050e}",
+              when: ({ session }) => session.night.on,
+              run: ({ session }) => session.setNight({ ...session.night, on: false }),
+            },
+          ],
+        },
+        {
+          id: "trigger.emoji",
+          label: "Emoji",
+          icon: "\u{f118}",
+          aliases: ["emoji", "emojis"],
+          run: (context) => context.session.open({ kind: "emoji" }),
+        },
         {
           id: "trigger.clipboard-history",
           label: "Clipboard History",
-          icon: "clipboard",
-          keywords: ["paste", "copied"],
-          keys: bound("Super+Ctrl+V"),
-          run: (session) => session.open({ kind: "launcher", mode: "clipboard" }),
+          icon: "\u{f0147}",
+          run: (context) => context.session.open({ kind: "launcher", mode: "clipboard" }),
         },
         {
-          id: "trigger.screenshot",
-          label: "Screenshot",
-          icon: "camera",
-          keywords: ["capture", "picture"],
-          keys: bound("Print"),
-          run: takeScreenshot,
+          id: "trigger.capture",
+          label: "Capture",
+          icon: "\u{f030}",
+          aliases: ["capture", "screenshot", "screenrecord", "screen-record", "screenrecording"],
+          children: [
+            { id: "trigger.capture.screenshot", label: "Screenshot", icon: "\u{f030}", run: ({ session }) => takeScreenshot(session) },
+            {
+              id: "trigger.capture.screenrecord.stop",
+              label: "Stop Screenrecording",
+              icon: "\u{f03d}",
+              when: ({ recording }) => recording,
+              run: then(({ session }) => void stopRecording(session)),
+            },
+            {
+              id: "trigger.capture.screenrecord",
+              label: "Screenrecord",
+              icon: "\u{f03d}",
+              when: ({ recording }) => !recording,
+              run: ({ session }) => session.open({ kind: "capture", mode: "recording" }),
+            },
+          ],
         },
         {
           id: "trigger.draw",
           label: "Draw on the Canvas",
-          icon: "pencil",
-          keywords: ["paper", "sketch", "pen", "whiteboard", "annotate"],
-          keys: bound("Super+P"),
-          run: (_session, _look, desk) => desk.togglePaper(),
+          icon: "\u{f03eb}",
+          aliases: ["paper", "sketch", "pen", "whiteboard", "annotate"],
+          run: ({ desk }) => desk.togglePaper(),
         },
       ],
     },
     {
       id: "setup",
       label: "Setup",
-      icon: "cog",
-      keywords: ["settings"],
+      icon: "\u{e615}",
+      aliases: ["settings"],
+      when: withOmarchy,
       children: [
         {
-          id: "setup.audio",
-          label: "Audio",
-          icon: "volumeHigh",
-          keywords: ["sound", "volume"],
-          run: (session, look) => openPopup(session, look, "audio"),
+          id: "setup.security",
+          label: "Security",
+          icon: "\u{eb11}",
+          children: [
+            securityEntry("fingerprint", "Fingerprint", "\u{f0237}", "omarchy-setup-security-fingerprint", shell("omarchy-hw-fingerprint")),
+            securityEntry("fido2", "Fido2", "\u{eb11}", "omarchy-setup-security-fido2"),
+            securityEntry("sshd", "SSHD", "\u{f08c0}", "omarchy-setup-security-sshd"),
+            securityEntry(
+              "ssh-agent",
+              "SSH Agent",
+              "\u{f08c0}",
+              "omarchy-setup-security-ssh-agent",
+              shell("! systemctl --user -q is-enabled gcr-ssh-agent.socket"),
+            ),
+            securityEntry("passwordless-sudo", "Passwordless Sudo", "\u{f07f5}", "omarchy-sudo-passwordless"),
+            securityEntry("passwordless-login", "Passwordless Login", "\u{f09c}", "omarchy-setup-security-passwordless-login"),
+          ],
+        },
+        { id: "setup.git", label: "Git", icon: "\u{f09b}", run: terminal("omarchy-setup-git", "Git") },
+        {
+          id: "setup.network",
+          label: "Network",
+          icon: "\u{f06f3}",
+          aliases: ["network"],
+          children: [
+            {
+              id: "setup.network.dns",
+              label: "DNS",
+              icon: "\u{f01d6}",
+              aliases: ["dns"],
+              children: [
+                dnsEntry("DHCP", "\u{f0a5f}"),
+                dnsEntry("Cloudflare", "\u{f015f}", shell("omarchy-region-global", true)),
+                dnsEntry("Google", "\u{f02ad}", shell("omarchy-region-global", true)),
+                dnsEntry("Custom", "\u{f040}"),
+              ],
+            },
+            { id: "setup.network.hostname", label: "Hostname", icon: "\u{f0322}", run: terminal("omarchy-setup-hostname", "Hostname") },
+          ],
+        },
+      ],
+    },
+    {
+      id: "update",
+      label: "Update",
+      icon: "\u{f021}",
+      aliases: ["restart", "refresh"],
+      when: withOmarchy,
+      children: [
+        { id: "update.omarchy", label: "Omarchy", icon: "\u{e900}", iconFont: markFont, run: terminal("omarchy-update", "Update") },
+        {
+          id: "update.channel",
+          label: "Channel",
+          icon: "\u{f052b}",
+          children: [
+            channelEntry("stable", "Stable", "\u{1f7e2}"),
+            channelEntry("rc", "RC", "\u{1f7e1}"),
+            channelEntry("edge", "Edge", "\u{1f7e0}"),
+            channelEntry("dev", "Dev", "\u{1f534}"),
+          ],
         },
         {
-          id: "setup.wifi",
-          label: "Wifi",
-          icon: "wifi4",
-          keywords: ["network", "internet"],
-          run: (session, look) => openPopup(session, look, "network"),
+          id: "update.hardware",
+          label: "Hardware",
+          icon: "\u{f01c5}",
+          title: "Restart",
+          children: [
+            restartEntry("audio", "Audio", "\u{e638}"),
+            restartEntry("wifi", "Wi-Fi", "\u{f16be}"),
+            restartEntry("bluetooth", "Bluetooth", "\u{f00af}"),
+          ],
         },
-        {
-          id: "setup.bluetooth",
-          label: "Bluetooth",
-          icon: "bluetooth",
-          keywords: ["devices"],
-          run: (session, look) => openPopup(session, look, "bluetooth"),
-        },
+        { id: "update.firmware", label: "Firmware", icon: "\u{ea78}", run: terminal("omarchy-update-firmware", "Firmware") },
+        { id: "update.password", label: "Password", icon: "\u{eb11}", run: terminal("omarchy-drive-password --login", "Password") },
+        { id: "update.time", label: "Time", icon: "\u{e383}", run: terminal("omarchy-update-time", "Time") },
       ],
     },
     {
       id: "learn",
       label: "Learn",
-      icon: "book",
+      icon: "\u{f09d1}",
       children: [
         {
           id: "learn.keybindings",
           label: "Keybindings",
-          icon: "keyboard",
-          keywords: ["hotkeys", "keys", "shortcuts"],
-          keys: bound("Super+K"),
-          run: (session) => session.open({ kind: "hotkeys" }),
+          icon: "\u{f11c}",
+          run: (context) => context.session.open({ kind: "hotkeys" }),
+        },
+        {
+          id: "learn.omarchy",
+          label: "Omarchy",
+          icon: "\u{f405}",
+          when: () => hasCommand("omarchy-launch-manual"),
+          run: then(() => run("omarchy-launch-manual")),
+        },
+        {
+          id: "learn.hyprland",
+          label: "Hyprland",
+          icon: "\u{f359}",
+          run: ({ session }) => openWebApp(session, "https://wiki.hypr.land/"),
+        },
+        {
+          id: "learn.community",
+          label: "Community",
+          icon: "\u{f066f}",
+          when: shell("omarchy-region-global && command -v omarchy-launch-discord-community"),
+          run: then(() => run("omarchy-launch-discord-community")),
         },
       ],
     },
     {
       id: "system",
       label: "System",
-      icon: "power",
-      keywords: ["power"],
+      icon: "\u{f011}",
+      aliases: ["power-menu"],
       children: [
         ...(hasAbout
-          ? [{ id: "system.about", label: "About", icon: "info", keywords: ["fastfetch"], run: showAbout } satisfies Entry]
+          ? [{ id: "system.about", label: "About", icon: "\u{ea74}", aliases: ["about"], run: ({ session }) => showAbout(session) } satisfies Entry]
           : []),
-        { id: "system.lock", label: "Lock", icon: "lock", keywords: ["screen", "password"], keys: bound("Super+Ctrl+L"), run: lockSession },
+        { id: "system.lock", label: "Lock", icon: "\u{f023}", run: then(() => lockSession()) },
+        {
+          id: "system.suspend",
+          label: "Suspend",
+          icon: "\u{f04b2}",
+          when: shell("! omarchy-toggle-enabled suspend-off && ! omarchy-sleep-disabled", true),
+          // As Omarchy's idle daemon does before the machine sleeps, the screen locks first.
+          run: then(() => {
+            lockSession();
+            launch(["systemctl", "suspend"]);
+          }),
+        },
+        {
+          id: "system.hibernate",
+          label: "Hibernate",
+          icon: "\u{f0901}",
+          when: shell("omarchy-hibernation-available && ! omarchy-sleep-disabled"),
+          run: then(() => {
+            lockSession();
+            launch(["systemctl", "hibernate"]);
+          }),
+        },
         {
           id: "system.logout",
           label: "Logout",
-          icon: "logout",
-          keywords: ["exit", "quit"],
-          confirm: true,
-          run: (session) => {
-            session.close();
-            quit();
+          icon: "\u{f0343}",
+          run: asking("Log out? Open applications will close.", "Logout", () => quit()),
+        },
+        {
+          id: "system.reboot",
+          label: "Reboot",
+          icon: "\u{f0709}",
+          run: asking("Reboot the computer?", "Reboot", () => launch(["systemctl", "reboot"])),
+          alt: {
+            id: "system.firmware",
+            label: "Reboot to BIOS",
+            icon: "\u{f061a}",
+            description: "Restart into the UEFI firmware setup",
+            when: shell("[[ -d /sys/firmware/efi ]]"),
+            run: asking("Reboot into the firmware setup?", "Reboot", () => launch(["systemctl", "reboot", "--firmware-setup"])),
           },
+        },
+        {
+          id: "system.shutdown",
+          label: "Shutdown",
+          icon: "\u{f0425}",
+          run: asking("Shut down the computer?", "Shutdown", () => launch(["systemctl", "poweroff"])),
         },
       ],
     },
   ],
 };
 
-/** A row of the menu: an entry, and when it was searched for, the menus it is under. */
-interface MenuRow {
+/** Every entry by id, with its parent, depth under the top and place among its siblings. */
+interface Placed {
   entry: Entry;
-  under: string;
+  parent: string;
+  depth: number;
+  order: number;
 }
 
-/** The entries of ENTRY that have something to act on. */
-const entriesOf = (entry: Entry, desk: DeskActions): readonly Entry[] =>
-  (entry.children ?? []).filter((child) => child.when?.(desk) ?? true);
+const placed = new Map<string, Placed>();
+(function place(entry: Entry, depth: number) {
+  (entry.children ?? []).forEach((child, order) => {
+    placed.set(child.id, { entry: child, parent: entry.id, depth, order });
+    if (child.alt) placed.set(child.alt.id, { entry: child.alt, parent: entry.id, depth, order });
+    place(child, depth + 1);
+  });
+})(root, 0);
 
-const childrenOf = (entry: Entry, desk: DeskActions): MenuRow[] =>
-  entriesOf(entry, desk).map((child) => ({ entry: child, under: "" }));
+/** The menus an entry opens, by id; each a submenu someone can step into. */
+const menus = new Map<string, Entry>([["root", root], ...[...placed].filter(([, at]) => at.entry.children).map(([id, at]) => [id, at.entry] as const)]);
 
-/** Everything under ENTRY that matches QUERY, best first; submenus too, so a search can step into one. */
-function search(entry: Entry, query: string, desk: DeskActions): MenuRow[] {
-  const found: { row: MenuRow; score: number }[] = [];
-  const visit = (parent: Entry, trail: readonly string[]) => {
-    for (const child of entriesOf(parent, desk)) {
-      const points = score(query, child.label, child.keywords);
-      if (points > 0) found.push({ row: { entry: child, under: trail.join(" › ") }, score: points });
-      visit(child, [...trail, child.label]);
-    }
-  };
-  visit(entry, []);
-  return found.sort((a, b) => b.score - a.score).map((each) => each.row);
+/** The submenus from the top down to ID, for opening the menu at a route (Super+Escape: "system"). */
+function routeTo(id: string): string[] {
+  const way: string[] = [];
+  for (let at = placed.get(id); at && menus.has(at.entry.id); at = placed.get(at.parent)) way.unshift(at.entry.id);
+  return way;
 }
 
-const rowKey = (row: MenuRow) => row.entry.id;
+/** Menus that open at a route of their own, as Omarchy's keys open them. */
+export const menuRoutes = ["system", "trigger.capture", "trigger.toggle", "learn"] as const;
 
-/** The card's width, at font size 12: the longest entry and its keys, with room between them. */
-const menuWidth = 340;
-
-/** How long a level that is left takes to fade before the next one starts to show, in seconds. */
-const handOver = 0.08;
-
-/** How long an entry waits for its second Return before it stands down. */
-const armedFor = 4000;
-
-/** An icon that ends a row, the right of its ink where a row's keys end. */
-function EndIcon({ icon, color }: { icon: GlyphName; color: string }) {
-  const look = useLook();
-  const size = look.px(14);
-  const blank = Math.floor((Math.round(size * 1.25) - inkWidth(glyph[icon]) * size) / 2);
-  return <Icon icon={icon} color={color} marginRight={-blank} flexShrink={0} />;
+/** Opens the menu, at ROUTE if given: a submenu's id, e.g. "system". */
+export function openMenu(session: SessionValue, route?: string): void {
+  session.toggle(route ? { kind: "menu", route } : { kind: "menu" });
 }
 
-interface MenuRowProps {
-  row: MenuRow;
-  selected: boolean;
-  /** It was asked for and waits for a second Return. */
-  armed: boolean;
-  /** It is the one of its menu in effect. */
-  checked: boolean;
+// ---------------------------------------------------------------- search
+
+const token = (value: string) => value.replace(/[._-]+/g, " ");
+const leafOf = (id: string) => id.split(".").pop() ?? id;
+
+/** What a search reads as an entry's names: its label, the last part of its id, its other names. */
+function nameText(entry: Entry): string {
+  return [entry.label, token(leafOf(entry.id)), ...(entry.aliases ?? []).map(token)].join(" ").toLowerCase();
+}
+
+const words = (text: string) => text.toLowerCase().split(/\s+/);
+
+/** Whether every word of QUERY is in the entry's names, or is a whole word of its description. */
+function matches(entry: Entry, query: string): boolean {
+  const names = nameText(entry);
+  const described = words(entry.description ?? "");
+  return words(query.trim()).every((term) => !term || names.includes(term) || described.includes(term));
 }
 
 /**
- * A row: what it is, and at its end what Return does with it. A submenu shows
- * the way in, an entry the keys that do the same without the menu; an entry
- * found by a search shows the menus it is under instead.
+ * Omarchy's search score (MenuModel.js searchScore), lower first: the exact
+ * label (2 at the top level), an application's whole word, a label's prefix,
+ * an application's word prefix, the label containing it, a name containing
+ * it, the description; applications 5 better within their tier. Ties go to
+ * the shallower entry, then a submenu before an action, then menu order.
  */
-function MenuRowView({ row, selected, armed, checked }: MenuRowProps) {
-  const look = useLook();
-  const inks = useInks();
-  const ink = useInkMotion();
-  const { entry } = row;
-  const tone = armed ? "red" : selected ? "accent" : "text";
-  const keys = armed ? "Return" : row.under === "" ? entry.keys : undefined;
-  return (
-    <>
-      <Icon icon={entry.icon} tone={tone} flexShrink={0} transition={{ color: ink }} />
-      <Label tone={tone} flexShrink={0} transition={{ color: ink }}>
-        {armed ? `${entry.label}?` : entry.label}
-      </Label>
-      {row.under !== "" && !armed && (
-        <Label role="small" color={inks.note} flexShrink={1}>
-          {row.under}
-        </Label>
-      )}
-      <Box flexGrow={1} />
-      {checked && <EndIcon icon="check" color={inks.hint} />}
-      {keys !== undefined && !look.touch && <Keys keys={keys} color={inks.note} />}
-      {entry.children && <EndIcon icon="chevronRight" color={inks.hint} />}
-    </>
-  );
+function scoreOf(entry: Entry, at: Placed, query: string): number {
+  const needle = query.trim().toLowerCase();
+  const label = entry.label.toLowerCase();
+  const app = entry.application !== undefined;
+  let score = 80;
+  if (label === needle) score = at.parent === "root" ? 2 : 0;
+  else if (app && label.split(/\s+/).includes(needle)) score = 0;
+  else if (label.startsWith(needle)) score = 10;
+  else if (app && label.split(/\s+/).some((word) => word.startsWith(needle))) score = 12;
+  else if (label.includes(needle)) score = 30;
+  else if (nameText(entry).includes(needle)) score = 40;
+  else if (words(needle).every((term) => words(entry.description ?? "").includes(term))) score = 60;
+  if (app) score -= 5;
+  return score * 10_000_000 + at.depth * 100_000 + (entry.children ? 0 : 50_000) + at.order;
 }
+
+/** The labels of the menus above ID, " › " between them: the line under a row a search found. */
+function pathOf(id: string): string {
+  const labels: string[] = [];
+  for (let at = placed.get(placed.get(id)?.parent ?? ""); at; at = placed.get(at.parent)) labels.unshift(at.entry.label);
+  return labels.join(" › ");
+}
+
+/** A row of the menu: an entry, the line under it, and whether it was found deeper than the menu open. */
+interface MenuRow {
+  entry: Entry;
+  detail: string;
+  deeper: boolean;
+}
+
+// ---------------------------------------------------------------- the card
 
 export function Menu() {
   const { surface } = useSession();
-  return <OverlayLayer>{surface?.kind === "menu" && <MenuCard />}</OverlayLayer>;
+  const open = surface?.kind === "menu";
+  // The route it opened at, kept while it leaves: another route is another card.
+  const route = useRef<string | undefined>(undefined);
+  if (open) route.current = surface.route;
+  return (
+    <OverlayLayer>
+      <Presence open={open}>
+        <MenuCard key={`menu:${route.current ?? ""}`} route={route.current} />
+      </Presence>
+    </OverlayLayer>
+  );
 }
 
-function MenuCard() {
+/** How long a menu that is left takes to fade before the next one starts to show, in seconds. */
+const handOver = 0.06;
+
+function MenuCard({ route }: { route?: string }) {
   const session = useSession();
   const look = useLook();
-  const inks = useInks();
   const desk = useDeskActions();
+  const confirm = useConfirm();
+  const modifiers = useModifiers();
+  const installed = useInstalled();
+  const capture = useCapture();
+  const rememberLaunch = useRememberLaunch();
+  const [backdrop, setBackdrop] = usePersistentState<string>("omarchy.bar.backdrop", "glass");
+  const m = metrics(look);
+  const context: Context = {
+    session,
+    look,
+    desk,
+    confirm,
+    backdrop,
+    setBackdrop,
+    recording: capture.recording !== null,
+  };
+
+  // The shell's answers come in the background; each one that changed draws the menu again.
+  const [answers, redraw] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => {
+    const stop = onAnswers(redraw);
+    refresh(conditions);
+    return stop;
+  }, []);
+
   // The submenus stepped into, and how many of them deep the open one is: going
   // back leaves the deeper ones where they are, off to the side, so they slide
   // back out as they slid in.
-  const [trail, setTrail] = useState<readonly Entry[]>([]);
-  const [depth, setDepth] = useState(0);
+  const [trail, setTrail] = useState<readonly string[]>(() => (route ? routeTo(route) : []));
+  const [depth, setDepth] = useState(trail.length);
   // The selected row of each level, by depth; the search has its own.
-  const [selections, setSelections] = useState<readonly number[]>([0]);
+  const [selections, setSelections] = useState<readonly number[]>(() => trail.map(() => 0).concat(0));
   const [query, setQuery] = useState("");
   const [found, setFound] = useState(0);
-  // The entry that asked before running, by id, while it waits for its answer.
-  const [armed, setArmed] = useState<string | null>(null);
-  useEffect(() => {
-    if (armed === null) return;
-    const timer = setTimeout(() => setArmed(null), armedFor);
-    return () => clearTimeout(timer);
-  }, [armed]);
-  const renderRow = useCallback(
-    (row: MenuRow, selected: boolean) => (
-      <MenuRowView
-        row={row}
-        selected={selected}
-        armed={row.entry.id === armed}
-        checked={row.entry.checked?.(desk) ?? false}
-      />
-    ),
-    [armed, desk.layout],
+  const alt = modifiers.includes("alt");
+
+  const visible = (entry: Entry) => entry.when?.(context) ?? true;
+  /** The rows of menu ID as it stands, Alt's stand-ins in place. */
+  const childrenOf = (id: string): MenuRow[] =>
+    (menus.get(id)?.children ?? [])
+      .map((entry) => (alt && entry.alt && visible(entry.alt) ? entry.alt : entry))
+      .filter(visible)
+      .map((entry) => ({ entry, detail: "", deeper: false }));
+
+  const apps = useMemo<Entry[]>(
+    () =>
+      installed.map((application) => ({
+        id: `apps.${application.id}`,
+        label: application.name,
+        icon: "",
+        description: application.detail,
+        aliases: application.detail ? [application.detail] : [],
+        application,
+      })),
+    [installed],
   );
 
-  const levels = [root, ...trail];
+  /** Everything under menu ID that matches QUERY: this menu's matches first, then the deeper ones. */
+  const search = (id: string): MenuRow[] => {
+    const current: { row: MenuRow; score: number }[] = [];
+    const deeper: { row: MenuRow; score: number }[] = [];
+    const visit = (menu: Entry) => {
+      for (const child of menu.children ?? []) {
+        if (!visible(child)) continue;
+        const at = placed.get(child.id)!;
+        if (matches(child, query)) {
+          const row = { entry: child, detail: pathOf(child.id), deeper: menu.id !== id };
+          (menu.id === id ? current : deeper).push({ row, score: scoreOf(child, at, query) });
+        }
+        if (child.alt && visible(child.alt) && matches(child.alt, query)) {
+          const row = { entry: child.alt, detail: pathOf(child.alt.id), deeper: menu.id !== id };
+          (menu.id === id ? current : deeper).push({ row, score: scoreOf(child.alt, placed.get(child.alt.id)!, query) });
+        }
+        if (child.children) visit(child);
+      }
+      // The applications are under Apps, at the top.
+      if (menu.id === "root") {
+        const at: Placed = { entry: menu, parent: "apps", depth: 1, order: 0 };
+        for (const app of apps) {
+          if (!matches(app, query)) continue;
+          const row = { entry: app, detail: "Apps", deeper: id === "root" };
+          (id === "root" ? deeper : current).push({ row, score: scoreOf(app, at, query) });
+        }
+      }
+    };
+    visit(menus.get(id)!);
+    const order = (a: { row: MenuRow; score: number }, b: { row: MenuRow; score: number }) =>
+      a.score - b.score || a.row.detail.localeCompare(b.row.detail);
+    const here = current.sort(order).map((each) => ({ ...each.row, deeper: false }));
+    const below = deeper.sort(order).map((each) => each.row);
+    return [...here, ...below];
+  };
+
+  const appImages = useMemo(() => installed.flatMap((application) => application.image ?? []), [installed]);
+  const levels = ["root", ...trail];
   const open = levels[depth]!;
   const searching = query.trim() !== "";
-  const rows = searching ? search(open, query, desk) : childrenOf(open, desk);
-  const selected = Math.min(searching ? found : (selections[depth] ?? 0), rows.length - 1);
+  const rows = searching ? search(open) : childrenOf(open);
+  const selected = rows.length === 0 ? -1 : Math.min(searching ? found : (selections[depth] ?? 0), rows.length - 1);
 
-  const row = rowHeight(look);
-  const above = cardChrome(look) + fieldHeight(look) + fieldGap(look);
-  const frame = useOverlayFrame(menuWidth);
-  const fit = Math.max(1, Math.floor((frame.maxHeight - above) / row));
-  const inner = frame.width - 2 * look.size.popupPad;
+  const layoutOf = (list: readonly MenuRow[]) => {
+    const divider = list.findIndex((row) => row.deeper);
+    return layoutRows(
+      list.map((row) => (row.detail !== "" ? m.detailRow : m.row)),
+      divider > 0 ? divider : -1,
+      m,
+    );
+  };
+  const layout = layoutOf(rows);
+  const wide = menus.get(open)?.wide ?? false;
+  const { frame, list, freeze } = useListFrame(wide ? 520 : 300, cardChrome(look), (available) =>
+    rows.length === 0 ? emptyHeight(look) : foldHeight(layout, available, m),
+  );
+  const inner = frame.width - 2 * m.pad;
   // Levels lie one over the other, each a short step to the side of the open
   // one: going in or back, one steps aside as it goes and the other arrives
   // once it has all but gone, so two levels are never read at once and nothing
   // travels far enough to be cut at the card's edge.
   const step = look.px(16);
-  const arrive = { ...look.motion.popup, delay: handOver };
+  const arrive = tween(0.16, easeOut, { delay: handOver });
 
   const select = (index: number) => {
-    setArmed(null);
     if (searching) setFound(index);
     else setSelections((all) => all.map((each, at) => (at === depth ? index : each)));
   };
 
-  const activate = (index: number) => {
-    const entry = rows[index]?.entry;
-    if (!entry) return;
-    if (!entry.children) {
-      if (entry.confirm && armed !== entry.id) setArmed(entry.id);
-      else entry.run?.(session, look, desk);
-      return;
-    }
-    setArmed(null);
-    // Into a submenu: from a search, by the way that leads to it.
-    const way = searching ? wayTo(open, entry, desk) : [entry];
+  const enter = (way: readonly string[]) => {
+    freeze();
     setTrail([...trail.slice(0, depth), ...way]);
     setSelections([...selections.slice(0, depth + 1), ...way.map(() => 0)]);
     setDepth(depth + way.length);
@@ -384,119 +746,136 @@ function MenuCard() {
     setFound(0);
   };
 
+  const activate = (index: number) => {
+    const row = rows[index];
+    if (!row) return;
+    const { entry } = row;
+    if (entry.application) {
+      rememberLaunch(entry.application.id);
+      launchApplication(entry.application.id);
+      session.close();
+      return;
+    }
+    if (!entry.children) {
+      entry.run?.(context);
+      return;
+    }
+    // Into a submenu: from a search, by the way that leads to it.
+    enter(searching ? routeTo(entry.id).slice(depth) : [entry.id]);
+  };
+
   const back = () => {
-    setArmed(null);
-    if (depth > 0) setDepth(depth - 1);
+    if (depth === 0) return;
+    freeze();
+    setDepth(depth - 1);
+    setQuery("");
+    setFound(0);
   };
 
   const key = (event: StageKeyEvent) => {
-    const meaning = listKey(event);
-    // Anything but Return is a no to the entry that asked; a modifier going down is not an answer yet.
-    if (meaning?.kind !== "activate" && !isModifier(event.key)) setArmed(null);
-    if (!searching) {
-      if (event.key === "Left" || event.key === "BackSpace") {
-        back();
-        return true;
-      }
-      if (event.key === "Right") {
-        // Right goes into a submenu and no further: it never runs an entry.
-        if (rows[selected]?.entry.children) activate(selected);
-        return true;
-      }
+    if (confirm.key(event)) return true;
+    const reading = event.modifiers.includes("control") || event.modifiers.includes("alt") || event.modifiers.includes("logo");
+    if (!reading && query === "" && (event.key === "Left" || event.key === "KP_Left" || event.key === "BackSpace")) {
+      back();
+      return true;
     }
+    if (!reading && (event.key === "Right" || event.key === "KP_Right")) {
+      activate(selected);
+      return true;
+    }
+    const meaning = listKey(event);
     if (!meaning) return false;
-    const next = movedBy(meaning, selected, rows.length, fit);
+    const next = movedBy(meaning, Math.max(0, selected), rows.length);
     if (next === null) activate(selected);
-    else if (next !== selected && rows.length > 0) select(next);
+    else if (rows.length > 0) select(next);
     return true;
   };
 
-  const shown = Math.max(1, Math.min(fit, rows.length));
-  // Rows a search removed are gone at once, and the card is shorter at once;
-  // between levels the height eases while one level fades into the other.
-  const before = useRef({ shown, depth });
-  const shrank = shown < before.current.shown && depth === before.current.depth;
-  useEffect(() => {
-    before.current = { shown, depth };
-  });
-  const title = levels
-    .slice(1, depth + 1)
-    .map((entry) => entry.label)
-    .join(" › ");
+  const renderRow = useCallback(
+    (row: MenuRow, isSelected: boolean) => {
+      const { entry } = row;
+      const checked = entry.checked?.(context) ?? false;
+      return (
+        <ListRow
+          icon={entry.application ? (entry.application.image ? undefined : glyph.apps) : entry.icon}
+          iconFont={entry.iconFont}
+          image={entry.application ? entry.application.image : undefined}
+          label={checked ? `${entry.label} ✓` : entry.label}
+          detail={row.detail}
+          selected={isSelected}
+          submenu={entry.children !== undefined}
+        />
+      );
+    },
+    [backdrop, desk.layout, look, answers],
+  );
 
+  const title = menus.get(open);
   return (
-    <Overlay frame={frame} onClose={session.close} onSecondaryPress={back} snap={shrank}>
+    <Overlay frame={frame} onClose={session.close} onSecondaryPress={back} over={confirm.view(frame)}>
       <Field
-        icon={depth > 0 ? "arrowLeft" : "omarchy"}
-        onIconPress={depth > 0 ? back : undefined}
         value={query}
         onChange={(text) => {
+          freeze();
           setQuery(text);
           setFound(0);
-          setArmed(null);
         }}
-        placeholder={depth > 0 ? `${title}…` : "Menu…"}
+        placeholder={`${depth === 0 ? "Go" : (title?.title ?? title?.label ?? "")}…`}
         onKey={key}
+        onClose={session.close}
+        onBack={depth > 0 ? back : undefined}
         onTab={(by) => {
-          const next = movedBy({ kind: "move", by, wrap: true }, selected, rows.length, fit);
-          if (next !== null && next !== selected && rows.length > 0) select(next);
+          if (rows.length > 0) select(movedBy({ kind: "move", by }, Math.max(0, selected), rows.length)!);
         }}
       />
-      <Box height={fieldGap(look)} flexShrink={0} />
-      <Box
-        width={inner}
-        height={shown * row}
-        flexShrink={0}
-        clip
-        transition={shrank ? instant : { default: look.motion.layout }}
-      >
+      <Box height={m.headerGap} flexShrink={0} />
+      <Box width={inner} height={list} flexShrink={0} clip transition={{ default: overlayMotion.resize }}>
         {levels.map((level, at) => {
           const active = at === depth;
-          const list = active ? rows : childrenOf(level, desk);
+          const shown = active ? rows : childrenOf(level);
+          const pick = active ? selected : Math.min(selections[at] ?? 0, shown.length - 1);
           return (
             <Group
-              key={level.id}
+              key={level}
               position="absolute"
               x={Math.sign(at - depth) * step}
               y={0}
               opacity={active ? 1 : 0}
+              interactive={active}
               // A submenu first shown arrives like one come back to; the top level comes with the card.
               initial={at > 0 ? { opacity: 0, x: step } : undefined}
-              transition={{ default: look.motion.layout, opacity: active ? arrive : look.motion.quick }}
+              transition={{ default: overlayMotion.resize, opacity: active ? arrive : overlayMotion.leave }}
             >
-              {list.length > 0 ? (
+              {shown.length > 0 ? (
                 <PickList
-                  items={list}
+                  items={shown}
                   keyOf={rowKey}
                   renderRow={renderRow}
-                  selected={active ? selected : Math.min(selections[at] ?? 0, list.length - 1)}
+                  layout={active ? layout : layoutOf(shown)}
+                  selected={pick}
                   onSelect={select}
                   onActivate={activate}
                   onSecondaryPress={back}
                   width={inner}
-                  rows={fit}
+                  height={active ? list : Math.min(list, layoutOf(shown).total)}
                   resetKey={active ? query : ""}
                   inert={!active}
                 />
               ) : (
-                <Box x={0} y={0} width={inner} height={row} flexDirection="row" alignItems="center" paddingX={look.size.rowPadX}>
-                  <Label color={inks.note} flexShrink={1}>{`Nothing here matches “${query.trim()}”`}</Label>
-                </Box>
+                <EmptyState
+                  text={searching ? `No matches for “${query.trim()}”` : "Nothing here yet"}
+                  width={inner}
+                  height={active ? list : emptyHeight(look)}
+                />
               )}
             </Group>
           );
         })}
       </Box>
+      {/* The applications' icons, read as the menu opens, so that a search shows them at once. */}
+      <Held sources={appImages} />
     </Overlay>
   );
 }
 
-/** The submenus from FROM down to and including TARGET. */
-function wayTo(from: Entry, target: Entry, desk: DeskActions): Entry[] {
-  for (const child of entriesOf(from, desk)) {
-    if (child === target) return [child];
-    const deeper = wayTo(child, target, desk);
-    if (deeper.length > 0) return [child, ...deeper];
-  }
-  return [];
-}
+const rowKey = (row: MenuRow) => row.entry.id;

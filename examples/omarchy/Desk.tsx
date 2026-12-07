@@ -9,59 +9,55 @@
  * that is not like the others, the canvas, is Canvas.tsx.
  */
 
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Camera,
-  dwindle,
   focus,
   Group,
   Image,
   instant,
-  masterStack,
-  moveCamera,
   Rect,
   scale,
   Text,
+  translate,
   Window,
   type Animation,
   type Rectangle,
   type StageDragEvent,
 } from "proscenium";
 import type { HyprAction, HyprState } from "../hypr/state.js";
-import { workspaceWindows } from "../hypr/tiling.js";
+import { tileWorkspace, workspaceWindows } from "../hypr/tiling.js";
 import { boxAt, type Direction } from "../lib/geometry.js";
-import { moved, roomCamera, roomGap, type Size } from "../meta/geometry.js";
+import { moved, roomGap, type Size } from "../meta/geometry.js";
 import { MetaProvider, useMeta } from "../meta/MetaProvider.js";
 import { hyprWorkspace, type World } from "../meta/worlds.js";
 import { workspaceFocus } from "../niri/model.js";
 import type { NiriAction } from "../niri/state.js";
-import logoPath from "./assets/logo.svg?url";
+import { backgroundAfter, backgroundFailed, backgroundRead, backgroundsOf, currentLayers, subscribeLayers, wantBackground, wipe, wipeMotion } from "./backgrounds.js";
 import { CanvasProvider, canvasZoom, useCanvas } from "./Canvas.js";
 import { config } from "./config.js";
 import { cancelGrouping, shownBoxes } from "./Grouping.js";
 import { Ground } from "./Ground.js";
+import { resolveRules, windowAlpha, windowRule } from "./rules.js";
 import { followView, fullscreenOf, layoutOf, nextLayout, scrollLayout, stripOf, useSetLayout, type Layout } from "./layouts.js";
 import { useSession } from "./session.js";
 import { chosenEffects, effectSpeed, shaderError, windowEffects } from "./effects.js";
-import { flightAt, useLook } from "./style.js";
+import { workspaceGoing } from "./shaders.js";
+import { useLook } from "./style.js";
+import { Changes, useChange, type Going } from "./Transitions.js";
 
-const assets = dirname(logoPath);
-
-/** A theme's wallpaper, if scripts/fetch-omarchy has fetched it. */
-function wallpaperOf(theme: string): string | null {
-  for (const suffix of [".webp", ".jpg", ".png"]) {
-    const path = join(assets, "backgrounds", theme + suffix);
-    if (existsSync(path)) return path;
-  }
-  return null;
+/** A theme's backgrounds, in the order Omarchy offers them: the user's own, then the theme's (backgrounds.ts). */
+function wallpaperOf(theme: string): readonly string[] {
+  return backgroundsOf(theme);
 }
 
 /** Workspaces to a row where the desk lays them out. */
 const columns = 3;
 
-/** Where workspace INDEX (from 0) sits: a grid, so going to the next one slides sideways, a row on down. */
+/**
+ * Where workspace INDEX (from 0) sits: a grid, edge to edge, so going to the next one slides sideways, a row
+ * on down, and the screen on the way is always some workspace.
+ */
 export function gridSpot(index: number, size: Size): { x: number; y: number } {
   const gap = roomGap(size);
   return { x: (index % columns) * (size.width + gap), y: Math.floor(index / columns) * (size.height + gap) };
@@ -84,7 +80,7 @@ export interface Workspaces {
   canvas: boolean;
   /** Goes to workspace NUMBER, making workspaces up to it if there are fewer. */
   go: (number: number) => void;
-  /** Goes BY workspaces on from the one on screen, round again past the ends. */
+  /** Goes BY workspaces on from the one on screen, over those with windows, round again past the ends. */
   step: (by: number) => void;
   /** Out to the canvas, or back to the workspace last on screen. */
   toggleCanvas: () => void;
@@ -99,8 +95,10 @@ export interface Workspaces {
   /** The tiled windows of the workspace on screen, in the order a phone pages them; and the focused window. */
   pages: readonly number[];
   focused: number | null;
-  /** The id of workspace NUMBER, making the next one if NUMBER is past the last; null further out. */
+  /** The id of workspace NUMBER (1 to 10), making the workspaces up to it if there are fewer. */
   ensure: (number: number) => number | null;
+  /** Goes back to the workspace on screen before this one (Omarchy's former workspace). */
+  former: () => void;
 }
 
 /** What the bar and the keys need to know about workspaces. */
@@ -124,10 +122,12 @@ export function useWorkspaces(): Workspaces {
   function ensure(number: number): number | null {
     const room = rooms[number - 1];
     if (room) return room.id;
-    // Past the last workspace only the next one appears, in the next place of the grid: numbers never skip.
-    if (number < 1 || number > rooms.length + 1) return null;
-    const spot = gridSpot(rooms.length, size);
-    return meta.addRoom(spot.x, spot.y);
+    // Past the last workspace the ones up to it appear, in the next places of the grid: numbers never skip.
+    if (number < 1 || number > maxWorkspaces) return null;
+    for (let index = rooms.length; index < number; index++) {
+      meta.dispatch({ type: "addRoom", ...gridSpot(index, size), size });
+    }
+    return meta.state.nextRoom + (number - rooms.length - 1);
   }
 
   function go(number: number) {
@@ -143,9 +143,15 @@ export function useWorkspaces(): Workspaces {
     ensure,
     go,
     step(by) {
-      const at = list.findIndex((each) => each.active);
-      if (at < 0 || list.length < 2) return;
-      go(((((at + by) % list.length) + list.length) % list.length) + 1);
+      // As Hyprland's m+1: the workspaces that exist there, those with windows and the one on screen.
+      const stops = list.filter((each) => each.active || each.windows > 0);
+      const at = stops.findIndex((each) => each.active);
+      if (at < 0 || stops.length < 2) return;
+      go(stops[(((at + by) % stops.length) + stops.length) % stops.length]!.number);
+    },
+    former() {
+      const room = meta.state.previous;
+      if (room != null && rooms.some((each) => each.id === room)) meta.enter(room);
     },
     toggleCanvas: canvas.toggle,
     title: focused !== null ? (windows.get(focused)?.title ?? null) : null,
@@ -156,6 +162,9 @@ export function useWorkspaces(): Workspaces {
     fullscreen: screenFull !== null && meta.present.has(screenFull),
   };
 }
+
+/** Omarchy's workspaces 1 to 10, Super+1 to Super+0. */
+const maxWorkspaces = 10;
 
 /** The windows a phone pages through: the tiles in order, or for a strip each column's shown window. */
 function pagesOf(world: World, present: ReadonlySet<number>): number[] {
@@ -183,7 +192,8 @@ function Arrange() {
       }
       dispatch({ type: "enter", output: focusOutput.name, room: state.rooms[0]!.id });
     } else if (laidOut.current !== key) {
-      // Rooms are the screen's size; a new size (a phone took over) would leave them overlapping or far apart.
+      // Rooms are the screen's size; a new size (a phone took over) would leave them overlapping or far apart,
+      // and a session saved while they lay apart, with ground between them, finds them off the grid.
       // Each room is first set aside, far out, so none is pushed off the grid by one that has yet to move.
       const far = 1e6;
       const misplaced = rooms.some((room, index) => {
@@ -201,11 +211,13 @@ function Arrange() {
     laidOut.current = key;
   }, [size.width, size.height, focusOutput?.name]);
 
-  // Workspaces past the first few go once they are empty and off screen, so the numbers do not fill with empties.
+  // Workspaces past the first few go once they are empty and off screen, so the numbers do not fill with empties:
+  // the last ones, so that a workspace kept for its windows keeps its number, as on Hyprland.
   const shownRooms = meta.outputs.map((output) => meta.enteredRoom(output));
-  const emptyKey = rooms
-    .slice(config.workspaces)
-    .filter(({ id }) => meta.windowsOf(id).length === 0 && !shownRooms.includes(id))
+  const extra = rooms.slice(config.workspaces);
+  const lastKept = extra.findLastIndex(({ id }) => meta.windowsOf(id).length > 0 || shownRooms.includes(id));
+  const emptyKey = extra
+    .slice(lastKept + 1)
     .map(({ id }) => id)
     .join();
   useEffect(() => {
@@ -219,10 +231,11 @@ function Arrange() {
 /** Workspaces and the canvas, their state and their keys' sense of direction, for everything below. */
 export function Desk({ children }: { children: ReactNode }) {
   return (
-    <MetaProvider>
+    // The workspaces lie edge to edge, so a slide is one surface going by, with no ground between them.
+    <MetaProvider gap={0} tiling={{ gap: config.gapsIn * 2, outer: config.gapsOut }} rules={windowRule}>
       <CanvasProvider>
         <Arrange />
-        {children}
+        <Changes>{children}</Changes>
       </CanvasProvider>
     </MetaProvider>
   );
@@ -231,84 +244,71 @@ export function Desk({ children }: { children: ReactNode }) {
 /**
  * The camera, and the ground under everything. On a workspace the camera holds
  * it at 100%; on the canvas it starts from the view the canvas was left with
- * and then pans and zooms freely.
+ * and then pans and zooms freely. Where it goes, and how, is the change under
+ * way (Transitions.tsx): declared here, it moves in the same commit as what
+ * comes into sight for it.
  */
 export function DeskCamera() {
-  const meta = useMeta();
-  const look = useLook();
+  const { outputs } = useMeta();
   const canvas = useCanvas();
-  const { size, outputs, enteredRoom, rectOf } = meta;
+  const { camera, transition } = useChange();
   const output = outputs[0];
-  const room = output ? enteredRoom(output) : null;
-  const onCanvas = canvas.on;
-  const rect = room === null || room === canvas.room ? null : rectOf(room);
-  const { offset } = canvas;
-  const starting = useRef(true);
-
-  useEffect(() => {
-    if (!output) return;
-    const first = starting.current;
-    starting.current = false;
-    if (rect) moveCamera(roomCamera({ ...rect, x: rect.x + offset.x, y: rect.y + offset.y }, output), { output: output.name });
-    // A reload of the world finds the canvas as it was looked at: nothing flies.
-    else if (onCanvas) moveCamera(canvas.entering(), { output: output.name, transition: first ? instant : undefined });
-  }, [room, onCanvas, rect?.x, rect?.y, offset.x, offset.y, size.width, size.height, output?.width, output?.height]);
-
   if (!output) return null;
   return (
     <>
-      <Camera output={output.name} minZoom={canvasZoom.min} maxZoom={canvasZoom.max} transition={flightAt(look, effectSpeed(config))} />
-      <Ground canvas={onCanvas} onPointerDown={() => cancelGrouping()} />
+      <Camera
+        output={output.name}
+        x={camera?.x}
+        y={camera?.y}
+        zoom={camera?.zoom}
+        minZoom={canvasZoom.min}
+        maxZoom={canvasZoom.max}
+        transition={transition}
+      />
+      <Ground canvas={canvas.on} onPointerDown={() => cancelGrouping()} />
     </>
   );
 }
 
 /**
- * A workspace's wallpaper: the theme's picture, or without one the Omarchy mark
- * on the theme's background, as Omarchy draws for a theme that ships none. On a
- * theme change the new picture fades in over the last, which stays whole under
- * it, so nothing of the background shows through on the way, and it waits for
- * the picture to be read, so it starts from nothing and not part of the way in.
- * NAME tells the workspaces' pictures apart, so each carries on as it was across
- * a reload.
+ * A workspace's wallpaper: the theme's background (backgrounds.ts), or without
+ * one the Omarchy mark on the theme's background, as Omarchy draws for a theme
+ * that ships none. Every workspace draws the same stack of pictures: a new one
+ * opens over the last from a slanted line through the middle (`wipe`), once it
+ * has been read, on all of them in the same frame, and what it covers goes only
+ * once it is covered. The theme's next picture is read ahead, drawn a pixel
+ * wide and wholly clear, so the next change has nothing to wait for. NAME tells
+ * the workspaces' pictures apart, so each carries on as it was across a reload.
  */
 const Wallpaper = memo(function Wallpaper({ name, width, height, radius }: { name: string; width: number; height: number; radius: number }) {
-  const { theme } = useSession();
+  const { theme, background } = useSession();
   const look = useLook();
-  const src = useMemo(() => wallpaperOf(theme.id), [theme.id]);
-  const shown = useRef(src);
-  const under = useRef<string | null>(null);
-  if (shown.current !== src) {
-    under.current = shown.current;
-    shown.current = src;
-  }
-  // The picture that is read and may show. One that never reports is shown all the same.
-  const [ready, setReady] = useState(src);
-  useEffect(() => {
-    if (!src || ready === src) return;
-    const timer = setTimeout(() => setReady(src), 500);
-    return () => clearTimeout(timer);
-  }, [src, ready]);
+  useEffect(() => wantBackground(background), [background]);
+  const layers = useSyncExternalStore(subscribeLayers, currentLayers);
+  const list = wallpaperOf(theme.id);
+  const ahead = list.length > 1 ? backgroundAfter(theme.id, background) : null;
   const mark = Math.round(Math.min(width, height) * 0.22);
-  const picture = { fit: "cover", width, height, radius, transition: { opacity: look.motion.theme } } as const;
   return (
     <Group interactive={false}>
       <Rect width={width} height={height} radius={radius} fill={look.color.background} transition={{ fill: look.motion.theme }} />
-      {under.current && src ? (
-        <Image key={`under:${under.current}`} layoutId={`wallpaper:${name}:${under.current}`} src={under.current} {...picture} />
-      ) : null}
-      {src ? (
+      {layers.map((layer, index) => (
         <Image
-          key={`over:${src}`}
-          layoutId={`wallpaper:${name}:${src}`}
-          src={src}
-          {...picture}
-          opacity={ready === src ? 1 : 0}
-          onLoad={() => setReady(src)}
-          initial={{ opacity: 0 }}
-          exit={{ opacity: 0 }}
+          key={layer.serial}
+          layoutId={index === 0 ? `wallpaper:${name}:${layer.src}` : undefined}
+          src={layer.src}
+          fit="cover"
+          width={width}
+          height={height}
+          radius={radius}
+          shaders={[{ id: "wipe", shader: wipe, uniforms: { closed: layer.open ? 0 : 1 }, transition: wipeMotion }]}
+          onLoad={() => backgroundRead(layer.src)}
+          onError={() => backgroundFailed(layer.src)}
         />
-      ) : (
+      ))}
+      {ahead && !layers.some((layer) => layer.src === ahead) && (
+        <Image key={`ahead:${ahead}`} src={ahead} fit="cover" width={1} height={1} shaders={[{ id: "wipe", shader: wipe, uniforms: { closed: 1 } }]} />
+      )}
+      {!background && (
         <Text
           key="mark"
           x={0}
@@ -320,7 +320,7 @@ const Wallpaper = memo(function Wallpaper({ name, width, height, radius }: { nam
           color={look.color.accent}
           transition={{ color: look.motion.theme }}
         >
-          {""}
+          {"\ue900"}
         </Text>
       )}
     </Group>
@@ -367,9 +367,21 @@ interface TileProps {
   shown: boolean;
   /** Whether it comes or goes with the canvas, fading as the camera moves, rather than sliding in or out of sight. */
   fading: boolean;
+  /** Whether it takes the pointer: its workspace is the one on screen, not one passing by or a picture of one going. */
+  live: boolean;
   /** Whether its workspace fills the screen: focus follows the mouse there. */
   entered: boolean;
   nudge: ReturnType<typeof bump> | null;
+  /** Told it is fullscreen while it keeps its tile: Omarchy's tiled fullscreen. */
+  clientFullscreen: boolean;
+  /** How opaque it is drawn: below 1 for Omarchy's see-through windows (rules.ts). */
+  alpha: number;
+  /** Its corners' radius, where a rule sets one; the look's otherwise. */
+  radius: number | null;
+  /** Drawn without a border, as a rule may say (picture-in-picture). */
+  noBorder: boolean;
+  /** Whether focus follows the mouse into it; a rule may say not (JetBrains, DaVinci Resolve). */
+  followMouse: boolean;
   onDragStart: (event: StageDragEvent) => void;
   onDrop: (event: StageDragEvent) => void;
   onResize: (box: Rectangle) => void;
@@ -384,20 +396,31 @@ interface TileProps {
  * of layout moves it rather than drawing it anew.
  */
 const Tile = memo(function Tile(props: TileProps) {
-  const { id, box, floating, fullscreen, focused, hidden, shown, entered, nudge } = props;
+  const { id, floating, fullscreen, focused, hidden, shown, entered, nudge } = props;
   // On a phone a tiled window fills the screen between the bar and the dock: no gap, corners or border.
   const bleed = props.phone && !floating && entered;
   const look = useLook();
   const { color } = look;
-  // A new tile fades in a moment late, once the tiles making room for it have mostly cleared its box,
-  // so it reads as one surface rather than showing them through it as they shrink.
-  const [fresh, setFresh] = useState(!floating);
+  const borderWidth = fullscreen || bleed || props.noBorder ? 0 : config.border;
+  // A tile's border is drawn inside its box, as Hyprland reserves it, so the gaps show whole: 10 px of wallpaper
+  // between two borders and from the screen's edge. A floating window's border is around it, as there.
+  const framed = !floating && borderWidth > 0;
+  const box = framed ? inset(props.box, borderWidth) : props.box;
+  const from = props.from && framed ? inset(props.from, borderWidth) : props.from;
+  // A new window pops in as Omarchy's does, scale and fade together, with no wait, while the tiles making room
+  // move; or it comes through its shader.
+  const [fresh, setFresh] = useState(true);
   useEffect(() => {
     if (!fresh) return;
     const timer = setTimeout(() => setFresh(false), 500);
     return () => clearTimeout(timer);
   }, []);
-  const fadeAfter = useMemo(() => ({ ...look.motion.fade, delay: 0.11 }), [look]);
+  // At rest its opacity moves as it fades out on closing; coming into or going out of sight, it changes at once.
+  const seen = !hidden && shown;
+  const [settledSeen, setSettledSeen] = useState(seen);
+  useEffect(() => {
+    if (settledSeen !== seen) setSettledSeen(seen);
+  }, [seen]);
   // How it comes and goes: popped, or through a shader (effects.ts), which starts as the tiles making room clear its box.
   const chosen = chosenEffects(config);
   const speed = effectSpeed(config);
@@ -414,27 +437,36 @@ const Tile = memo(function Tile(props: TileProps) {
     <Window
       window={id}
       {...box}
-      radius={fullscreen || bleed ? 0 : look.radius}
+      radius={fullscreen || bleed ? 0 : (props.radius ?? look.radius)}
       tiled={!floating}
-      fullscreen={fullscreen}
+      fullscreen={fullscreen || props.clientFullscreen}
       movable={!fullscreen}
       resizable={floating}
-      interactive={shown}
-      opacity={hidden || !shown ? 0 : 1}
-      border={{ width: fullscreen || bleed ? 0 : config.border, color: focused ? color.activeBorder : color.inactiveBorder }}
+      interactive={props.live}
+      opacity={hidden || !shown ? 0 : props.alpha}
+      border={{ width: borderWidth, color: focused ? color.activeBorder : color.inactiveBorder }}
       blur={config.blur}
       // A new window starts at its own box, only fading and scaling; one sent from elsewhere starts
       // where it showed there, whole, and travels.
-      initial={props.from ? { ...props.from, opacity: 1, transform: scale(1) } : { ...box, ...fx.initial }}
+      initial={from ? { ...from, opacity: props.alpha, transform: scale(1) } : { ...box, ...fx.initial }}
       shaders={fx.shaders}
       exit={fx.exit}
       transition={{
         default: look.motion.window,
         // To and from the canvas the windows are there before the wallpaper comes and after it has gone, so
         // it never shows bare through them.
-        // Otherwise it comes and goes out of sight, at once.
-        opacity: fresh ? (fx.appear ?? fadeAfter) : props.fading ? (shown ? look.motion.quick : look.motion.camera) : instant,
-        border: look.motion.theme,
+        // Otherwise it comes and goes out of sight at once, and at rest fades out as it closes.
+        opacity: fresh
+          ? (fx.appear ?? look.motion.fade)
+          : props.fading
+            ? shown
+              ? look.motion.quick
+              : look.motion.camera
+            : seen !== settledSeen
+              ? instant
+              : fx.fadeOut,
+        border: look.motion.border,
+        ...(fresh ? fx.arrive : fx.depart),
         ...fx.transition,
         ...(settling && fx.settle ? { blur: fx.settle } : null),
       }}
@@ -445,12 +477,12 @@ const Tile = memo(function Tile(props: TileProps) {
         pointer.x = worldX;
         pointer.y = worldY;
         // Focus follows the mouse into a window, but not when the window glides in under a still pointer.
-        if (entered && !focused && performance.now() - movedAt > 450) focus(id);
+        if (entered && !focused && props.followMouse && performance.now() - movedAt > 450) focus(id);
       }}
       onPointerMove={({ worldX, worldY }) => {
         pointer.x = worldX;
         pointer.y = worldY;
-        if (entered && !focused) focus(id);
+        if (entered && !focused && props.followMouse) focus(id);
       }}
       onDragStart={props.onDragStart}
       onDragEnd={props.onDrop}
@@ -463,10 +495,22 @@ const Tile = memo(function Tile(props: TileProps) {
 
 interface RoomProps {
   room: number;
-  /** Whether it is in sight: the workspace on screen, or the one being slid away from. Never on the canvas. */
+  /**
+   * Whether it is in sight: the workspace on screen, one the camera passes over or is leaving, or one
+   * fading out over the one on screen. Never on the canvas.
+   */
   shown: boolean;
   /** Whether it comes or goes with the canvas: it then fades as the camera moves. */
   fading: boolean;
+  /** Whether it is the workspace on screen and with the keyboard, which alone takes the pointer. */
+  live: boolean;
+  /** As a workspace left without travel: how far it is drawn from its own place, over the one on screen, and its fade. */
+  going: (Going & { dx: number; dy: number }) | null;
+}
+
+/** BOX drawn in by BY on every side. */
+function inset(box: Rectangle, by: number): Rectangle {
+  return { x: box.x + by, y: box.y + by, width: Math.max(1, box.width - 2 * by), height: Math.max(1, box.height - 2 * by) };
 }
 
 /** Hyprland's tiling of STATE's windows in AREA, with Omarchy's gaps; a narrow screen pages one window at a time. */
@@ -487,9 +531,8 @@ function tile(state: HyprState, area: Rectangle, present: ReadonlySet<number>, f
       });
     });
   } else {
-    const layout = state.layouts[hyprWorkspace] === "master" ? masterStack : dwindle;
-    const outer = config.gapsOut;
-    for (const { key, ...box } of layout(tiled, area, { gap: config.gapsIn * 2, outer })) boxes.set(key, box);
+    // Hyprland's dwindle tree (or master), Omarchy's gaps: gaps_in on each side between windows, gaps_out at the edges.
+    for (const [id, box] of tileWorkspace(state, hyprWorkspace, windows, area, { gap: config.gapsIn * 2, outer: config.gapsOut })) boxes.set(id, box);
   }
   for (const id of windows) {
     const box = state.floating[id];
@@ -499,7 +542,7 @@ function tile(state: HyprState, area: Rectangle, present: ReadonlySet<number>, f
 }
 
 /** One workspace: its wallpaper and its windows, tiled or on a strip. */
-const Room = memo(function Room({ room, shown, fading }: RoomProps) {
+const Room = memo(function Room({ room, shown, fading, live, going }: RoomProps) {
   const meta = useMeta();
   const look = useLook();
   const session = useSession();
@@ -534,7 +577,7 @@ const Room = memo(function Room({ room, shown, fading }: RoomProps) {
     stripViews.set(room, { view: view.current, total: scroll.total, span: scroll.span });
   } else stripViews.delete(room);
   const boxes = new Map(scroll?.boxes ?? hyprBoxes ?? []);
-  if (fullscreen !== null) boxes.set(fullscreen, { x: 0, y: 0, ...size });
+  if (fullscreen !== null) boxes.set(fullscreen, { x: 0, y: 0, width: size.width, height: size.height });
   const isFloating = (id: number) =>
     world.kind === "hypr" ? Boolean(world.state.floating[id]) : Boolean(strip?.floating.some((each) => each.window === id));
   // Where each window sent here from another workspace, or from the canvas, was showing, in this
@@ -576,15 +619,29 @@ const Room = memo(function Room({ room, shown, fading }: RoomProps) {
     return () => clearTimeout(timer);
   }, [membersKey]);
 
-  // A new window on a workspace showing one fullscreen takes the screen back from it, as on Hyprland.
+  // A new window on a workspace showing one fullscreen takes the screen back from it, as on Hyprland. A tile
+  // there takes over the fullscreen (or maximized) place instead (Omarchy's on_focus_under_fullscreen = 1),
+  // and so does one focused there; a floating window shows over it.
+  const maximized = world.kind === "hypr" && world.state.maximized !== null && members.includes(world.state.maximized) ? world.state.maximized : null;
   const known = useRef(new Set(members));
   useEffect(() => {
     const fresh = members.filter((id) => !known.current.has(id) && infos.get(id)?.parent == null);
     known.current = new Set(members);
+    if (world.kind === "hypr") {
+      const tiled = fresh.find((id) => !world.state.floating[id]);
+      if (tiled === undefined) return;
+      if (fullscreen !== null) hyprAct({ type: "fullscreen", window: tiled });
+      else if (maximized !== null) hyprAct({ type: "maximize", window: tiled });
+      return;
+    }
     if (fullscreen === null || !fresh.some((id) => id !== fullscreen)) return;
-    if (world.kind === "hypr") hyprAct({ type: "fullscreen", window: null });
-    else niriAct({ type: "fullscreen", window: fullscreen, value: false });
+    niriAct({ type: "fullscreen", window: fullscreen, value: false });
   }, [membersKey]);
+  useEffect(() => {
+    if (world.kind !== "hypr" || focused === null || !members.includes(focused) || world.state.floating[focused]) return;
+    if (fullscreen !== null && focused !== fullscreen) hyprAct({ type: "fullscreen", window: focused });
+    else if (maximized !== null && focused !== maximized) hyprAct({ type: "maximize", window: focused });
+  }, [focused]);
 
   // On screen, a closed window passes the keyboard to the next one, as Hyprland does.
   const tiledOrder = world.kind === "hypr" ? workspaceWindows(world.state, hyprWorkspace, present) : [];
@@ -609,10 +666,14 @@ const Room = memo(function Room({ room, shown, fading }: RoomProps) {
   }, [focused]);
   if (world.kind === "deck") return null;
 
+  // Lowest first: tiles, the maximized one, floating windows, the fullscreen one, and windows popped out over all.
+  const pinned = world.kind === "hypr" ? world.state.pinned : [];
   const windows = [...boxes.keys()].sort(
     (a, b) =>
+      Number(pinned.includes(a)) - Number(pinned.includes(b)) ||
       Number(a === fullscreen) - Number(b === fullscreen) ||
       Number(isFloating(a)) - Number(isFloating(b)) ||
+      Number(a === maximized) - Number(b === maximized) ||
       Number(a === raised) - Number(b === raised) ||
       Number(a === lifted) - Number(b === lifted),
   );
@@ -660,7 +721,15 @@ const Room = memo(function Room({ room, shown, fading }: RoomProps) {
       layoutId={`workspace:${room}`}
       x={rect.x}
       y={rect.y}
-      transition={{ default: look.motion.window }}
+      width={rect.width}
+      height={rect.height}
+      interactive={false}
+      // Going, it is drawn over the workspace on screen, there, and fades out as one picture.
+      transform={[translate(going?.dx ?? 0, going?.dy ?? 0)]}
+      shaders={[{ id: "going", shader: workspaceGoing, uniforms: { gone: going ? 1 : 0 } }]}
+      animate={going ? { shaders: { going: { gone: [going.from, 1] } }, duration: going.seconds * (1 - going.from), ease: "linear", key: going.count } : undefined}
+      // It moves at once: where it lies only changes with the camera following, or out of sight.
+      transition={{ default: instant }}
     >
       <Group
         width={rect.width}
@@ -678,6 +747,9 @@ const Room = memo(function Room({ room, shown, fading }: RoomProps) {
         {windows.map((id) => {
           const box = boxes.get(id)!;
           const outside = box.x + box.width <= 0 || box.x >= rect.width || box.x < 0 || box.x + box.width > rect.width;
+          const info = infos.get(id);
+          const tags = meta.state.tags?.[id] ?? [];
+          const rule = info ? resolveRules(info, tags) : null;
           return (
             <Tile
               key={id}
@@ -690,10 +762,16 @@ const Room = memo(function Room({ room, shown, fading }: RoomProps) {
               hidden={scroll !== null && arriving > 0 && !isFloating(id) && outside}
               shown={shown}
               fading={fading}
+              live={live}
               entered={entered}
               from={cameFrom.get(id) ?? null}
               phone={area.width < 720}
               nudge={bumped?.window === id ? bump(bumped.direction, bumped.count) : null}
+              clientFullscreen={world.kind === "hypr" && world.state.clientFullscreen.includes(id)}
+              alpha={info ? windowAlpha(info, tags, id === focused) : 1}
+              radius={tags.includes("pop") ? 8 : (rule?.rounding ?? null)}
+              noBorder={Boolean(rule?.noBorder)}
+              followMouse={!rule?.noFollowMouse}
               onDragStart={(event) => lift(id, box, event)}
               onDrop={(event) => drop(id, box, event)}
               onResize={(resized) =>
@@ -715,34 +793,67 @@ const Room = memo(function Room({ room, shown, fading }: RoomProps) {
   );
 });
 
-/** How long a workspace slid away from, or the fade to and from the canvas, stays in play: the camera's flight and a little. */
-const settleTime = 600;
+/** Whether A and B share more than a sliver: rooms edge to edge only touch. */
+function overlaps(a: Rectangle, b: Rectangle): boolean {
+  const sliver = 0.5;
+  return a.x + sliver < b.x + b.width && b.x + sliver < a.x + a.width && a.y + sliver < b.y + b.height && b.y + sliver < a.y + a.height;
+}
 
 /**
  * Every numbered workspace, drawn where the canvas was last looked at from.
- * Only the one on screen is in sight, and for the length of a slide the one
- * slid away from; with the canvas on screen none is.
+ * In sight are the one on screen; while the camera flies, every one it passes
+ * over or is leaving, until it lands; and those left without travel, fading
+ * out over the one on screen. With the canvas on screen none is. A place of
+ * the grid the camera passes over with no workspace on it shows the bare
+ * wallpaper, so the way is never ground.
  */
 export function DeskRooms() {
-  const { rooms, room: canvasRoom, on, offset } = useCanvas();
-  const { activeRoom } = useMeta();
-  // What the screen last came to rest on. Until it catches up, the screen is on its way from there: a
-  // workspace slid away from stays in sight until it is out of it, and a change to or from the canvas fades.
-  // It is only ever set from the timer. Set while rendering, React at times dropped the change in the next
-  // render (with a switch effect playing, every time), and the workspace being left vanished as it slid.
-  const [settled, setSettled] = useState(activeRoom);
-  useEffect(() => {
-    const timer = setTimeout(() => setSettled(activeRoom), settleTime);
-    return () => clearTimeout(timer);
-  }, [activeRoom]);
-  const moving = settled !== activeRoom;
-  const fading = moving && (settled === canvasRoom || activeRoom === canvasRoom);
-  const leaving = moving && !fading ? settled : null;
+  const { rooms, room: canvasRoom, offset } = useCanvas();
+  const { activeRoom, rectOf, size } = useMeta();
+  const change = useChange();
+  const { shown, sweep, fading } = change;
+  const onCanvas = shown === null || shown === canvasRoom;
+  const going = new Map(change.going.map((each) => [each.room, each]));
+  const inSight = (rect: Rectangle) => sweep !== null && overlaps(sweep, { ...rect, x: rect.x + offset.x, y: rect.y + offset.y });
+
+  // Lowest first: those out of sight, the one on screen, then those going, the last to go lowest.
+  const rank = (room: number) => (going.has(room) ? 2 + change.going.findIndex((each) => each.room === room) : room === shown ? 1 : 0);
+  const ordered = [...rooms].sort((a, b) => rank(a.id) - rank(b.id));
+
+  // The places of the grid that no workspace takes, in the rows it has.
+  const taken = new Set(rooms.map((room) => `${room.x}:${room.y}`));
+  const places = Array.from({ length: Math.ceil(Math.max(rooms.length, 1) / columns) * columns }, (_, index) => gridSpot(index, size));
+  const empty = places.filter((spot) => !taken.has(`${spot.x}:${spot.y}`));
   return (
     <Group x={offset.x} y={offset.y}>
-      {rooms.map((room) => (
-        <Room key={room.id} room={room.id} shown={!on && (room.id === activeRoom || room.id === leaving)} fading={fading} />
+      {empty.map((spot) => (
+        <Group
+          key={`place:${spot.x}:${spot.y}`}
+          x={spot.x}
+          y={spot.y}
+          interactive={false}
+          opacity={!onCanvas && inSight({ ...spot, width: size.width, height: size.height }) ? 1 : 0}
+          transition={{ default: instant }}
+        >
+          <Wallpaper name={`place:${spot.x}:${spot.y}`} width={size.width} height={size.height} radius={0} />
+        </Group>
       ))}
+      {ordered.map((room) => {
+        const leaving = going.get(room.id);
+        const rect = rectOf(room.id);
+        const over = leaving ? rectOf(leaving.over) : null;
+        const seen = room.id === shown || leaving !== undefined || inSight(rect);
+        return (
+          <Room
+            key={room.id}
+            room={room.id}
+            shown={!onCanvas && seen}
+            fading={fading}
+            live={!onCanvas && room.id === shown && room.id === activeRoom && !leaving}
+            going={leaving && over ? { ...leaving, dx: over.x - rect.x, dy: over.y - rect.y } : null}
+          />
+        );
+      })}
     </Group>
   );
 }

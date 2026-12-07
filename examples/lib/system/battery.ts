@@ -17,7 +17,21 @@ export interface BatteryInfo {
 
 function readBattery(): BatteryInfo | null {
   try {
-    const name = readdirSync("/sys/class/power_supply").find((entry) => entry.startsWith("BAT"));
+    // By its type: not every battery is called BAT0 (a Snapdragon laptop's is qcom-battmgr-bat). A
+    // mouse's or a headset's says it powers a device (scope), not the machine.
+    const name = readdirSync("/sys/class/power_supply").find((entry) => {
+      try {
+        const at = `/sys/class/power_supply/${entry}`;
+        if (readFileSync(`${at}/type`, "utf8").trim() !== "Battery") return false;
+        try {
+          return readFileSync(`${at}/scope`, "utf8").trim() !== "Device";
+        } catch {
+          return true;
+        }
+      } catch {
+        return entry.startsWith("BAT");
+      }
+    });
     if (!name) return null;
     const field = (key: string) => {
       try {

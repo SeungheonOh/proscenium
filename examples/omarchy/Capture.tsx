@@ -5,20 +5,30 @@
  * color and dims, two hairlines cross at the pointer, and a loupe beside it
  * shows the pixels under it enlarged, the one that will be the frame's corner
  * marked. Moving over a window frames it; a press takes that window, a drag
- * takes the area dragged, and Return takes the whole screen. Tab changes
- * between a picture and a recording.
+ * takes the area dragged, and Return takes the whole screen. Tab goes through
+ * what it takes, as Omarchy's capture menu lists them: a picture, a recording,
+ * a color, the text in an area, the QR code in one.
  *
  * A picture is saved in Pictures and copied; it leaves the place
  * it was taken from for a card in the screen's corner, which a press opens. A
  * recording goes on until its chip on the bar is pressed, or Super+Print: the
  * area is edged while it runs, and the clip is saved in Videos and shown on
  * the same card. Both are named and kept where Omarchy keeps its own. Neither has the night light's warmth in it.
+ * The card says what Omarchy's notification says, and has its buttons: Open
+ * and Edit for a picture, Open and Cut for a recording.
+ *
+ * The color (Super+Print, Omarchy's color picker) is the pixel the loupe marks:
+ * a press copies it as hex. The text in an area is read by tesseract and the
+ * QR code by zbarimg, and what they read is copied, as Omarchy's
+ * omarchy-capture-text and omarchy-capture-qr copy it.
  *
  * The compositor only renders and reads the pixels; encoding the PNG is a
  * worker's and the clip's is ffmpeg's (system/recorder.ts).
  */
 
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
@@ -31,6 +41,7 @@ import {
   launch,
   paintShader,
   Rect,
+  scale,
   Screen,
   screenshot,
   translate,
@@ -46,12 +57,12 @@ import { Pressable } from "proscenium/ui";
 import { config } from "./config.js";
 import { useMeta } from "../meta/MetaProvider.js";
 import { shownBoxes } from "./Grouping.js";
-import { nightAmount, nightWarmest, useSession, type SessionValue } from "./session.js";
+import { nightTint, useSession, type CaptureMode, type SessionValue } from "./session.js";
 import { alpha, useLook, type Look } from "./style.js";
 import { advance } from "./system/glyphs.js";
 import { call } from "./system/exec.js";
-import { startRecording, type Recording } from "./system/recorder.js";
-import { Button, Card, Icon, Keycap, Label } from "./ui.js";
+import { SoundUnavailable, startRecording, type AudioSource, type Recording } from "./system/recorder.js";
+import { Button, Card, Icon, Keycap, Label, type GlyphName } from "./ui.js";
 
 /** Where pictures are saved: Omarchy's place for them, and its name for it. */
 const screenshotDirectory = process.env.OMARCHY_SCREENSHOT_DIR ?? process.env.XDG_PICTURES_DIR ?? join(homedir(), "Pictures");
@@ -59,11 +70,29 @@ const screenshotDirectory = process.env.OMARCHY_SCREENSHOT_DIR ?? process.env.XD
 /** Where recordings are saved, likewise. */
 export const recordingDirectory = process.env.OMARCHY_SCREENRECORD_DIR ?? process.env.XDG_VIDEOS_DIR ?? join(homedir(), "Videos");
 
-type Mode = "picture" | "recording";
+type Mode = CaptureMode;
+
+/** What the viewfinder goes through with Tab, in the order of Omarchy's capture menu. */
+const modes: readonly Mode[] = ["picture", "recording", "color", "text", "qr"];
+
+/** What each is called on the viewfinder's toolbar, and its mark: Omarchy's menu's names and icons. */
+const modeLabels: Record<Mode, { label: string; icon: GlyphName }> = {
+  picture: { label: "Picture", icon: "camera" },
+  recording: { label: "Recording", icon: "circle" },
+  color: { label: "Color", icon: "eyedropper" },
+  text: { label: "Text", icon: "textScan" },
+  qr: { label: "QR Code", icon: "qrcode" },
+};
+
+/** What a recording hears: Omarchy's choices, none by default. */
+export type RecordingAudio = "none" | "desktop" | "microphone";
+
+const audioLabels: Record<RecordingAudio, string> = { none: "No audio", desktop: "Desktop audio", microphone: "Desktop + mic" };
+const audioSources: Record<RecordingAudio, AudioSource[]> = { none: [], desktop: ["desktop"], microphone: ["desktop", "microphone"] };
 
 /** What was just taken: the card that shows it. */
 interface Taken {
-  kind: Mode;
+  kind: "picture" | "recording";
   /** The file a press opens. */
   path: string;
   /** The picture the card shows: the picture itself, or a recording's first frame. */
@@ -84,6 +113,8 @@ interface CaptureState {
   ending?: Rectangle | null;
   /** A picture is being taken: the night light is lifted while the screen is read. */
   bare: boolean;
+  /** What the next recording hears. */
+  audio: RecordingAudio;
 }
 
 interface Store {
@@ -96,7 +127,7 @@ interface Store {
 // Kept on the process, not the module: a reload of the world loads this file anew, and a recording
 // under way must still be there to be stopped.
 const store = ((globalThis as { omarchyCapture?: Store }).omarchyCapture ??= {
-  state: { recording: null, taken: null, bare: false },
+  state: { recording: null, taken: null, bare: false, audio: "none" },
   recorder: null,
   serial: 0,
   listeners: new Set(),
@@ -110,6 +141,9 @@ function subscribe(listener: () => void) {
   store.listeners.add(listener);
   return () => void store.listeners.delete(listener);
 }
+
+// A store kept from before recordings had sound hears none.
+store.state.audio ??= "none";
 
 /** What is being recorded, what was last taken, and whether a picture is being taken now. */
 export function useCapture(): CaptureState {
@@ -130,14 +164,69 @@ function clock(seconds: number): string {
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 }
 
-/** How long the card of what was taken stays. */
-const cardSeconds = 5;
+/** How long the card of what was taken stays: a recording's as long as Omarchy's notification of it, 10 seconds. */
+const cardSeconds = { picture: 5, recording: 10 } as const;
 
 /** Shows the card for TAKEN, in place of the one before it. */
 function show(taken: Omit<Taken, "serial">): void {
   const mine = ++store.serial;
   set({ taken: { ...taken, serial: mine } });
-  setTimeout(() => store.state.taken?.serial === mine && set({ taken: null }), cardSeconds * 1000);
+  setTimeout(() => store.state.taken?.serial === mine && set({ taken: null }), cardSeconds[taken.kind] * 1000);
+}
+
+/** Whether COMMAND is on the PATH. */
+function present(command: string): boolean {
+  return (process.env.PATH ?? "").split(":").some((directory) => directory !== "" && existsSync(join(directory, command)));
+}
+
+/** What the card's second button does, where Omarchy's tool for it is installed: Edit a picture in omasnap, Cut a recording in omacut. */
+function secondAction(kind: Taken["kind"]): { label: string; command: (path: string) => string[] } | null {
+  if (kind === "picture") return present("omasnap") ? { label: "Edit", command: (path) => ["omasnap", "--file", path] } : null;
+  return present("omacut") ? { label: "Cut", command: (path) => ["omacut", path] } : null;
+}
+
+/** Opens PATH as Omarchy's Open button does: in omaview, where it is installed. */
+function openTaken(path: string): void {
+  launch(present("omaview") ? ["omaview", "open", path] : ["xdg-open", path]);
+}
+
+/**
+ * Hands INPUT to COMMAND, which may stay on in the background (wl-copy does, to
+ * keep the selection): whether it took it. Its output is not waited for.
+ */
+function hand(command: string, args: string[], input: Uint8Array): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: ["pipe", "ignore", "ignore"], timeout: 5000 });
+    child.on("error", () => resolve(false));
+    child.on("exit", (code) => resolve(code === 0));
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
+  });
+}
+
+/** "12.4 MB": a size as Omarchy's recording notification gives it, in thousands. */
+function sizeOf(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit]}`;
+}
+
+/** Runs COMMAND with INPUT on its standard input, for at most SECONDS: what it printed, or null if it failed. */
+function pipe(command: string, args: string[], input: Uint8Array, seconds = 20): Promise<string | null> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: ["pipe", "pipe", "ignore"], timeout: seconds * 1000 });
+    const out: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.on("error", () => resolve(null));
+    child.on("close", (code) => resolve(code === 0 ? Buffer.concat(out).toString("utf8") : null));
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
+  });
 }
 
 const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -159,11 +248,7 @@ export interface Snap {
  * Pictures. ONREAD is called as soon as the screen is read.
  */
 export async function snap(session: SessionValue, area: Rectangle | null, onRead?: () => void): Promise<Snap> {
-  // The night light is the shell's own drawing: lifted for the frame that is read, so it is not in the picture.
-  set({ bare: true });
-  await sleep(oneFrame);
-  // So is the card of the picture before this one, which this one then replaces.
-  const shot = await screenshot({ output: session.output.name, ...(area ? { region: area } : null) }).finally(() => set({ bare: false, taken: null }));
+  const shot = await read(session, area);
   // The screen is read: the rest takes a moment, which whoever shows a shutter does not wait for.
   onRead?.();
   const png = await encodePng(shot);
@@ -173,6 +258,15 @@ export async function snap(session: SessionValue, area: Rectangle | null, onRead
   return { path, png, width: shot.width, height: shot.height };
 }
 
+/** Reads AREA of the screen, or all of it, as it is without the shell's own passing things. */
+async function read(session: SessionValue, area: Rectangle | null) {
+  // The night light is the shell's own drawing: lifted for the frame that is read, so it is not in the picture.
+  set({ bare: true });
+  await sleep(oneFrame);
+  // So is the card of the picture before this one, which this one then replaces.
+  return screenshot({ output: session.output.name, ...(area ? { region: area } : null) }).finally(() => set({ bare: false, taken: null }));
+}
+
 /** Takes a picture of AREA of the screen, or of all of it: saved, copied, and shown on a card. */
 export async function shoot(session: SessionValue, area: Rectangle | null): Promise<void> {
   try {
@@ -180,7 +274,7 @@ export async function shoot(session: SessionValue, area: Rectangle | null): Prom
     await copyData("image/png", png);
     const size = `${width} × ${height}`;
     show({ kind: "picture", path, thumb: path, from: area ?? whole(session), detail: size });
-    session.remember({ icon: "camera", title: "Screenshot copied", body: `${size} · ${basename(screenshotDirectory)}` });
+    session.remember({ icon: "camera", title: "Screenshot saved and copied", body: `${size} · ${basename(screenshotDirectory)}` });
   } catch (error) {
     session.notify({ icon: "camera", title: "Screenshot failed", body: error instanceof Error ? error.message : String(error) });
   }
@@ -192,18 +286,26 @@ export async function shoot(session: SessionValue, area: Rectangle | null): Prom
  * there is when the recording starts; a change of it mid-recording shows.
  */
 function unwarm(session: SessionValue): string | undefined {
-  const amount = nightAmount(session.night);
-  if (amount === 0) return undefined;
-  const [, green, blue] = nightWarmest.map((left) => 1 / (1 + (left - 1) * amount));
+  if (!session.night.on) return undefined;
+  const [, green, blue] = nightTint(session.night).map((left) => 1 / Math.max(left, 0.01));
   return `colorchannelmixer=gg=${green!.toFixed(4)}:bb=${blue!.toFixed(4)}`;
 }
 
-/** Starts recording AREA of the screen, or all of it. */
+/** Starts recording AREA of the screen, or all of it, with the sound chosen for it. */
 export async function record(session: SessionValue, area: Rectangle | null): Promise<void> {
   if (store.recorder) return;
   try {
     const path = join(recordingDirectory, `screenrecording-${stamp()}.mp4`);
-    store.recorder = await startRecording({ output: session.output.name, ...(area ? { region: area } : null) }, path, unwarm(session));
+    const source = { output: session.output.name, ...(area ? { region: area } : null) };
+    const audio = store.state.audio;
+    try {
+      store.recorder = await startRecording(source, path, unwarm(session), audioSources[audio]);
+    } catch (error) {
+      if (!(error instanceof SoundUnavailable)) throw error;
+      // As Omarchy does when a sound cannot be added: it records all the same, and says so.
+      store.recorder = await startRecording(source, path, unwarm(session));
+      session.notify({ icon: "microphoneOff", title: `Recording without ${audio === "desktop" ? "desktop" : "desktop and microphone"} audio`, body: "No sound server answered" });
+    }
     set({ recording: { area, startedAt: store.recorder.startedAt } });
   } catch (error) {
     store.recorder = null;
@@ -223,13 +325,17 @@ export async function stopRecording(session: SessionValue): Promise<void> {
   set({ recording: null, ending: area });
   try {
     const clip = await running.stop();
-    const length = clock(clip.seconds);
+    const bytes = await stat(clip.path).then((file) => file.size).catch(() => 0);
+    // "1:07 · 12.4 MB", as Omarchy's notification of a recording has it.
+    const length = `${clock(clip.seconds)} · ${sizeOf(bytes)}`;
     const thumb = join(tmpdir(), `omarchy-screencast-${process.pid}-${store.serial + 1}.png`);
-    const framed = await call("ffmpeg", ["-v", "error", "-y", "-i", clip.path, "-frames:v", "1", thumb], 10);
+    // The picture is from 0.2 s in, as Omarchy's preview is: the first frame may be the one before the chooser went.
+    const at = clip.seconds > 0.4 ? ["-ss", "0.2"] : [];
+    const framed = await call("ffmpeg", ["-v", "error", "-y", ...at, "-i", clip.path, "-frames:v", "1", thumb], 10);
     if (still) void rm(still, { force: true });
     still = framed.ok ? thumb : null;
     if (framed.ok) show({ kind: "recording", path: clip.path, thumb, from: area ?? whole(session), detail: length });
-    const told = { icon: "circle", title: "Recording saved", body: `${length} · ${basename(recordingDirectory)}` } as const;
+    const told = { icon: "circle", title: "Screen recording saved", body: `${length} · ${basename(recordingDirectory)}` } as const;
     if (framed.ok) session.remember(told);
     else session.notify(told);
   } catch (error) {
@@ -239,10 +345,103 @@ export async function stopRecording(session: SessionValue): Promise<void> {
   }
 }
 
-/** Print: the chooser, or the end of the recording under way. */
+/** Print: the chooser, or the end of the recording under way. A color, text or a QR code is taken while a recording runs. */
 export function toggleCapture(session: SessionValue, mode: Mode): void {
-  if (store.state.recording) void stopRecording(session);
+  if (store.state.recording && (mode === "picture" || mode === "recording")) void stopRecording(session);
   else session.toggle({ kind: "capture", mode });
+}
+
+/** Omarchy's color picker (Super+Print): the viewfinder, a press copying the pixel's hex. Again, it goes. */
+export function pickColor(session: SessionValue): void {
+  toggleCapture(session, "color");
+}
+
+/** Omarchy's "Extract text (OCR)" (Super+Ctrl+Print): the text in an area, copied. */
+export function captureText(session: SessionValue): void {
+  toggleCapture(session, "text");
+}
+
+/** Omarchy's Capture › QR Code: the QR code in an area, read and copied. */
+export function captureQr(session: SessionValue): void {
+  toggleCapture(session, "qr");
+}
+
+/** What the next recording hears, as Omarchy's Screenrecord menu chooses it. */
+export function setRecordingAudio(audio: RecordingAudio): void {
+  set({ audio });
+}
+
+/** Omarchy's Screenrecord › With no audio, With desktop audio, With desktop + microphone audio: the chooser for a recording that hears AUDIO. */
+export function recordWithAudio(session: SessionValue, audio: RecordingAudio): void {
+  set({ audio });
+  if (store.state.recording) void stopRecording(session);
+  else session.open({ kind: "capture", mode: "recording" });
+}
+
+/** The pixel at POINT on the screen as "#RRGGBB", copied, as hyprpicker -a copies it. */
+async function takeColor(session: SessionValue, point: { x: number; y: number }): Promise<void> {
+  try {
+    const shot = await read(session, { x: point.x, y: point.y, width: 1, height: 1 });
+    // The output pixel at the logical one's top left: the one the loupe marks.
+    const [red, green, blue] = shot.pixels;
+    const hex = `#${[red, green, blue].map((value) => (value ?? 0).toString(16).padStart(2, "0")).join("").toUpperCase()}`;
+    await copyData("text/plain;charset=utf-8", new TextEncoder().encode(hex));
+    session.notify({ icon: "eyedropper", title: "Color copied", body: hex }, true);
+  } catch (error) {
+    session.notify({ icon: "eyedropper", title: "No color picked", body: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/** A line of what was copied, for its notification: the start of its first lines, on one. */
+function excerpt(text: string, longest = 80): string {
+  const line = text.split("\n").map((each) => each.trim()).filter((each) => each !== "").join(" ⏎ ");
+  return line.length > longest ? `${line.slice(0, longest - 1)}…` : line;
+}
+
+/** The text in AREA, or on the whole screen, read by tesseract as Omarchy's omarchy-capture-text reads it, and copied. */
+async function takeText(session: SessionValue, area: Rectangle | null): Promise<void> {
+  try {
+    const png = await encodePng(await read(session, area));
+    const languages = process.env.OMARCHY_OCR_LANGS || "eng";
+    const args = ["stdin", "stdout", "--oem", "1", "--psm", "6", "-l", languages, "--dpi", "300", "-c", "preserve_interword_spaces=1"];
+    const text = (await pipe("tesseract", args, png, 30))?.replace(/\s+$/, "") ?? null;
+    if (text === null) {
+      session.notify({ icon: "textScan", title: "Text could not be read", body: present("tesseract") ? "tesseract failed" : "tesseract is not installed" });
+      return;
+    }
+    if (text === "") {
+      session.notify({ icon: "textScan", title: "No text found", body: "Select an area with text in it" });
+      return;
+    }
+    await copyData("text/plain;charset=utf-8", new TextEncoder().encode(text));
+    session.notify({ icon: "textScan", title: "Copied text from selection to clipboard", body: excerpt(text) }, true);
+  } catch (error) {
+    session.notify({ icon: "textScan", title: "Text could not be read", body: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * The QR code in AREA, or on the whole screen, read by zbarimg as Omarchy's
+ * omarchy-capture-qr reads it: QR codes only, so text on the screen is never
+ * taken for a barcode. It is copied marked secret, so the clipboard's history
+ * does not keep it, and the notification does not show it: a QR code often
+ * carries a secret, as a two-factor code's setup does. A link only says where
+ * it goes.
+ */
+async function takeQr(session: SessionValue, area: Rectangle | null): Promise<void> {
+  try {
+    const png = await encodePng(await read(session, area));
+    const found = (await pipe("zbarimg", ["-q", "--raw", "-Sdisable", "-Sqrcode.enable", "-"], png))?.replace(/\n$/, "") ?? "";
+    if (found === "") {
+      session.notify({ icon: "qrcode", title: "No QR code found", body: "Select a region containing a QR code" });
+      return;
+    }
+    if (!(await hand("wl-copy", ["--sensitive"], new TextEncoder().encode(found)))) await copyData("text/plain;charset=utf-8", new TextEncoder().encode(found));
+    const link = /^https?:\/\/([^/?#]+)/i.exec(found);
+    session.notify({ icon: "qrcode", title: "QR code copied to clipboard", body: link ? `A link to ${link[1]}` : undefined }, true);
+  } catch (error) {
+    session.notify({ icon: "qrcode", title: "QR code could not be read", body: error instanceof Error ? error.message : String(error) });
+  }
 }
 
 /** Pixels a side of the loupe shows: odd, so one is in the middle. */
@@ -341,6 +540,11 @@ function onScreen(box: Rectangle, screen: Rectangle): Rectangle {
   return { x, y, width: Math.min(screen.width, Math.round(box.x + box.width)) - x, height: Math.min(screen.height, Math.round(box.y + box.height)) - y };
 }
 
+/** A button's width for LABEL beside its mark, so a choice made bold does not move what follows it. */
+function buttonWidth(look: Look, label: string): number {
+  return Math.ceil(label.length * look.type.body * advance) + look.px(14) + look.space.md + 2 * look.size.controlPadX + look.px(6);
+}
+
 /** A key and what it does, on the chooser's toolbar. */
 function Hint({ keys, does }: { keys: string; does: string }) {
   const look = useLook();
@@ -372,8 +576,19 @@ function Chooser({ mode }: { mode: Mode }) {
   useEffect(() => {
     if (!taking) return;
     session.close();
-    setTimeout(() => (mode === "picture" ? shoot(session, taking.area) : record(session, taking.area)), oneFrame);
+    const { area } = taking;
+    const go = {
+      picture: () => shoot(session, area),
+      recording: () => record(session, area),
+      color: () => area && takeColor(session, area),
+      text: () => takeText(session, area),
+      qr: () => takeQr(session, area),
+    }[mode];
+    setTimeout(() => void go(), oneFrame);
   }, [taking]);
+  const { audio } = useCapture();
+  // A color is a point: no window or area is framed for it, only the pixel the loupe marks.
+  const framing = mode !== "color";
   // The card of what was taken last goes as the chooser comes: it is not part of what is taken next.
   useEffect(() => {
     set({ taken: null });
@@ -395,10 +610,16 @@ function Chooser({ mode }: { mode: Mode }) {
   /** Puts the chooser away and, once it is off the screen, takes AREA. */
   const take = (area: Rectangle | null) => setTaking({ area });
 
+  /** The next of what it takes, STEP along (-1: back), around. */
+  const cycle = (step: number) => modes[(modes.indexOf(mode) + step + modes.length) % modes.length]!;
+  const nextAudio = (): RecordingAudio => (audio === "none" ? "desktop" : audio === "desktop" ? "microphone" : "none");
+
   useKeyboardGrab((event: StageKeyEvent) => {
     if (!event.pressed) return;
-    if (event.key === "Return" || event.key === "KP_Enter") take(null);
-    else if (event.key === "Tab") session.open({ kind: "capture", mode: mode === "picture" ? "recording" : "picture" });
+    if (event.key === "Return" || event.key === "KP_Enter") {
+      if (framing) take(null);
+    } else if (event.key === "Tab" || event.key === "ISO_Left_Tab") session.open({ kind: "capture", mode: cycle(event.modifiers.includes("shift") || event.key === "ISO_Left_Tab" ? -1 : 1) });
+    else if (mode === "recording" && event.key.toLowerCase() === "a" && !event.repeat) setRecordingAudio(nextAudio());
   });
 
   const areaTo = (event: StagePointerEvent): Rectangle | null =>
@@ -412,6 +633,7 @@ function Chooser({ mode }: { mode: Mode }) {
   function point(event: StagePointerEvent) {
     const area = areaTo(event);
     setAim({ x: Math.round(event.screenX), y: Math.round(event.screenY) });
+    if (!framing) return;
     if (area && Math.max(area.width, area.height) >= dragSlop) setDragged(area);
     else if (!start) setHovered(windowAt(event.screenX, event.screenY, showing, toScreen, screen));
   }
@@ -429,7 +651,7 @@ function Chooser({ mode }: { mode: Mode }) {
     y: aim.y + beside + side + 1 > toolbarTop - margin ? aim.y - beside - side : aim.y + beside,
   };
 
-  const hole = dragged ?? hovered;
+  const hole = framing ? (dragged ?? hovered) : null;
   const ink = mode === "recording" ? look.color.red : look.color.accent;
   const veil = useMemo<Shading>(
     () => ({
@@ -480,7 +702,8 @@ function Chooser({ mode }: { mode: Mode }) {
         onPointerUp={(event) => {
           const area = areaTo(event);
           setStart(null);
-          if (area && Math.max(area.width, area.height) >= dragSlop) take(onScreen(area, screen));
+          if (!framing) take({ x: Math.round(event.screenX), y: Math.round(event.screenY), width: 1, height: 1 });
+          else if (area && Math.max(area.width, area.height) >= dragSlop) take(onScreen(area, screen));
           else if (hovered) take(onScreen(hovered, screen));
         }}
         onPointerLeave={() => !start && setAim(null)}
@@ -529,11 +752,25 @@ function Chooser({ mode }: { mode: Mode }) {
           // A press on the toolbar is not the start of an area.
           onPointerDown={() => {}}
         >
-          <Button icon="camera" label="Picture" width={look.px(104)} active={mode === "picture"} onPress={() => session.open({ kind: "capture", mode: "picture" })} />
-          <Button icon="circle" label="Recording" width={look.px(122)} active={mode === "recording"} onPress={() => session.open({ kind: "capture", mode: "recording" })} />
+          {modes.map((each) => (
+            <Button
+              key={each}
+              icon={modeLabels[each].icon}
+              label={modeLabels[each].label}
+              width={buttonWidth(look, modeLabels[each].label)}
+              active={mode === each}
+              onPress={() => session.open({ kind: "capture", mode: each })}
+            />
+          ))}
           <Rect width={1} height={look.px(16)} fill={look.color.divider} marginLeft={look.space.md} marginRight={look.space.md} />
-          <Hint keys="Return" does="Screen" />
-          <Hint keys="Tab" does={mode === "picture" ? "Record" : "Picture"} />
+          {mode === "recording" && (
+            <>
+              <Button icon={audio === "none" ? "volumeOff" : audio === "desktop" ? "volumeHigh" : "microphone"} label={audioLabels[audio]} width={buttonWidth(look, audioLabels.microphone)} onPress={() => setRecordingAudio(nextAudio())} />
+              <Hint keys="A" does="Sound" />
+            </>
+          )}
+          {framing ? <Hint keys="Return" does="Screen" /> : <Hint keys="Click" does="Copy hex" />}
+          <Hint keys="Tab" does={modeLabels[cycle(1)].label} />
           <Hint keys="Esc" does="Close" />
           <Box width={look.space.xs} />
         </Card>
@@ -550,8 +787,10 @@ const cardEdge = 2;
 /**
  * The card of what was just taken. The picture leaves the place it was taken
  * from at its own size, behind the blink of a shutter, and comes to rest in the
- * card, which arrives around it as it lands. A line under its caption shows how
- * long it has left; a press opens the file.
+ * card, which arrives around it as it lands. Its caption is Omarchy's
+ * notification's, and so are its buttons, which come under the pointer: Open,
+ * and Edit a picture or Cut a recording. A line under the caption shows how
+ * long it has left; a press anywhere else opens the file.
  */
 function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
   const session = useSession();
@@ -567,11 +806,16 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
   const thumb = { width: Math.max(1, Math.round(from.width * fit)), height: Math.max(1, Math.round(from.height * fit)) };
   // The well the picture lies in: never too narrow for the caption, nor so low the card is a strip.
   const inset = Math.max(pad, look.radius + below);
-  const [said, where] = taken.kind === "picture" ? ["Copied", "and saved"] : ["Saved", `in ${basename(recordingDirectory)}`];
-  // The caption at its longest: its mark, what was done, where it went, and its size or "Open".
+  const said = taken.kind === "picture" ? "Screenshot saved and copied" : "Screen recording saved";
+  const actions = [{ label: "Open", run: () => openTaken(taken.path) }, ...[secondAction(taken.kind)].flatMap((second) => (second ? [{ label: second.label, run: () => launch(second.command(taken.path)) }] : []))];
+  const [hovered, setHovered] = useState(false);
+  // The caption at its longest: its mark, what was done, and its size or length, or the buttons that take its place.
   const wide = (characters: number, size: number) => Math.ceil(characters * size * advance) + 1;
+  const actionHeight = look.px(20);
+  const actionWidths = actions.map((action) => wide(action.label.length, look.type.small) + 2 * look.space.lg);
+  const actionsWidth = actionWidths.reduce((sum, width) => sum + width, 0) + look.space.sm * (actions.length - 1);
   const captionWidth =
-    2 * inset + Math.round(look.px(12) * 1.25) + wide(said.length, look.type.body) + wide(where.length, look.type.small) + wide(Math.max(taken.detail.length, 4), look.type.small) + 4 * look.space.md;
+    2 * inset + Math.round(look.px(12) * 1.25) + wide(said.length, look.type.body) + Math.max(wide(taken.detail.length, look.type.small), actionsWidth) + 3 * look.space.md;
   const well = { width: Math.max(thumb.width, captionWidth - 2 * pad, look.px(196)), height: Math.max(thumb.height, look.px(48)) };
   const card = { width: well.width + 2 * (pad + cardEdge), height: well.height + pad + caption + line + below + 2 * cardEdge };
   const x = session.output.width - margin - card.width;
@@ -612,6 +856,8 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
         width={card.width}
         height={card.height}
         padding={cardEdge}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
         opacity={hidden ? 0 : 1}
         initial={{ opacity: 0 }}
         exit={{ opacity: 0, transform: away }}
@@ -619,30 +865,61 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
       >
         <Pressable
           onPress={() => {
-            launch(["xdg-open", taken.path]);
+            openTaken(taken.path);
             set({ taken: null });
           }}
           style={{ flexGrow: 1, flexDirection: "column", cursor: "pointer" }}
         >
-          {({ hovered }) => (
-            <>
-              <Rect marginLeft={pad} marginTop={pad} width={well.width} height={well.height} radius={Math.round(look.radius * 0.6)} fill={look.color.sunken} interactive={false} />
-              <Box height={caption} flexDirection="row" alignItems="center" gap={look.space.md} paddingX={inset} interactive={false}>
-                <Icon icon={taken.kind === "picture" ? "check" : "circle"} size={12} tone={taken.kind === "picture" ? "green" : "red"} flexShrink={0} />
-                <Label tone="bright" weight={600} flexShrink={0}>
-                  {said}
-                </Label>
-                <Label role="small" tone="dim" flexShrink={1}>
-                  {where}
-                </Label>
-                <Box flexGrow={1} />
-                <Label role="small" tone={hovered ? "accent" : "dim"} flexShrink={0} transition={{ color: look.motion.quick }}>
-                  {hovered ? "Open" : taken.detail}
-                </Label>
-              </Box>
-            </>
-          )}
+          <Rect marginLeft={pad} marginTop={pad} width={well.width} height={well.height} radius={Math.round(look.radius * 0.6)} fill={look.color.sunken} interactive={false} />
+          <Box height={caption} flexDirection="row" alignItems="center" gap={look.space.md} paddingX={inset} interactive={false}>
+            <Icon icon={taken.kind === "picture" ? "check" : "circle"} size={12} tone={taken.kind === "picture" ? "green" : "red"} flexShrink={0} />
+            <Label tone="bright" weight={600} flexShrink={1}>
+              {said}
+            </Label>
+            <Box flexGrow={1} />
+            <Label role="small" tone="dim" flexShrink={0} opacity={hovered ? 0 : 1} transition={{ default: look.motion.quick, color: look.motion.theme }}>
+              {taken.detail}
+            </Label>
+          </Box>
         </Pressable>
+        {/* Omarchy's buttons, in the place of the size or the length while the card is under the pointer. */}
+        <Box
+          position="absolute"
+          x={card.width - cardEdge - inset - actionsWidth}
+          y={cardEdge + pad + well.height + Math.round((caption - actionHeight) / 2)}
+          height={actionHeight}
+          flexDirection="row"
+          gap={look.space.sm}
+          opacity={hovered ? 1 : 0}
+          interactive={hovered}
+          transition={{ opacity: look.motion.quick }}
+        >
+          {actions.map((action, index) => (
+            <Pressable
+              key={action.label}
+              onPress={() => {
+                action.run();
+                set({ taken: null });
+              }}
+              style={({ hovered: over, pressed }) => ({
+                width: actionWidths[index],
+                height: actionHeight,
+                alignItems: "center",
+                justifyContent: "center",
+                radius: look.radius,
+                cursor: "pointer",
+                fill: pressed ? look.color.fillPressed : over ? look.color.fillHover : look.color.fill,
+                border: { width: 1, color: over ? look.color.lineHover : look.color.line },
+                transform: scale(pressed ? 0.97 : 1),
+                transition: { default: look.motion.control, transform: look.motion.press },
+              })}
+            >
+              <Label role="small" tone="bright">
+                {action.label}
+              </Label>
+            </Pressable>
+          ))}
+        </Box>
         {/* What is left of its time. */}
         <Rect
           position="absolute"
@@ -653,7 +930,7 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
           fill={taken.kind === "picture" ? look.color.accent : look.color.red}
           interactive={false}
           initial={{ width: card.width - 2 * (inset + cardEdge) }}
-          transition={{ width: tween(cardSeconds, "linear"), fill: look.motion.theme }}
+          transition={{ width: tween(cardSeconds[taken.kind], "linear"), fill: look.motion.theme }}
         />
       </Card>
       {/* The picture: from the place and the size it was taken at to the card, in a hairline that keeps its weight. */}

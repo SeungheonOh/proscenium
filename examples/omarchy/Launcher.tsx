@@ -1,36 +1,27 @@
 /**
- * The launcher (Super+Space): type to find an application or one of the
- * shell's own commands, or type arithmetic for its result. In its other two
- * modes the same card lists what was copied this session (Super+Ctrl+V) and the
- * themes, each previewed on the whole desktop as the selection passes it
- * (Super+Ctrl+Shift+Space).
+ * The launcher: type to find an application or one of the shell's own
+ * commands, or type arithmetic for its result, in a list drawn as Omarchy's
+ * menu draws its rows. In its other mode the same card lists the themes, each
+ * previewed on the whole desktop as the selection passes it
+ * (Super+Ctrl+Shift+Space). The clipboard's history is Clipboard.tsx.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Box, Image, Rect, useClipboard, usePersistentState, type StageKeyEvent } from "proscenium";
-import { Pressable } from "proscenium/ui";
+import { Box, Rect, Text, useClipboard, usePersistentState } from "proscenium";
 import { iconFile, launchApplication, useApplications, type ApplicationInfo } from "../lib/system/applications.js";
-import { bound, hasAbout, installed as installedProgram, nextTheme, openPopup, showAbout, surfaceGone, takeScreenshot } from "./launcher/actions.js";
+import { hasAbout, installed as installedProgram, nextTheme, openPopup, showAbout, surfaceGone, takeScreenshot } from "./launcher/actions.js";
 import { calculate, plainNumber, shownNumber } from "./launcher/calc.js";
 import { useDeskActions, type DeskActions } from "./launcher/desk.js";
 import { fold, score } from "./launcher/fuzzy.js";
-import {
-  fieldHeight,
-  iconCell,
-  isModifier,
-  listWidth,
-  OverlayLayer,
-  useInkMotion,
-  useOverlayFrame,
-} from "./launcher/Overlay.js";
-import { useInks } from "./launcher/ink.js";
+import { metrics, OverlayLayer, Presence } from "./launcher/Overlay.js";
 import { Picker } from "./launcher/Picker.js";
+import { ListRow, SlotGlyph } from "./launcher/Row.js";
 import { config } from "./config.js";
 import { useSession, type SessionValue } from "./session.js";
-import { alpha, useLook, type Look } from "./style.js";
+import { useLook, type Look } from "./style.js";
 import { openTerminal } from "./terminal.js";
 import { themes, type Palette } from "./themes.js";
-import { Icon, innerRadius, Keys, Label, type GlyphName } from "./ui.js";
+import { glyph, innerRadius, type GlyphName } from "./ui.js";
 
 export function Launcher() {
   const { surface } = useSession();
@@ -38,24 +29,41 @@ export function Launcher() {
   return (
     <OverlayLayer>
       <Warmup />
-      {mode === "apps" && <Applications />}
-      {mode === "clipboard" && <ClipboardHistory />}
-      {mode === "themes" && <Themes />}
+      <Presence open={mode === "apps"}>
+        <Applications key="apps" />
+      </Presence>
+      <Presence open={mode === "themes"}>
+        <Themes key="themes" />
+      </Presence>
     </OverlayLayer>
   );
 }
 
 // ---------------------------------------------------------------- applications
 
-interface Application extends ApplicationInfo {
+export interface Application extends ApplicationInfo {
   /** Its icon's file, or null to draw a glyph. */
   image: string | null;
 }
 
 /** Installed applications with their icons found, while something reads them. */
-function useInstalled(): readonly Application[] {
+export function useInstalled(): readonly Application[] {
   const applications = useApplications();
   return useMemo(() => applications.map((each) => ({ ...each, image: iconFile(each.icon) })), [applications]);
+}
+
+/** How many applications are remembered as recently launched. */
+const remembered = 24;
+
+/** The applications launched most recently, by id, newest first, and a way to note one more. */
+function useRecent(): [readonly string[], (id: string) => void] {
+  const [recent, setRecent] = usePersistentState<string[]>("omarchy.launcher.recent", []);
+  return [recent, (id) => setRecent((all) => [id, ...all.filter((each) => each !== id)].slice(0, remembered))];
+}
+
+/** Notes an application as launched, for the launcher's order: the menu launches them too. */
+export function useRememberLaunch(): (id: string) => void {
+  return useRecent()[1];
 }
 
 /**
@@ -83,8 +91,6 @@ interface Command {
   icon: GlyphName;
   /** Other words that find it. */
   keywords: readonly string[];
-  /** The keys that do the same, shown beside it. */
-  keys?: string;
   run: (session: SessionValue, look: Look, desk: DeskActions) => void;
 }
 
@@ -94,7 +100,6 @@ const commands: readonly Command[] = [
     label: "Terminal",
     icon: "terminal",
     keywords: ["shell", "console", "foot"],
-    keys: bound("Super+Return"),
     run: (session) => {
       session.close();
       openTerminal(session.theme);
@@ -105,7 +110,6 @@ const commands: readonly Command[] = [
     label: "Themes",
     icon: "palette",
     keywords: ["style", "colors", "appearance"],
-    keys: bound("Super+Ctrl+Shift+Space"),
     run: (session) => session.open({ kind: "launcher", mode: "themes" }),
   },
   {
@@ -113,7 +117,6 @@ const commands: readonly Command[] = [
     label: "Next Theme",
     icon: "next",
     keywords: ["style", "colors"],
-    keys: bound("Super+Ctrl+Space"),
     run: (session) => {
       session.close();
       nextTheme(session);
@@ -124,7 +127,6 @@ const commands: readonly Command[] = [
     label: "Clipboard History",
     icon: "clipboard",
     keywords: ["paste", "copied"],
-    keys: bound("Super+Ctrl+V"),
     run: (session) => session.open({ kind: "launcher", mode: "clipboard" }),
   },
   {
@@ -132,7 +134,6 @@ const commands: readonly Command[] = [
     label: "Omarchy Menu",
     icon: "omarchy",
     keywords: ["go"],
-    keys: bound("Super+Alt+Space"),
     run: (session) => session.open({ kind: "menu" }),
   },
   {
@@ -140,7 +141,6 @@ const commands: readonly Command[] = [
     label: "Keybindings",
     icon: "keyboard",
     keywords: ["hotkeys", "keys", "shortcuts", "help"],
-    keys: bound("Super+K"),
     run: (session) => session.open({ kind: "hotkeys" }),
   },
   {
@@ -148,7 +148,6 @@ const commands: readonly Command[] = [
     label: "Screenshot",
     icon: "camera",
     keywords: ["capture", "picture"],
-    keys: bound("Print"),
     run: takeScreenshot,
   },
   {
@@ -156,7 +155,6 @@ const commands: readonly Command[] = [
     label: "Draw on the Canvas",
     icon: "pencil",
     keywords: ["paper", "sketch", "pen", "whiteboard", "annotate"],
-    keys: bound("Super+P"),
     run: (_session, _look, desk) => desk.togglePaper(),
   },
   {
@@ -164,7 +162,6 @@ const commands: readonly Command[] = [
     label: "Next Layout",
     icon: "layoutDwindle",
     keywords: ["dwindle", "master", "scroll", "tiling", "workspace"],
-    keys: bound("Super+J"),
     run: (session, _look, desk) => {
       session.close();
       desk.cycleLayout();
@@ -222,9 +219,6 @@ type Entry =
   | { kind: "application"; key: string; application: Application }
   | { kind: "command"; key: string; command: Command }
   | { kind: "result"; key: string; value: number };
-
-/** How many applications are remembered as recently launched. */
-const remembered = 24;
 
 const terminal = commands[0]!;
 const commandEntry = (command: Command): Entry => ({ kind: "command", key: `command:${command.id}`, command });
@@ -302,7 +296,7 @@ function Applications() {
   const desk = useDeskActions();
   const { copy } = useClipboard();
   const installed = useInstalled();
-  const [recent, setRecent] = usePersistentState<string[]>("omarchy.launcher.recent", []);
+  const [recent, remember] = useRecent();
   // The order the list opened with: launching does not reshuffle it under the pointer.
   const opened = useRef(recent);
   const itemsFor = useCallback((query: string) => entriesFor(query, installed, opened.current), [installed]);
@@ -311,9 +305,8 @@ function Applications() {
     if (entry.kind === "command") {
       entry.command.run(session, look, desk);
     } else if (entry.kind === "application") {
-      const { id } = entry.application;
-      setRecent([id, ...recent.filter((each) => each !== id)].slice(0, remembered));
-      launchApplication(id);
+      remember(entry.application.id);
+      launchApplication(entry.application.id);
       session.close();
     } else {
       // What is pasted is the bare number, and the notice says what was copied, as the clipboard will list it.
@@ -326,259 +319,35 @@ function Applications() {
 
   return (
     <Picker
-      icon="search"
-      placeholder="Launch…"
+      placeholder="Search apps…"
       width={listWidth}
-      rows={10}
       itemsFor={itemsFor}
       keyOf={entryKey}
       renderRow={renderEntry}
       imageOf={entryImage}
       onActivate={activate}
-      empty={(query) => (installed.length === 0 ? "Looking for applications…" : `Nothing matches “${query.trim()}”`)}
+      empty={(query) => (installed.length === 0 ? "Looking for applications…" : `No apps match “${query.trim()}”`)}
     />
   );
 }
 
-/** A glyph's size beside application icons, at font size 12: its ink then fills the cell as theirs does. */
-const glyphSize = 18;
+/** The launcher's width at font size 12: room for a long application name and a result. */
+export const listWidth = 460;
 
 const entryKey = (entry: Entry) => entry.key;
 const entryImage = (entry: Entry) => (entry.kind === "application" ? entry.application.image : null);
-const renderEntry = (entry: Entry, selected: boolean) => <EntryRow entry={entry} selected={selected} />;
-
-function EntryRow({ entry, selected }: { entry: Entry; selected: boolean }) {
-  const look = useLook();
-  const inks = useInks();
-  const ink = useInkMotion();
-  const cell = iconCell(look);
-  const tone = selected ? "accent" : "text";
+const renderEntry = (entry: Entry, selected: boolean) => {
   if (entry.kind === "application") {
     const { application } = entry;
-    return (
-      <>
-        {application.image ? (
-          <Image src={application.image} width={cell} height={cell} fit="contain" flexShrink={0} />
-        ) : (
-          <Icon icon="apps" size={glyphSize} width={cell} color={inks.hint} flexShrink={0} />
-        )}
-        <Label tone={tone} flexShrink={1} transition={{ color: ink }}>
-          {application.name}
-        </Label>
-      </>
+    return application.image ? (
+      <ListRow image={application.image} label={application.name} selected={selected} />
+    ) : (
+      <ListRow icon={glyph.apps} label={application.name} selected={selected} />
     );
   }
-  if (entry.kind === "command") {
-    const { command } = entry;
-    return (
-      <>
-        <Icon icon={command.icon} size={glyphSize} width={cell} tone={tone} flexShrink={0} transition={{ color: ink }} />
-        <Label tone={tone} flexShrink={1} transition={{ color: ink }}>
-          {command.label}
-        </Label>
-        <Box flexGrow={1} />
-        {command.keys && !look.touch && <Keys keys={command.keys} color={inks.note} />}
-      </>
-    );
-  }
-  return (
-    <>
-      <Icon icon="calculator" size={glyphSize} width={cell} tone={tone} flexShrink={0} transition={{ color: ink }} />
-      <Label tone={selected ? "accent" : "bright"} flexShrink={1} transition={{ color: ink }}>
-        {shownNumber(entry.value)}
-      </Label>
-      <Box flexGrow={1} />
-      <Label role="small" color={inks.note} flexShrink={0}>
-        Copy
-      </Label>
-    </>
-  );
-}
-
-// ---------------------------------------------------------------- clipboard
-
-interface Clip {
-  /** Its place in the history, newest first. */
-  index: number;
-  text: string;
-  /** Its first line with something on it, on one line. */
-  preview: string;
-  /** What kind of thing it looks like, for its icon. */
-  kind: "color" | "link" | "path" | "text";
-  /** Its size, where the preview cannot show it: lines of a longer text, characters of a long line. */
-  size: string;
-}
-
-const colorText = /^#(?:[0-9a-f]{6}|[0-9a-f]{8})$/i;
-const linkText = /^[a-z][a-z0-9+.-]*:\/\/\S+$/i;
-const pathText = /^(?:~|\.{1,2})?\/\S*$/;
-/** A single line longer than this says how long it is. */
-const longLine = 60;
-
-function clipOf(text: string, index: number): Clip {
-  const lines = text.split("\n");
-  const filled = lines.filter((line) => line.trim() !== "");
-  const preview = (filled[0] ?? "").trim().replace(/\s+/g, " ");
-  const whole = text.trim();
-  const kind = colorText.test(whole) ? "color" : linkText.test(whole) ? "link" : pathText.test(whole) ? "path" : "text";
-  const size =
-    filled.length > 1 ? `${filled.length} lines` : preview.length > longLine ? `${preview.length} characters` : "";
-  return { index, text, preview: preview === "" ? "(blank)" : preview, kind, size };
-}
-
-/** How long the clear button waits armed before it stands down. */
-const armedFor = 4000;
-
-function ClipboardHistory() {
-  const session = useSession();
-  const { history, copy, clear } = useClipboard();
-  const clips = useMemo(() => history.map(clipOf), [history]);
-  const itemsFor = useCallback(
-    (query: string) => {
-      const wanted = fold(query.trim());
-      return wanted === "" ? clips : clips.filter((clip) => fold(clip.text).includes(wanted));
-    },
-    [clips],
-  );
-
-  // Clearing takes two steps: the first arms the button, the second (or Return) clears.
-  const [armed, setArmed] = useState(false);
-  useEffect(() => {
-    if (!armed) return;
-    const timer = setTimeout(() => setArmed(false), armedFor);
-    return () => clearTimeout(timer);
-  }, [armed]);
-  const clearAll = () => {
-    clear();
-    setArmed(false);
-    session.notify({ icon: "clipboard", title: "Clipboard history cleared" });
-  };
-  const key = (event: StageKeyEvent) => {
-    const enter = event.key === "Return" || event.key === "KP_Enter";
-    if (event.key === "Delete" && event.modifiers.includes("shift") && history.length > 0) {
-      if (armed) clearAll();
-      else setArmed(true);
-      return true;
-    }
-    // Shift going down for a second Shift+Delete is not yet a key that answers.
-    if (!armed || isModifier(event.key)) return false;
-    if (enter) clearAll();
-    else setArmed(false);
-    // Any other key stands the button down and then does what it always does.
-    return enter;
-  };
-
-  return (
-    <Picker
-      icon="clipboard"
-      placeholder="Clipboard…"
-      width={listWidth}
-      rows={10}
-      itemsFor={itemsFor}
-      keyOf={clipKey}
-      renderRow={renderClip}
-      onActivate={(clip) => {
-        copy(clip.text);
-        session.notify({ icon: "clipboard", title: "Copied", body: clip.preview });
-        session.close();
-      }}
-      empty={(query) =>
-        history.length === 0 ? "Nothing copied yet" : `Nothing matches “${query.trim()}”`
-      }
-      trailing={
-        history.length > 0 && (
-          <ClearButton armed={armed} count={history.length} onPress={() => (armed ? clearAll() : setArmed(true))} />
-        )
-      }
-      onKey={key}
-    />
-  );
-}
-
-const clipKey = (clip: Clip) => clip.text;
-const renderClip = (clip: Clip, selected: boolean) => <ClipRow clip={clip} selected={selected} />;
-
-const clipIcons = { link: "link", path: "folder", text: "text" } as const;
-
-function ClipRow({ clip, selected }: { clip: Clip; selected: boolean }) {
-  const look = useLook();
-  const inks = useInks();
-  const ink = useInkMotion();
-  const cell = iconCell(look);
-  const swatch = look.px(12);
-  return (
-    <>
-      {clip.kind === "color" ? (
-        <Box width={cell} height={cell} alignItems="center" justifyContent="center" flexShrink={0}>
-          <Rect
-            width={swatch}
-            height={swatch}
-            radius={innerRadius(look)}
-            fill={clip.text.trim()}
-            border={{ width: 1, color: look.color.lineHover }}
-          />
-        </Box>
-      ) : (
-        <Icon
-          icon={clipIcons[clip.kind]}
-          color={selected ? look.color.accent : inks.hint}
-          flexShrink={0}
-          transition={{ color: ink }}
-        />
-      )}
-      <Label tone={selected ? "accent" : "text"} flexShrink={1} transition={{ color: ink }}>
-        {clip.preview}
-      </Label>
-      <Box flexGrow={1} />
-      {clip.size !== "" && (
-        <Label role="small" color={inks.note} flexShrink={0}>
-          {clip.size}
-        </Label>
-      )}
-    </>
-  );
-}
-
-/**
- * Clears the history in two presses: the first turns it red and asks, the
- * second clears. Shift+Delete presses it from the keyboard, and Return answers.
- */
-function ClearButton({ armed, count, onPress }: { armed: boolean; count: number; onPress: () => void }) {
-  const look = useLook();
-  const inks = useInks();
-  const { color, space } = look;
-  return (
-    <Pressable
-      onPress={onPress}
-      style={({ hovered, pressed }) => ({
-        height: fieldHeight(look),
-        minWidth: fieldHeight(look),
-        flexShrink: 0,
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: space.md,
-        paddingX: armed ? look.size.controlPadX : 0,
-        radius: innerRadius(look),
-        fill: pressed ? color.fillPressed : armed ? alpha(color.red, 0.12) : hovered ? color.fillHover : alpha(color.text, 0),
-        border: { width: 1, color: armed ? alpha(color.red, 0.6) : hovered ? color.lineHover : alpha(color.text, 0) },
-        transition: { default: look.motion.quick },
-      })}
-    >
-      {({ hovered }) => (
-        <>
-          <Icon icon="trash" color={armed ? color.red : hovered ? color.bright : inks.hint} />
-          {armed && (
-            <Label tone="red">
-              {count === 1 ? "Clear 1 entry?" : `Clear all ${count} entries?`}
-            </Label>
-          )}
-          {armed && !look.touch && <Keys keys="Return" color={inks.note} />}
-        </>
-      )}
-    </Pressable>
-  );
-}
+  if (entry.kind === "command") return <ListRow icon={glyph[entry.command.icon]} label={entry.command.label} selected={selected} />;
+  return <ListRow icon={glyph.calculator} label={shownNumber(entry.value)} selected={selected} trailing="Copy" />;
+};
 
 // ---------------------------------------------------------------- themes
 
@@ -602,11 +371,10 @@ function stripOf(theme: Palette): string[] {
  * so that the strips line up and no name is cut short.
  */
 function chipWidth(look: Look, inner: number): number {
-  const { space } = look;
+  const m = metrics(look);
   // The font is monospaced: a letter advances six tenths of its size.
-  const name = Math.ceil(longestThemeName * look.type.body * 0.6);
-  const glyph = iconCell(look);
-  const taken = 2 * look.size.rowPadX + glyph + space.lg + name + space.lg + glyph + space.lg + 2;
+  const name = Math.ceil((longestThemeName + 2) * look.type.heading * 0.6);
+  const taken = m.iconInset + m.iconSlot + m.labelGap + name + m.labelGap + m.trailInset + 2;
   const colors = stripOf(themes[0]!).length;
   return Math.max(look.px(3), Math.min(look.px(12), Math.floor((inner - taken) / colors)));
 }
@@ -634,7 +402,8 @@ function Themes() {
     };
   }, [previewTheme]);
   const look = useLook();
-  const chip = chipWidth(look, useOverlayFrame(listWidth).width - 2 * look.size.popupPad);
+  const m = metrics(look);
+  const chip = chipWidth(look, Math.min(look.px(listWidth), session.output.width) - 2 * m.pad);
 
   const itemsFor = useCallback((query: string) => {
     if (query.trim() === "") return themes;
@@ -653,10 +422,8 @@ function Themes() {
 
   return (
     <Picker
-      icon="palette"
       placeholder="Theme…"
       width={listWidth}
-      rows={14}
       itemsFor={itemsFor}
       keyOf={themeKey}
       renderRow={renderRow}
@@ -667,7 +434,7 @@ function Themes() {
         session.setTheme(theme.id);
         session.close();
       }}
-      empty={(query) => `No theme matches “${query.trim()}”`}
+      empty={(query) => `No matches for “${query.trim()}”`}
     />
   );
 }
@@ -682,30 +449,34 @@ interface ThemeRowProps {
 }
 
 /**
- * A theme's row. Its mark and name are drawn in both inks, one over the other,
- * and the selection fades between them: moving the selection changes the theme
- * too, and each ink follows the theme at the theme's pace while the selection
- * keeps its own.
+ * A theme's row: its mode's glyph, its name (with Omarchy's " ✓" on the one in
+ * effect) and a strip of its colors. The mark and the name are drawn in both
+ * inks, one over the other, and the selection fades between them: moving the
+ * selection changes the theme too, and each ink follows the theme at the
+ * theme's pace while the selection keeps its own.
  */
 function ThemeRow({ theme, selected, chosen, chip }: ThemeRowProps) {
   const look = useLook();
-  const inks = useInks();
+  const m = metrics(look);
   const swatch = look.px(12);
   const colors = stripOf(theme);
   const fade = { opacity: look.motion.quick };
-  const inked = (mark: string, name: "text" | "accent") => (
+  const name = chosen ? `${theme.name} ✓` : theme.name;
+  const inked = (ink: string) => (
     <>
-      <Icon icon={theme.mode === "light" ? "sun" : "moon"} color={mark} flexShrink={0} />
-      <Label tone={name} flexShrink={1}>
-        {theme.name}
-      </Label>
+      <SlotGlyph glyph={glyph[theme.mode === "light" ? "sun" : "moon"]} size={look.type.iconLarge} slot={m.iconSlot} color={ink} />
+      <Box width={m.labelGap} flexShrink={0} />
+      <Text font={look.font} size={look.type.heading} weight={500} color={ink} maxLines={1} flexShrink={1}>
+        {name}
+      </Text>
     </>
   );
   return (
     <>
-      <Box flexShrink={1}>
-        <Box flexDirection="row" alignItems="center" gap={look.space.lg} opacity={selected ? 0 : 1} transition={fade}>
-          {inked(inks.hint, "text")}
+      <Box width={m.iconInset} flexShrink={0} />
+      <Box flexShrink={1} flexGrow={1}>
+        <Box flexDirection="row" alignItems="center" opacity={selected ? 0 : 1} transition={fade}>
+          {inked(look.color.text)}
         </Box>
         <Box
           position="absolute"
@@ -714,19 +485,17 @@ function ThemeRow({ theme, selected, chosen, chip }: ThemeRowProps) {
           width="100%"
           flexDirection="row"
           alignItems="center"
-          gap={look.space.lg}
           opacity={selected ? 1 : 0}
           transition={fade}
         >
-          {inked(look.color.accent, "accent")}
+          {inked(look.color.accent)}
         </Box>
       </Box>
-      <Box flexGrow={1} />
-      {chosen && <Icon icon="check" color={inks.hint} flexShrink={0} />}
       <Box
         width={colors.length * chip + 2}
         height={swatch + 2}
         padding={1}
+        marginLeft={m.labelGap}
         flexDirection="row"
         flexShrink={0}
         radius={innerRadius(look)}
@@ -739,6 +508,7 @@ function ThemeRow({ theme, selected, chosen, chip }: ThemeRowProps) {
           <Rect key={index} width={chip} height={swatch} fill={each} />
         ))}
       </Box>
+      <Box width={m.trailInset} flexShrink={0} />
     </>
   );
 }

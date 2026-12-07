@@ -359,8 +359,23 @@ vec4 effect(vec2 position) {
 `,
 });
 
-/** How far into its play an effect is at its most: where the camera is fastest. */
+/** How far into its play an effect is at its most: where the camera is fastest, and where a workspace that does not travel changes. */
 export const switchCrest = 0.3;
+
+/**
+ * A workspace going as one picture: its wallpaper and windows together, `gone`
+ * of the way out. A group's own opacity would fade each window on its own, and
+ * a see-through window would show its wallpaper through it on the way.
+ */
+export const workspaceGoing = effectShader({
+  uniforms: { gone: 1 },
+  reads: { local: true },
+  gate: "gone",
+  source: `vec4 effect(vec2 position) {
+  return content(position) * (1.0 - clamp(gone, 0.0, 1.0));
+}
+`,
+});
 
 /**
  * What the effects of a change share. `go` is the play, 0 to 1 in even time;
@@ -867,6 +882,7 @@ vec4 paint(vec2 position) {
  * `bayer4`, `bayer8` and `behind` are there to use.
  */
 export type SwitchEffect =
+  | "none"
   | "glitch"
   | "pixel"
   | "dither"
@@ -910,7 +926,7 @@ const switchNamed: Record<string, SwitchKind> = {
 /** Shaders written in the config, by their source: a save that leaves one as it was makes nothing new. */
 const switchWritten = new Map<string, Shader>();
 
-/** The effect EFFECT names or is, or null for the plain flight of the camera. */
+/** The effect EFFECT names or is, or null for none ("none", and "slide" and "zoom" of older configs). */
 export function switchKind(effect: SwitchEffect): SwitchKind | null {
   const source = typeof effect === "string" ? effect : effect.shader;
   const seconds = typeof effect === "string" ? undefined : effect.seconds;

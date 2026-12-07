@@ -16,6 +16,8 @@ export interface Room {
 export interface Size {
   width: number;
   height: number;
+  /** Space kept between rooms, where a world wants its own; roomGap's otherwise. */
+  gap?: number;
 }
 
 /** The size of every room: the main output's. */
@@ -25,11 +27,11 @@ export function roomSize(output: OutputInfo | undefined): Size {
 
 /** Space kept between rooms. */
 export function roomGap(size: Size): number {
-  return Math.round(size.width * 0.12);
+  return size.gap ?? Math.round(size.width * 0.12);
 }
 
 export function roomRect(room: Room, size: Size): Rectangle {
-  return { x: room.x, y: room.y, ...size };
+  return { x: room.x, y: room.y, width: size.width, height: size.height };
 }
 
 function overlap(a: Rectangle, b: Rectangle, gap: number): boolean {

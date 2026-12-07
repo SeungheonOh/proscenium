@@ -4,34 +4,42 @@
  * Locked, every output is covered above everything else. The desktop is still
  * there, as a picture that has lost its keyframe: binned into coarse blocks and
  * drawn in two of the theme's colors, so what was on screen has its shape and
- * none of its text (shaders.ts, `lockVeil`). Over it are the time, the date and
- * a field for the password, which shows a block for each character typed and
- * never the characters. The keyboard is held and every press of the pointer
- * stops here; the shell's keys stand down (Keys.tsx) but for the media keys.
+ * none of its text (shaders.ts, `lockVeil`). Over it are the time and the date,
+ * and Omarchy's field for the password: 381 by 67 with a 3 pixel edge, "Enter
+ * Password" until something is typed, a dot for each character and never the
+ * characters, "Checking…" while PAM answers, and "Authentication failed (N)"
+ * until the next key, with the field shaking its head. The keyboard is held
+ * from the first frame and every press of the pointer stops here; the shell's
+ * keys stand down (Keys.tsx) but for the media keys.
  *
- * The password is the account's: it goes to PAM's own helper, unix_chkpwd,
- * which answers yes or no and works without privileges for the caller's own
- * account. If OMARCHY_LOCK_PHRASE is set and not empty, that phrase is the
- * password instead and the helper is not asked: for a kiosk or a demo, where
- * the account's password is not to be typed. With neither, the shell does not
- * lock, and says so: there is no lock without a way back. What is typed is
- * kept only until it is checked; it is never logged, stored or drawn.
+ * The password is checked as Omarchy's lock checks it: by PAM, through the
+ * omarchy-lock-password service where Omarchy installed one (system-auth
+ * elsewhere), so pam_unix's pause after a wrong password and pam_faillock's
+ * count hold here too. That runs in a process of its own (system/pamcheck.py),
+ * never in the shell's. Without PAM to ask it is PAM's own helper, unix_chkpwd,
+ * which answers yes or no for the caller's own account, with the same pause
+ * after a wrong password added here. If OMARCHY_LOCK_PHRASE is set and not
+ * empty, that phrase is the password instead and neither is asked: for a kiosk
+ * or a demo, where the account's password is not to be typed; the log says so
+ * at every lock. With no way to check a password, the shell does not lock, and
+ * says so: there is no lock without a way back. What is typed is kept only
+ * until it is checked; it is never logged, stored or drawn.
  *
- * Being locked survives a reload and a restart of the shell. This is the
- * shell's lock, as strong as the shell: a session that must hold against
- * someone at its keyboard also wants the compositor to stay up.
+ * Being locked survives a reload and a restart of the shell, and a part of the
+ * shell that fails while locked takes only itself down (`LockGuard`), not the
+ * lock. This is the shell's lock, as strong as the shell: a session that must
+ * hold against someone at its keyboard also wants the compositor to stay up.
  */
 
-import { memo, useEffect, useRef, useState } from "react";
+import { Component, memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
 import {
   Box,
   instant,
   Rect,
-  scale,
   Screen,
   Text,
   translate,
@@ -48,11 +56,20 @@ import { restPointer } from "./Desk.js";
 import { monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
 import { useSession } from "./session.js";
 import { lockArrive, lockGlyphs, lockLeave, lockSeconds, lockVeil, unlockSeconds } from "./shaders.js";
-import { alpha, useLook } from "./style.js";
+import { alpha, mix, useLook } from "./style.js";
+import pamHelper from "./system/pamcheck.py?url";
 import { Label } from "./ui.js";
 
 /** PAM's helper that checks a password of the account that runs it. */
 const helper = "/usr/sbin/unix_chkpwd";
+
+/** The PAM service the password is checked by: Omarchy's lock's own, or the system's. Null without either. */
+function pamService(): string | null {
+  for (const name of ["omarchy-lock-password", "system-auth"]) {
+    if (existsSync(`/etc/pam.d/${name}`) || existsSync(`/usr/lib/pam.d/${name}`)) return name;
+  }
+  return null;
+}
 
 /** The phrase that unlocks in place of the account's password, if one is set. */
 const phrase = () => process.env.OMARCHY_LOCK_PHRASE ?? "";
@@ -70,7 +87,7 @@ function helperWorks(): boolean {
 
 /** Whether a password can be checked here at all: without that, nothing locks. */
 function canUnlock(): boolean {
-  return phrase() !== "" || helperWorks();
+  return phrase() !== "" || pamService() !== null || helperWorks();
 }
 
 /** Whether A and B are the same text, taking as long whichever they are. */
@@ -79,18 +96,42 @@ function sameText(a: string, b: string): boolean {
   return timingSafeEqual(digest(a), digest(b));
 }
 
-/** Whether TYPED unlocks: the phrase if one is set, else the account's password by PAM's helper. */
-function check(typed: string): Promise<boolean> {
-  const expected = phrase();
-  if (expected !== "") return Promise.resolve(sameText(typed, expected));
+/** How long a wrong password holds the field when PAM is not there to pause: pam_unix's own pause. */
+const refusalPause = 2000;
+
+/** Runs COMMAND with TYPED and a NUL on its input; resolves with its exit status, or null if it could not run. */
+function ask(command: string, args: string[], typed: string): Promise<number | null> {
   return new Promise((resolve) => {
-    // The helper reads the password and a NUL from a pipe, and answers by its exit status.
-    const child = spawn(helper, [userInfo().username, "nullok"], { stdio: ["pipe", "ignore", "ignore"], timeout: 10_000 });
-    child.on("error", () => resolve(false));
-    child.on("close", (code) => resolve(code === 0));
+    const child = spawn(command, args, { stdio: ["pipe", "ignore", "ignore"], timeout: 30_000 });
+    child.on("error", () => resolve(null));
+    child.on("close", (code) => resolve(code));
     child.stdin.on("error", () => {});
     child.stdin.end(Buffer.concat([Buffer.from(typed, "utf8"), Buffer.from([0])]));
   });
+}
+
+/**
+ * Whether TYPED unlocks: the phrase if one is set, else the account's password,
+ * by PAM, or by PAM's helper where PAM cannot be asked. Never on the shell's
+ * own thread: each is a process of its own.
+ */
+async function check(typed: string): Promise<boolean> {
+  const expected = phrase();
+  if (expected !== "") {
+    const right = sameText(typed, expected);
+    if (!right) await new Promise((resolve) => setTimeout(resolve, refusalPause));
+    return right;
+  }
+  const user = userInfo().username;
+  const service = pamService();
+  if (service) {
+    // 0 yes, 1 no, as PAM says; anything else is PAM not answering, and the helper is asked instead.
+    const answer = await ask("python3", ["-I", pamHelper, service, user], typed);
+    if (answer === 0 || answer === 1) return answer === 0;
+  }
+  const right = (await ask(helper, [user, "nullok"], typed)) === 0;
+  if (!right) await new Promise((resolve) => setTimeout(resolve, refusalPause));
+  return right;
 }
 
 /** The state every user of the lock shares, kept across reloads and restarts. */
@@ -103,18 +144,60 @@ export function useLocked(): boolean {
   return useLockState()[0];
 }
 
-/** What the mounted lock locks with, for whoever asks from outside React. */
-let engage: (() => void) | null = null;
+/** What the mounted lock locks with, for whoever asks from outside React: whether it locked. */
+let engage: ((instantly: boolean) => boolean) | null = null;
 
-/** Locks the session, if a password can be checked here. */
+/** Locks the session, if a password can be checked here: the desktop goes behind the lock as it comes. */
 export function lockSession(): void {
-  engage?.();
+  engage?.(false);
+}
+
+/**
+ * Locks the session at once, with nothing played on the way: for locking on
+ * idle or before sleep, where no one is watching and the lock must simply be
+ * there. Returns whether the session is locked (it may already have been).
+ */
+export function lockSessionNow(): boolean {
+  return engage?.(true) ?? false;
+}
+
+/**
+ * Keeps the lock up when another part of the shell fails while it is locked.
+ * Everything but the lock goes inside it: a failure there, while locked,
+ * leaves the lock alone over an empty desktop, and the failure is passed on to
+ * the world's own guard once the lock is opened. Unlocked, a failure is passed
+ * on at once, as if this were not here.
+ */
+export class LockGuard extends Component<{ locked: boolean; children: ReactNode }, { failure: { error: unknown } | null }> {
+  override state: { failure: { error: unknown } | null } = { failure: null };
+
+  static getDerivedStateFromError(error: unknown) {
+    return { failure: { error } };
+  }
+
+  override componentDidCatch(error: unknown) {
+    if (this.props.locked) console.error(`[omarchy] the shell failed while locked; the lock holds: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+  }
+
+  override render() {
+    const { failure } = this.state;
+    if (!failure) return this.props.children;
+    if (this.props.locked) return null;
+    return <Rethrow error={failure.error} />;
+  }
+}
+
+function Rethrow({ error }: { error: unknown }): null {
+  throw error;
+}
+
+/** The guard as the world mounts it: around everything but the lock. */
+export function Guarded({ children }: { children: ReactNode }) {
+  return <LockGuard locked={useLocked()}>{children}</LockGuard>;
 }
 
 /** The longest password taken. */
 const longest = 256;
-/** How long a refusal stays on the field if nothing is typed, in milliseconds. */
-const refusalStays = 1800;
 
 /** What a key does to the field. */
 type Stroke = { kind: "type"; text: string } | { kind: "erase" } | { kind: "clear" } | { kind: "submit" } | null;
@@ -124,8 +207,9 @@ function strokeOf(event: StageKeyEvent): Stroke {
   const held = event.modifiers;
   const control = held.includes("control");
   if (event.key === "Return" || event.key === "KP_Enter") return event.repeat ? null : { kind: "submit" };
-  if (event.key === "BackSpace") return control ? { kind: "clear" } : { kind: "erase" };
-  if (event.key === "Escape" || (control && event.key.toLowerCase() === "u")) return { kind: "clear" };
+  // Of a held key only erasing repeats, as under Omarchy: a key held while the screen wakes types nothing.
+  if (event.key === "BackSpace" || event.key === "Delete") return control ? { kind: "clear" } : { kind: "erase" };
+  if (event.key === "Escape" || (control && event.key.toLowerCase() === "u")) return event.repeat ? null : { kind: "clear" };
   // A held key does not type a password, and a chord types nothing.
   if (event.repeat || control || held.includes("alt") || held.includes("logo")) return null;
   const text = event.text;
@@ -142,11 +226,12 @@ export function Lock() {
   const [locked, setLocked] = useLockState();
   const [stage, setStage] = useState<Stage>(locked ? "held" : "away");
   // Whether it came by being locked just now, and so arrives; what a reload finds locked is simply there.
-  const arrives = useRef(false);
+  const [arrives, setArrives] = useState(false);
   // What has been typed. Only its length is ever rendered.
   const typed = useRef("");
   const [count, setCount] = useState(0);
   const [checking, setChecking] = useState(false);
+  // Wrong passwords since the lock came: the field says how many, and shakes once for each.
   const [refusals, setRefusals] = useState(0);
   const [refused, setRefused] = useState(false);
   const mounted = useRef(true);
@@ -161,20 +246,24 @@ export function Lock() {
   const latest = useRef({ session, locked });
   latest.current = { session, locked };
   useEffect(() => {
-    engage = () => {
+    engage = (instantly) => {
       const { session, locked } = latest.current;
-      if (locked) return;
+      if (locked) return true;
       if (!canUnlock()) {
         session.notify({ icon: "lock", title: "Not locked", body: "No password can be checked here" });
-        return;
+        return false;
       }
+      if (phrase() !== "") console.error("[omarchy] lock: OMARCHY_LOCK_PHRASE is set, so the lock opens with that phrase and not the account's password");
       session.close();
-      arrives.current = true;
+      setArrives(!instantly);
       typed.current = "";
       setCount(0);
       setRefused(false);
+      setRefusals(0);
       setLocked(true);
       setStage("held");
+      latest.current = { session, locked: true };
+      return true;
     };
     return () => {
       engage = null;
@@ -189,6 +278,19 @@ export function Lock() {
     session.notify({ icon: "lock", title: "Unlocked", body: "No password can be checked here" });
   }, [locked]);
 
+  // Whatever opens over the desktop while locked (a timer, a recording ending) is closed at once:
+  // the lock's hold on the keyboard is the only one.
+  useEffect(() => {
+    if (locked && session.surface) session.close();
+  }, [locked, session.surface]);
+
+  // Once it has come, an output plugged in meanwhile is simply covered, not played to.
+  useEffect(() => {
+    if (!arrives) return;
+    const timer = setTimeout(() => setArrives(false), (lockSeconds + 0.9) * 1000);
+    return () => clearTimeout(timer);
+  }, [arrives]);
+
   // The picture comes back for the length of the showpiece, and then nothing of the lock is left.
   useEffect(() => {
     if (stage !== "leaving") return;
@@ -196,22 +298,17 @@ export function Lock() {
     return () => clearTimeout(timer);
   }, [stage]);
 
-  // A refusal clears by itself, or at the next key.
-  useEffect(() => {
-    if (!refused) return;
-    const timer = setTimeout(() => setRefused(false), refusalStays);
-    return () => clearTimeout(timer);
-  }, [refused, refusals]);
-
   function submit() {
     const attempt = typed.current;
     typed.current = "";
+    // An empty field is not a password: nothing is asked, and nothing changes.
     if (attempt === "") return;
+    setCount(0);
+    setRefused(false);
     setChecking(true);
     void check(attempt).then((right) => {
       if (!mounted.current) return;
       setChecking(false);
-      setCount(0);
       if (!right) {
         setRefusals((times) => times + 1);
         setRefused(true);
@@ -219,7 +316,8 @@ export function Lock() {
       }
       // The pointer finds itself over a window without having moved: that window does not take focus for it.
       restPointer();
-      arrives.current = false;
+      setArrives(false);
+      setRefusals(0);
       setLocked(false);
       setStage("leaving");
     });
@@ -227,20 +325,19 @@ export function Lock() {
 
   function onKey(event: StageKeyEvent) {
     const stroke = strokeOf(event);
+    // While PAM answers the field takes nothing, as Omarchy's is read-only then.
     if (!stroke || checking) return;
     if (stroke.kind === "submit") return submit();
     if (stroke.kind === "type") typed.current = (typed.current + stroke.text).slice(0, longest);
     else if (stroke.kind === "erase") typed.current = [...typed.current].slice(0, -1).join("");
     else typed.current = "";
     setCount([...typed.current].length);
+    // The refusal stays until the next key, whatever it is.
     setRefused(false);
   }
 
-  // The keyboard is taken one commit after locking, so that whatever gives it up or takes it as the
-  // open surface closes has done so: the latest grab is the one that holds.
-  const [armed, setArmed] = useState(false);
-  useEffect(() => setArmed(locked), [locked]);
-  useKeyboardGrab(locked && armed ? onKey : null);
+  // The keyboard is the lock's from the commit that locks: what closed in the same commit has let go of it first.
+  useKeyboardGrab(locked ? onKey : null);
 
   if (stage === "away") return null;
   const leaving = stage === "leaving";
@@ -248,17 +345,9 @@ export function Lock() {
     <>
       {outputs.map((output) => (
         <Screen key={output.name} output={output.name}>
-          <Veil output={output} leaving={leaving} arrives={arrives.current} />
+          <Veil output={output} leaving={leaving} arrives={arrives} />
           {output.name === session.output.name && (
-            <Face
-              output={output}
-              leaving={leaving}
-              arrives={arrives.current}
-              count={count}
-              checking={checking}
-              refused={refused}
-              refusals={refusals}
-            />
+            <Face output={output} leaving={leaving} arrives={arrives} count={count} checking={checking} refused={refused} refusals={refusals} />
           )}
         </Screen>
       ))}
@@ -268,7 +357,7 @@ export function Lock() {
 
 /** Where the face of the lock stands on OUTPUT: its middle, and the half sizes of the calm around it. */
 function calmOf(output: OutputInfo, px: (length: number) => number): [number, number, number, number] {
-  return [output.width / 2, output.height / 2, px(360), px(230)];
+  return [output.width / 2, output.height / 2 - px(40), px(360), px(250)];
 }
 
 const stop = (event: StagePointerEvent) => event.stopPropagation();
@@ -329,93 +418,140 @@ interface FaceProps extends VeilProps {
   count: number;
   checking: boolean;
   refused: boolean;
-  /** How many passwords were refused: each shakes the field once. */
+  /** How many passwords were refused: each shakes the field once, and the field counts them. */
   refusals: number;
 }
 
-/** A head shaking no: four swings that die down, as Omarchy's field shakes. */
-const shake = [0, -14, 12, -8, 4, 0].map((x) => translate(x, 0));
+/** Omarchy's field, in its own fixed pixels: its size, its edge, and how far its text keeps from the edge. */
+const field = { width: 381, height: 67, edge: 3, inset: 18 } as const;
 
 /**
- * The face of the lock, in the middle of its output: the time, the date and
- * the field. It resolves out of blocks as the lock arrives, once the front has
- * passed it, and breaks into them as it leaves (`lockGlyphs`).
+ * A head shaking no, as Omarchy's field does: to −14 in 45 ms easing out, then
+ * 12, −8 and 4, each swing easing in and out, and home in 40 ms, 250 ms in all.
+ * Each swing is sampled along its own ease, so the motion between keyframes is
+ * the curve and not a straight line.
+ */
+const shake = (() => {
+  const outQuad = (t: number) => 1 - (1 - t) * (1 - t);
+  const inOutSine = (t: number) => (1 - Math.cos(Math.PI * t)) / 2;
+  const swings: [number, number, (t: number) => number][] = [
+    [-14, 45, outQuad],
+    [12, 65, inOutSine],
+    [-8, 55, inOutSine],
+    [4, 45, inOutSine],
+    [0, 40, outQuad],
+  ];
+  const total = swings.reduce((sum, [, ms]) => sum + ms, 0);
+  const values = [0];
+  const offsets = [0];
+  let from = 0;
+  let at = 0;
+  for (const [to, ms, ease] of swings) {
+    for (let step = 1; step <= 4; step++) {
+      values.push(from + (to - from) * ease(step / 4));
+      offsets.push((at + (ms * step) / 4) / total);
+    }
+    from = to;
+    at += ms;
+  }
+  return { transform: values.map((x) => translate(x, 0)), offsets, duration: total / 1000, ease: "linear" as const };
+})();
+
+/** The dot for a character: as wide as Omarchy's 21 pixel "●", 3 pixels apart. */
+const dot = { size: 14, pitch: 16 } as const;
+
+/**
+ * The face of the lock, in the middle of its output: the field where Omarchy
+ * has it, dead center, and the time and the date above it. It resolves out of
+ * blocks as the lock arrives, once the front has passed it, and breaks into
+ * them as it leaves (`lockGlyphs`).
  */
 function Face({ output, leaving, arrives, count, checking, refused, refusals }: FaceProps) {
   const look = useLook();
   const { color, motion } = look;
-  const width = Math.min(look.px(320), output.width - 2 * look.px(20));
-  const height = look.px(46);
-  const inner = width - 2 * look.px(16);
-  // A block for each character; a long password's blocks narrow to stay in the field.
-  const pitch = Math.min(look.px(15), Math.floor(inner / Math.max(1, count)));
-  const block = Math.max(2, Math.round((pitch * 8) / 15));
+  const width = Math.min(field.width, output.width - 2 * look.px(20));
+  const inner = width - 2 * (field.edge + field.inset);
+  // A long password's dots shrink to stay in the field, as Omarchy's do.
+  const fits = Math.min(1, inner / Math.max(1, count * dot.pitch));
+  const pitch = dot.pitch * fits;
+  const size = Math.max(2, Math.round(dot.size * fits));
+  const text = Math.round(look.type.heading * 1.125);
+  const words = checking ? "Checking…" : refused ? `Authentication failed (${refusals})` : "Enter Password";
+  const tone = checking ? color.text : refused ? color.red : mix(color.text, color.background, 0.34);
+  const left = Math.round((output.width - width) / 2);
+  const top = Math.round((output.height - field.height) / 2);
   return (
-    <Box x={0} y={0} width={output.width} height={output.height} alignItems="center" justifyContent="center" interactive={false}>
-      <Box
-        flexDirection="column"
-        alignItems="center"
-        interactive={false}
-        shaders={[
-          {
-            id: "glyphs",
-            shader: lockGlyphs,
-            uniforms: { gone: leaving ? 1 : 0 },
-            transition: leaving ? lockLeave : lockArrive,
-          },
-        ]}
-        initial={arrives ? { shaders: { glyphs: { gone: 1 } } } : undefined}
-      >
+    <Box
+      x={0}
+      y={0}
+      width={output.width}
+      height={output.height}
+      interactive={false}
+      shaders={[
+        {
+          id: "glyphs",
+          shader: lockGlyphs,
+          uniforms: { gone: leaving ? 1 : 0 },
+          transition: leaving ? lockLeave : lockArrive,
+        },
+      ]}
+      initial={arrives ? { shaders: { glyphs: { gone: 1 } } } : undefined}
+    >
+      <Box position="absolute" x={0} y={0} width={output.width} height={top - look.px(34)} flexDirection="column" alignItems="center" justifyContent="flex-end" interactive={false}>
         <Clock />
-        <Box
-          width={width}
-          height={height}
-          marginTop={look.px(26)}
-          flexDirection="row"
-          alignItems="center"
-          justifyContent="center"
-          gap={pitch - block}
-          radius={look.radius}
-          fill={alpha(color.background, 0.8)}
-          border={{ width: 2, color: refused ? color.red : color.popupBorder }}
-          clip
-          interactive={false}
-          animate={refusals > 0 ? { transform: shake, composite: "add", duration: 0.25, key: refusals } : undefined}
-          transition={{ default: motion.quick, fill: motion.theme, border: refused ? motion.quick : motion.theme }}
-        >
-          {count === 0 ? (
-            <Label key={refused ? "refused" : "ask"} role="title" tone={refused ? "red" : "dim"} initial={{ opacity: 0 }} transition={motion.quick}>
-              {refused ? "Wrong password" : "Enter Password"}
-            </Label>
-          ) : (
-            <>
-              {Array.from({ length: count }, (_, index) => (
-                <Rect
-                  key={index}
-                  width={block}
-                  height={block}
-                  radius={Math.min(look.radius, block / 2)}
-                  fill={color.bright}
-                  opacity={checking ? 0.45 : 1}
-                  flexShrink={0}
-                  interactive={false}
-                  initial={{ opacity: 0, transform: scale(0.4) }}
-                  transition={{ default: motion.quick, fill: motion.theme }}
-                />
-              ))}
+      </Box>
+      <Box
+        position="absolute"
+        x={left}
+        y={top}
+        width={width}
+        height={field.height}
+        paddingX={field.edge + field.inset}
+        flexDirection="row"
+        alignItems="center"
+        justifyContent="center"
+        radius={look.radius}
+        fill={alpha(color.background, 0.8)}
+        border={{ width: field.edge, color: refused ? color.red : color.activeBorder }}
+        clip
+        interactive={false}
+        animate={refusals > 0 ? { ...shake, composite: "add", key: refusals } : undefined}
+        transition={{ default: motion.quick, fill: motion.theme, border: refused ? motion.quick : motion.theme }}
+      >
+        {count === 0 ? (
+          <Text
+            key={words}
+            font={look.font}
+            size={text}
+            italic={refused && !checking}
+            color={tone}
+            maxLines={1}
+            width={inner}
+            align="center"
+            initial={{ opacity: 0 }}
+            transition={{ default: motion.quick, color: motion.theme }}
+          >
+            {words}
+          </Text>
+        ) : (
+          <>
+            {Array.from({ length: count }, (_, index) => (
               <Rect
-                key="caret"
-                width={2}
-                height={look.px(16)}
+                key={index}
+                width={size}
+                height={size}
+                marginLeft={index === 0 ? 0 : Math.max(0, pitch - size)}
+                radius={size / 2}
                 fill={color.text}
-                opacity={checking ? 0 : 1}
                 flexShrink={0}
                 interactive={false}
+                initial={{ opacity: 0 }}
                 transition={{ default: motion.quick, fill: motion.theme }}
               />
-            </>
-          )}
-        </Box>
+            ))}
+            <Rect key="caret" width={2} height={look.px(24)} marginLeft={look.px(4)} fill={color.text} flexShrink={0} interactive={false} transition={{ fill: motion.theme }} />
+          </>
+        )}
       </Box>
     </Box>
   );

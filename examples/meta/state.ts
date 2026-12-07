@@ -37,6 +37,10 @@ export interface MetaState {
   canvasView: Record<string, CameraMove>;
   /** The room last entered: new windows join it while no output is in a room. */
   current: number;
+  /** The room entered before it, for going back (Omarchy's former workspace). */
+  previous?: number | null;
+  /** Each window's tags, as Hyprland tags windows: what a world's rules and toggles mark it with. */
+  tags?: Record<number, string[]>;
   /** The output last worked on, for keyboard actions while no window there has focus. */
   active: string | null;
   /** The compositor instance the window ids belong to. */
@@ -72,7 +76,9 @@ export type MetaAction =
   /** Arrange `room` as `kind` from now on; the new world focuses `focused`, if it is in the room. */
   | { type: "setKind"; room: number; kind: Kind; focused?: number | null }
   /** An action of `room`'s world. */
-  | { type: "world"; room: number; action: WorldAction };
+  | { type: "world"; room: number; action: WorldAction }
+  /** Tag WINDOW with TAG, or untag it with `on` false; toggles without `on`. */
+  | { type: "tag"; window: number; tag: string; on?: boolean };
 
 /** Actions carry the rooms' environment, which their worlds lay windows out in. */
 export type EnvMetaAction = MetaAction & { env: RoomEnv };
@@ -122,7 +128,7 @@ function syncWorlds(state: MetaState, env: RoomEnv, rooms = state.rooms.map((roo
  */
 function sync(state: MetaState, windows: readonly number[], room: number, instance: string,
               env: RoomEnv): MetaState {
-  if (state.instance !== instance) state = { ...state, roomOf: {}, instance };
+  if (state.instance !== instance) state = { ...state, roomOf: {}, tags: {}, instance };
   const live = new Set(windows);
   const stale = Object.keys(state.roomOf).some((id) => !live.has(Number(id)));
   const fresh = windows.filter((id) => state.roomOf[id] === undefined);
@@ -132,9 +138,11 @@ function sync(state: MetaState, windows: readonly number[], room: number, instan
       const parent = env.windows[id]?.parent;
       roomOf[id] = (parent != null ? roomOf[parent] : undefined) ?? room;
     }
-    state = { ...state, roomOf };
+    state = { ...state, roomOf, tags: omit(state.tags ?? {}, (id) => !live.has(id)) };
   }
-  return syncWorlds(state, env);
+  // The rules are for windows as they first come, not for those that have been about since.
+  const isNew = new Set(fresh);
+  return syncWorlds(state, { ...env, rule: (id) => (isNew.has(id) ? (env.rule?.(id) ?? null) : null) });
 }
 
 export function metaReducer(saved: MetaState, action: EnvMetaAction): MetaState {
@@ -148,11 +156,13 @@ export function metaReducer(saved: MetaState, action: EnvMetaAction): MetaState 
       const canvasView = action.from
         ? { ...state.canvasView, [action.output]: action.from }
         : state.canvasView;
+      const left = state.entered[action.output] ?? null;
       return {
         ...state,
         entered: { ...state.entered, [action.output]: action.room },
         canvasView,
         current: action.room ?? state.current,
+        previous: left !== null && left !== action.room ? left : (state.previous ?? null),
         active: action.output,
       };
     }
@@ -202,10 +212,16 @@ export function metaReducer(saved: MetaState, action: EnvMetaAction): MetaState 
       const from = state.roomOf[action.window];
       if (from === undefined || from === action.room) return state;
       const roomOf = { ...state.roomOf };
+      // What floated where it was floats where it goes, at the same place in the room.
+      const source = worldOf(state, from);
+      const carried: Record<number, Rectangle> = {};
       for (const id of windowsIn(state, from)) {
-        if (belongsTo(id, action.window, env)) roomOf[id] = action.room;
+        if (!belongsTo(id, action.window, env)) continue;
+        roomOf[id] = action.room;
+        const box = source.kind === "hypr" ? source.state.floating[id] : undefined;
+        if (box) carried[id] = box;
       }
-      return syncWorlds({ ...state, roomOf }, env, [from, action.room]);
+      return syncWorlds({ ...state, roomOf }, { ...env, rule: undefined, carried }, [from, action.room]);
     }
 
     case "setKind": {
@@ -222,7 +238,7 @@ export function metaReducer(saved: MetaState, action: EnvMetaAction): MetaState 
         const order = [...new Set([...arranged(before), ...windows])]
           .filter((id) => windows.includes(id) && id !== focused);
         if (focused !== null) order.push(focused);
-        world = syncWorld(world, order, state.instance, env);
+        world = syncWorld(world, order, state.instance, { ...env, rule: undefined });
       }
       return { ...state, worlds: { ...state.worlds, [action.room]: world } };
     }
@@ -231,6 +247,14 @@ export function metaReducer(saved: MetaState, action: EnvMetaAction): MetaState 
       const world = worldOf(state, action.room);
       const next = reduceWorld(world, action.action, env);
       return next === world ? state : { ...state, worlds: { ...state.worlds, [action.room]: next } };
+    }
+
+    case "tag": {
+      const tags = state.tags ?? {};
+      const had = tags[action.window] ?? [];
+      const on = action.on ?? !had.includes(action.tag);
+      const rest = had.filter((tag) => tag !== action.tag);
+      return { ...state, tags: { ...tags, [action.window]: on ? [...rest, action.tag] : rest } };
     }
   }
 }

@@ -5,21 +5,37 @@
  * never stack, so Escape always means "back to the desktop".
  */
 
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { useOutputs, usePersistentState, useRemote, type OutputInfo } from "proscenium";
+import { backgroundOf } from "./backgrounds.js";
 import { config } from "./config.js";
 import { LookContext, makeLook } from "./style.js";
+import {
+  clearHistory,
+  dismiss as dismissNotice,
+  forget as forgetNotice,
+  notify as showNotice,
+  remember as rememberNotice,
+  setQuiet as quietNotices,
+  useHistory,
+  useNotices,
+  type Notice,
+  type NoticeInput,
+  type PastNotice,
+} from "./system/notifications.js";
 import { themeById, type Palette } from "./themes.js";
-import { KitTheme, type GlyphName } from "./ui.js";
+import { KitTheme } from "./ui.js";
 
 /** What drops from a bar item. */
-export type PopupId = "audio" | "bluetooth" | "network" | "clock" | "remote";
+export type PopupId = "audio" | "bluetooth" | "network" | "clock" | "remote" | "power";
 
 export type Surface =
   /** The launcher: applications and a calculator, the clipboard's history, or the themes. */
   | { kind: "launcher"; mode: "apps" | "clipboard" | "themes" }
-  /** The Omarchy menu. */
-  | { kind: "menu" }
+  /** The Omarchy menu, at ROUTE if given: a submenu's id, e.g. "system" (Menu.tsx's menuRoutes). */
+  | { kind: "menu"; route?: string }
+  /** The emoji picker. */
+  | { kind: "emoji" }
   /** The list of key bindings. */
   | { kind: "hotkeys" }
   /** The paper, out on the canvas to draw on. */
@@ -29,19 +45,13 @@ export type Surface =
   /** The control center, in from the screen's right. */
   | { kind: "center" }
   /** Choosing what to take a picture of, or to record. */
-  | { kind: "capture"; mode: "picture" | "recording" };
+  | { kind: "capture"; mode: CaptureMode };
 
-export interface Notice {
-  id: number;
-  icon?: GlyphName;
-  title: string;
-  body?: string;
-}
+/** What the capture viewfinder takes: a picture, a recording, a pixel's color, the text in an area, or the QR code in one. */
+export type CaptureMode = "picture" | "recording" | "color" | "text" | "qr";
 
-/** A notification that has been, and when. */
-export interface PastNotice extends Notice {
-  at: number;
-}
+/** A notification on screen, and one that has been: kept by system/notifications.ts, which also serves applications. */
+export type { Notice, NoticeInput, PastNotice } from "./system/notifications.js";
 
 /** The night light: whether the screen is warmed, and how much, 0..1. */
 export interface Night {
@@ -49,12 +59,36 @@ export interface Night {
   warmth: number;
 }
 
-/** What the night light at its warmest leaves of red, green and blue: a lamp's light on a page. */
-export const nightWarmest = [1, 0.8, 0.5] as const;
+/** The warmth at which the night light is Omarchy's: the panel's slider starts there. */
+export const nightStandard = 0.6;
 
-/** How far toward its warmest the night light is, 0..1: a quarter of the way at the least, once on. */
-export function nightAmount(night: Night): number {
-  return night.on ? 0.25 + 0.75 * night.warmth : 0;
+/**
+ * The night light's color temperature, in kelvin: Omarchy's 4000 K at the
+ * standard warmth (its toggle's one temperature), warmer above it, cooler
+ * below, and 6500 K, no tint at all, while it is off.
+ */
+export function nightKelvin(night: Night): number {
+  if (!night.on) return 6500;
+  return 6500 - (2500 * Math.max(0.25, night.warmth)) / nightStandard;
+}
+
+/**
+ * What light at KELVIN leaves of red, green and blue, as hyprsunset, which
+ * Omarchy's night light runs, works it out: 4000 K is (1, 0.807, 0.651), and
+ * 6500 K and above leave all of it.
+ */
+export function kelvinTint(kelvin: number): [number, number, number] {
+  if (kelvin >= 6500) return [1, 1, 1];
+  const t = kelvin / 100;
+  const clamp = (value: number) => Math.max(0, Math.min(1, value / 255));
+  const green = 99.4708025861 * Math.log(t) - 161.1195681661;
+  const blue = t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
+  return [1, clamp(green), clamp(blue)];
+}
+
+/** What the night light leaves of red, green and blue now. */
+export function nightTint(night: Night): [number, number, number] {
+  return kelvinTint(nightKelvin(night));
 }
 
 export interface SessionValue {
@@ -69,21 +103,28 @@ export interface SessionValue {
   /** Opens SURFACE, or closes it if it is the one open. */
   toggle: (surface: Surface) => void;
   notices: readonly Notice[];
-  /** Shows a notification for a few seconds. ALWAYS shows it through do not disturb: what the user asked to be told. */
-  notify: (notice: Omit<Notice, "id">, always?: boolean) => void;
+  /**
+   * Shows a notification for Omarchy's time (8 s; 5 s at urgency 0, until dismissed at 2). ALWAYS shows it
+   * through do not disturb: what the user asked to be told.
+   */
+  notify: (notice: NoticeInput, always?: boolean) => void;
   dismiss: (id: number) => void;
-  /** The notifications there have been this session, the newest first. */
+  /** The notifications there have been, the newest first: the shell's own and applications'. */
   history: readonly PastNotice[];
   /** Puts NOTICE in the history without showing it: for what the shell has already shown its own way. */
-  remember: (notice: Omit<Notice, "id">) => void;
+  remember: (notice: NoticeInput) => void;
   /** Takes one notification out of the history. */
   forget: (id: number) => void;
   clearHistory: () => void;
-  /** Do not disturb: notifications are kept in the history and not shown. */
+  /** Do not disturb: notifications are kept in the history and not shown (system/notifications.ts useQuiet reads it too). */
   quiet: boolean;
   setQuiet: (quiet: boolean) => void;
   night: Night;
   setNight: (night: Night) => void;
+  /** The theme's background (backgrounds.ts): the one chosen for it, kept per theme across restarts. Null for none. */
+  background: string | null;
+  /** Shows PATH as the theme's background, and remembers it for the theme. */
+  setBackground: (path: string) => void;
   /** The output the shell draws on, in logical pixels. */
   output: OutputInfo;
 }
@@ -100,11 +141,9 @@ function sameSurface(a: Surface | null, b: Surface): boolean {
   if (!a || a.kind !== b.kind) return false;
   if (a.kind === "popup" && b.kind === "popup") return a.id === b.id;
   if (a.kind === "launcher" && b.kind === "launcher") return a.mode === b.mode;
+  if (a.kind === "menu" && b.kind === "menu") return a.route === b.route;
   return true;
 }
-
-/** How long a notification shows. */
-const noticeSeconds = 4;
 
 export function Session({ children }: { children: ReactNode }) {
   const outputs = useOutputs();
@@ -113,38 +152,21 @@ export function Session({ children }: { children: ReactNode }) {
   const [chosen, setChosen] = usePersistentState("omarchy.theme", config.theme);
   const [preview, setPreview] = useState<string | null>(null);
   const [surface, setSurface] = useState<Surface | null>(null);
-  const [notices, setNotices] = useState<readonly Notice[]>([]);
-  const [history, setHistory] = useState<readonly PastNotice[]>([]);
+  const notices = useNotices();
+  const history = useHistory();
   const [quiet, setQuiet] = usePersistentState("omarchy.quiet", false);
-  const [night, setNight] = usePersistentState<Night>("omarchy.night", { on: false, warmth: 0.6 });
-  const nextNotice = useRef(1);
-  const hushed = useRef(quiet);
-  hushed.current = quiet;
-
+  // Saved here, across restarts; the notifications read it from their store, which keeps it across reloads.
+  useLayoutEffect(() => quietNotices(quiet), [quiet]);
+  const [night, setNight] = usePersistentState<Night>("omarchy.night", { on: false, warmth: nightStandard });
+  const [backgrounds, setBackgrounds] = usePersistentState<Readonly<Record<string, string>>>("omarchy.backgrounds", {});
   const theme = themeById(preview ?? chosen);
+  const background = backgroundOf(theme.id, backgrounds);
   // A phone or a folded tablet is driving: fingers need larger targets.
   const touch = remote.viewers > 0 && remote.posture !== "desktop";
   // config's values are read when the look is made, so a saved config.ts (a new module) remakes it.
   const look = useMemo(() => makeLook(theme, touch), [theme, touch, config]);
 
-  const dismiss = useCallback((id: number) => {
-    setNotices((all) => all.filter((notice) => notice.id !== id));
-  }, []);
-  const remember = useCallback((notice: Omit<Notice, "id">) => {
-    const id = nextNotice.current++;
-    setHistory((all) => [{ ...notice, id, at: Date.now() }, ...all.slice(0, 19)]);
-    return id;
-  }, []);
-  const forget = useCallback((id: number) => setHistory((all) => all.filter((notice) => notice.id !== id)), []);
-  const notify = useCallback(
-    (notice: Omit<Notice, "id">, always = false) => {
-      const id = remember(notice);
-      if (hushed.current && !always) return;
-      setNotices((all) => [...all.slice(-3), { ...notice, id }]);
-      setTimeout(() => dismiss(id), noticeSeconds * 1000);
-    },
-    [dismiss, remember],
-  );
+  const notify = useCallback((notice: NoticeInput, always = false) => void showNotice(notice, { always }), []);
 
   const value = useMemo<SessionValue | null>(
     () =>
@@ -162,19 +184,21 @@ export function Session({ children }: { children: ReactNode }) {
             toggle: (next) => setSurface((current) => (sameSurface(current, next) ? null : next)),
             notices,
             notify,
-            dismiss,
+            dismiss: dismissNotice,
             history,
-            remember,
-            forget,
-            clearHistory: () => setHistory([]),
+            remember: rememberNotice,
+            forget: forgetNotice,
+            clearHistory,
             quiet,
             setQuiet,
             night,
             setNight,
+            background,
+            setBackground: (path) => setBackgrounds((all) => ({ ...all, [theme.id]: path })),
             output,
           }
         : null,
-    [theme, surface, notices, notify, dismiss, history, remember, forget, quiet, night, output, setChosen],
+    [theme, surface, notices, notify, history, quiet, night, background, output, setChosen],
   );
 
   if (!value) return null;

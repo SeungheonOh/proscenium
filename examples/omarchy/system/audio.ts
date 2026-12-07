@@ -8,6 +8,7 @@
 import { useSyncExternalStore } from "react";
 import { debounced, follow, latestOnly, run } from "../../lib/system/source.js";
 import { call } from "./exec.js";
+import { fixtures, later } from "./fixtures.js";
 import { keptSource } from "./kept.js";
 
 export interface AudioNode {
@@ -47,6 +48,16 @@ interface DumpObject {
 }
 
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
+
+/** A device's name as the panel shows it: without the card's prefix and a redundant "Output" or "Input" (Omarchy's friendlyDeviceLabel). */
+function friendly(label: string): string {
+  return label
+    .trim()
+    .replace(/^sof-soundwire\s+/i, "")
+    .replace(/^built-?in audio\s+/i, "")
+    .replace(/\s+(Output|Input)$/i, "")
+    .replace(/\bMicrophones\b/g, "Microphone");
+}
 
 /** A device's kind from what PipeWire knows of it: its form factor, its bus, its name. */
 function kindOf(props: Record<string, unknown>, input: boolean): AudioNode["kind"] {
@@ -90,7 +101,7 @@ function readGraph(dump: string): AudioGraph {
       const input = mediaClass.startsWith("Audio/Source");
       (input ? graph.inputs : graph.outputs).push({
         ...node,
-        label: text(props["node.description"]) || text(props["node.nick"]) || name,
+        label: friendly(text(props["node.nick"]) || text(props["node.description"]) || name) || "Unknown",
         detail: "",
         isDefault: name === (input ? defaultSource : defaultSink),
         kind: kindOf(props, input),
@@ -114,8 +125,59 @@ function readGraph(dump: string): AudioGraph {
   return graph;
 }
 
+/**
+ * Levels and mutes set from here, by node, until PipeWire has caught up with
+ * them: a read that lands mid-drag still holds the level before the drag's
+ * latest, and showing it would make the slider jump back and forth.
+ */
+const held = new Map<number, { change: Partial<AudioNode>; until: number }>();
+/** How long a level set from here outranks what PipeWire reports. */
+const holdMilliseconds = 600;
+
+function withHeld(read: AudioGraph): AudioGraph {
+  const now = Date.now();
+  for (const [id, hold] of held) if (hold.until < now) held.delete(id);
+  if (held.size === 0) return read;
+  const apply = (nodes: AudioNode[]) => nodes.map((node) => (held.has(node.id) ? { ...node, ...held.get(node.id)!.change } : node));
+  return { ...read, outputs: apply(read.outputs), inputs: apply(read.inputs), streams: apply(read.streams) };
+}
+
+function sample(): AudioGraph {
+  if (fixtures === "empty") return { ready: true, outputs: [], inputs: [], streams: [] };
+  const device = (id: number, label: string, kind: AudioNode["kind"], isDefault: boolean, volume = 0.62): AudioNode => ({
+    id,
+    label,
+    detail: "",
+    volume,
+    muted: false,
+    isDefault,
+    kind,
+  });
+  const stream = (id: number, label: string, detail: string, volume: number): AudioNode => ({
+    ...device(id, label, "application", false, volume),
+    detail,
+  });
+  return {
+    ready: true,
+    outputs: [
+      device(41, "Speakers", "speaker", true),
+      device(42, "WH-1000XM5", "headphones", false),
+      device(43, "DELL U2723QE HDMI / DisplayPort 2", "monitor", false),
+    ],
+    inputs: [device(51, "Digital Microphone", "microphone", true, 0.8), device(52, "WH-1000XM5 Headset", "microphone", false)],
+    streams:
+      fixtures === "many"
+        ? [stream(61, "Firefox", "Lo-fi beats to study to", 1), stream(62, "Spotify", "Teardrop · Massive Attack", 0.7), stream(63, "mpv", "talk.mkv", 0.5)]
+        : [stream(61, "Firefox", "Lo-fi beats to study to", 1), stream(62, "Spotify", "Teardrop · Massive Attack", 0.7)],
+  };
+}
+
 const graph = keptSource<AudioGraph>("audio", { ready: false, outputs: [], inputs: [], streams: [] }, (source) => {
-  const read = () => void call("pw-dump", []).then((dump) => source.set(readGraph(dump.stdout)));
+  if (fixtures) {
+    if (!source.value.ready) source.set(sample());
+    return () => undefined;
+  }
+  const read = () => void call("pw-dump", []).then((dump) => source.set(withHeld(readGraph(dump.stdout))));
   const refresh = debounced(read, 80);
   read();
   // pw-mon prints the graph once, then one block per node that appears, changes or goes.
@@ -130,25 +192,50 @@ export function useAudioGraph(): AudioGraph {
 }
 
 function patch(id: number, change: Partial<AudioNode>): void {
+  held.set(id, { change: { ...held.get(id)?.change, ...change }, until: Date.now() + holdMilliseconds });
   const apply = (nodes: AudioNode[]) => nodes.map((node) => (node.id === id ? { ...node, ...change } : node));
   const { outputs, inputs, streams } = graph.value;
   graph.set({ ready: true, outputs: apply(outputs), inputs: apply(inputs), streams: apply(streams) });
 }
 
 const applyVolume = latestOnly(({ id, level }: { id: number; level: number }) =>
-  run("wpctl", ["set-volume", String(id), level.toFixed(2)]),
+  fixtures ? later(30) : run("wpctl", ["set-volume", String(id), level.toFixed(2)]),
 );
 
-/** Sets the volume of a device or a stream, 0..1. A dragged slider's calls keep only the latest. */
-export function setNodeVolume(id: number, level: number): void {
-  const clamped = Math.min(Math.max(level, 0), 1);
+/** Sets the volume of a device or a stream, 0..MAX (a stream may be lifted past full). A dragged slider's calls keep only the latest. */
+export function setNodeVolume(id: number, level: number, max = 1): void {
+  const clamped = Math.min(Math.max(level, 0), max);
   patch(id, { volume: clamped });
   applyVolume({ id, level: clamped });
 }
 
 export function setNodeMuted(id: number, muted: boolean): void {
   patch(id, { muted });
-  void run("wpctl", ["set-mute", String(id), muted ? "1" : "0"]);
+  if (!fixtures) void run("wpctl", ["set-mute", String(id), muted ? "1" : "0"]);
+}
+
+/** The default output and input, where there are any. */
+export function defaults(audio: AudioGraph): { output: AudioNode | null; input: AudioNode | null } {
+  return {
+    output: audio.outputs.find((node) => node.isDefault) ?? null,
+    input: audio.inputs.find((node) => node.isDefault) ?? null,
+  };
+}
+
+/**
+ * Whether anything is audible, which the audio panel's switch shows; switching
+ * it mutes or unmutes the default output and input together, as Omarchy's
+ * right click on the audio item and its panel's switch do.
+ */
+export function anyAudible(audio: AudioGraph): boolean {
+  const { output, input } = defaults(audio);
+  return Boolean((output && !output.muted) || (input && !input.muted));
+}
+
+export function setAllMuted(audio: AudioGraph, muted: boolean): void {
+  const { output, input } = defaults(audio);
+  if (output) setNodeMuted(output.id, muted);
+  if (input) setNodeMuted(input.id, muted);
 }
 
 /** Makes a device the one sound goes to, or comes from, by default. */
@@ -157,5 +244,5 @@ export function setDefaultNode(id: number): void {
     nodes.some((node) => node.id === id) ? nodes.map((node) => ({ ...node, isDefault: node.id === id })) : nodes;
   const { outputs, inputs, streams } = graph.value;
   graph.set({ ready: true, outputs: choose(outputs), inputs: choose(inputs), streams });
-  void run("wpctl", ["set-default", String(id)]);
+  if (!fixtures) void run("wpctl", ["set-default", String(id)]);
 }

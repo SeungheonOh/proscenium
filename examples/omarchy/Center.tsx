@@ -8,7 +8,9 @@
  * puts it away.
  *
  * The night light is the shell's own: a shader over the whole screen that
- * warms what is under it (`NightLight`), by as much as the panel's slider says.
+ * warms what is under it (`NightLight`) as hyprsunset warms Omarchy's: on, it
+ * is 4000 K, Omarchy's one temperature for it, and the panel's slider takes it
+ * warmer or cooler from there.
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -23,7 +25,7 @@ import { config } from "./config.js";
 import { openPopup } from "./launcher/actions.js";
 import { lockSession } from "./Lock.js";
 import { IconButton, LevelRow, LevelSlider, volumeGlyph } from "./popups/parts.js";
-import { nightAmount, nightWarmest, useSession, type PastNotice } from "./session.js";
+import { nightKelvin, nightTint, useSession, type PastNotice } from "./session.js";
 import { alpha, useLook } from "./style.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
 import { setWifiEnabled, useNetwork } from "./system/network.js";
@@ -37,7 +39,7 @@ const panelWidth = 360;
 
 /**
  * Warms what is under it: at `amount` 1 each channel keeps what `warm` says of
- * its light, as a lamp's light does to a page. At 0 it is skipped.
+ * its light, as light of a lower color temperature leaves it. At 0 it is skipped.
  */
 const warmth = paintShader({
   uniforms: { amount: 1, warm: 4 },
@@ -61,10 +63,12 @@ export function NightLight() {
   const lifted = useRef(false);
   const jump = bare || lifted.current;
   lifted.current = bare;
-  const amount = bare ? 0 : nightAmount(night);
+  const amount = bare || !night.on ? 0 : 1;
+  // Its color keeps to the slider's last while it goes off, so it fades out rather than changing on the way.
+  const [red, green, blue] = nightTint({ ...night, on: true });
   const use = useMemo(
-    () => ({ id: "warmth", shader: warmth, uniforms: { amount, warm: [nightWarmest[0], nightWarmest[1], nightWarmest[2], 1] as const }, transition: jump ? instant : eased }),
-    [amount, jump],
+    () => ({ id: "warmth", shader: warmth, uniforms: { amount, warm: [red, green, blue, 1] as const }, transition: jump ? instant : eased }),
+    [amount, red, green, blue, jump],
   );
   return (
     <Screen>
@@ -588,8 +592,8 @@ function Panel({ usage, cpu, memory }: PanelProps) {
               <Icon icon="moon" tone="dim" />
             </Box>
             <LevelSlider value={night.warmth} onChange={(value) => session.setNight({ on: true, warmth: Math.round(value * 20) / 20 })} />
-            <Label tone="bright" width={Math.ceil("Muted".length * look.type.body * advance) + 1} align="end">
-              {`${Math.round(night.warmth * 100)}%`}
+            <Label tone="bright" width={Math.ceil("4000 K".length * look.type.body * advance) + 1} align="end">
+              {`${Math.round(nightKelvin(night) / 50) * 50} K`}
             </Label>
           </Box>
         </Box>

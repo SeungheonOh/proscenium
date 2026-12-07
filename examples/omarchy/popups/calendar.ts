@@ -1,4 +1,4 @@
-/** Dates for the clock and its calendar: ISO weeks, and a month as rows of days starting on Monday. */
+/** Dates for the clock and its calendar: ISO weeks, and a month as six rows of days starting on Monday or Sunday. */
 
 export const weekdayNames = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 export const monthNames = [
@@ -31,17 +31,34 @@ export interface CalendarWeek {
   days: CalendarDay[];
 }
 
-/** The weeks MONTH (0..11) of YEAR reaches into, four to six of them, each whole from Monday. */
-export function monthGrid(year: number, month: number): CalendarWeek[] {
-  const lead = weekdayIndex(new Date(year, month, 1));
-  const length = new Date(year, month + 1, 0).getDate();
-  return Array.from({ length: Math.ceil((lead + length) / 7) }, (_, week) => {
+/** The day a week starts on, as Omarchy's calendar lets it be chosen: Monday (ISO) or Sunday. */
+export type WeekStart = "monday" | "sunday";
+
+/** 0 for the first day of the week … 6 for the last, for weeks starting on START. */
+export function dayInWeek(date: Date, start: WeekStart): number {
+  return start === "monday" ? weekdayIndex(date) : date.getDay();
+}
+
+/** The weekday names in the order of a week starting on START. */
+export function weekdaysFrom(start: WeekStart): string[] {
+  return start === "monday" ? [...weekdayNames] : [weekdayNames[6], ...weekdayNames.slice(0, 6)];
+}
+
+/**
+ * Six weeks from the one MONTH (0..11) of YEAR starts in, as Omarchy's
+ * calendar always shows, so the grid never changes height from month to month.
+ * Each week's number is the ISO week of its Thursday.
+ */
+export function monthGrid(year: number, month: number, start: WeekStart = "monday"): CalendarWeek[] {
+  const lead = dayInWeek(new Date(year, month, 1), start);
+  return Array.from({ length: 6 }, (_, week) => {
     const days = Array.from({ length: 7 }, (_, day) => {
       // Noon, so a day lost or gained to daylight saving never shifts a date.
       const date = new Date(year, month, 1 - lead + week * 7 + day, 12);
       return { date, inMonth: date.getMonth() === month };
     });
-    return { number: isoWeek(days[0]!.date), days };
+    const thursday = days.find((day) => day.date.getDay() === 4)!;
+    return { number: isoWeek(thursday.date), days };
   });
 }
 

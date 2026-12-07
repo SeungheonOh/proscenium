@@ -26,15 +26,24 @@ export const config = {
   openEffect: "decode",
   closeEffect: "mosh",
   /**
-   * How going to another workspace looks, and out to the canvas and back.
-   * "slide" and "zoom" are the plain flight; "glitch", "pixel", "dither",
-   * "warp", "dots", "ripple", "tape", "swirl", "slats", "prism", "tube" and
-   * "facet" play over it (shaders.ts). Or GLSL here too:
-   * `vec4 paint(vec2 p)`, with `backdrop(p)` the screen at P and `go` the
-   * play from 0 to 1. OMARCHY_WORKSPACE_EFFECT and OMARCHY_CANVAS_EFFECT
+   * How the screen gets from one workspace to the next. "slide" flies the
+   * camera across the workspaces, which lie side by side as a grid; "fade"
+   * stays put and crossfades to the next in a fifth of a second; "none"
+   * changes at once, as Omarchy's own Hyprland does. OMARCHY_WORKSPACE_MOTION
+   * overrides it.
+   */
+  workspaceMotion: "slide",
+  /**
+   * What plays over that change, and over going out to the canvas and back.
+   * "none" is nothing, and "zoom" the canvas's plain flight; "glitch",
+   * "pixel", "dither", "warp", "dots", "ripple", "tape", "swirl", "slats",
+   * "prism", "tube" and "facet" are shaders (shaders.ts). Over a fade or no
+   * motion the workspace changes under the effect at its height. Or GLSL here
+   * too: `vec4 paint(vec2 p)`, with `backdrop(p)` the screen at P and `go`
+   * the play from 0 to 1. OMARCHY_WORKSPACE_EFFECT and OMARCHY_CANVAS_EFFECT
    * override them.
    */
-  workspaceEffect: "slide",
+  workspaceEffect: "none",
   canvasEffect: "zoom",
   /**
    * How fast all of those play, and the camera's flight with them: 1 as they
@@ -45,9 +54,30 @@ export const config = {
 
   /** The bar's height at font size 12; it grows with the font. */
   barHeight: 26,
-  /** The shell's font, and the size everything else is measured from. */
+  /**
+   * What is behind the bar's items: "glass", the theme's color over the
+   * wallpaper blurred; "clear", nothing, Omarchy's own default; or "solid",
+   * the theme's color. A double click on empty bar steps through them for the
+   * session. OMARCHY_BAR_BACKGROUND overrides it.
+   */
+  barBackground: (process.env.OMARCHY_BAR_BACKGROUND ?? "glass") as "glass" | "clear" | "solid",
+  /** The shell's font, and the size everything else is measured from. OMARCHY_FONT_SIZE overrides it. */
   font: "JetBrainsMono Nerd Font",
-  fontSize: 12,
+  fontSize: Number(process.env.OMARCHY_FONT_SIZE) || 12,
+  /**
+   * Whether popups, menus and the launcher are frosted glass, what is behind
+   * them showing through as soft color; false draws them as Omarchy does,
+   * flat and opaque. OMARCHY_GLASS=0 turns it off.
+   */
+  glass: process.env.OMARCHY_GLASS !== "0",
+  /** Whether what floats casts a soft shadow; Omarchy's lie flat. OMARCHY_DEPTH=0 turns it off. */
+  depth: process.env.OMARCHY_DEPTH !== "0",
+  /**
+   * Motion off: everything the shell animates happens at once, as with
+   * `omarchy toggle animations` for a machine that draws on its processor.
+   * OMARCHY_REDUCED_MOTION=1 turns it on.
+   */
+  reducedMotion: process.env.OMARCHY_REDUCED_MOTION === "1",
 
   /** Workspaces the bar always shows; more appear as they are used. Six make a 3 by 2 grid, the screen's own shape. */
   workspaces: 6,
@@ -65,6 +95,15 @@ export const config = {
   terminalFontSize: 9,
   /** How see-through terminals are, as Omarchy's are. */
   terminalOpacity: 0.94,
+  /**
+   * Which windows the compositor draws see-through. "own": only those
+   * Super+Backspace makes so, terminals being see-through by their own
+   * terminalOpacity above. "omarchy": as Omarchy's Hyprland, terminals and the
+   * apps its rules name (rules.ts) at 0.985 focused and 0.96 not, and
+   * Super+Backspace opts any other in or out; set terminalOpacity to 1 and
+   * blur to 0 for its look.
+   */
+  windowOpacity: "own" as "own" | "omarchy",
 };
 
 export type Config = typeof config;

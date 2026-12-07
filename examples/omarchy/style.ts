@@ -5,7 +5,7 @@
  */
 
 import { createContext, useContext } from "react";
-import { spring, tween, type Motion, type Paint } from "proscenium";
+import { instant, spring, tween, type Motion, type Paint, type Shadow } from "proscenium";
 import { config } from "./config.js";
 import type { Palette } from "./themes.js";
 
@@ -54,6 +54,47 @@ const parts = {
   panelGap: 14,
   /** A bar popup's usual width. */
   popupWidth: 300,
+  // The rest after Omarchy's Commons/Style.qml.
+  /** Inside a control, above and below its text; and a text field's. */
+  controlPadY: 6,
+  inputPadY: 7,
+  /** Between rows of a list, and between a label and what it labels. */
+  rowGap: 8,
+  labelGap: 4,
+  /** A row of the menu, the clipboard and the key list; the menu's search line. */
+  menuRow: 50,
+  menuHeader: 34,
+  /** A popup card's own width; a bar panel's (audio, Bluetooth, network, power), the clock's, the weather's, media's. */
+  cardWidth: 280,
+  panelWidth: 380,
+  clockPanelWidth: 560,
+  weatherPanelWidth: 480,
+  mediaPanelWidth: 320,
+  dropdownWidth: 240,
+  searchDropdownWidth: 260,
+  numberFieldWidth: 120,
+  /** The room a panel header's display-size icon takes before its title. */
+  heroIconSlot: 28,
+  /** An on/off switch: its track and the knob that slides in it. */
+  toggleWidth: 42,
+  toggleHeight: 22,
+  toggleKnob: 16,
+  /** A slider: the height it takes, its track, its round knob. */
+  sliderHeight: 22,
+  sliderTrack: 4,
+  sliderKnob: 14,
+  /** The bar: from the screen's sides to its first and last items, an icon's slot, an indicator's, a workspace's. */
+  barEdge: 8,
+  barSlot: 27,
+  barIndicatorSlot: 21,
+  barWorkspace: 20,
+  /** A bar icon's ink: its larger side, and the square it is centered in. */
+  barIcon: 12,
+  barIconCanvas: 16,
+  /** A tooltip: inside it across and down, and from what it tells of. */
+  tooltipPadX: 10,
+  tooltipPadY: 7,
+  tooltipGap: 6,
 } as const;
 
 type Scaled<T> = { readonly [K in keyof T]: number };
@@ -71,6 +112,15 @@ export interface Look {
   /** Corner radius of windows and panels. */
   radius: number;
   barHeight: number;
+  /** Whether floating surfaces are frosted glass (config.glass), or Omarchy's flat opaque cards. */
+  glass: boolean;
+  /** Whether motion is off (config.reducedMotion): every motion below is then instant. */
+  reduced: boolean;
+  /**
+   * The soft shadow under what floats (config.depth): a card, and a tooltip,
+   * which sits closer. Undefined where there is none.
+   */
+  elevation: { card: Shadow | undefined; tooltip: Shadow | undefined };
   color: {
     background: string;
     /** Wells and insets: a step darker than the background. */
@@ -111,14 +161,28 @@ export interface Look {
     /** The edge of bar popups and notifications (the active border), and of menus (the text color). */
     popupBorder: Paint;
     menuBorder: string;
+    /**
+     * Omarchy's active-border-foreground: the window border where the theme
+     * draws one of its own, the text color otherwise. The edge of menus, the
+     * launcher and tooltips.
+     */
+    foregroundBorder: Paint;
+    /** Selected text, and a slider's wash: the text color at 35%. */
+    selection: string;
+    /** What sits on the bar and calls for attention (recording, a limited network): Omarchy's bar.active, the red. */
+    barActive: string;
     shadow: string;
   };
   /** Motion: short eased fades for what appears, springs where things are moved, an eased flight for the camera. */
   motion: {
-    /** Windows and tiles finding their place. */
+    /** Windows and tiles finding their place: Hyprland's windows, 303 ms on easeOutQuint. */
     window: Motion;
-    /** A window fading in as it opens and out as it closes: Hyprland's fadeIn and fadeOut. */
+    /** A window fading in as it opens: Hyprland's fadeIn, 138 ms. */
     fade: Motion;
+    /** A window fading out as it closes: Hyprland's fadeOut, 117 ms. */
+    fadeOut: Motion;
+    /** A window's border changing color with focus: Hyprland's border, 431 ms on easeOutQuint. */
+    border: Motion;
     /** Popups, menus, the launcher appearing. */
     popup: Motion;
     /** Hover and press. */
@@ -129,17 +193,90 @@ export interface Look {
     camera: Motion;
     /** A layout change inside a surface: rows appearing, a highlight sliding. */
     layout: Motion;
+    // Omarchy's own, on its ease-out (`easeOut`) unless said otherwise.
+    /** A bar panel or popup card opening: 180 ms. */
+    popupIn: Motion;
+    /** And closing: 120 ms, so it never holds up what comes next. */
+    popupOut: Motion;
+    /** A press giving under the pointer (a button's 0.97, a bar item's 0.9) and coming back: 160 ms. */
+    press: Motion;
+    /** A control's state: a switch's knob and wash, a row's fill: 120 ms. */
+    control: Motion;
+    /** A slider's fill and knob following a value set from elsewhere: 140 ms. */
+    slider: Motion;
+    /** A hover reveal: dimmed bar icons, an indicator coming into view: 140 ms. */
+    dim: Motion;
+    /** The open-panel mark under a bar item: 120 ms. */
+    mark: Motion;
+    /** A notification dropping in from above: 250 ms; and leaving, rising: 200 ms. */
+    notifyIn: Motion;
+    notifyOut: Motion;
+    /** A panel's height following its content: 200 ms. */
+    resize: Motion;
+    /** What Omarchy shows and hides at once. */
+    instant: Motion;
   };
 }
 
+/**
+ * Omarchy's ease-out (Commons/Style.qml `easeOut`, Hyprland's easeOutQuint):
+ * it starts at once and settles without a bounce. Everything that appears in
+ * answer to the pointer or a key eases on it.
+ */
+export const easeOut: [number, number, number, number] = [0.23, 1, 0.32, 1];
+
 /** Eases for what appears and for what travels: out for a short fade, in and out for a flight. */
 const easeOutCubic: [number, number, number, number] = [0.33, 1, 0.68, 1];
-const flight: [number, number, number, number] = [0.3, 0, 0.1, 1];
-const cameraSeconds = 0.46;
+/**
+ * The camera's flight: it leaves at once, peaks a quarter of the way in, and
+ * spends the second half settling, so the eye can follow it and the landing
+ * is soft. At its fastest it crosses a screen in about 0.21 s of its 0.5; a
+ * sharper curve over less time reads as a jolt of panning rather than a move.
+ */
+const flight: [number, number, number, number] = [0.3, 0, 0.25, 1];
+const cameraSeconds = 0.5;
 
 /** The camera's flight at SPEED of its own. The effects of a change play over it, so it keeps their time (config.ts's `effectSpeed`). */
 export function flightAt(look: Look, speed: number): Motion {
   return speed === 1 ? look.motion.camera : tween(cameraSeconds / speed, flight);
+}
+
+/**
+ * Seconds a flight over SCREENS (screen widths and heights, as the crow
+ * flies) takes at SPEED: a quarter longer for each doubling past one, so two
+ * screens over, or one across and one down, still read as one calm move
+ * rather than a dash.
+ */
+export function flightSeconds(screens: number, speed: number): number {
+  return (cameraSeconds * (1 + 0.25 * Math.log2(Math.max(screens, 1)))) / speed;
+}
+
+/** Where a cubic-bezier ease with its ends at (0, 0) and (1, 1) is at PROGRESS. */
+function bezierAt([x1, y1, x2, y2]: readonly [number, number, number, number], progress: number): number {
+  const at = (a: number, b: number, t: number) => 3 * (1 - t) * (1 - t) * t * a + 3 * (1 - t) * t * t * b + t * t * t;
+  let low = 0;
+  let high = 1;
+  for (let step = 0; step < 32; step++) {
+    const middle = (low + high) / 2;
+    if (at(x1, x2, middle) < progress) low = middle;
+    else high = middle;
+  }
+  return at(y1, y2, (low + high) / 2);
+}
+
+/**
+ * The flight's ease, starting at LEAD times the speed of an even flight:
+ * for a flight that takes over from one still under way, so the camera
+ * carries on at the speed it had instead of stopping dead and leaving again.
+ * A negative LEAD is speed the other way, which it first sheds.
+ */
+export function flightEase(lead: number): (progress: number) => number {
+  return (progress) => bezierAt(flight, progress) + lead * progress * (1 - progress) ** 3;
+}
+
+/** The flight over SECONDS, starting at LEAD (as flightEase). */
+export function flightMotion(seconds: number, lead: number): Motion {
+  return lead === 0 ? tween(seconds, flight) : tween(seconds, flightEase(lead));
 }
 
 /** Seconds a theme takes to change: the desk's fade, and the crossfade of what recolors itself. */
@@ -189,19 +326,57 @@ export function makeLook(palette: Palette, touch: boolean): Look {
       divider: alpha(p.foreground, 0.12),
       activeBorder: p.activeBorder ?? p.accent,
       inactiveBorder: p.inactiveBorder ?? "#595959aa",
-      popupBorder: p.activeBorder ?? p.accent,
+      popupBorder: (p.windowBordersOnly ? undefined : p.activeBorder) ?? p.accent,
       menuBorder: p.foreground,
+      foregroundBorder: (p.windowBordersOnly ? undefined : p.activeBorder) ?? p.foreground,
+      selection: alpha(p.foreground, 0.35),
+      barActive: p.red,
       shadow: dark ? "#00000066" : "#00000026",
     },
-    motion: {
-      window: spring({ duration: 0.36, bounce: 0.1 }),
-      fade: tween(0.16, [0.5, 0.5, 0.75, 1]),
-      popup: tween(0.18, easeOutCubic),
+    glass: config.glass,
+    reduced: config.reducedMotion,
+    elevation: elevation(dark),
+    motion: still(config.reducedMotion, {
+      window: tween(0.303, easeOut),
+      fade: tween(0.138, [0.5, 0.5, 0.75, 1]),
+      fadeOut: tween(0.117, [0.5, 0.5, 0.75, 1]),
+      border: tween(0.431, easeOut),
+      popup: tween(0.18, easeOut),
       quick: tween(0.12, "ease-out"),
       theme: tween(themeFade, easeOutCubic),
       camera: tween(cameraSeconds, flight),
       layout: spring({ duration: 0.3, bounce: 0 }),
-    },
+      popupIn: tween(0.18, easeOut),
+      popupOut: tween(0.12, easeOut),
+      press: tween(0.16, easeOut),
+      control: tween(0.12, easeOutCubic),
+      slider: tween(0.14, easeOutCubic),
+      dim: tween(0.14, easeOutCubic),
+      mark: tween(0.12, easeOutCubic),
+      notifyIn: tween(0.25, easeOut),
+      notifyOut: tween(0.2, easeOut),
+      resize: tween(0.2, easeOut),
+      instant,
+    }),
+  };
+}
+
+/** MOTION as it is, or with every entry instant where motion is off. */
+function still<T extends Record<string, Motion>>(off: boolean, motion: T): T {
+  return off ? (Object.fromEntries(Object.keys(motion).map((key) => [key, instant])) as T) : motion;
+}
+
+/**
+ * The shadows under floating surfaces: one soft, low shadow, with the SDK's own
+ * tighter contact shadow under it, rather than a large dark halo. A light theme
+ * needs far less of it to read as the same height. None with config.depth off,
+ * as on Omarchy, whose surfaces lie flat.
+ */
+function elevation(dark: boolean): Look["elevation"] {
+  if (!config.depth) return { card: undefined, tooltip: undefined };
+  return {
+    card: { color: dark ? "#0000004d" : "#0000001c", blur: 28, y: 10 },
+    tooltip: { color: dark ? "#00000040" : "#00000017", blur: 10, y: 3 },
   };
 }
 

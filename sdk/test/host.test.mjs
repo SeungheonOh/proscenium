@@ -323,6 +323,38 @@ test("initial starts props a node leaves at their defaults", () => {
   assert.equal(normalizeProps("box", { initial: { x: 4 } }).wire.opacity, undefined);
 });
 
+test("an exit may leave on a transition of its own", () => {
+  const { wire } = normalizeProps("window", { window: 1, transition: { opacity: { type: "instant" } },
+                                              exit: { opacity: 0, transition: tween(0.12, "linear") } });
+  assert.deepEqual(wire.transition, { opacity: { type: "instant" } });
+  assert.equal(wire.exit.opacity, 0);
+  assert.equal(wire.exit.transition.default.type, "tween");
+  assert.equal(wire.exit.transition.default.duration, 0.12);
+  assert.equal(normalizeProps("window", { window: 1, exit: { opacity: 0 } }).wire.exit.transition, undefined);
+});
+
+test("shortcut keys name keysyms, punctuation spelled out, and code:N keycodes", () => {
+  const key = (keys) => normalizeProps("shortcut", { keys }).wire;
+  assert.deepEqual(key("Super+Shift+-"), { key: "minus", modifiers: ["logo", "shift"] });
+  assert.equal(key("Super+=").key, "equal");
+  assert.equal(key("Super+`").key, "grave");
+  assert.equal(key("Ctrl+Alt+Del").key, "Delete");
+  assert.equal(key("Super+Code:20").key, "code:20");
+  assert.equal(key("Super+Shift+Tab").key, "Tab");
+});
+
+test("a window resizes natively, on request, and from a border band", () => {
+  const native = normalizeProps("window", { window: 1, resizable: true, resizeBorder: 10 }).wire;
+  assert.equal(native.resizable, true);
+  assert.equal(native.resizeBorder, 10);
+  assert.equal(native.resizeRequest, undefined);
+  assert.deepEqual(native.handlers, ["resizeend"], "the host hears native resizes end to settle them");
+  const request = normalizeProps("window", { window: 1, resizable: "request", resizeBorder: 10 }).wire;
+  assert.equal(request.resizeRequest, true);
+  assert.equal(request.resizable, undefined);
+  assert.equal(request.handlers, undefined, "asked-for resizes move nothing to settle");
+});
+
 test("a spring may start at a velocity of its own", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(spring({ stiffness: 800, damping: 56, velocity: -1200 }))),
                    { type: "spring", stiffness: 800, damping: 56, mass: 1, velocity: -1200 });
@@ -477,5 +509,44 @@ test("multiplayer remote peers mirror cleanly into Store for usePeers() and useR
   assert.equal(r2.posture, "fold-tabletop");
   assert.equal(r2.touchMode, "trackpad");
   assert.equal(r2.foldSplitY, 430);
+  session.stop();
+});
+
+test("the store mirrors idle thresholds, idle inhibition and window processes", () => {
+  const session = new Session("/nonexistent", () => {});
+  const store = session.store;
+  store.apply({ type: "welcome", protocol: 3, instance: "1", display: "wayland-1", outputs: [], cameras: [],
+                focus: [], shares: [], modifiers: [], "idle-inhibited": true,
+                windows: [{ id: 4, title: "", app: "foot", mapped: true, width: 10, height: 10, parent: null,
+                            "min-width": 0, "min-height": 0, "max-width": 0, "max-height": 0, pid: 77 }] });
+  assert.equal(store.idleInhibited(), true);
+  assert.deepEqual([store.window(4).pid, store.window(4).xwayland], [77, false]);
+  store.apply({ type: "idle", seconds: 150, idle: true });
+  assert.deepEqual([store.idle(150), store.idle(300)], [true, false]);
+  store.apply({ type: "idle", seconds: 150, idle: false });
+  store.apply({ type: "idle-inhibited", inhibited: false });
+  assert.deepEqual([store.idle(150), store.idleInhibited()], [false, false]);
+  session.stop();
+});
+
+test("ops leave out what a compositor without the feature would reject", () => {
+  const session = new Session("/nonexistent", () => {});
+  const welcome = { type: "welcome", protocol: 3, instance: "1", display: "wayland-1", outputs: [], cameras: [],
+                    focus: [], shares: [], modifiers: [], windows: [] };
+  const ops = [
+    { op: "create", id: 1, type: "window", props: { window: 3, resizeRequest: true, resizeBorder: 8,
+                                                   exit: { opacity: 0, transition: { default: { type: "instant" } } } } },
+    { op: "set", id: 2, props: { resizable: true, resizeBorder: null } },
+    { op: "insert", parent: 0, id: 1, before: null },
+  ];
+  session.store.apply(welcome);
+  assert.equal(session.store.hasFeature("resize-border"), false);
+  const old = session["supported"](ops);
+  assert.deepEqual(old[0].props, { window: 3, exit: { opacity: 0 } });
+  assert.deepEqual(old[1].props, { resizable: true });
+  assert.equal(old[2], ops[2]);
+  assert.equal(ops[0].props.resizeBorder, 8, "the ops themselves stay whole, for a later compositor");
+  session.store.apply({ ...welcome, features: ["resize-border", "exit-transition"] });
+  assert.equal(session["supported"](ops), ops);
   session.stop();
 });

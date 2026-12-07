@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Modifier } from "./events.js";
 import type {
+  Feature,
   RemotePosture,
   RemoteTouchMode,
   ServerMessage,
@@ -31,6 +32,10 @@ export interface WindowInfo {
   readonly minHeight: number;
   readonly maxWidth: number;
   readonly maxHeight: number;
+  /** The client's process id, e.g. to find a terminal's working directory; 0 when unknown. */
+  readonly pid: number;
+  /** An X11 client's window, through XWayland. */
+  readonly xwayland: boolean;
 }
 
 export interface Rectangle {
@@ -175,7 +180,8 @@ function toWindow(window: WireWindow): WindowInfo {
                          mapped: window.mapped, width: window.width, height: window.height,
                          parent: window.parent ?? null,
                          minWidth: window["min-width"] ?? 0, minHeight: window["min-height"] ?? 0,
-                         maxWidth: window["max-width"] ?? 0, maxHeight: window["max-height"] ?? 0 });
+                         maxWidth: window["max-width"] ?? 0, maxHeight: window["max-height"] ?? 0,
+                         pid: window.pid ?? 0, xwayland: window.xwayland ?? false });
 }
 
 function toOutput(output: WireOutput): OutputInfo {
@@ -200,6 +206,10 @@ export class Store {
   private shareList: readonly ShareInfo[] = [];
   private peerList: readonly PeerInfo[] = [];
   private remoteState: RemoteViewerInfo = DEFAULT_REMOTE;
+  private idleInhibitedState = false;
+  private featureSet: ReadonlySet<string> = new Set();
+  /** Idle thresholds reached, in seconds. */
+  private idleSet: ReadonlySet<number> = new Set();
   private persistPath: string | null = null;
   private persistTimer: NodeJS.Timeout | null = null;
   private readonly listeners = new Set<Listener>();
@@ -228,6 +238,12 @@ export class Store {
   remote = (): RemoteViewerInfo => this.remoteState;
   /** Text copied this session, newest first; kept in memory only. */
   clipboard = (): readonly string[] => this.clipboardList;
+  /** Whether SECONDS have passed without input, for a threshold the session watches. */
+  idle = (seconds: number): boolean => this.idleSet.has(seconds);
+  /** Whether a shown surface holds an idle inhibitor. */
+  idleInhibited = (): boolean => this.idleInhibitedState;
+  /** Whether the compositor connected to announced FEATURE; nothing is known before it welcomes. */
+  hasFeature = (feature: Feature): boolean => this.featureSet.has(feature);
 
   rememberClipboard(text: string): void {
     this.clipboardList = Object.freeze([text, ...this.clipboardList.filter((entry) => entry !== text)]
@@ -258,7 +274,21 @@ export class Store {
         this.shareList = Object.freeze(message.shares ?? []);
         this.peerList = Object.freeze((message.peers ?? []).map(toPeer));
         this.remoteState = deriveRemote(this.peerList, this.remoteState);
+        this.idleInhibitedState = message["idle-inhibited"] ?? false;
+        this.featureSet = new Set(message.features ?? []);
+        this.idleSet = new Set();
         windows = outputs = true;
+        break;
+      case "idle": {
+        if (this.idleSet.has(message.seconds) === message.idle) return true;
+        const next = new Set(this.idleSet);
+        if (message.idle) next.add(message.seconds);
+        else next.delete(message.seconds);
+        this.idleSet = next;
+        break;
+      }
+      case "idle-inhibited":
+        this.idleInhibitedState = message.inhibited;
         break;
       case "camera":
         this.cameraMap.set(message.output, toCamera(message));

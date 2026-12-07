@@ -10,6 +10,7 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <EGL/egl.h>
+#include <errno.h>
 #include <math.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -50,6 +51,13 @@
 #define BEAT_IDLE 4
 /* Nanoseconds past which a frame is logged: a visible hitch. */
 #define SLOW_FRAME 50000000
+/* Nanoseconds after a frame event before a commit: msm sends the flip's event before the
+ * commit behind it is all done, and refuses (EBUSY) a commit made in between. */
+#define FLIP_SETTLE 1000000
+/* A failed commit of a drawn frame is tried again this many times, the first this many
+ * nanoseconds later and each after twice the wait before, within a refresh of the first. */
+#define RECOMMITS 3
+#define RECOMMIT_DELAY 1000000
 
 /* GPU timing: timestamp queries around a frame measure what the GPU spent on it
  * without waiting; results arrive a frame or two later. */
@@ -345,22 +353,42 @@ void outputs_update_reservations(struct server *server) {
     }
 }
 
-/* Frames. */
+/*
+ * Frames.
+ *
+ * A frame is requested (FRAME_REQUESTED; NEXT_FRAME when asked for while one builds), then
+ * started: once the loop is idle, at a flip, by the pace timer, or on an output's own beat.
+ * It is built on the main thread (BUILDING), queued in FRAMES and drawn where the renderer
+ * draws (FINISHED once drawn), then committed, oldest first, each once the flip before it is
+ * done and a moment after any frame event (FLIP_SETTLE).
+ *
+ * A commit that fails leaves its frame first in FRAMES, drawn as it is: the commit timer
+ * commits it again after 1, 2, then 4 ms (RECOMMITS), as a commit refused while the kernel
+ * finishes the last flip (EBUSY) goes through a moment later. Past that, or a refresh after
+ * the first try, the frame is dropped, its damage repainted whole by a new frame, which the
+ * pace timer starts after a refresh, or a second once 4 were dropped in a row (RETRYING,
+ * FAILURES).
+ *
+ * Nothing starts while a finished frame waits for its commit (can_start), so each way out
+ * of a wait starts what is wanted: the flip after a commit, the commit timer, the pace timer
+ * after a drop. The pace timer only ever starts frames (late, to meet a vblank; after a
+ * drop; a refresh after a frame that showed nothing); the commit timer only commits.
+ */
 
 static void render_frame(struct output *output);
 
 static void start_frame(struct output *output);
 
-/* Whether another frame may start building. Without a render thread, one at a time once
- * the flip before it is done; with one, also while the frame before it still draws, but
- * never while a finished one waits for its flip, which would only add latency. A failed
- * frame waits for its retry. */
 /* Whether the frame shown last still waits for its flip. An output that keeps its own beat
  * has no flip to wait for: its backend's frame event is only a coarse timer. */
 static bool flip_pending(struct output *output) {
     return !output->timed && output->wlr_output->frame_pending;
 }
 
+/* Whether another frame may start building. Without a render thread, one at a time once
+ * the flip before it is done; with one, also while the frame before it still draws, but
+ * never while a finished one waits for its flip, which would only add latency. A failed
+ * frame waits for its retry. */
 static bool can_start(struct output *output) {
     if (output->retrying || output->closing) return false;
     if (!output->server->render_thread) return !flip_pending(output) && !output->frame_count;
@@ -416,6 +444,8 @@ static int frame_delay(struct output *output) {
     return delay > 0 ? (int)delay : 0;
 }
 
+/* Whatever armed it (a late start, a retry, a look a refresh on), a wanted frame starts; a
+ * retry was the only thing holding starts back. Commits never wait for it. */
 static int pace_timer_fired(void *data) {
     struct output *output = data;
     output->retrying = false;
@@ -543,89 +573,231 @@ static void retry_frame(struct output *output) {
     output->frame_requested = true;
     output->retrying = true;
     output->failures++;
+    if (output->failures >= 4)
+        wlr_log(WLR_ERROR, "output %s: %d frames failed in a row, backing off 1 s",
+                output_name(output), output->failures);
     arm_pace_timer(output, output->failures < 4 ? refresh_milliseconds(output) : 1000);
 }
 
-/* Show PENDING, drawn: software cursors over it, then the commit. */
-static void commit_frame(struct output *output, struct output_frame *pending) {
+/* Room for another frame: a wanted one starts once the loop is idle. */
+static void start_wanted(struct output *output) {
+    if (output->frame_requested && output->wlr_output->enabled && can_start(output) &&
+        !output->idle_frame && !output->building)
+        output->idle_frame = wl_event_loop_add_idle(output->server->loop, idle_frame, output);
+}
+
+static void commit_ready(struct output *output);
+
+static int commit_timer_fired(int fd, uint32_t mask, void *data) {
+    struct output *output = data;
+    uint64_t expirations;
+    if (read(fd, &expirations, sizeof expirations) < 0) return 0;
+    output->commit_due = false;
+    commit_ready(output);
+    start_wanted(output);
+    return 0;
+}
+
+/* Commit what is ready at AT (now_nanoseconds' clock), to the nanosecond as the beat wakes;
+ * false when no timer can. */
+static bool arm_commit(struct output *output, int64_t at) {
+    if (output->commit_fd < 0) {
+        int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+        if (fd < 0) return false;
+        output->commit_source = wl_event_loop_add_fd(output->server->loop, fd, WL_EVENT_READABLE,
+                                                     commit_timer_fired, output);
+        if (!output->commit_source) {
+            close(fd);
+            return false;
+        }
+        output->commit_fd = fd;
+    }
+    struct itimerspec spec = {.it_value = {at / 1000000000, at % 1000000000}};
+    if (timerfd_settime(output->commit_fd, TFD_TIMER_ABSTIME, &spec, NULL) != 0) return false;
+    output->commit_due = true;
+    return true;
+}
+
+/* PROSCENIUM_FAIL_COMMITS=N[,K], for testing: K commits in a row (1 unless given) of every N
+ * are taken as refused (EBUSY), and not made. */
+static bool fail_commit(void) {
+    static int every = -1, burst = 1, left;
+    static long count;
+    if (every < 0) {
+        const char *setting = getenv("PROSCENIUM_FAIL_COMMITS");
+        every = setting ? MAX(atoi(setting), 0) : 0;
+        const char *comma = setting ? strchr(setting, ',') : NULL;
+        if (comma) burst = MAX(atoi(comma + 1), 1);
+        if (every)
+            wlr_log(WLR_INFO, "failing %d commit%s of every %d", burst, burst == 1 ? "" : "s",
+                    every);
+    }
+    if (!every) return false;
+    if (left > 0) {
+        left--;
+        return true;
+    }
+    if (++count % every) return false;
+    left = burst - 1;
+    return true;
+}
+
+/* What OUTPUT's cursor plane shows. A plane left empty while the cursor hides gets a commit
+ * of its own in the kernel, which msm finishes only after it sent the flip's event. */
+static const char *cursor_plane(struct wlr_output *wlr_output) {
+    const struct wlr_output_cursor *cursor = wlr_output->hardware_cursor;
+    if (!cursor) return "unused";
+    return cursor->enabled && cursor->visible ? "shown" : "empty";
+}
+
+/* A failed commit, a line a second at most (counting those left out): what the journal needs
+ * to tell a refused commit after a flip from anything else. */
+static void log_failed_commit(struct output *output, int error, bool injected) {
+    static int64_t logged_at;
+    static int unlogged;
+    int64_t now = now_nanoseconds();
+    if (now - logged_at < 1000000000) {
+        unlogged++;
+        return;
+    }
+    logged_at = now;
+    struct wlr_output *wlr_output = output->wlr_output;
+    wlr_log(WLR_INFO,
+            "output %s: commit failed (%s%s), try %d of the frame, %d frames dropped in a row, "
+            "flip %s, %.1f ms after the last frame event, cursor plane %s (%d more failed since "
+            "the last line)",
+            output_name(output), error ? strerror(error) : "no error given",
+            injected ? ", injected" : "", output->recommits + 1, output->failures,
+            wlr_output->frame_pending ? "pending" : "done",
+            output->flipped ? (now - output->flipped) / 1e6 : -1.0, cursor_plane(wlr_output),
+            unlogged);
+    unlogged = 0;
+}
+
+/* Take the first of FRAMES off, done with. */
+static void drop_frame(struct output *output) {
+    struct output_frame *first = &output->frames[0];
+    wlr_buffer_unlock(first->buffer);
+    display_frame_free(first->frame);
+    memmove(output->frames, output->frames + 1,
+            (size_t)(--output->frame_count) * sizeof *output->frames);
+    output->recommits = 0;
+}
+
+/* Show the first of FRAMES, drawn: software cursors over it, then the commit. False when the
+ * frames after it must wait: it failed, and is committed again later or dropped for a new
+ * frame. */
+static bool commit_frame(struct output *output) {
     struct server *server = output->server;
     struct wlr_output *wlr_output = output->wlr_output;
+    struct output_frame *pending = &output->frames[0];
     struct display_frame *frame = pending->frame;
     struct wlr_buffer *buffer = pending->buffer;
     if (!display_frame_drew(frame) || !wlr_output->enabled) {
         /* The buffer could not be drawn into, and what it holds is not this frame; or the
          * output was turned off since, and showing anything waits for it to come back. */
-        if (wlr_output->enabled)
+        bool enabled = wlr_output->enabled;
+        if (enabled)
             wlr_log(WLR_ERROR, "output %s: cannot draw into its buffer", output_name(output));
         display_frame_done(frame, false);
-        wlr_buffer_unlock(buffer);
-        display_frame_free(frame);
-        if (wlr_output->enabled) retry_frame(output);
-        return;
+        drop_frame(output);
+        if (!enabled) return true;
+        retry_frame(output);
+        return false;
     }
     pixman_region32_t damage;
     pixman_region32_init(&damage);
     pixman_region32_copy(&damage, display_frame_damage(frame));
-    /* What the render thread drew reaches the buffer before wlroots uses it. */
-    if (server->render_thread && server_gl_current(server))
-        render_thread_wait_render(server->render_thread);
-    if (wlr_output->software_cursor_locks > 0 || !wlr_output->hardware_cursor) {
-        /* Cursors without a plane are drawn over the frame, as wlroots tracks them. */
-        struct wlr_render_pass *pass =
-            wlr_renderer_begin_buffer_pass(server->wlr_renderer, buffer, NULL);
-        if (pass) {
-            wlr_output_add_software_cursors_to_render_pass(wlr_output, pass, &damage);
-            wlr_render_pass_submit(pass);
+    int64_t now = now_nanoseconds();
+    if (!pending->tried) {
+        /* Once, whatever tries follow: a cursor drawn again where it moved meanwhile would
+         * show twice. */
+        pending->tried = now;
+        /* What the render thread drew reaches the buffer before wlroots uses it. */
+        if (server->render_thread && server_gl_current(server))
+            render_thread_wait_render(server->render_thread);
+        if (wlr_output->software_cursor_locks > 0 || !wlr_output->hardware_cursor) {
+            /* Cursors without a plane are drawn over the frame, as wlroots tracks them. */
+            struct wlr_render_pass *pass =
+                wlr_renderer_begin_buffer_pass(server->wlr_renderer, buffer, NULL);
+            if (pass) {
+                wlr_output_add_software_cursors_to_render_pass(wlr_output, pass, &damage);
+                wlr_render_pass_submit(pass);
+            }
         }
+        /* Presentation feedback goes with the next commit that takes, which is this frame's
+         * unless it is dropped. */
+        display_frame_feedback(frame);
     }
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     wlr_output_state_set_buffer(&state, buffer);
     wlr_output_state_set_damage(&state, &damage);
-    display_frame_feedback(frame);
-    bool committed = wlr_output_commit_state(wlr_output, &state);
-    display_frame_done(frame, committed);
+    bool injected = fail_commit();
+    errno = 0;
+    bool committed = !injected && wlr_output_commit_state(wlr_output, &state);
+    /* Only a hint: wlroots logs and rolls back after the failing call. */
+    int error = committed ? 0 : injected ? EBUSY : errno;
+    wlr_output_state_finish(&state);
+    if (!committed) {
+        log_failed_commit(output, error, injected);
+        pixman_region32_fini(&damage);
+        int64_t at = now + ((int64_t)RECOMMIT_DELAY << output->recommits);
+        if (output->recommits < RECOMMITS && at - pending->tried < refresh_nanoseconds(output) &&
+            arm_commit(output, at)) {
+            output->recommits++;
+            return false;
+        }
+        /* Given up on: a new frame repaints what this one would have shown, and all the rest
+         * too, in case the failure lost more than this frame. */
+        display_frame_done(frame, false);
+        drop_frame(output);
+        display_damage_whole(output);
+        retry_frame(output);
+        return false;
+    }
+    output->committed = now_nanoseconds();
+    display_frame_done(frame, true);
     double build_ms, draw_ms;
     display_frame_times(frame, &build_ms, &draw_ms);
     wlr_log(WLR_DEBUG, "frame %s: build=%.3fms draw=%.3fms", output_name(output), build_ms,
             draw_ms);
-    if (committed) {
-        share_output_presented(server, output, &damage);
-        remote_output_presented(server, output, &damage);
-    }
+    share_output_presented(server, output, &damage);
+    remote_output_presented(server, output, &damage);
     pixman_region32_fini(&damage);
-    wlr_output_state_finish(&state);
-    wlr_buffer_unlock(buffer);
-    display_frame_free(frame);
-    if (committed) {
-        int64_t cost = server->render_thread ? (int64_t)(MAX(build_ms, draw_ms) * 1e6)
-                                             : now_nanoseconds() - pending->started;
-        /* PROSCENIUM_FRAME_LOG: every frame's cost, and how long after the last it started. */
-        static int frame_log = -1;
-        static int64_t last_started;
-        if (frame_log < 0) frame_log = getenv("PROSCENIUM_FRAME_LOG") != NULL;
-        if (frame_log)
-            wlr_log(WLR_INFO, "frame: since=%.1f build=%.1f draw=%.1f total=%.1f",
-                    (pending->started - last_started) / 1e6, build_ms, draw_ms,
-                    (now_nanoseconds() - pending->started) / 1e6);
-        last_started = pending->started;
-        if (cost > SLOW_FRAME)
-            wlr_log(WLR_INFO, "output %s: a frame took %.1f ms", output_name(output), cost / 1e6);
-        note_frame_cost(output, cost);
-        output->failures = 0;
-    } else {
-        retry_frame(output);
-    }
+    int64_t started = pending->started, tried = pending->tried;
+    drop_frame(output);
+    /* Its cost up to its first try: tries after it wait on the display, not on drawing. */
+    int64_t cost = server->render_thread ? (int64_t)(MAX(build_ms, draw_ms) * 1e6)
+                                         : tried - started;
+    /* PROSCENIUM_FRAME_LOG: every frame's cost, and how long after the last it started. */
+    static int frame_log = -1;
+    static int64_t last_started;
+    if (frame_log < 0) frame_log = getenv("PROSCENIUM_FRAME_LOG") != NULL;
+    if (frame_log)
+        wlr_log(WLR_INFO, "frame: since=%.1f build=%.1f draw=%.1f total=%.1f",
+                (started - last_started) / 1e6, build_ms, draw_ms,
+                (output->committed - started) / 1e6);
+    last_started = started;
+    if (cost > SLOW_FRAME)
+        wlr_log(WLR_INFO, "output %s: a frame took %.1f ms", output_name(output), cost / 1e6);
+    note_frame_cost(output, cost);
+    output->failures = 0;
+    return true;
 }
 
-/* Commit the drawn frames whose turn it is: in order, each once the flip before it is done. */
+/* Commit the drawn frames whose turn it is: in order, each once the flip before it is done,
+ * none just after a frame event, and none while the commit timer is to commit. */
 static void commit_ready(struct output *output) {
+    if (output->commit_due) return;
     while (output->frame_count && output->frames[0].finished && !flip_pending(output) &&
            !output->closing) {
-        struct output_frame pending = output->frames[0];
-        memmove(output->frames, output->frames + 1,
-                (size_t)(--output->frame_count) * sizeof *output->frames);
-        commit_frame(output, &pending);
+        int64_t settled = output->flipped + FLIP_SETTLE;
+        if (!output->timed && now_nanoseconds() < settled && arm_commit(output, settled)) return;
+        if (commit_frame(output)) continue;
+        /* One dropped leaves the next, if drawn, to the commit timer: no flip is coming. */
+        if (output->commit_due || !output->frame_count || !output->frames[0].finished) return;
+        if (arm_commit(output, now_nanoseconds() + RECOMMIT_DELAY)) return;
     }
 }
 
@@ -634,14 +806,12 @@ static void frame_finished(struct display_frame *frame, void *data) {
     for (int i = 0; i < output->frame_count; i++)
         if (output->frames[i].frame == frame) output->frames[i].finished = true;
     commit_ready(output);
-    /* Room for another frame: a wanted one starts once the loop is idle. */
-    if (output->frame_requested && output->wlr_output->enabled && can_start(output) &&
-        !output->idle_frame && !output->building)
-        output->idle_frame = wl_event_loop_add_idle(output->server->loop, idle_frame, output);
+    start_wanted(output);
 }
 
 static void handle_frame(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, frame);
+    output->flipped = now_nanoseconds();
     commit_ready(output);
     if (output->frame_requested && can_start(output)) start_frame(output);
 }
@@ -689,7 +859,7 @@ static void render_frame(struct output *output) {
         return;
     }
     output->sampled_at = time;
-    output->frames[output->frame_count++] = (struct output_frame){frame, buffer, started, false};
+    output->frames[output->frame_count++] = (struct output_frame){frame, buffer, started, 0, false};
     if (again) output_request_frame(output);
     display_draw(frame, frame_finished, output);
 }
@@ -777,8 +947,11 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
     if (output->idle_frame) wl_event_source_remove(output->idle_frame);
     if (output->beat_source) wl_event_source_remove(output->beat_source);
     if (output->beat_fd >= 0) close(output->beat_fd);
-    output->pace_timer = output->idle_frame = output->beat_source = NULL;
-    output->beat_fd = -1;
+    if (output->commit_source) wl_event_source_remove(output->commit_source);
+    if (output->commit_fd >= 0) close(output->commit_fd);
+    output->pace_timer = output->idle_frame = output->beat_source = output->commit_source = NULL;
+    output->beat_fd = output->commit_fd = -1;
+    output->commit_due = false;
     /* Frames on their way finish drawing, and go unshown. */
     output->closing = true;
     if (output->frame_count && server->render_thread) {
@@ -836,6 +1009,7 @@ static void handle_new_output(struct wl_listener *listener, void *data) {
     while (taken & (1u << output->index)) output->index++;
     output->frame_cost = 4000000;
     output->beat_fd = -1;
+    output->commit_fd = -1;
     output->timed = wlr_output_is_headless(wlr_output) && !server->render_thread;
     output->camera = camera_create();
     bool first = wl_list_empty(&server->outputs);
@@ -871,6 +1045,50 @@ static void handle_new_output(struct wl_listener *listener, void *data) {
     cameras_report(server);
     wl_list_for_each(other, &server->outputs, link) display_damage_whole(other);
     scene_changed(server);
+}
+
+/* Milliseconds since AT (now_nanoseconds), or -1 for never. */
+static double since(int64_t at) {
+    return at ? (now_nanoseconds() - at) / 1e6 : -1;
+}
+
+void outputs_dump(struct server *server) {
+    wlr_log(WLR_INFO, "state on SIGUSR1: render thread %s",
+            !server->render_thread ? "off"
+            : render_thread_jobs(server->render_thread) ? "busy"
+                                                        : "idle");
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        struct wlr_output *wlr_output = output->wlr_output;
+        struct wlr_swapchain *swapchain = wlr_output->swapchain;
+        int buffers = 0, acquired = 0;
+        for (int i = 0; swapchain && i < WLR_SWAPCHAIN_CAP; i++) {
+            buffers += swapchain->slots[i].buffer != NULL;
+            acquired += swapchain->slots[i].acquired;
+        }
+        wlr_log(WLR_INFO,
+                "output %s: %s, %dx%d at %.3f Hz%s; requested %d, building %d, next %d, "
+                "retrying %d, awaiting %d, %d dropped in a row, %d re-commits, commit timer %s; "
+                "flip %s; last commit %.1f ms ago, last frame event %.1f ms ago; %d of %d "
+                "buffers held; cursor plane %s%s",
+                output_name(output), wlr_output->enabled ? "on" : "off", wlr_output->width,
+                wlr_output->height, wlr_output->refresh / 1000.0, output->timed ? ", timed" : "",
+                output->frame_requested, output->building, output->next_frame, output->retrying,
+                output->awaiting_frame, output->failures, output->recommits,
+                output->commit_due ? "due" : "idle", wlr_output->frame_pending ? "pending" : "done",
+                since(output->committed), since(output->flipped), acquired, buffers,
+                cursor_plane(wlr_output),
+                wlr_output->software_cursor_locks > 0 ? ", software cursors" : "");
+        for (int i = 0; i < output->frame_count; i++)
+            wlr_log(WLR_INFO, "  frame %d: %s, started %.1f ms ago%s", i,
+                    output->frames[i].finished ? "drawn" : "drawing",
+                    since(output->frames[i].started),
+                    output->frames[i].tried ? ", commit tried" : "");
+        display_dump(output);
+        /* Whatever the screen shows, it is all drawn anew. */
+        display_damage_whole(output);
+        output_request_frame(output);
+    }
 }
 
 void outputs_init(struct server *server) {

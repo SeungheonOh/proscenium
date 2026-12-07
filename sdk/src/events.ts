@@ -45,6 +45,8 @@ export interface StagePointerEvent extends StageBubblingEvent {
   window?: number | null;
   /** For pointerenter and pointerleave: the node the pointer came from or went to. */
   relatedTarget?: StageElement | null;
+  /** For pointerenter and pointerleave: the pointer was warped there, not moved by the user. */
+  warped?: boolean;
   /** For <Instances>: index of the hit instance under the pointer, or -1 if in a gap. */
   instance?: number;
 }
@@ -109,10 +111,15 @@ export interface StageDragEvent {
   grabY?: number;
 }
 
-/** Box a native resize left a window with, in its parent space. */
+/**
+ * Box a native resize left a window with, in its parent space; for a
+ * `resizable="request"` window, the box the pointer asks for.
+ */
 export interface StageResizeEvent extends StageDragEvent {
   width: number;
   height: number;
+  /** The edges dragged, as xdg_toplevel numbers them: top 1, bottom 2, left 4, right 8. */
+  edges?: number;
 }
 
 /** Size a text node measured at, or an image's natural size once decoded. */

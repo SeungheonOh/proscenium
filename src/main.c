@@ -232,6 +232,10 @@ static void spawn_director(struct server *server, const struct options *options)
 
 static int handle_signal(int signal, void *data) {
     struct server *server = data;
+    if (signal == SIGUSR1) {
+        outputs_dump(server);
+        return 0;
+    }
     if (signal == SIGCHLD) {
         /* Only our own: the web helper and Xwayland have reapers of their own. */
         int status;
@@ -262,13 +266,14 @@ static void free_shader_program(void *program) {
     render_shader_destroy(program);
 }
 
-void server_render(struct server *server, void (*job)(void *data), void *data) {
+void server_render_for(struct server *server, void (*job)(void *data), void *data,
+                       const char *who) {
     if (!server->render_thread) {
         job(data);
         return;
     }
     if (server_gl_current(server)) render_thread_fence_main(server->render_thread);
-    render_thread_run(server->render_thread, job, data);
+    render_thread_run(server->render_thread, job, data, who);
 }
 
 static int render_finished(int fd, uint32_t mask, void *data) {
@@ -412,8 +417,8 @@ static bool server_start(struct server *server, const struct options *options) {
     server->relative_pointer = wlr_relative_pointer_manager_v1_create(server->wl_display);
     server->pointer_constraints = wlr_pointer_constraints_v1_create(server->wl_display);
     server->pointer_gestures = wlr_pointer_gestures_v1_create(server->wl_display);
-    wlr_idle_inhibit_v1_create(server->wl_display);
-    wlr_idle_notifier_v1_create(server->wl_display);
+    server->idle_inhibit = wlr_idle_inhibit_v1_create(server->wl_display);
+    server->idle_notifier = wlr_idle_notifier_v1_create(server->wl_display);
 
     server->output_layout = wlr_output_layout_create(server->wl_display);
     wlr_xdg_output_manager_v1_create(server->wl_display, server->output_layout);
@@ -548,6 +553,7 @@ int main(int argc, char **argv) {
     sigaddset(&handled, SIGINT);
     sigaddset(&handled, SIGTERM);
     sigaddset(&handled, SIGCHLD);
+    sigaddset(&handled, SIGUSR1);
     pthread_sigmask(SIG_BLOCK, &handled, NULL);
     struct server server = {0};
     if (!server_start(&server, &options)) {
@@ -558,6 +564,7 @@ int main(int argc, char **argv) {
         wl_event_loop_add_signal(server.loop, SIGINT, handle_signal, &server),
         wl_event_loop_add_signal(server.loop, SIGTERM, handle_signal, &server),
         wl_event_loop_add_signal(server.loop, SIGCHLD, handle_signal, &server),
+        wl_event_loop_add_signal(server.loop, SIGUSR1, handle_signal, &server),
     };
     struct wl_event_source *deadline = NULL;
     if (options.run_for > 0) {

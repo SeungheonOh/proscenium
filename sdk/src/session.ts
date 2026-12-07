@@ -10,7 +10,7 @@ import type { ReactNode } from "react";
 import { Connection } from "./connection.js";
 import { Container, createRoot, reconciler } from "./host.js";
 import type { StageInputEvent, StageKeyEvent } from "./events.js";
-import type { InjectedPointer, ServerMessage, TextQuery, TextQueryResult, WireProps } from "./protocol.js";
+import type { InjectedPointer, Op, ServerMessage, TextQuery, TextQueryResult, WireProps, WireValue } from "./protocol.js";
 import { type Motion, wireMotion } from "./motion.js";
 import { resolveAsset } from "./props.js";
 import { Store, type Rectangle } from "./store.js";
@@ -48,6 +48,28 @@ export interface RemoteIdentity {
    * a circle. A path, from the world's entry. Without one the icon is Proscenium's.
    */
   icon?: string | readonly string[];
+}
+
+/**
+ * How input behaves; what is left out keeps its default, the behaviour of a
+ * world that sets nothing.
+ */
+export interface InputSettings {
+  /** Keys a second while held (default 33; 0 repeats nothing), after `repeatDelay` ms (500). */
+  repeatRate?: number;
+  repeatDelay?: number;
+  /** A key press hides the cursor until the pointer moves (default false). */
+  hideCursorOnKey?: boolean;
+  /** Touchpads: content follows the fingers (default true). */
+  naturalScroll?: boolean;
+  /** Touchpads: scroll distance times this (default 1). */
+  scrollFactor?: number;
+  /** Touchpads: a tap clicks (default true). */
+  tapToClick?: boolean;
+  /** Touchpads: click with two fingers for the right button, three for the middle, instead of by where the click lands. */
+  clickfinger?: boolean;
+  /** Keyboards start with Num Lock on (default false). */
+  numlock?: boolean;
 }
 
 export interface SessionOptions {
@@ -90,6 +112,9 @@ export class Session {
   private readonly grabs: ((event: StageKeyEvent) => void)[] = [];
   private readonly watchers = new Set<(event: StageInputEvent) => void>();
   private remoteIdentity: RemoteIdentity | null = null;
+  private inputSettings: InputSettings = {};
+  /** Idle thresholds watched, by how many watch each. */
+  private readonly idleWatches = new Map<number, number>();
 
   constructor(options: SessionOptions) {
     if (current) throw new Error("A Stage session is already running.");
@@ -97,7 +122,7 @@ export class Session {
     this.onError = options.onError ?? ((error) => console.error("[stage]", error));
     this.onRejected = options.onRejected ?? (() => undefined);
     this.container = new Container({
-      send: (ops) => this.connection.send({ type: "commit", ops }),
+      send: (ops) => this.connection.send({ type: "commit", ops: this.supported(ops) }),
       measure: (requests) => this.connection.send({ type: "measure", requests }),
       onError: this.onError,
     });
@@ -262,6 +287,74 @@ export class Session {
     this.connection.send({ type: "warp-pointer", output, x, y });
   }
 
+  /** Move the pointer to the middle of WINDOW, unless it is in the window already. */
+  warpToWindow(window: number): void {
+    if (this.store.hasFeature("warp-window")) this.connection.send({ type: "warp-pointer", window });
+  }
+
+  /**
+   * OPS without the props a compositor lacking their feature would reject the
+   * op for. Applied as ops are written, replays included, so a reconnect to
+   * another compositor judges them by its own welcome; before any welcome
+   * nothing is written.
+   */
+  private supported(ops: Op[]): Op[] {
+    const border = this.store.hasFeature("resize-border");
+    const exitTransition = this.store.hasFeature("exit-transition");
+    if (border && exitTransition) return ops;
+    return ops.map((op) => {
+      if (op.op !== "create" && op.op !== "set") return op;
+      const props = op.props;
+      const exit = props.exit as Record<string, unknown> | null | undefined;
+      const stripBorder = !border && ("resizeBorder" in props || "resizeRequest" in props);
+      const stripExit = !exitTransition && exit != null && typeof exit === "object" && "transition" in exit;
+      if (!stripBorder && !stripExit) return op;
+      const next: WireProps = { ...props };
+      if (stripBorder) {
+        delete next.resizeBorder;
+        delete next.resizeRequest;
+      }
+      if (stripExit) {
+        const { transition: _, ...rest } = exit!;
+        next.exit = rest as WireValue;
+      }
+      return { ...op, props: next };
+    });
+  }
+
+  /** Change input settings; each one given replaces what was set before. */
+  setInput(settings: InputSettings): void {
+    this.inputSettings = { ...this.inputSettings, ...settings };
+    this.sendInput();
+  }
+
+  private sendInput(): void {
+    const settings = this.inputSettings;
+    if (!Object.keys(settings).length || !this.connection.connected || !this.store.hasFeature("set-input")) return;
+    this.connection.send({
+      type: "set-input", "repeat-rate": settings.repeatRate, "repeat-delay": settings.repeatDelay,
+      "hide-cursor-on-key": settings.hideCursorOnKey, "natural-scroll": settings.naturalScroll,
+      "scroll-factor": settings.scrollFactor, "tap-to-click": settings.tapToClick,
+      clickfinger: settings.clickfinger, numlock: settings.numlock,
+    });
+  }
+
+  /** Hear when SECONDS pass without input, until the returned function is called. */
+  watchIdle(seconds: number): () => void {
+    this.idleWatches.set(seconds, (this.idleWatches.get(seconds) ?? 0) + 1);
+    if (this.idleWatches.get(seconds) === 1) this.sendIdleWatch();
+    return () => {
+      const count = this.idleWatches.get(seconds) ?? 0;
+      if (count > 1) this.idleWatches.set(seconds, count - 1);
+      else if (this.idleWatches.delete(seconds)) this.sendIdleWatch();
+    };
+  }
+
+  private sendIdleWatch(): void {
+    if (this.connection.connected && this.store.hasFeature("idle"))
+      this.connection.send({ type: "idle-watch", seconds: [...this.idleWatches.keys()] });
+  }
+
   injectPointer(window: number, events: readonly InjectedPointer[]): void {
     this.connection.send({ type: "inject", window, events });
   }
@@ -333,6 +426,8 @@ export class Session {
           if (this.grabs.length) this.sendGrab();
           if (this.watchers.size) this.sendWatch();
           if (this.remoteIdentity) this.sendRemoteIdentity();
+          this.sendInput();
+          if (this.idleWatches.size) this.sendIdleWatch();
           this.container.requestResync();
           // Before React's first commit there is nothing to show yet; replaying
           // an empty tree would briefly hide every window.

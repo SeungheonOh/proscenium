@@ -19,13 +19,18 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <drm_fourcc.h>
 #include <libinput.h>
 #include <wlr/backend/libinput.h>
+#include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_idle_inhibit_v1.h>
+#include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_input_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_output_layout.h>
@@ -37,6 +42,7 @@
 #include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
 #include <wlr/types/wlr_virtual_pointer_v1.h>
+#include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
@@ -46,15 +52,20 @@
 #include "stage.h"
 #include "web.h"
 
-/* Held shortcut keys repeat as GNOME's keyboard does: after half a second, 33 a second. */
+/* Keys repeat as GNOME's keyboard does, unless the world says otherwise: after half a
+ * second, 33 a second. */
 #define REPEAT_DELAY 500
-#define REPEAT_INTERVAL 30
+#define REPEAT_RATE 33
+/* Most idle thresholds the director watches at once. */
+#define IDLE_WATCH_MOST 8
 /* Multi-click detection window (seconds) and pointer jitter tolerance (logical pixels). */
 #define MULTI_CLICK_TIME 0.4
 #define MULTI_CLICK_DISTANCE 6.0
 #define TOUCH_HOLD_MS 190
 #define TOUCH_SCROLL_SLOP 12.0
 #define TOUCH_SLOT_COUNT 16
+/* How far from a corner, along a window's edge, its resize border takes both edges. */
+#define BORDER_CORNER 18.0
 
 enum button_kind {
     BUTTON_MANIPULATION,
@@ -66,6 +77,32 @@ struct button {
     uint32_t code;
     enum button_kind kind;
     struct hit hit; /* a client's, holding an implicit grab */
+};
+
+/* How input behaves, as the world set it with `set-input`. */
+struct input_settings {
+    /* Keys a second, 0 for none, after DELAY ms. */
+    int repeat_rate, repeat_delay;
+    bool hide_cursor_on_key;
+    /* Touchpads. */
+    bool natural_scroll, tap_to_click, clickfinger;
+    double scroll_factor;
+    /* Keyboards start with Num Lock on. */
+    bool numlock;
+};
+
+static const struct input_settings DEFAULT_SETTINGS = {
+    .repeat_rate = REPEAT_RATE,
+    .repeat_delay = REPEAT_DELAY,
+    .natural_scroll = true,
+    .tap_to_click = true,
+    .scroll_factor = 1,
+};
+
+/* A threshold of time without input the director watches. */
+struct idle_watch {
+    double seconds;
+    bool idle;
 };
 
 struct keyboard {
@@ -103,6 +140,8 @@ struct input {
     struct server *server;
     struct hit hovered;
     bool has_hovered;
+    /* The pointer is on the resize border of the window it entered, at these edges. */
+    uint32_t border_edges;
     struct node *entered; /* referenced */
     struct node *capture; /* referenced */
     struct button buttons[16];
@@ -132,6 +171,26 @@ struct input {
     const char *shape_names[CURSOR_COUNT];
     struct wlr_surface *shown_surface;
     bool shown_hidden;
+    /* An image of nothing, which a hidden cursor shows; see show_shape. */
+    struct wlr_buffer *clear_cursor;
+    /* A key hid the cursor until the pointer next moves. */
+    bool key_hidden;
+    /* A warp moves the pointer: what it is over hears no pointermove. */
+    bool warping;
+    /* A finger presses as the pointer: resize borders are for the mouse. */
+    bool touch_press;
+
+    struct input_settings settings;
+    struct wl_list pointer_devices; /* struct pointer_device */
+
+    /* Idle: when input last came, the thresholds the director watches, the timer that
+     * checks the nearest, and whether a shown surface inhibits idling. */
+    double last_input;
+    struct idle_watch idle_watches[IDLE_WATCH_MOST];
+    int idle_watch_count;
+    struct wl_event_source *idle_timer;
+    bool idle_armed, idle_inhibited;
+    struct wl_listener new_inhibitor;
 
     struct vec shortcuts; /* struct shortcut */
     struct vec pressed;   /* struct pressed_key */
@@ -203,6 +262,19 @@ struct touch_device {
     struct wl_list link;
     struct server *server;
     struct wlr_input_device *device;
+    struct wl_listener destroy;
+};
+
+/* A libinput pointer, kept to configure again as settings change. */
+struct pointer_device {
+    struct wl_list link;
+    struct wlr_input_device *device;
+    struct wl_listener destroy;
+};
+
+struct idle_inhibitor {
+    struct server *server;
+    struct wlr_idle_inhibitor_v1 *inhibitor;
     struct wl_listener destroy;
 };
 
@@ -294,7 +366,8 @@ static double box_squircle_distance(struct box box, double radius, double x, dou
     return fmin(fmax(qx, qy), 0.0) + corner_d - r;
 }
 
-static bool hit_accepts(const struct hit *hit, double x, double y) {
+/* Whether clipping ancestors show HIT's node at output point (X, Y). */
+static bool clip_accepts(const struct hit *hit, double x, double y) {
     if (hit->clipped && !(x >= hit->clip.x && x <= box_right(hit->clip) && y >= hit->clip.y &&
                           y <= box_bottom(hit->clip)))
         return false;
@@ -303,6 +376,11 @@ static bool hit_accepts(const struct hit *hit, double x, double y) {
             box_squircle_distance(hit->round_clip[i], hit->round_radius[i], x, y) > 0.0)
             return false;
     }
+    return true;
+}
+
+static bool hit_accepts(const struct hit *hit, double x, double y) {
+    if (!clip_accepts(hit, x, y)) return false;
     double lx, ly;
     hit_local(hit, x, y, &lx, &ly);
     if (hit->window || hit->page) {
@@ -323,9 +401,41 @@ static bool no_node(const struct node *node) {
     return false;
 }
 
-/* The topmost hit under layout coordinates (lx, ly) that is a client or satisfies WANTS. */
-static struct hit *pick_at(struct server *server, double lx, double ly,
-                           bool (*wants)(const struct node *)) {
+/* The edges of HIT's window whose resize border holds output point (X, Y): the band its
+ * node's resizeBorder lays around the outside of its box, where a press resizes it. Within
+ * BORDER_CORNER of a corner along an edge, the corner's two edges; 0 off the band. */
+static uint32_t border_edges(const struct hit *hit, double x, double y) {
+    if (!hit->window || !hit->sized || !hit->node) return 0;
+    const struct node *node = hit->node;
+    double band = node_number(node, PROP_RESIZE_BORDER, 0);
+    if (!(band > 0) || !(node_bool(node, PROP_RESIZABLE) || node_bool(node, PROP_RESIZE_REQUEST)))
+        return 0;
+    double lx, ly, width = hit->width, height = hit->height;
+    hit_local(hit, x, y, &lx, &ly);
+    if (lx < -band || ly < -band || lx > width + band || ly > height + band) return 0;
+    if (lx >= 0 && lx <= width && ly >= 0 && ly <= height) return 0;
+    if (!clip_accepts(hit, x, y)) return 0;
+    uint32_t edges = (ly < 0 ? 1 : ly > height ? 2 : 0) | (lx < 0 ? 4 : lx > width ? 8 : 0);
+    if (!(edges & 12)) edges |= lx < BORDER_CORNER ? 4 : lx > width - BORDER_CORNER ? 8 : 0;
+    else if (!(edges & 3)) edges |= ly < BORDER_CORNER ? 1 : ly > height - BORDER_CORNER ? 2 : 0;
+    return edges;
+}
+
+/* Whether output point (X, Y) is on a popup of HIT's window. */
+static bool on_popup(const struct hit *hit, double x, double y) {
+    if (hit->window->type != WINDOW_XDG || !window_presentable(hit->window) ||
+        !hit_accepts(hit, x, y))
+        return false;
+    double cx, cy, sx, sy;
+    hit_content(hit, x, y, &cx, &cy);
+    return wlr_xdg_surface_popup_surface_at(hit->window->toplevel->base, cx, cy, &sx, &sy);
+}
+
+/* The topmost hit under layout coordinates (lx, ly) that is a client or satisfies WANTS.
+ * With EDGES, a window's resize border counts too, setting EDGES for it, else 0. */
+static struct hit *pick_edges_at(struct server *server, double lx, double ly,
+                                 bool (*wants)(const struct node *), uint32_t *edges) {
+    if (edges) *edges = 0;
     struct output *output = output_at(server, lx, ly);
     if (!output) return NULL;
     double x = lx - output->offset;
@@ -337,14 +447,29 @@ static struct hit *pick_at(struct server *server, double lx, double ly,
         if (!(hit->window || hit->page) && !wants(hit->node)) continue;
         /* Hits may be a frame old: their node may be gone. */
         if (hit->node && hit->node->state != NODE_LIVE) continue;
+        /* The border lies over what a client draws outside its box, such as its shadow or
+         * its own edges, but not over its popups. */
+        if (edges && (*edges = border_edges(hit, x, y)) && !on_popup(hit, x, y)) return hit;
+        if (edges) *edges = 0;
         if (hit_accepts(hit, x, y)) return hit;
     }
     return NULL;
 }
 
+static struct hit *pick_at(struct server *server, double lx, double ly,
+                           bool (*wants)(const struct node *)) {
+    return pick_edges_at(server, lx, ly, wants, NULL);
+}
+
 /* The topmost hit under the pointer that is a client or satisfies WANTS. */
 static struct hit *pick(struct server *server, bool (*wants)(const struct node *)) {
     return pick_at(server, server->cursor->x, server->cursor->y, wants);
+}
+
+/* The same, or a window whose resize border is under it, at EDGES. */
+static struct hit *pick_edges(struct server *server, bool (*wants)(const struct node *),
+                              uint32_t *edges) {
+    return pick_edges_at(server, server->cursor->x, server->cursor->y, wants, edges);
 }
 
 /* Director events. */
@@ -577,6 +702,10 @@ static void set_entered(struct server *server, struct node *node) {
         json_key(&event.writer, "to");
         if (node) json_int(&event.writer, node->id);
         else json_null(&event.writer);
+        if (in->warping) {
+            json_key(&event.writer, "warped");
+            json_bool(&event.writer, true);
+        }
         pointer_payload(server, &event.writer, NULL);
         event_end(server, &event);
     }
@@ -584,6 +713,10 @@ static void set_entered(struct server *server, struct node *node) {
         json_key(&event.writer, "from");
         if (old) json_int(&event.writer, old->id);
         else json_null(&event.writer);
+        if (in->warping) {
+            json_key(&event.writer, "warped");
+            json_bool(&event.writer, true);
+        }
         pointer_payload(server, &event.writer, NULL);
         event_end(server, &event);
     }
@@ -635,14 +768,17 @@ static void pointer_moved(struct server *server) {
     } else if (client_grab(in) && !drag_active(server)) {
         deliver_motion(server, current_grab(server, client_grab(in)), true);
     } else {
-        struct hit *hit = pick(server, node_input_target);
+        struct hit *hit = pick_edges(server, node_input_target, &in->border_edges);
         set_entered(server, hit ? hit->node : NULL);
-        if (hit && (hit->window || hit->page)) {
+        /* On a resize border the window's node is entered, its client not. */
+        if (in->border_edges) {
+            set_hovered(server, NULL);
+        } else if (hit && (hit->window || hit->page)) {
             set_hovered(server, hit);
             deliver_motion(server, hit, false);
         } else {
             set_hovered(server, NULL);
-            if (hit) emit_pointer(server, hit->node, EVENT_POINTERMOVE, -1, hit);
+            if (hit && !in->warping) emit_pointer(server, hit->node, EVENT_POINTERMOVE, -1, hit);
         }
     }
     input_update_cursor(server);
@@ -654,8 +790,8 @@ void input_repick(struct server *server, struct output *output) {
     double x, y;
     if (input_pointer_output(server, &x, &y) != output) return;
     if (in->capture || in->manipulation || in->button_count) return;
-    struct hit *hit = pick(server, node_input_target);
-    bool client = hit && (hit->window || hit->page);
+    struct hit *hit = pick_edges(server, node_input_target, &in->border_edges);
+    bool client = hit && (hit->window || hit->page) && !in->border_edges;
     bool entering = client && !(in->has_hovered && same_client(&in->hovered, hit));
     set_entered(server, hit ? hit->node : NULL);
     set_hovered(server, client ? hit : NULL);
@@ -737,6 +873,9 @@ void input_node_dead(struct server *server, struct node *node) {
     if (in->entered == node) set_ref(&in->entered, NULL);
 }
 
+static void arm_idle(struct server *server);
+static void configure_defaults(struct server *server);
+
 void input_release_director(struct server *server) {
     struct input *in = input_of(server);
     if (in->capture) {
@@ -750,9 +889,12 @@ void input_release_director(struct server *server) {
     set_ref(&in->gesture, NULL);
     in->touch_pinch.active = false;
     set_ref(&in->entered, NULL);
-    /* What the director held goes back to clients. */
+    /* What the director held goes back to clients, and input behaves as by default. */
     server->seat_state.input_watched = false;
     input_grab_keyboard(server, false);
+    in->idle_watch_count = 0;
+    arm_idle(server);
+    configure_defaults(server);
 }
 
 /* Bindings. */
@@ -804,11 +946,13 @@ static struct manipulation *begin_action(struct server *server, int action, stru
     }
     case ACTION_RESIZE: {
         struct node *node = hit && hit->window ? hit->node : NULL;
-        if (!node || !node_bool(node, PROP_RESIZABLE)) return NULL;
+        if (!node) return NULL;
+        bool native = node_bool(node, PROP_RESIZABLE);
+        if (!native && !node_bool(node, PROP_RESIZE_REQUEST)) return NULL;
         double lx, ly;
         hit_local(hit, x, y, &lx, &ly);
-        return manipulation_begin_resize(server, node, hit->window,
-                                         resize_edges(lx, ly, hit->width, hit->height));
+        return manipulation_begin_resize(
+            server, node, hit->window, resize_edges(lx, ly, hit->width, hit->height), !native);
     }
     default: return NULL;
     }
@@ -866,10 +1010,29 @@ static void deliver_button(struct server *server, const struct hit *hit, uint32_
                                            : WL_POINTER_BUTTON_STATE_RELEASED);
 }
 
+/* A press on the resize border of HIT's window: the left button resizes it by EDGES. */
+static void press_border(struct server *server, const struct hit *hit, uint32_t edges,
+                         uint32_t code) {
+    if (code != BTN_LEFT) return;
+    set_hovered(server, NULL);
+    bool native = node_bool(hit->node, PROP_RESIZABLE);
+    struct manipulation *manipulation =
+        manipulation_begin_resize(server, hit->node, hit->window, edges, !native);
+    if (manipulation) start_pointer_target(server, code, NULL, manipulation);
+}
+
 static void press_scene(struct server *server, uint32_t code) {
     struct input *in = input_of(server);
-    struct hit *hit = pick(server, node_input_target);
+    uint32_t edges = 0;
+    struct hit *hit = pick_edges(server, node_input_target, in->touch_press ? NULL : &edges);
     if (!hit) return;
+    if (edges) {
+        struct hit copy;
+        copy_hit(&copy, hit);
+        press_border(server, &copy, edges, code);
+        clear_hit(&copy);
+        return;
+    }
     if (hit->window || hit->page) {
         if (hit->window) {
             if (window_focusable(hit->window)) focus_window(server, hit->window);
@@ -995,18 +1158,26 @@ void input_install_shortcuts(struct server *server) {
         node_ref(node);
         shortcut->node = node;
         snprintf(shortcut->key, sizeof shortcut->key, "%s", key);
+        unsigned code;
+        int end = 0;
         if (key[0] >= '0' && key[0] <= '9' && !key[1])
             shortcut->physical = key[0] == '0' ? KEY_0 : KEY_1 + (uint32_t)(key[0] - '1');
+        /* "code:N" names xkb keycode N, as Hyprland's binds do: evdev N - 8. */
+        else if (sscanf(key, "code:%u%n", &code, &end) == 1 && !key[end] && code > 8 &&
+                 code < 8 + KEY_MAX)
+            shortcut->physical = code - 8;
         shortcut->modifiers = node_prop(node, PROP_MODIFIERS)->modifiers;
         shortcut->repeat = node_bool(node, PROP_REPEAT);
     }
 }
 
-/* The shortcut a key press matches; later declarations win, so duplicates never tie. */
+/* The shortcut a key press matches; later declarations win, so duplicates never tie. SYMS
+ * are the key's keysyms with the modifiers held and without them, so Shift+Tab matches
+ * "Shift+Tab" as well as "ISO_Left_Tab". */
 static struct shortcut *match_shortcut(struct input *in, uint32_t keycode, const xkb_keysym_t *syms,
                                        int count, uint32_t modifiers) {
-    char names[8][64];
-    count = MIN(count, 8);
+    char names[16][64];
+    count = MIN(count, 16);
     for (int s = 0; s < count; s++) xkb_keysym_get_name(syms[s], names[s], sizeof names[s]);
     for (size_t i = in->shortcuts.length; i-- > 0;) {
         struct shortcut *shortcut = vec_at(&in->shortcuts, i);
@@ -1055,7 +1226,8 @@ static int repeat_fired(void *data) {
     else if (in->repeating_grab)
         send_key(server, in->repeat_keycode, &in->repeat_names, true, true);
     else return 0;
-    wl_event_source_timer_update(in->repeat_timer, REPEAT_INTERVAL);
+    if (in->settings.repeat_rate > 0)
+        wl_event_source_timer_update(in->repeat_timer, MAX(1, 1000 / in->settings.repeat_rate));
     return 0;
 }
 
@@ -1068,9 +1240,10 @@ static void stop_repeat(struct input *in) {
 static void start_repeat(struct server *server, uint32_t keycode) {
     struct input *in = input_of(server);
     in->repeat_keycode = keycode;
+    if (in->settings.repeat_rate <= 0) return;
     if (!in->repeat_timer)
         in->repeat_timer = wl_event_loop_add_timer(server->loop, repeat_fired, server);
-    wl_event_source_timer_update(in->repeat_timer, REPEAT_DELAY);
+    wl_event_source_timer_update(in->repeat_timer, MAX(1, in->settings.repeat_delay));
 }
 
 /* True when a shortcut, or the director holding the keyboard, took the key. A key
@@ -1181,6 +1354,254 @@ void input_inject_text(struct server *server, const char *utf8, size_t length) {
     send_key(server, 0, &names, false, false);
 }
 
+/* Idle. */
+
+static void send_idle(struct server *server, const struct idle_watch *watch) {
+    if (!link_connected(server)) return;
+    struct message message;
+    message_begin(&message, "idle");
+    json_key(&message.writer, "seconds");
+    json_number(&message.writer, watch->seconds);
+    json_key(&message.writer, "idle");
+    json_bool(&message.writer, watch->idle);
+    message_send(server, &message, NULL);
+}
+
+/* Arm the idle timer for the nearest threshold not yet reached, if any. */
+static void arm_idle(struct server *server) {
+    struct input *in = input_of(server);
+    double due = -1;
+    for (int i = 0; i < in->idle_watch_count; i++) {
+        const struct idle_watch *watch = &in->idle_watches[i];
+        double at = in->last_input + watch->seconds;
+        if (!watch->idle && (due < 0 || at < due)) due = at;
+    }
+    if (due < 0 || in->idle_inhibited) {
+        if (in->idle_armed) wl_event_source_timer_update(in->idle_timer, 0);
+        in->idle_armed = false;
+        return;
+    }
+    in->idle_armed = true;
+    int ms = MAX(1, (int)ceil((due - now_seconds()) * 1000));
+    wl_event_source_timer_update(in->idle_timer, ms);
+}
+
+/* Thresholds the time since the last input reached become idle; input since the timer was
+ * armed just arms it again. */
+static int idle_fired(void *data) {
+    struct server *server = data;
+    struct input *in = input_of(server);
+    in->idle_armed = false;
+    double quiet = now_seconds() - in->last_input;
+    for (int i = 0; i < in->idle_watch_count && !in->idle_inhibited; i++) {
+        struct idle_watch *watch = &in->idle_watches[i];
+        if (watch->idle || quiet + 1e-3 < watch->seconds) continue;
+        watch->idle = true;
+        send_idle(server, watch);
+    }
+    arm_idle(server);
+    return 0;
+}
+
+/* Idle starts over: thresholds reached are left. With INPUT, the idle notifier's clients
+ * hear of it too. */
+static void idle_restart(struct server *server, bool input) {
+    struct input *in = input_of(server);
+    if (input) wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+    in->last_input = now_seconds();
+    bool left = false;
+    for (int i = 0; i < in->idle_watch_count; i++) {
+        struct idle_watch *watch = &in->idle_watches[i];
+        if (!watch->idle) continue;
+        watch->idle = false;
+        send_idle(server, watch);
+        left = true;
+    }
+    /* Input only stamps the time while the timer runs: it sees the stamp when it fires. */
+    if (left || (in->idle_watch_count && !in->idle_armed && !in->idle_inhibited))
+        arm_idle(server);
+}
+
+/* Any input from the seat's devices. */
+static void input_activity(struct server *server) {
+    idle_restart(server, true);
+}
+
+bool input_watch_idle(struct server *server, const struct json_value *seconds,
+                      struct protocol_error *error) {
+    struct input *in = input_of(server);
+    if (!seconds || seconds->type != JSON_ARRAY || seconds->array.count > IDLE_WATCH_MOST)
+        return protocol_fail(error, "idle-watch requires seconds, %d at most.", IDLE_WATCH_MOST);
+    struct idle_watch watches[IDLE_WATCH_MOST];
+    int count = 0;
+    for (size_t i = 0; i < seconds->array.count; i++) {
+        const struct json_value *value = &seconds->array.items[i];
+        if (value->type != JSON_NUMBER || !(value->number > 0) || value->number > 1e7)
+            return protocol_fail(error, "Idle thresholds are positive seconds.");
+        watches[count++] = (struct idle_watch){.seconds = value->number};
+    }
+    /* Thresholds watched before keep their state; new ones start from the last input. */
+    for (int i = 0; i < count; i++) {
+        for (int j = 0; j < in->idle_watch_count; j++) {
+            if (in->idle_watches[j].seconds == watches[i].seconds)
+                watches[i].idle = in->idle_watches[j].idle;
+        }
+    }
+    memcpy(in->idle_watches, watches, sizeof watches);
+    in->idle_watch_count = count;
+    /* One already reached is told at once. */
+    idle_fired(server);
+    return true;
+}
+
+static void send_idle_inhibited(struct server *server) {
+    if (!link_connected(server)) return;
+    struct message message;
+    message_begin(&message, "idle-inhibited");
+    json_key(&message.writer, "inhibited");
+    json_bool(&message.writer, input_of(server)->idle_inhibited);
+    message_send(server, &message, NULL);
+}
+
+void input_check_idle_inhibitors(struct server *server, struct wlr_idle_inhibitor_v1 *leaving) {
+    struct input *in = input_of(server);
+    if (!in) return;
+    bool inhibited = false;
+    struct wlr_idle_inhibitor_v1 *inhibitor;
+    wl_list_for_each(inhibitor, &server->idle_inhibit->inhibitors, link) {
+        if (inhibitor == leaving || !inhibitor->surface->mapped) continue;
+        /* A window's surface inhibits while an output shows the window. */
+        struct wlr_surface *root = wlr_surface_get_root_surface(inhibitor->surface);
+        bool shown = true;
+        struct window *window;
+        wl_list_for_each(window, &server->windows, link) {
+            if (window->surface == root) shown = window_presentable(window) && window->outputs;
+        }
+        if (shown) inhibited = true;
+    }
+    if (inhibited == in->idle_inhibited) return;
+    in->idle_inhibited = inhibited;
+    wlr_idle_notifier_v1_set_inhibited(server->idle_notifier, inhibited);
+    send_idle_inhibited(server);
+    /* Inhibited, nothing idles; let go, idle starts counting from now. */
+    idle_restart(server, false);
+}
+
+static void handle_inhibitor_destroy(struct wl_listener *listener, void *data) {
+    struct idle_inhibitor *watch = wl_container_of(listener, watch, destroy);
+    wl_list_remove(&watch->destroy.link);
+    input_check_idle_inhibitors(watch->server, watch->inhibitor);
+    free(watch);
+}
+
+static void handle_new_inhibitor(struct wl_listener *listener, void *data) {
+    struct input *in = wl_container_of(listener, in, new_inhibitor);
+    struct idle_inhibitor *watch = xcalloc(1, sizeof *watch);
+    watch->server = in->server;
+    watch->inhibitor = data;
+    watch->destroy.notify = handle_inhibitor_destroy;
+    wl_signal_add(&watch->inhibitor->events.destroy, &watch->destroy);
+    input_check_idle_inhibitors(in->server, NULL);
+}
+
+void input_describe_idle(struct server *server, struct json_writer *writer) {
+    json_key(writer, "idle-inhibited");
+    json_bool(writer, input_of(server)->idle_inhibited);
+}
+
+/* Settings. */
+
+/* A key hides the cursor until the pointer moves, unless the pointer is busy. */
+static void hide_for_key(struct server *server) {
+    struct input *in = input_of(server);
+    if (!in->settings.hide_cursor_on_key || in->key_hidden || in->button_count ||
+        in->manipulation || in->capture || drag_active(server))
+        return;
+    in->key_hidden = true;
+    input_update_cursor(server);
+}
+
+/* The pointer moved or pressed: a cursor a key hid shows again. */
+static void unhide_cursor(struct server *server) {
+    struct input *in = input_of(server);
+    if (!in->key_hidden) return;
+    in->key_hidden = false;
+    input_update_cursor(server);
+}
+
+static bool setting_bool(const struct json_value *message, const char *name, bool *out,
+                         struct protocol_error *error) {
+    const struct json_value *value = json_given(message, name);
+    if (!value) return true;
+    if (value->type != JSON_TRUE && value->type != JSON_FALSE)
+        return protocol_fail(error, "%s requires a boolean.", name);
+    *out = value->type == JSON_TRUE;
+    return true;
+}
+
+static bool setting_number(const struct json_value *message, const char *name, double low,
+                           double high, double *out, struct protocol_error *error) {
+    const struct json_value *value = json_given(message, name);
+    if (!value) return true;
+    if (value->type != JSON_NUMBER || !(value->number >= low && value->number <= high))
+        return protocol_fail(error, "%s requires a number from %g to %g.", name, low, high);
+    *out = value->number;
+    return true;
+}
+
+static void lock_numlock(struct wlr_keyboard *keyboard);
+static void configure_pointer(const struct input_settings *settings,
+                              struct wlr_input_device *device);
+static void apply_settings(struct server *server, bool numlock);
+
+bool input_configure(struct server *server, const struct json_value *message,
+                     struct protocol_error *error) {
+    struct input *in = input_of(server);
+    struct input_settings settings = in->settings;
+    double rate = settings.repeat_rate, delay = settings.repeat_delay;
+    if (!setting_number(message, "repeat-rate", 0, 1000, &rate, error) ||
+        !setting_number(message, "repeat-delay", 0, 10000, &delay, error) ||
+        !setting_number(message, "scroll-factor", 0.01, 100, &settings.scroll_factor, error) ||
+        !setting_bool(message, "hide-cursor-on-key", &settings.hide_cursor_on_key, error) ||
+        !setting_bool(message, "natural-scroll", &settings.natural_scroll, error) ||
+        !setting_bool(message, "tap-to-click", &settings.tap_to_click, error) ||
+        !setting_bool(message, "clickfinger", &settings.clickfinger, error) ||
+        !setting_bool(message, "numlock", &settings.numlock, error))
+        return false;
+    settings.repeat_rate = (int)lround(rate);
+    settings.repeat_delay = (int)lround(delay);
+    bool numlock = settings.numlock && !in->settings.numlock;
+    in->settings = settings;
+    apply_settings(server, numlock);
+    return true;
+}
+
+/* The settings as they are without a world's, but for Num Lock, which is the user's now. */
+static void configure_defaults(struct server *server) {
+    struct input *in = input_of(server);
+    bool numlock = in->settings.numlock;
+    in->settings = DEFAULT_SETTINGS;
+    in->settings.numlock = numlock;
+    apply_settings(server, false);
+}
+
+/* Give devices there are the settings; with NUMLOCK, turn Num Lock on. */
+static void apply_settings(struct server *server, bool numlock) {
+    struct input *in = input_of(server);
+    const struct input_settings settings = in->settings;
+    struct keyboard *keyboard;
+    wl_list_for_each(keyboard, &server->keyboards, link) {
+        struct wlr_keyboard *wlr_keyboard = keyboard->wlr_keyboard;
+        if (wlr_input_device_get_virtual_keyboard(&wlr_keyboard->base)) continue;
+        wlr_keyboard_set_repeat_info(wlr_keyboard, settings.repeat_rate, settings.repeat_delay);
+        /* Num Lock goes on as the setting does, then is the user's to turn off. */
+        if (numlock) lock_numlock(wlr_keyboard);
+    }
+    struct pointer_device *pd;
+    wl_list_for_each(pd, &in->pointer_devices, link) configure_pointer(&in->settings, pd->device);
+    if (!settings.hide_cursor_on_key) unhide_cursor(server);
+}
+
 /* Keyboards. */
 
 static uint32_t stage_modifiers(uint32_t wlr) {
@@ -1222,8 +1643,27 @@ static void handle_key(struct wl_listener *listener, void *data) {
         xkb_state_key_get_utf8(xkb, event->keycode + 8, names.text, sizeof names.text);
         names.repeats = xkb_keymap_key_repeats(xkb_state_get_keymap(xkb), event->keycode + 8);
     }
-    if (pressed) notify_watcher(server, "key", names.name, -1);
-    if (take_key(server, event->keycode, syms, count, &names, pressed)) return;
+    /* Shortcuts also match the key's keysyms at the first shift level, so Shift chords
+     * name the key as printed on it: Super+Shift+minus, not Super+underscore. */
+    xkb_keysym_t match[16];
+    int match_count = 0;
+    for (int i = 0; i < count && match_count < 8; i++) match[match_count++] = syms[i];
+    if (xkb) {
+        const xkb_keysym_t *base;
+        xkb_layout_index_t layout = xkb_state_key_get_layout(xkb, event->keycode + 8);
+        int base_count = layout == XKB_LAYOUT_INVALID
+                             ? 0
+                             : xkb_keymap_key_get_syms_by_level(xkb_state_get_keymap(xkb),
+                                                                event->keycode + 8, layout, 0,
+                                                                &base);
+        for (int i = 0; i < base_count && match_count < 16; i++) match[match_count++] = base[i];
+    }
+    input_activity(server);
+    if (pressed) {
+        notify_watcher(server, "key", names.name, -1);
+        hide_for_key(server);
+    }
+    if (take_key(server, event->keycode, match, match_count, &names, pressed)) return;
     /* While the director holds the keyboard, keys pressed before reach no one. */
     if (server->seat_state.keyboard_grabbed) return;
     struct web_page *page = server->seat_state.focused_page;
@@ -1340,6 +1780,15 @@ void focus_page(struct server *server, struct web_page *page) {
     keyboard_sync_focus(server);
 }
 
+static void lock_numlock(struct wlr_keyboard *keyboard) {
+    if (!keyboard->keymap) return;
+    xkb_mod_index_t num = xkb_keymap_mod_get_index(keyboard->keymap, XKB_MOD_NAME_NUM);
+    if (num == XKB_MOD_INVALID) return;
+    struct wlr_keyboard_modifiers *held = &keyboard->modifiers;
+    wlr_keyboard_notify_modifiers(keyboard, held->depressed, held->latched,
+                                  held->locked | 1u << num, held->group);
+}
+
 static void add_keyboard(struct server *server, struct wlr_input_device *device) {
     struct wlr_keyboard *wlr_keyboard = wlr_keyboard_from_input_device(device);
     struct keyboard *keyboard = xcalloc(1, sizeof *keyboard);
@@ -1359,8 +1808,9 @@ static void add_keyboard(struct server *server, struct wlr_input_device *device)
         if (keymap) wlr_keyboard_set_keymap(wlr_keyboard, keymap);
         xkb_keymap_unref(keymap);
         xkb_context_unref(context);
-        /* Keys repeat as GNOME sets them up: 33 a second after half a second. */
-        wlr_keyboard_set_repeat_info(wlr_keyboard, 33, 500);
+        struct input_settings *settings = &input_of(server)->settings;
+        wlr_keyboard_set_repeat_info(wlr_keyboard, settings->repeat_rate, settings->repeat_delay);
+        if (settings->numlock) lock_numlock(wlr_keyboard);
     }
     keyboard->key.notify = handle_key;
     wl_signal_add(&wlr_keyboard->events.key, &keyboard->key);
@@ -1372,18 +1822,47 @@ static void add_keyboard(struct server *server, struct wlr_input_device *device)
     wl_list_insert(&server->keyboards, &keyboard->link);
 }
 
-/* Touchpads start as GNOME sets them up: tap to click, natural scrolling, and a
- * pause while typing. */
-static void configure_pointer(struct wlr_input_device *device) {
-    if (!wlr_input_device_is_libinput(device)) return;
+/* Touchpads start as GNOME sets them up, unless the world says otherwise: tap to click,
+ * natural scrolling, and a pause while typing. */
+static void configure_pointer(const struct input_settings *settings,
+                              struct wlr_input_device *device) {
     struct libinput_device *handle = wlr_libinput_get_device_handle(device);
     if (libinput_device_config_tap_get_finger_count(handle) > 0) {
-        libinput_device_config_tap_set_enabled(handle, LIBINPUT_CONFIG_TAP_ENABLED);
+        libinput_device_config_tap_set_enabled(handle, settings->tap_to_click
+                                                           ? LIBINPUT_CONFIG_TAP_ENABLED
+                                                           : LIBINPUT_CONFIG_TAP_DISABLED);
         if (libinput_device_config_scroll_has_natural_scroll(handle))
-            libinput_device_config_scroll_set_natural_scroll_enabled(handle, 1);
+            libinput_device_config_scroll_set_natural_scroll_enabled(handle,
+                                                                     settings->natural_scroll);
         if (libinput_device_config_dwt_is_available(handle))
             libinput_device_config_dwt_set_enabled(handle, LIBINPUT_CONFIG_DWT_ENABLED);
     }
+    /* Clickpads click with as many fingers as are down instead of by where they press. */
+    if (libinput_device_config_click_get_methods(handle) & LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER)
+        libinput_device_config_click_set_method(
+            handle, settings->clickfinger
+                        ? LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER
+                        : libinput_device_config_click_get_default_method(handle));
+}
+
+static void handle_pointer_device_destroy(struct wl_listener *listener, void *data) {
+    struct pointer_device *pd = wl_container_of(listener, pd, destroy);
+    wl_list_remove(&pd->destroy.link);
+    wl_list_remove(&pd->link);
+    free(pd);
+}
+
+static void add_pointer(struct server *server, struct wlr_input_device *device) {
+    struct input *in = input_of(server);
+    if (wlr_input_device_is_libinput(device)) {
+        configure_pointer(&in->settings, device);
+        struct pointer_device *pd = xcalloc(1, sizeof *pd);
+        pd->device = device;
+        pd->destroy.notify = handle_pointer_device_destroy;
+        wl_signal_add(&device->events.destroy, &pd->destroy);
+        wl_list_insert(&in->pointer_devices, &pd->link);
+    }
+    wlr_cursor_attach_input_device(server->cursor, device);
 }
 
 static void update_capabilities(struct server *server) {
@@ -1417,10 +1896,7 @@ static void add_touch_device(struct server *server, struct wlr_input_device *dev
 void input_add_device(struct server *server, struct wlr_input_device *device) {
     switch (device->type) {
     case WLR_INPUT_DEVICE_KEYBOARD: add_keyboard(server, device); break;
-    case WLR_INPUT_DEVICE_POINTER:
-        configure_pointer(device);
-        wlr_cursor_attach_input_device(server->cursor, device);
-        break;
+    case WLR_INPUT_DEVICE_POINTER: add_pointer(server, device); break;
     case WLR_INPUT_DEVICE_TOUCH: add_touch_device(server, device); break;
     default: break;
     }
@@ -1544,8 +2020,39 @@ static void after_motion(struct server *server) {
 }
 
 void input_warp_pointer(struct server *server, struct output *output, double x, double y) {
+    struct input *in = input_of(server);
     wlr_cursor_warp_closest(server->cursor, NULL, output->offset + x, y);
+    in->warping = true;
     after_motion(server);
+    in->warping = false;
+}
+
+/* Warp to the middle of NODE on OUTPUT, where it is headed; true when that is done, or
+ * the pointer is on OUTPUT in its box already. */
+static bool warp_to_node(struct server *server, struct output *output, const struct node *node) {
+    struct mat3 to_output, to_local;
+    double width, height, x, y;
+    if (!node_heading_frame(server, output, node, &to_output, &width, &height)) return false;
+    if (input_pointer_output(server, &x, &y) == output && mat3_invert(to_output, &to_local)) {
+        double lx, ly;
+        mat3_apply(to_local, x, y, &lx, &ly);
+        if (lx >= 0 && lx <= width && ly >= 0 && ly <= height) return true;
+    }
+    mat3_apply(to_output, width / 2, height / 2, &x, &y);
+    if (!(x >= 0 && x < output->width && y >= 0 && y < output->height)) return false;
+    input_warp_pointer(server, output, x, y);
+    return true;
+}
+
+void input_warp_to_window(struct server *server, struct window *window) {
+    struct node *node = window->nodes.length ? *(struct node **)vec_at(&window->nodes, 0) : NULL;
+    if (!node || node->state != NODE_LIVE) return;
+    double x, y;
+    struct output *here = input_pointer_output(server, &x, &y), *output;
+    if (here && warp_to_node(server, here, node)) return;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output != here && warp_to_node(server, output, node)) return;
+    }
 }
 
 /* Agents. */
@@ -1687,6 +2194,8 @@ static void handle_motion(struct wl_listener *listener, void *data) {
     }
     if (!locked(server) && (dx || dy))
         wlr_cursor_move(server->cursor, &event->pointer->base, dx, dy);
+    input_activity(server);
+    in->key_hidden = false;
     after_motion(server);
 }
 
@@ -1695,6 +2204,8 @@ static void handle_motion_absolute(struct wl_listener *listener, void *data) {
     struct wlr_pointer_motion_absolute_event *event = data;
     if (!input_of(server)->constraint)
         wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
+    input_activity(server);
+    input_of(server)->key_hidden = false;
     after_motion(server);
 }
 
@@ -1702,6 +2213,8 @@ static void handle_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_button);
     struct wlr_pointer_button_event *event = data;
     stop_touch_fling(input_of(server));
+    input_activity(server);
+    input_of(server)->key_hidden = false;
     bool pressed = event->state == WL_POINTER_BUTTON_STATE_PRESSED;
     if (pressed) notify_watcher(server, "button", NULL, event->button);
     if (drag_active(server)) {
@@ -1853,7 +2366,12 @@ static void dispatch_axis(struct server *server, struct wlr_pointer_axis_event *
 static void handle_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_axis);
     stop_touch_fling(input_of(server));
-    dispatch_axis(server, data);
+    input_activity(server);
+    struct wlr_pointer_axis_event event = *(struct wlr_pointer_axis_event *)data;
+    /* Touchpads scroll by the world's factor; wheels keep their notches. */
+    if (event.source == WL_POINTER_AXIS_SOURCE_FINGER && !is_remote_axis(&event))
+        event.delta *= input_of(server)->settings.scroll_factor;
+    dispatch_axis(server, &event);
 }
 
 static void handle_frame(struct wl_listener *listener, void *data) {
@@ -1949,7 +2467,9 @@ static void start_slot_drag(struct server *server, struct touch_slot *slot, doub
     slot->drag_feedback = with_feedback;
     wlr_cursor_warp(server->cursor, NULL, slot->start_x, slot->start_y);
     after_motion(server);
+    in->touch_press = true;
     press(server, BTN_LEFT);
+    in->touch_press = false;
     if (hypot(lx - slot->start_x, ly - slot->start_y) > 0.5) {
         wlr_cursor_warp(server->cursor, NULL, lx, ly);
         after_motion(server);
@@ -2146,7 +2666,9 @@ static void end_emulated_slot(struct server *server, struct touch_slot *slot, bo
         } else {
             wlr_cursor_warp(server->cursor, NULL, slot->last_x, slot->last_y);
             after_motion(server);
+            in->touch_press = true;
             press(server, BTN_LEFT);
+            in->touch_press = false;
             release(server, BTN_LEFT);
             wlr_seat_pointer_notify_frame(server->seat);
         }
@@ -2203,6 +2725,7 @@ static void end_touch_pinch(struct server *server, bool cancelled) {
 
 static void handle_touch_down(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_touch_down);
+    input_activity(server);
     struct input *in = input_of(server);
     struct wlr_touch_down_event *event = data;
     double lx, ly;
@@ -2365,6 +2888,7 @@ static void handle_touch_down(struct wl_listener *listener, void *data) {
 
 static void handle_touch_motion(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_touch_motion);
+    input_activity(server);
     struct input *in = input_of(server);
     struct wlr_touch_motion_event *event = data;
     struct touch_slot *slot = find_touch_slot(in, event->touch_id);
@@ -2523,6 +3047,7 @@ static void handle_touch_motion(struct wl_listener *listener, void *data) {
 
 static void handle_touch_up(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_touch_up);
+    input_activity(server);
     struct input *in = input_of(server);
     struct wlr_touch_up_event *event = data;
     struct touch_slot *slot = find_touch_slot(in, event->touch_id);
@@ -2657,6 +3182,7 @@ static void gesture_end(struct server *server, uint32_t fingers, bool cancelled)
 
 static void handle_swipe_begin(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, swipe_begin);
+    input_activity(server);
     struct wlr_pointer_swipe_begin_event *event = data;
     if (!gesture_begin(server, GESTURE_SWIPE, event->fingers))
         wlr_pointer_gestures_v1_send_swipe_begin(server->pointer_gestures, server->seat,
@@ -2665,6 +3191,7 @@ static void handle_swipe_begin(struct wl_listener *listener, void *data) {
 
 static void handle_swipe_update(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, swipe_update);
+    input_activity(server);
     struct wlr_pointer_swipe_update_event *event = data;
     if (input_of(server)->gesture_taken)
         gesture_update(server, event->fingers, event->dx, event->dy, 1, 0);
@@ -2684,6 +3211,7 @@ static void handle_swipe_end(struct wl_listener *listener, void *data) {
 
 static void handle_pinch_begin(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, pinch_begin);
+    input_activity(server);
     struct wlr_pointer_pinch_begin_event *event = data;
     if (!gesture_begin(server, GESTURE_PINCH, event->fingers))
         wlr_pointer_gestures_v1_send_pinch_begin(server->pointer_gestures, server->seat,
@@ -2692,6 +3220,7 @@ static void handle_pinch_begin(struct wl_listener *listener, void *data) {
 
 static void handle_pinch_update(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, pinch_update);
+    input_activity(server);
     struct wlr_pointer_pinch_update_event *event = data;
     if (input_of(server)->gesture_taken)
         gesture_update(server, event->fingers, event->dx, event->dy, event->scale, event->rotation);
@@ -2712,6 +3241,7 @@ static void handle_pinch_end(struct wl_listener *listener, void *data) {
 
 static void handle_hold_begin(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, hold_begin);
+    input_activity(server);
     struct wlr_pointer_hold_begin_event *event = data;
     if (!gesture_begin(server, GESTURE_HOLD, event->fingers))
         wlr_pointer_gestures_v1_send_hold_begin(server->pointer_gestures, server->seat,
@@ -2755,8 +3285,10 @@ void input_client_move_request(struct server *server, struct window *window, str
     if (move && node_bool(node, PROP_MOVABLE)) {
         manipulation = manipulation_begin_move(server, node);
         kind = BUTTON_MANIPULATION;
-    } else if (!move && node_bool(node, PROP_RESIZABLE)) {
-        manipulation = manipulation_begin_resize(server, node, window, edges);
+    } else if (!move &&
+               (node_bool(node, PROP_RESIZABLE) || node_bool(node, PROP_RESIZE_REQUEST))) {
+        manipulation = manipulation_begin_resize(server, node, window, edges,
+                                                 !node_bool(node, PROP_RESIZABLE));
         kind = BUTTON_MANIPULATION;
     } else if (node_handles(node, event) && link_connected(server)) {
         /* Otherwise the request continues as a capture on the window node, so the
@@ -2841,11 +3373,54 @@ static int edge_cursor(uint32_t edges) {
     }
 }
 
+/* An image of nothing, for a cursor that is hidden. */
+struct clear_cursor {
+    struct wlr_buffer base;
+    uint32_t pixels[64 * 64];
+};
+
+static void clear_cursor_destroy(struct wlr_buffer *buffer) {
+    struct clear_cursor *cursor = wl_container_of(buffer, cursor, base);
+    wlr_buffer_finish(buffer);
+    free(cursor);
+}
+
+static bool clear_cursor_begin_access(struct wlr_buffer *buffer, uint32_t flags, void **data,
+                                      uint32_t *format, size_t *stride) {
+    struct clear_cursor *cursor = wl_container_of(buffer, cursor, base);
+    if (flags & WLR_BUFFER_DATA_PTR_ACCESS_WRITE) return false;
+    *data = cursor->pixels;
+    *format = DRM_FORMAT_ARGB8888;
+    *stride = sizeof cursor->pixels[0] * 64;
+    return true;
+}
+
+static void clear_cursor_end_access(struct wlr_buffer *buffer) {}
+
+static const struct wlr_buffer_impl clear_cursor_impl = {
+    .destroy = clear_cursor_destroy,
+    .begin_data_ptr_access = clear_cursor_begin_access,
+    .end_data_ptr_access = clear_cursor_end_access,
+};
+
+/* Hide the cursor. It shows an image of nothing rather than no image: a cursor plane left
+ * disabled goes into every atomic commit disabled, and msm reports such a plane busy for a
+ * moment after each page flip (its fake commit completes late), failing commits with EBUSY. */
+static void hide_cursor(struct server *server) {
+    struct input *in = input_of(server);
+    if (!in->clear_cursor) {
+        struct clear_cursor *cursor = xcalloc(1, sizeof *cursor);
+        wlr_buffer_init(&cursor->base, &clear_cursor_impl, 64, 64);
+        in->clear_cursor = &cursor->base;
+    }
+    wlr_cursor_set_buffer(server->cursor, in->clear_cursor, 0, 0, 1);
+}
+
 static void show_shape(struct server *server, int shape) {
     struct input *in = input_of(server);
     remote_cursor(server, shape == CURSOR_NONE ? "none" : shape_names(shape)[0]);
     if (shape == CURSOR_NONE) {
-        if (!in->shown_hidden) wlr_cursor_unset_image(server->cursor);
+        if (!in->shown_hidden) hide_cursor(server);
         in->shown_hidden = true;
         in->shown_name = NULL;
         in->shown_surface = NULL;
@@ -2874,12 +3449,17 @@ static void input_update_cursor(struct server *server) {
     struct input *in = input_of(server);
     struct hit *client = client_grab(in);
     if (!client && in->has_hovered) client = &in->hovered;
-    if (in->manipulation) {
+    if (in->key_hidden && !in->button_count && !in->manipulation && !in->capture &&
+        !drag_active(server)) {
+        show_shape(server, CURSOR_NONE);
+    } else if (in->manipulation) {
         show_shape(server, in->manipulation->kind == MANIPULATION_RESIZE
                                ? edge_cursor(in->manipulation->edges)
                                : CURSOR_GRABBING);
     } else if (in->capture) {
         show_shape(server, node_cursor(in->capture));
+    } else if (in->border_edges && !client_grab(in)) {
+        show_shape(server, edge_cursor(in->border_edges));
     } else if (client && client->window && in->client_cursor_set) {
         /* Over a client the pointer shows the cursor that client set. */
         /* Remote viewers draw named shapes themselves; a client's own image shows as the default. */
@@ -3032,6 +3612,10 @@ void input_init(struct server *server) {
     vec_init(&in->shortcuts, sizeof(struct shortcut));
     vec_init(&in->pressed, sizeof(struct pressed_key));
     wl_list_init(&in->touch_devices);
+    wl_list_init(&in->pointer_devices);
+    in->settings = DEFAULT_SETTINGS;
+    in->last_input = now_seconds();
+    in->idle_timer = wl_event_loop_add_timer(server->loop, idle_fired, server);
     in->touch_emu.hold_timer = wl_event_loop_add_timer(server->loop, touch_hold_fired, server);
     in->touch_emu.fling_timer = wl_event_loop_add_timer(server->loop, touch_fling_tick, server);
     server->input = in;
@@ -3045,6 +3629,9 @@ void input_init(struct server *server) {
     server->xcursor_manager =
         wlr_xcursor_manager_create(theme, size >= 8 && size <= 256 ? size : 24);
     wlr_xcursor_manager_load(server->xcursor_manager, 1);
+    /* Until the pointer first moves the cursor shows nothing, never no image. */
+    hide_cursor(server);
+    in->shown_hidden = true;
 
     struct wlr_cursor_shape_manager_v1 *shapes =
         wlr_cursor_shape_manager_v1_create(server->wl_display, 1);
@@ -3097,6 +3684,8 @@ void input_init(struct server *server) {
     wl_signal_add(&server->seat->events.start_drag, &server->start_drag);
     server->new_constraint.notify = handle_new_constraint;
     wl_signal_add(&server->pointer_constraints->events.new_constraint, &server->new_constraint);
+    in->new_inhibitor.notify = handle_new_inhibitor;
+    wl_signal_add(&server->idle_inhibit->events.new_inhibitor, &in->new_inhibitor);
     update_capabilities(server);
 }
 
@@ -3142,6 +3731,15 @@ void input_finish(struct server *server) {
     }
     if (in->drag) wl_list_remove(&in->drag_destroy.link);
     if (in->constraint) wl_list_remove(&in->constraint_destroy.link);
+    wl_list_remove(&in->new_inhibitor.link);
+    if (in->idle_timer) wl_event_source_remove(in->idle_timer);
+    struct pointer_device *pd, *tmp_pd;
+    wl_list_for_each_safe(pd, tmp_pd, &in->pointer_devices, link) {
+        wl_list_remove(&pd->destroy.link);
+        wl_list_remove(&pd->link);
+        free(pd);
+    }
+    wlr_buffer_drop(in->clear_cursor);
     if (in->has_hovered) clear_hit(&in->hovered);
     for (int i = 0; i < in->button_count; i++) {
         if (in->buttons[i].kind == BUTTON_CLIENT) clear_hit(&in->buttons[i].hit);

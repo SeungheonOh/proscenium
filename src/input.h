@@ -29,8 +29,23 @@ void input_add_device(struct server *server, struct wlr_input_device *device);
 struct output *input_pointer_output(struct server *server, double *x, double *y);
 void input_clamp_pointer(struct server *server);
 void input_center_pointer(struct server *server, struct output *output);
-/* Move the pointer to output-logical (X, Y) on OUTPUT, as if it had moved there. */
+/* Move the pointer to output-logical (X, Y) on OUTPUT. What it is over now is entered,
+ * hovered and left as after motion, but hears no pointermove of it: a warp is not the user
+ * moving the mouse. A capture or a manipulation under way follows it as motion. */
 void input_warp_pointer(struct server *server, struct output *output, double x, double y);
+/* Warp the pointer to the middle of where WINDOW is headed, unless it is in its box already. */
+void input_warp_to_window(struct server *server, struct window *window);
+/* Input settings from a `set-input` MESSAGE; fields it leaves out stay as they are. */
+bool input_configure(struct server *server, const struct json_value *message,
+                     struct protocol_error *error);
+/* The thresholds of seconds without input the director hears `idle` of, replacing those before. */
+bool input_watch_idle(struct server *server, const struct json_value *seconds,
+                      struct protocol_error *error);
+/* Idle inhibitors or the windows showing them changed; LEAVING is one going away. */
+struct wlr_idle_inhibitor_v1;
+void input_check_idle_inhibitors(struct server *server, struct wlr_idle_inhibitor_v1 *leaving);
+/* The welcome's idle fields. */
+void input_describe_idle(struct server *server, struct json_writer *writer);
 
 /* A pointer event an agent sends a window, for input_inject. */
 struct injected {
@@ -98,6 +113,10 @@ struct manipulation {
     struct window *window; /* referenced */
     /* xdg_toplevel resize edges: top 1, bottom 2, left 4, right 8. */
     uint32_t edges;
+    /* A resize the director lays out itself: the node stays as declared, and the box the
+     * pointer asks for goes to the director. */
+    bool request;
+    double box[4];
     double origin_x, origin_y, origin_width, origin_height;
     /* The pointer at the start, in the node's parent space; on its own plane for resizes. */
     double anchor_x, anchor_y;
@@ -115,14 +134,20 @@ struct manipulation {
 
 struct manipulation *manipulation_begin_pan(struct server *server, struct output *output);
 struct manipulation *manipulation_begin_move(struct server *server, struct node *node);
+/* With REQUEST, the resize is only asked of the director: see struct manipulation. */
 struct manipulation *manipulation_begin_resize(struct server *server, struct node *node,
-                                               struct window *window, uint32_t edges);
+                                               struct window *window, uint32_t edges,
+                                               bool request);
 void manipulation_update(struct server *server);
 void manipulation_end(struct server *server);
 void manipulation_free(struct manipulation *manipulation);
 /* OUTPUT is going away: manipulations on it end, their buttons captured by whoever
  * started them. */
 void input_forget_output(struct server *server, struct output *output);
+/* Where NODE is headed on OUTPUT, not where it shows: its local plane to OUTPUT's logical
+ * pixels and its size. False when it shows on another output alone. */
+bool node_heading_frame(struct server *server, struct output *output, const struct node *node,
+                        struct mat3 *to_output, double *width, double *height);
 /* Resize from the corner nearest a node-local point, as Hyprland and sway do. */
 uint32_t resize_edges(double local_x, double local_y, double width, double height);
 void wheel_zoom(struct server *server, double delta, bool wheel);

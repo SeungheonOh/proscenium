@@ -120,6 +120,8 @@ const struct prop_spec PROP_SPECS[PROP_COUNT] = {
     [PROP_LOD_FADE] = {"lodFade", TYPE_NUMBER, NUMBER(0.25)},
     [PROP_CULL] = {"cull", TYPE_BOOLEAN, BOOLEAN(false)},
     [PROP_PULSE] = {"pulse", TYPE_NUMBER, NUMBER(0)},
+    [PROP_RESIZE_BORDER] = {"resizeBorder", TYPE_NUMBER, NUMBER(0)},
+    [PROP_RESIZE_REQUEST] = {"resizeRequest", TYPE_BOOLEAN, BOOLEAN(false)},
 };
 
 #define TRANSFORM_PROPS                                                                            \
@@ -152,7 +154,7 @@ static const struct kind_row KINDS[KIND_COUNT] = {
     [KIND_WINDOW] = {"window",
                      {TRANSFORM_PROPS, BOX_PROPS, PROP_WINDOW, PROP_FULLSCREEN, PROP_MAXIMIZED,
                       PROP_TILED, PROP_FOCUSABLE, PROP_INTERACTIVE, PROP_MOVABLE, PROP_RESIZABLE,
-                      PROP_SCROLL_AXIS, END}},
+                      PROP_RESIZE_REQUEST, PROP_RESIZE_BORDER, PROP_SCROLL_AXIS, END}},
     [KIND_BACKGROUND] = {"background",
                          {PROP_X, PROP_Y, PROP_TRANSFORM, PROP_OPACITY, PROP_VISIBLE, PROP_BACKFACE,
                           PROP_PAN, PROP_CURSOR, END}},

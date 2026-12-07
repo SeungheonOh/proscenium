@@ -5,6 +5,7 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <math.h>
+#include <stdio.h>
 #include <wlr/render/dmabuf.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/wlr_texture.h>
@@ -34,6 +35,17 @@
 #define FAR_POINTER (-1e6)
 /* What shows where nothing in the scene is drawn. */
 static const double UNDERLAY[3] = {0.055, 0.055, 0.065};
+/* Why an item a pass reached drew nothing, leaving the underlay where it should be. */
+enum skip { SKIP_NONE, SKIP_TEXTURE, SKIP_RASTER, SKIP_TARGET, SKIP_PROGRAM, SKIP_REASONS };
+static const char *const SKIP_REASON[SKIP_REASONS] = {"", "no texture", "no raster",
+                                                      "no effect target", "no program"};
+/* A skipped item is repainted in the next frames this many times; after that, while it stays
+ * as it is, every SKIP_RETRY seconds. It is logged every SKIP_LOG seconds at most, and
+ * forgotten once not skipped for SKIP_FORGET. */
+#define SKIP_TRIES 3
+#define SKIP_RETRY 0.5
+#define SKIP_LOG 5.0
+#define SKIP_FORGET 2.0
 
 enum item_kind {
     ITEM_PAINT,
@@ -184,6 +196,20 @@ struct display {
     /* PROSCENIUM_CHECK's full redraws, and frames found to differ from them. */
     struct render_target *check_target;
     int checked, mismatched;
+    /* Items found skipped lately (struct skipped), the timer repainting those that wait, and
+     * how many were skipped since the start, by reason. */
+    struct vec skipped;
+    struct wl_event_source *skip_timer;
+    bool skip_due;
+    long skips[SKIP_REASONS];
+};
+
+/* An item drawing nothing frame after frame: how often since it last changed. */
+struct skipped {
+    uint64_t key, signature;
+    struct pixel_box area;
+    int tries;
+    double seen, logged;
 };
 
 enum { SCENE_SET, SEAT_SET, SET_COUNT };
@@ -206,10 +232,12 @@ struct item_draw {
     bool live_uv;
 };
 
-/* What drawing found of a shader, reported back to the main thread. */
+/* What drawing found of a shader, or that the item drew nothing, reported back to the main
+ * thread. */
 struct frame_report {
     int set, index;
     struct render_report report;
+    enum skip skip;
 };
 
 struct display_frame {
@@ -240,6 +268,8 @@ struct display_frame {
     struct wlr_dmabuf_attributes dmabuf;
     bool has_dmabuf, drawn;
     GLuint framebuffer;
+    /* The cursor in buffer pixels when it was built, which its check leaves out. */
+    double cursor[2];
     /* Milliseconds building it took on the main thread, and drawing it. */
     double build_ms, draw_ms;
     /* The display's tap when it was built, called once it is drawn. */
@@ -1018,7 +1048,10 @@ static void emit_instances(struct emit *e, struct node *node, struct mat3 t, dou
     double border[4] = {0, 0, 0, 0};
     node_color(node, PROP_COLOR, border);
     double pulse = fmax(0.0, node_number(node, PROP_PULSE, 0.0));
-    double anim_time = pulse > 0.0 ? now_seconds() : 0.0;
+    /* From the compositor's start: seconds since boot lose a float's precision in days. */
+    static double epoch;
+    if (!epoch) epoch = now_seconds();
+    double anim_time = pulse > 0.0 ? now_seconds() - epoch : 0.0;
     if (pulse > 0.0) e->animating = true;
 
     uint32_t first = (uint32_t)e->ranges->length;
@@ -1397,6 +1430,7 @@ struct display *display_create(struct output *output) {
     vec_init(&display->gathered, sizeof(pixman_box32_t));
     idmap_init(&display->raster_scales);
     idmap_init(&display->next_raster_scales);
+    vec_init(&display->skipped, sizeof(struct skipped));
     return display;
 }
 
@@ -1411,6 +1445,8 @@ void display_destroy(struct display *display) {
                 output_name(display->output), display->mismatched, display->checked);
     if (display->check_target)
         server_render(display->output->server, destroy_target, display->check_target);
+    if (display->skip_timer) wl_event_source_remove(display->skip_timer);
+    vec_finish(&display->skipped);
     item_set_release(display->scene);
     item_set_release(display->seat);
     vec_finish(&display->frames);
@@ -1681,6 +1717,41 @@ void display_damage_whole(struct output *output) {
     pixman_region32_union_rect(&display->pending, &display->pending, 0, 0,
                                MAX(display->buffer_width, 1), MAX(display->buffer_height, 1));
     display->valid = false;
+}
+
+/* REGION's extents as "WxH+X+Y", or "none". */
+static const char *extents_text(const pixman_region32_t *region, char *text, size_t size) {
+    if (!pixman_region32_not_empty(region)) return "none";
+    const pixman_box32_t *box = pixman_region32_extents(region);
+    snprintf(text, size, "%dx%d+%d+%d", box->x2 - box->x1, box->y2 - box->y1, box->x1, box->y1);
+    return text;
+}
+
+void display_dump(struct output *output) {
+    struct display *display = output->display;
+    if (!display) return;
+    char pending[64], ring[64];
+    wlr_log(WLR_INFO,
+            "  display: %dx%d, list %s, %zu items, damage waiting %s, in the ring %s; skipped "
+            "items since the start: %ld no texture, %ld no raster, %ld no effect target, %ld no "
+            "program; %zu skipped lately; checked %d, differed %d",
+            display->buffer_width, display->buffer_height, display->valid ? "valid" : "stale",
+            display->scene->items.length,
+            extents_text(&display->pending, pending, sizeof pending),
+            extents_text(&display->ring.current, ring, sizeof ring), display->skips[SKIP_TEXTURE],
+            display->skips[SKIP_RASTER], display->skips[SKIP_TARGET], display->skips[SKIP_PROGRAM],
+            display->skipped.length, display->checked, display->mismatched);
+    /* Drawn as it is read: the render thread may be at it. */
+    VEC_FOR(&display->frames, struct display_frame *, slot) {
+        struct display_frame *frame = *slot;
+        char damage[64];
+        wlr_log(WLR_INFO,
+                "  display frame: %zu passes, damage %s, %s%s%s%s, %.1f ms to build, %.1f to draw",
+                frame->passes.length, extents_text(&frame->damage, damage, sizeof damage),
+                frame->drawn ? "drawn" : "not drawn", frame->sync ? ", drawn waited for" : "",
+                frame->check ? ", checked" : "", frame->shown ? "" : ", shows nothing new",
+                frame->build_ms, frame->draw_ms);
+    }
 }
 
 bool display_window_logical_transform(struct output *output, struct window *window,
@@ -2067,6 +2138,92 @@ static void report(struct display_frame *frame, int set, int index,
     *(struct frame_report *)vec_push(&frame->reports) = (struct frame_report){set, index, *found};
 }
 
+/* Keep that item INDEX of SET drew nothing where it should have, once a frame. */
+static void skip(struct display_frame *frame, int set, int index, enum skip reason) {
+    VEC_FOR(&frame->reports, struct frame_report, found)
+        if (found->set == set && found->index == index && found->skip) return;
+    *(struct frame_report *)vec_push(&frame->reports) =
+        (struct frame_report){.set = set, .index = index, .skip = reason};
+}
+
+static const char *item_kind_name(enum item_kind kind) {
+    static const char *const names[] = {"paint", "surface", "text",     "image",
+                                        "web",   "effect",  "instances"};
+    return (size_t)kind < ARRAY_LENGTH(names) ? names[kind] : "item";
+}
+
+static void repaint_area(struct display *display, struct pixel_box area) {
+    pixman_region32_union_rect(&display->pending, &display->pending, area.x, area.y,
+                               (unsigned)area.width, (unsigned)area.height);
+}
+
+/* Repaint the skipped items still waiting, and forget those no longer skipped. */
+static int skip_timer_fired(void *data) {
+    struct display *display = data;
+    double now = now_seconds();
+    display->skip_due = false;
+    bool repaint = false;
+    for (size_t i = display->skipped.length; i-- > 0;) {
+        struct skipped *entry = vec_at(&display->skipped, i);
+        if (now - entry->seen > SKIP_FORGET) {
+            vec_remove(&display->skipped, i);
+        } else if (entry->tries > SKIP_TRIES) {
+            repaint_area(display, entry->area);
+            repaint = true;
+        }
+    }
+    if (repaint) output_request_frame(display->output);
+    return 0;
+}
+
+/* ITEM of ITEMS drew nothing where a pass was cleared for it, for REASON: repaint it, in the
+ * next frames at once, then, while it stays as it is, now and then, so that an item that
+ * can never draw costs no more than a repaint every SKIP_RETRY; and say so. */
+static void item_skipped(struct display *display, const struct vec *items, const struct item *item,
+                         enum skip reason) {
+    struct output *output = display->output;
+    double now = now_seconds();
+    display->skips[reason]++;
+    struct skipped *entry = NULL;
+    VEC_FOR(&display->skipped, struct skipped, found)
+        if (found->key == item->key) entry = found;
+    if (!entry) {
+        if (display->skipped.length >= 64) vec_remove(&display->skipped, 0);
+        entry = vec_push(&display->skipped);
+        entry->key = item->key;
+        entry->signature = item->signature;
+    }
+    if (entry->signature != item->signature || now - entry->seen > SKIP_FORGET) {
+        entry->signature = item->signature;
+        entry->tries = 0;
+    }
+    entry->seen = now;
+    entry->tries++;
+    /* Inside an effect, the effect paints it. */
+    const struct item *root = item;
+    while (root->owner >= 0) root = vec_at(items, (size_t)root->owner);
+    entry->area = box_pixels(root->bounds, display->buffer_width, display->buffer_height);
+    if (now - entry->logged >= SKIP_LOG) {
+        entry->logged = now;
+        wlr_log(WLR_INFO, "output %s: %s item of node %lld drew nothing (%s), %d frame%s in a row",
+                output_name(output), item_kind_name(item->kind),
+                item->node ? (long long)item->node->id : -1LL, SKIP_REASON[reason], entry->tries,
+                entry->tries == 1 ? "" : "s");
+    }
+    if (entry->tries <= SKIP_TRIES) {
+        repaint_area(display, entry->area);
+        output_request_frame(output);
+        return;
+    }
+    if (display->skip_due) return;
+    if (!display->skip_timer)
+        display->skip_timer =
+            wl_event_loop_add_timer(output->server->loop, skip_timer_fired, display);
+    if (!display->skip_timer) return;
+    wl_event_source_timer_update(display->skip_timer, (int)(SKIP_RETRY * 1000));
+    display->skip_due = true;
+}
+
 /* What became of ITEM's shader, as REPORT says: one that failed is told to the director,
  * one building repaints the item until it is built, and one just built rebuilds the
  * display, whose occlusion waited for it. */
@@ -2098,11 +2255,17 @@ static void draw_item(struct display_frame *frame, int set, int index) {
     struct render_report found = {0};
     switch (item->kind) {
     case ITEM_PAINT:
-        if (!shading) return;
+        if (!shading) {
+            skip(frame, set, index, SKIP_PROGRAM);
+            return;
+        }
         render_draw_paint(renderer, shading, &item->paint, &found);
         break;
     case ITEM_SURFACE: {
-        if (!draw->surface.texture.name) return;
+        if (!draw->surface.texture.name) {
+            skip(frame, set, index, SKIP_TEXTURE);
+            return;
+        }
         const double *uv = draw->live_uv ? draw->uv : item->surface.uv;
         struct render_texture_draw texture = {
             item->surface.transform, item->surface.box,    uv,
@@ -2147,8 +2310,12 @@ static void draw_item(struct display_frame *frame, int set, int index) {
             }
             break;
         }
+        /* No slot: its raster is still being made, and comes with a repaint of its own. */
         struct render_raster *raster = draw->slot ? render_slot_raster(renderer, draw->slot) : NULL;
-        if (!raster) return;
+        if (!raster) {
+            if (draw->slot) skip(frame, set, index, SKIP_RASTER);
+            return;
+        }
         /* It may be one at another scale, until the worker's arrives. */
         struct media_text_box metrics =
             media_text_raster_box(&item->text.metrics, draw->raster_scale);
@@ -2161,7 +2328,10 @@ static void draw_item(struct display_frame *frame, int set, int index) {
     }
     case ITEM_IMAGE: {
         struct render_raster *raster = draw->slot ? render_slot_raster(renderer, draw->slot) : NULL;
-        if (!raster) return;
+        if (!raster) {
+            if (draw->slot) skip(frame, set, index, SKIP_RASTER);
+            return;
+        }
         render_draw_raster(renderer, raster,
                            &(struct render_texture_draw){item->image.transform, item->image.box,
                                                          item->image.uv, item->image.box,
@@ -2201,7 +2371,10 @@ static void draw_effect(struct display_frame *frame, int set, int index, struct 
         item->shading.shader->backdrop
             ? render_effect_target(renderer, bounds.width, bounds.height, RENDER_EFFECT_BACKDROP)
             : NULL;
-    if (!content) return;
+    if (!content) {
+        skip(frame, set, index, SKIP_TARGET);
+        return;
+    }
     struct render_effect_scope scope;
     render_begin_effect(renderer, content, backdrop, area, bounds.x, bounds.y, &scope);
     draw_items_range(frame, set, index + 1, item->effect.end, index, pass);
@@ -2452,8 +2625,10 @@ static void take_results(struct display_frame *frame) {
     struct server *server = frame->output->server;
     struct display *display = frame->output->display;
     VEC_FOR(&frame->reports, struct frame_report, found) {
-        struct item *item = vec_at(&frame->sets[found->set]->items, (size_t)found->index);
-        shader_trouble(server, display, item, &found->report);
+        const struct vec *items = &frame->sets[found->set]->items;
+        struct item *item = vec_at(items, (size_t)found->index);
+        if (found->skip) item_skipped(display, items, item, found->skip);
+        else shader_trouble(server, display, item, &found->report);
     }
     vec_clear(&frame->reports);
     for (int set = 0; set < SET_COUNT; set++) {
@@ -2560,11 +2735,22 @@ static struct render_target *fitted_target(struct render_target **slot, int widt
     return *slot;
 }
 
+/* PROSCENIUM_CHECK=async: frames are checked where they draw, the render thread too,
+ * rather than in frames the main thread waits for. */
+static bool check_async(void) {
+    static int async = -1;
+    if (async < 0) {
+        const char *setting = getenv("PROSCENIUM_CHECK");
+        async = setting && !strcmp(setting, "async");
+    }
+    return async;
+}
+
 /*
  * PROSCENIUM_CHECK: compare the frame just drawn into FRAMEBUFFER with a full
  * redraw of the same frame, which damage tracking must reproduce exactly. The
  * software cursor's surroundings are left out. Checked frames are drawn while the
- * main thread waits.
+ * main thread waits, unless PROSCENIUM_CHECK=async.
  */
 static void check_frame(struct display_frame *frame, GLuint framebuffer) {
     /* A shader compiling in the background may finish before the full redraw below,
@@ -2591,9 +2777,7 @@ static void check_frame(struct display_frame *frame, GLuint framebuffer) {
     render_finish_frame(server->renderer);
     gl_read_pixels(0, 0, width, height, full);
     gl_restore_binding(&saved);
-    double cx, cy;
-    mat3_apply(screen_transform(output), server->cursor->x - output->offset, server->cursor->y, &cx,
-               &cy);
+    double cx = frame->cursor[0], cy = frame->cursor[1];
     long differing = 0;
     int first_x = -1, first_y = -1;
     for (int y = 0; y < height; y++) {
@@ -2706,7 +2890,9 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
 
     struct display_frame *frame = frame_new(output);
     frame->buffer = buffer;
-    frame->check = server->check;
+    frame->check = server->check || check_async();
+    mat3_apply(screen_transform(output), server->cursor->x - output->offset, server->cursor->y,
+               &frame->cursor[0], &frame->cursor[1]);
     frame->tap = display->tap;
     frame->tap_data = display->tap_data;
     frame->time = time;
@@ -2727,7 +2913,7 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
     if (frame->passes.length) {
         /* A checked frame redraws all of itself: every item is drawn from. */
         prepare_frame(frame, frame->check);
-        if (frame->check) frame->sync = true;
+        if (frame->check && !check_async()) frame->sync = true;
         if (server->render_thread) {
             frame->has_dmabuf = wlr_buffer_get_dmabuf(buffer, &frame->dmabuf);
         } else {

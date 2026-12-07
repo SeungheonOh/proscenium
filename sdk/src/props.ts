@@ -156,8 +156,12 @@ export interface MotionProps {
   transition?: Transition;
   /** Values the node starts from when it first appears. */
   initial?: AnimatedValues;
-  /** Values the node animates to after it is removed, before disappearing. */
-  exit?: AnimatedValues;
+  /**
+   * Values the node animates to after it is removed, before disappearing; with
+   * a `transition` of its own, it leaves on that instead of the node's, e.g.
+   * `{ opacity: 0, transition: tween(0.12) }`.
+   */
+  exit?: AnimatedValues & { transition?: Transition };
   /** Nodes sharing a layoutId hand over their on-screen state when one replaces the other. */
   layoutId?: string;
   /**
@@ -285,8 +289,20 @@ export interface WindowProps extends ShapeProps, MotionProps, ShaderProps, Eleme
   window: number;
   /** Move natively with a "move" binding or the client's own title bar. */
   movable?: boolean;
-  /** Resize natively with a "resize" binding or the client's own edges. */
-  resizable?: boolean;
+  /**
+   * Resize natively with a "resize" binding, the client's own edges or the
+   * `resizeBorder`. With "request" the same resizes only ask: the window stays
+   * where it is declared, and onResizeStart, onResize and onResizeEnd carry the
+   * box the pointer asks for, for the world to lay out, e.g. as split ratios.
+   */
+  resizable?: boolean | "request";
+  /**
+   * Width of a band around the outside of the box, in the window's own units,
+   * where the pointer shows a resize cursor instead of reaching the client and
+   * a left press resizes the window by the edges under it, as Hyprland's
+   * `resize_on_border`. Only for a `resizable` window.
+   */
+  resizeBorder?: number;
   onDragStart?: (event: StageDragEvent) => void;
   onDrag?: (event: StageDragEvent) => void;
   onDragEnd?: (event: StageDragEvent) => void;
@@ -395,7 +411,11 @@ export interface ReserveProps {
 }
 
 export interface ShortcutProps {
-  /** For example "Super+Shift+Return". */
+  /**
+   * For example "Super+Shift+Return": modifiers, then the key's keysym name, matched
+   * with or without Shift applied, so "Super+Shift+minus" and "Super+Shift+Tab" bind as
+   * printed. Digits and "code:N" (xkb keycode N, as in Hyprland) bind by position.
+   */
   keys: string;
   repeat?: boolean;
   onPress?: () => void;
@@ -559,13 +579,16 @@ function modifierList(value: string | string[]): string[] {
 const keyAliases: Record<string, string> = {
   enter: "Return", esc: "Escape", space: "space", pageup: "Prior", pagedown: "Next",
   plus: "plus", minus: "minus", comma: "comma", period: "period", slash: "slash",
+  del: "Delete", "-": "minus", "=": "equal", "`": "grave", ",": "comma", ".": "period", "/": "slash",
+  "\\": "backslash", "[": "bracketleft", "]": "bracketright", ";": "semicolon", "'": "apostrophe",
 };
 
 const shortcutKeys: Writer = (value: string, out) => {
   const parts = value.split("+").map((part) => part.trim()).filter(Boolean);
   const key = parts.pop();
   if (!key) throw new TypeError(`Shortcut ${JSON.stringify(value)} has no key`);
-  out.key = keyAliases[key.toLowerCase()] ?? key;
+  // "code:N" binds xkb keycode N wherever the layout puts it, as Hyprland's binds do.
+  out.key = /^code:\d+$/i.test(key) ? key.toLowerCase() : keyAliases[key.toLowerCase()] ?? key;
   out.modifiers = modifierList(parts);
 };
 
@@ -690,7 +713,11 @@ const fields: Record<HostType, Record<string, Writer>> = {
     ...box, window: number("window"),
     fullscreen: flag("fullscreen"), maximized: flag("maximized"),
     tiled: flag("tiled"), focusable: flag("focusable"), interactive: flag("interactive"),
-    movable: flag("movable"), resizable: flag("resizable"), scrollAxis,
+    movable: flag("movable"), scrollAxis, resizeBorder: number("resizeBorder"),
+    resizable: (value: boolean | "request", out) => {
+      if (value === "request") out.resizeRequest = true;
+      else out.resizable = Boolean(value);
+    },
   },
   mirror: { ...box, window: number("window") },
   instances: {
@@ -1049,6 +1076,8 @@ export function normalizeProps(type: HostType, given: Props): Normalized {
       writeFields(type, { ...props[key] as Props }, values, animatedNames);
       const targets = wireShaderTargets(type, props[key] as Props);
       if (targets) values.shaders = targets;
+      const own = key === "exit" && (props.exit as { transition?: Transition }).transition;
+      if (own) values.transition = wireTransition(own);
       wire[key] = values;
     }
   }

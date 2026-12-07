@@ -1,7 +1,7 @@
 export { Background, Box, Camera, GestureBinding, Group, Image, Instances, Mirror, PointerBinding, Rect,
   Reserve, Screen, Shortcut, Spacer, Text, WheelBinding, Window } from "./components.js";
-export { useCamera, useClipboard, useCompositorInstance, useFocusedWindow, useInput, useKeyboardGrab,
-  useModifiers, useOutputs, usePeers, useRemote,
+export { useCamera, useClipboard, useCompositorInstance, useFeature, useFocusedWindow, useIdle, useIdleInhibited, useInput,
+  useKeyboardGrab, useModifiers, useOutputs, usePeers, useRemote,
   usePersistentReducer, usePersistentState, useShares, useWindow, useWindowIds, useWindows } from "./hooks.js";
 export { decay, ease, instant, spring, tween } from "./motion.js";
 export { matrix3d, perspective, rotate, rotate3d, rotateX, rotateY, rotateZ, scale, skew, translate,
@@ -35,12 +35,12 @@ export type { Modifier, StageBubblingEvent, StageDragEvent, StageElement,
   StageWheelEvent } from "./events.js";
 export type { CameraInfo, OutputInfo, PeerInfo, Rectangle, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
 import type { CameraInfo } from "./store.js";
-export type { CameraMove, RemoteIdentity, Screenshot, ShareSource } from "./session.js";
-export type { InjectedPointer, RemotePosture, RemoteTouchMode } from "./protocol.js";
+export type { CameraMove, InputSettings, RemoteIdentity, Screenshot, ShareSource } from "./session.js";
+export type { Feature, InjectedPointer, RemotePosture, RemoteTouchMode } from "./protocol.js";
 export { encodePng } from "./png.js";
 import type { Motion } from "./motion.js";
-import { currentSession, type CameraMove, type Screenshot, type ShareSource } from "./session.js";
-import type { InjectedPointer } from "./protocol.js";
+import { currentSession, type CameraMove, type InputSettings, type Screenshot, type ShareSource } from "./session.js";
+import type { Feature, InjectedPointer } from "./protocol.js";
 
 /** Give keyboard focus to WINDOW on the first seat, or clear it with null. */
 export function focus(window: number | null): void {
@@ -99,9 +99,32 @@ export function copyData(mime: string, data: Uint8Array): Promise<void> {
   return currentSession().copyData(mime, data);
 }
 
-/** Move the pointer to (X, Y) on OUTPUT, in its logical pixels, as if it had moved there. */
-export function warpPointer(output: string, x: number, y: number): void {
-  currentSession().warpPointer(output, x, y);
+/**
+ * Move the pointer to (X, Y) on OUTPUT, in its logical pixels, or to the
+ * middle of WINDOW where it is headed (unless the pointer is in its box
+ * already). What the pointer is over now is entered and left as after motion,
+ * the events marked `warped`, but hears no pointermove: a warp is not the
+ * user moving the mouse.
+ */
+export function warpPointer(window: number): void;
+export function warpPointer(output: string, x: number, y: number): void;
+export function warpPointer(target: string | number, x?: number, y?: number): void {
+  if (typeof target === "number") currentSession().warpToWindow(target);
+  else currentSession().warpPointer(target, x ?? 0, y ?? 0);
+}
+
+/** Whether the compositor connected to can do FEATURE; false before it welcomes the director. */
+export function hasFeature(feature: Feature): boolean {
+  return currentSession().store.hasFeature(feature);
+}
+
+/**
+ * Change how input behaves: key repeat, hiding the cursor while typing,
+ * touchpad scrolling and clicking, Num Lock. Each setting given replaces what
+ * was set before; the rest keep theirs, by default what they are without a world.
+ */
+export function setInput(settings: InputSettings): void {
+  currentSession().setInput(settings);
 }
 
 /**

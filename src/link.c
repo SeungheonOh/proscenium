@@ -286,6 +286,18 @@ static void send_welcome(struct director *director) {
     modifiers_write(server->seat_state.modifiers, w);
     json_object_end(w);
     json_array_end(w);
+    input_describe_idle(server, w);
+    /* What this compositor can do beyond protocol 3 as first released: a director checks
+     * here before using it, so it runs on compositors without it. Later additions add a
+     * name rather than change PROTOCOL_VERSION, which must match exactly. */
+    static const char *const features[] = {
+        "resize-border", "exit-transition", "set-input",  "idle",
+        "warp-window",   "window-pid",      "key-codes",
+    };
+    json_key(w, "features");
+    json_array_begin(w);
+    for (size_t i = 0; i < sizeof features / sizeof *features; i++) json_string(w, features[i]);
+    json_array_end(w);
     queue_message(director, &message);
 }
 
@@ -691,6 +703,12 @@ static bool dispatch(struct director *director, const struct json_value *message
         else server->seat_state.input_watched = value->type == JSON_TRUE;
         return true;
     }
+    if (json_is_string(type, "warp-pointer") && json_given(message, "window")) {
+        struct window *window;
+        if (!window_field(server, message, &window, false, error)) return false;
+        input_warp_to_window(server, window);
+        return true;
+    }
     if (json_is_string(type, "warp-pointer")) {
         const struct json_value *name = json_get(message, "output");
         struct output *output =
@@ -708,6 +726,9 @@ static bool dispatch(struct director *director, const struct json_value *message
         return true;
     }
     if (json_is_string(type, "inject")) return inject(server, message, error);
+    if (json_is_string(type, "set-input")) return input_configure(server, message, error);
+    if (json_is_string(type, "idle-watch"))
+        return input_watch_idle(server, json_get(message, "seconds"), error);
     if (json_is_string(type, "remote-identity")) return remote_identity(server, message, error);
     if (json_is_string(type, "capture")) {
         int64_t id;

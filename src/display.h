@@ -63,6 +63,8 @@ typedef void (*display_tap)(unsigned int framebuffer, int width, int height, dou
 void display_set_tap(struct output *output, display_tap tap, void *data);
 void display_damage_whole(struct output *output);
 void display_invalidate(struct output *output);
+/* Log how OUTPUT's display and its frames stand (outputs_dump). */
+void display_dump(struct output *output);
 
 /* Pick targets for OUTPUT, topmost first, as the scene presents now; while a frame is
  * on its way, those of the frame on screen. */

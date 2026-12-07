@@ -11,6 +11,21 @@ import type { Modifier } from "./events.js";
 
 export const PROTOCOL_VERSION = 3;
 
+/**
+ * Capabilities a compositor announces in its welcome, added after protocol 3
+ * was first released. One without a feature rejects ops and ignores messages
+ * that use it, so the SDK leaves those out.
+ */
+export type Feature =
+  | "resize-border" // Window `resizeBorder` and `resizeRequest`, resize events' `edges`
+  | "exit-transition" // `exit.transition`
+  | "set-input" // the `set-input` message
+  | "idle" // `idle-watch`, `idle`, `idle-inhibited`
+  | "warp-window" // `warp-pointer` to a window
+  | "window-pid" // windows' `pid` and `xwayland`
+  | "key-codes"; // shortcut keys `code:N`, and Shift chords matching the key's own keysym
+
+
 /** FNV-1a: a short, stable id for some wire content. */
 export function contentId(text: string): string {
   let value = 0x811c9dc5;
@@ -36,6 +51,9 @@ export interface WireWindow {
   "min-height": number;
   "max-width": number;
   "max-height": number;
+  /** The client's process; for an X11 window, the one it names. Absent from older compositors. */
+  pid?: number;
+  xwayland?: boolean;
 }
 
 export interface WireRect {
@@ -167,6 +185,9 @@ export type ServerMessage =
       shares: WireShare[];
       peers?: WirePeer[];
       modifiers: WireModifiers[];
+      "idle-inhibited"?: boolean;
+      /** What the compositor can do beyond protocol 3 as first released; absent from older ones. */
+      features?: Feature[];
     }
   | { type: "window"; window: WireWindow }
   | { type: "window-removed"; id: number }
@@ -190,6 +211,10 @@ export type ServerMessage =
       modifiers: Modifier[] }
   /** Input the director watches, on its way to its target. */
   | { type: "input"; kind: "key" | "button" | "wheel" | "gesture"; key?: string; button?: number }
+  /** A threshold `idle-watch` asked for was reached, or input came after it was. */
+  | { type: "idle"; seconds: number; idle: boolean }
+  /** Whether a shown surface holds an idle inhibitor, whenever that changes. */
+  | { type: "idle-inhibited"; inhibited: boolean }
   | WireEvent
   | { type: "error"; message: string; fatal?: boolean };
 
@@ -224,6 +249,14 @@ export type ClientMessage =
   /** Hands the file at PATH, in the runtime directory, to the compositor to offer as MIME. */
   | { type: "set-clipboard"; mime: string; path: string }
   | { type: "warp-pointer"; output: string; x: number; y: number }
+  /** To the middle of where WINDOW is headed, unless the pointer is in its box already. */
+  | { type: "warp-pointer"; window: number }
+  /** Input settings; fields left out stay as they are. */
+  | { type: "set-input"; "repeat-rate"?: number; "repeat-delay"?: number; "hide-cursor-on-key"?: boolean;
+      "natural-scroll"?: boolean; "scroll-factor"?: number; "tap-to-click"?: boolean; clickfinger?: boolean;
+      numlock?: boolean }
+  /** Thresholds of seconds without input to be told `idle` of; replaces those before. */
+  | { type: "idle-watch"; seconds: number[] }
   | { type: "inject"; window: number; events: readonly InjectedPointer[] }
   /** While GRAB, keys no shortcut takes come as `key` messages instead of reaching clients. */
   | { type: "grab-keyboard"; grab: boolean }

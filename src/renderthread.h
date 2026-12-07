@@ -21,14 +21,18 @@ struct render_thread *render_thread_create(EGLDisplay display, EGLContext share)
  * must not run or queue jobs any more. */
 void render_thread_destroy(struct render_thread *thread);
 
-/* Run JOB(DATA) on the render thread after the jobs queued before it, and wait for it. */
-void render_thread_run(struct render_thread *thread, void (*job)(void *data), void *data);
+/* Run JOB(DATA) on the render thread after the jobs queued before it, and wait for it. A
+ * wait long enough to hold up input is logged as WHO's. */
+void render_thread_run(struct render_thread *thread, void (*job)(void *data), void *data,
+                       const char *who);
 /*
  * Queue JOB(DATA) on the render thread; once it ran, DONE(DATA) runs on the main thread
  * from render_thread_dispatch. DONE may be NULL.
  */
 void render_thread_queue(struct render_thread *thread, void (*job)(void *data),
                          void (*done)(void *data), void *data);
+/* Jobs queued or running, which a job queued now waits behind. */
+int render_thread_jobs(struct render_thread *thread);
 /* Readable when finished jobs await render_thread_dispatch. */
 int render_thread_fd(const struct render_thread *thread);
 /* Run the DONE callbacks of finished jobs, in the order the jobs ran. */

@@ -431,12 +431,15 @@ struct wlr_surface *window_surface_at(struct window *window, double x, double y,
 
 void window_set_outputs(struct window *window, uint32_t outputs) {
     if (!window->alive || window->outputs == outputs) return;
+    bool shown = window->outputs, showing = outputs;
     window->outputs = outputs;
     struct vec surfaces;
     vec_init(&surfaces, sizeof(struct surface_draw));
     if (window_presentable(window)) window_surfaces(window, &surfaces);
     sync_membership(window, &surfaces);
     vec_finish(&surfaces);
+    /* An idle inhibitor holds while its window shows. */
+    if (shown != showing) input_check_idle_inhibitors(window->server, NULL);
 }
 
 void windows_forget_output(struct server *server, struct output *output) {
@@ -448,6 +451,15 @@ void windows_forget_output(struct server *server, struct output *output) {
 }
 
 /* Metadata. */
+
+/* The process of WINDOW's client: an X11 window's own, as it says, for XWayland's. */
+static pid_t window_pid(const struct window *window) {
+    if (window->type == WINDOW_XWAYLAND) return window->xsurface ? window->xsurface->pid : 0;
+    pid_t pid = 0;
+    if (window->toplevel)
+        wl_client_get_credentials(window->toplevel->base->client->client, &pid, NULL, NULL);
+    return pid;
+}
 
 static void window_describe(struct window *window, struct json_writer *w) {
     double width, height;
@@ -477,6 +489,10 @@ static void window_describe(struct window *window, struct json_writer *w) {
     json_int(w, window->max_width);
     json_key(w, "max-height");
     json_int(w, window->max_height);
+    json_key(w, "pid");
+    json_int(w, window_pid(window));
+    json_key(w, "xwayland");
+    json_bool(w, window->type == WINDOW_XWAYLAND);
     json_object_end(w);
 }
 

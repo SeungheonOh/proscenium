@@ -276,7 +276,7 @@ The module's default export is the root component. Host components:
 | --- | --- |
 | `Camera` | Declares an output's camera: world point at its center, `zoom`, `rotation`, `minZoom`/`maxZoom` and the `transition` of programmatic moves. The camera itself is compositor state; read it with `useCamera()`, move it with `moveCamera()`. No camera means world = output pixels. |
 | `Group` | Transform container; with `width`/`height` (and `radius`) it has a box, which `clip` keeps its children inside, `draggable` lets be dragged and its `shaders` paint. |
-| `Window` | A client window by id. `width`/`height` configure the client; omit them for its natural size. `radius`, `border`, `shadow`, `blur`, `dim`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`; `movable`/`resizable` allow native moves and resizes. A removed window with an `exit` animates out from its last frame, even after its client is gone. |
+| `Window` | A client window by id. `width`/`height` configure the client; omit them for its natural size. `radius`, `border`, `shadow`, `blur`, `dim`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`; `movable`/`resizable` allow native moves and resizes, `resizable="request"` resizes the world lays out itself and `resizeBorder` a band around the window that resizes it; see [Input](#input). A removed window with an `exit` animates out from its last frame, even after its client is gone. |
 | `Mirror` | A window drawn once more, live, at any size, e.g. as a switcher's preview: `window` and the decorations a `Window` takes. It takes no input and configures nothing. |
 | `Rect` | A group drawing a rounded box: `fill` (color or gradient), `radius`, `border`, `shadow`, `blur` (frosted glass), `clip`, `draggable`; pointer handlers. |
 | `Box` | A `Rect` that lays out its children with flexbox; see [Layout](#layout). `Spacer` takes up the free space in a row or column. |
@@ -286,7 +286,7 @@ The module's default export is the root component. Host components:
 | `Background` | Infinite plane with `fill` and a `dots`/`lines` grid; `pan` makes dragging or scrolling it pan the camera, with momentum. |
 | `Screen` | Children in an output's logical pixels, unaffected by the camera: HUDs, bars, launchers. |
 | `Reserve` | Screen space the world keeps for UI it draws itself, such as a bar: `top`, `right`, `bottom`, `left`, optionally per `output`. Window work areas (`workArea`) leave it free. |
-| `Shortcut` | `keys="Super+Shift+Return"`, `onPress`/`onRelease`; consumed before the focused client. Digits bind by key position, so `Super+Shift+2` works although Shift turns 2 into another symbol. With `repeat`, a held key presses again: the compositor repeats it after 500 ms, then about 33 times a second. |
+| `Shortcut` | `keys="Super+Shift+Return"`, `onPress`/`onRelease`; consumed before the focused client. The key is a keysym name (`minus`, `equal`, `grave`, `comma`, `BackSpace`, `XF86AudioRaiseVolume`, ...; `-`, `=` and the like are spelled out for you), matched with or without Shift applied, so `Super+Shift+Tab` and `Super+Shift+minus` bind the key printed on the keycap. Digits and `code:N` (xkb keycode N, as in Hyprland: `code:20` is minus on most layouts) bind by key position. With `repeat`, a held key presses again: the compositor repeats it after 500 ms, then about 33 times a second (see `setInput`). |
 | `PointerBinding` | Modifier+button anywhere. `action="move"`/`"resize"`/`"pan"` runs natively; or handle `onDown`/`onMove`/`onUp` (`event.window` is the window under the pointer). |
 | `WheelBinding` | Modifier+wheel anywhere; `action="zoom"`/`"pan"` or `onWheel`. |
 | `GestureBinding` | Touchpad `swipe`/`pinch`/`hold` with a finger count; `action="zoom"`/`"pan"` or handlers. |
@@ -332,7 +332,12 @@ Motion props:
   An easing is a CSS name, a cubic-bezier `[x1, y1, x2, y2]` or any function of
   progress, such as `ease.back()`, `ease.elastic()`, `ease.bounce` or `ease.steps(4)`.
 - `initial`: values a new node starts from.
-- `exit`: values a removed node animates to before it disappears.
+- `exit`: values a removed node animates to before it disappears. With a
+  `transition` of its own it leaves on that instead of the node's, so a window
+  can close in 120 ms while its `opacity` otherwise changes at once:
+  `exit={{ opacity: 0, transition: tween(0.12) }}`. It covers the node's own
+  props (`x`, `y`, `width`, `height`, `transform`, `opacity`, `radius`, `color`),
+  and with `default` the shaders' uniforms that have no motion of their own.
 - `animate`: keyframe animations; see [Animation](#animation).
 - `layoutId`: nodes sharing it hand over their on-screen state when one replaces
   the other in the same commit, even under another parent: the new node carries
@@ -362,7 +367,7 @@ Hooks and actions:
 
 | API | Description |
 | --- | --- |
-| `useWindows()` | Mapped windows `{ id, title, appId, mapped, width, height, parent, minWidth, minHeight, maxWidth, maxHeight }`, creation order. `parent` is the window a dialog belongs to; the limits are the sizes the client accepts, 0 for none. |
+| `useWindows()` | Mapped windows `{ id, title, appId, mapped, width, height, parent, minWidth, minHeight, maxWidth, maxHeight, pid, xwayland }`, creation order. `parent` is the window a dialog belongs to; the limits are the sizes the client accepts, 0 for none; `pid` is the client's process (an X11 window's as it names it, 0 when unknown), and `xwayland` marks X11 clients. |
 | `useWindowIds()` | The ids of `useWindows()`: a new array only when a window maps or unmaps, so memoized children keep still. |
 | `useWindow(id)`, `useFocusedWindow(seat?)`, `useModifiers(seat?)` | Compositor state; components re-render only when it changes. `useModifiers` lists the modifiers held, e.g. to end a switcher when they are let go. |
 | `useOutputs()` | Outputs with their size, scale and `workArea` (what the world's `Reserve`s leave). |
@@ -373,7 +378,10 @@ Hooks and actions:
 | `useShares()`, `acceptShare(id, source)`, `cancelShare(id)` | Screen-sharing requests and running shares; see [Screen sharing](#screen-sharing). |
 | `screenshot(source?)`, `encodePng(shot)` | Pixels of a window, an output or a region of one, at full resolution; PNG encoding runs on a worker thread. |
 | `focus(id \| null)`, `close(id)`, `launch(command)` | Keyboard focus, polite close, start a client on this display. |
-| `warpPointer(output, x, y)` | Moves the pointer there, as if it had moved: e.g. to the middle of an output focused by keyboard. |
+| `warpPointer(output, x, y)`, `warpPointer(window)` | Moves the pointer to a point of an output, or to the middle of where a window is headed (nothing, when the pointer is in its box already): e.g. after focusing by keyboard, as Hyprland does. What the pointer is over now is entered and left as after motion, with `event.warped`, and hovered, so focus-follows-mouse agrees; nothing hears `onPointerMove`, as the user did not move the mouse. A capture or native drag under way follows it as motion. |
+| `setInput(settings)` | How input behaves: `repeatRate` (keys a second, 0 for none) and `repeatDelay` (ms) of held keys, for clients and `repeat` shortcuts alike; `hideCursorOnKey` (a key hides the cursor until the pointer moves); touchpads' `naturalScroll`, `scrollFactor`, `tapToClick` and `clickfinger` (two fingers click right, three middle); `numlock` (keyboards start with Num Lock on). Each setting given replaces what was set; the rest keep theirs, by default 33 a second after 500 ms, natural scrolling and tap to click, and the cursor shown. A director that goes away takes its settings with it. |
+| `useFeature(name)`, `hasFeature(name)` | Whether the compositor connected to can do something added after protocol 3 first shipped (`"resize-border"`, `"exit-transition"`, `"set-input"`, `"idle"`, `"warp-window"`, `"window-pid"`, `"key-codes"`), so a world runs on an older one too: there the SDK leaves out what it lacks, and the world may offer something else. False until the compositor welcomes the director. |
+| `useIdle(seconds)`, `useIdleInhibited()` | True once that long has passed without input from the seat's devices while no shown window inhibits idling, false at the next input, e.g. to lock the screen; and whether a shown window inhibits it now, as a video player does while it plays. The compositor keeps the time: an idle session sends nothing. |
 | `injectPointer(window, events)` | Pointer events straight to a window, shown or not, the pointer itself untouched: `{ motion: [x, y] }` in the window's logical pixels, `{ button, pressed }` (evdev codes), `{ wheel: notches }`. A press focuses the window; the window keeps drawing a while after, so no events at all wakes it, e.g. after keys. For agents at the computer. |
 | `useKeyboardGrab(handler \| null)` | Holds the keyboard while a handler is given: keys no `Shortcut` takes come to it (`key`, `text`, `code`, `pressed`, `repeat`, `modifiers`) instead of windows and pages, which lose keyboard focus meanwhile. The latest grab holds it until it lets go. For dialogs, overviews and world-drawn text fields. |
 | `useInput(handler \| null)` | Hears every key and button press, wheel turn and gesture start (`kind`, and `key` or `button`) while a handler is given; each still reaches its target. E.g. to close an overlay at any input. |
@@ -605,9 +613,27 @@ presented, so clients never wait for the director:
    also come when the scene moves under a still pointer, as do client enters.
 4. A node or binding that receives a press captures the pointer until every
    button is released, like DOM pointer capture.
-5. Pointer events carry the position in output pixels (`screenX/Y`), world space
+5. A window with a `resizeBorder` has a band that wide (in its own units, so it
+   zooms with it) around the outside of its box, over whatever lies under it,
+   and over what its client draws outside the box but its popups. On the band
+   the cursor shows the resize arrow of the edge, or of the corner within 18 px
+   of one, the window's node is entered but its client is not, and a left press
+   resizes the window by those edges, as Hyprland's `resize_on_border`. A
+   window drawn over the band has the pointer there; neighbours' bands overlap
+   in the gap between them and the upper one wins. Clipping groups clip the
+   band too. Fingers have no band.
+6. `resizable` windows resize natively, from the band, a `PointerBinding`
+   `action="resize"` (by the corner nearest the pointer) or the client's own
+   edges. `resizable="request"` turns the same three into requests: the window
+   stays where it is declared while `onResizeStart`, `onResize` and
+   `onResizeEnd` carry the box the pointer asks for (the box at the start with
+   the dragged edges moved by the pointer, at least 120 × 80, in the parent's
+   space) and its `edges` (top 1, bottom 2, left 4, right 8), for the world to
+   lay out, e.g. as split ratios. Either way the client is told it is being
+   resized.
+7. Pointer events carry the position in output pixels (`screenX/Y`), world space
    (`worldX/Y`), the target's parent space (`x/y`) and its own space (`localX/Y`).
-6. Updates from a press render before the next event is handled, like a click
+8. Updates from a press render before the next event is handled, like a click
    in React DOM; updates from moves, wheels and drags are batched.
 
 Shortcuts and bindings are inactive while no director is connected, and a
@@ -618,7 +644,9 @@ Over a client the pointer shows the cursor that client set. Elsewhere it shows
 the `cursor` of the node under it, inherited from its parents, as CSS names it
 (`"pointer"`, `"text"`, `"grab"`, `"none"`, ...); native moves show a grabbing
 hand and resizes the edge's arrow. Shapes come from `XCURSOR_THEME` at
-`XCURSOR_SIZE`, rendered at each output's scale.
+`XCURSOR_SIZE`, rendered at each output's scale. A hidden cursor (`"none"`,
+`hideCursorOnKey`, a client hiding it) shows an image of nothing rather than no
+image, as a cursor plane switched off makes some drivers (msm) fail commits.
 
 ### Web pages
 
@@ -939,6 +967,24 @@ committed.
 - Offscreen items are culled; windows join only outputs where they are visible,
   visible clients receive frame callbacks even when their pixels were not
   repainted, and pages nobody sees stop painting.
+- A frame drawn ahead waits for the flip before it, and is committed a
+  millisecond after the flip's event: msm sends the event before the commit
+  behind it is all done, and refuses (`EBUSY`) a commit made in between. A
+  commit that fails anyway is made again with the same frame after 1, 2 and
+  4 ms; only then is the frame dropped and the output repainted whole.
+- An item a pass reached that drew nothing (a surface without a texture, a
+  raster gone, an effect without its target) is repainted in the next frames,
+  then every half second while it stays as it is, and logged.
+
+When the screen looks wrong (rows gone black, a flicker, input that seems
+stuck), run `pkill -USR1 -x proscenium` while it does, then look at the
+journal: the compositor logs how each output's frames stand (frames queued and
+drawn, retries, the last commit and flip, the buffers held, the cursor plane,
+items skipped) and repaints every output whole. A glitch the repaint clears was
+in pixels proscenium drew; one that stays more likely lies below it, in the
+display engine or the panel. Failed commits, waits on the
+render thread long enough to hold up input, and backoffs after failures are
+logged as they happen, at most a line a second.
 
 ## Energy
 
@@ -960,6 +1006,9 @@ not have to:
   changed.
 - Reports to the director (drag progress, camera positions) are coalesced to
   at most one every 16 ms.
+- `useIdle` costs one timer for the nearest threshold not yet reached; input
+  only notes its time, which the timer reads when it fires, and the director
+  hears only as a threshold is reached or left.
 - The director runs esbuild only while it builds: its service process, which
   keeps waking up even when idle, is stopped a second after the last build.
 - Pages no output shows stop painting, and while none is visible the Chromium
@@ -1010,7 +1059,10 @@ standard input ([`tests/drive.c`](../tests/drive.c)): `move`, `glide`,
 and `sleep`, so a session can be driven like a desktop. With
 `PROSCENIUM_CHECK=1` the compositor compares every frame with a full redraw of
 the same display, which damage tracking must reproduce pixel for pixel, and logs
-the frames that differ. [`tests/headless.sh`](../tests/headless.sh) puts these
+the frames that differ; such frames are drawn while the main thread waits, and
+`PROSCENIUM_CHECK=async` checks them on the render thread as they are drawn
+instead. `PROSCENIUM_FAIL_COMMITS=N,K` takes K commits in a row of every N as
+refused, to exercise the paths after a failed commit. [`tests/headless.sh`](../tests/headless.sh) puts these
 together on a private session bus and scratch directories:
 `tests/headless.sh examples/hypr.tsx tests/hypr.drive` types into terminals,
 moves and resizes a window, switches workspaces and opens the launcher, then

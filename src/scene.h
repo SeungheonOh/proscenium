@@ -92,6 +92,10 @@ struct shading_target {
 struct targets {
     struct prop_value values[PROP_COUNT];
     struct vec shadings; /* struct shading_target */
+    /* An exit's own transition, which replaces the node's as it leaves. */
+    bool has_motions;
+    struct motion *motions[PROP_COUNT];
+    struct motion *default_motion;
 };
 
 struct node {

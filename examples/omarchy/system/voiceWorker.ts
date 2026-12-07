@@ -418,7 +418,7 @@ export class VoiceWorkerManager {
     if (this.latest) this.callbacks.onUpdate?.({ ...this.latest });
   }
 
-  startTask(goal: string, opts: { context?: string; newSession?: boolean } = {}): Record<string, unknown> {
+  startTask(goal: string, opts: { context?: string; newSession?: boolean; replace?: boolean } = {}): Record<string, unknown> {
     if (this.closed) {
       return { ok: false, error: "Worker manager is stopped." };
     }
@@ -426,12 +426,31 @@ export class VoiceWorkerManager {
     if (!binPath) {
       return { ok: false, error: `${workerBackend} CLI is not installed on PATH.` };
     }
+    let replacedTaskId: number | undefined;
     if (this.latest?.running && this.proc && this.proc.exitCode === null) {
-      return {
-        ok: false,
-        error: `Task #${this.latest.id} is already running (${this.latest.step}). Wait or call cancel_agent_task first.`,
-        activeTask: { id: this.latest.id, goal: this.latest.goal, step: this.latest.step },
-      };
+      if (this.latest.goal.trim().toLowerCase() === goal.trim().toLowerCase() && Date.now() - this.latest.startedAt < 10_000) {
+        return {
+          ok: true,
+          taskId: this.latest.id,
+          status: "already_running",
+          backend: workerBackend,
+          model: defaultWorkerModel,
+          fast: workerFastMode,
+        };
+      }
+      if (opts.replace === false) {
+        return {
+          ok: false,
+          error: `Task #${this.latest.id} is already running (${this.latest.step}). Wait or call cancel_agent_task first.`,
+          activeTask: { id: this.latest.id, goal: this.latest.goal, step: this.latest.step },
+        };
+      }
+      replacedTaskId = this.latest.id;
+      const prevChild = this.proc;
+      this.proc = null;
+      terminateChild(prevChild);
+      this.conversationId = null;
+      console.log("[voice] worker: replacing task", replacedTaskId, "with:", goal.slice(0, 80));
     }
 
     if (opts.newSession) this.conversationId = null;
@@ -456,62 +475,6 @@ export class VoiceWorkerManager {
     };
     this.latest = snap;
     this.emitUpdate();
-
-    const continuing = Boolean(this.conversationId);
-    const prompt = buildWorkerPrompt(goal, opts.context, continuing);
-    let args: string[];
-    if (workerBackend === "codex") {
-      args = continuing
-        ? [
-            "exec",
-            "resume",
-            "--json",
-            "-m",
-            defaultWorkerModel,
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--skip-git-repo-check",
-          ]
-        : [
-            "exec",
-            "--json",
-            "-m",
-            defaultWorkerModel,
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--skip-git-repo-check",
-          ];
-      if (workerFastMode) {
-        args.push("--enable", "fast_mode", "-c", 'service_tier="fast"');
-      }
-      if (workerEffort) {
-        args.push("-c", `model_reasoning_effort="${workerEffort}"`);
-      }
-      if (continuing && this.conversationId) {
-        args.push(this.conversationId, prompt);
-      } else {
-        args.push(prompt);
-      }
-    } else {
-      args = [
-        "--model",
-        defaultWorkerModel,
-        "--dangerously-skip-permissions",
-        "--disable-slash-commands",
-        "--output-format",
-        "stream-json",
-      ];
-      if (this.conversationId) {
-        args.push("--conversation", this.conversationId);
-      }
-      args.push(`--print=${prompt}`);
-    }
-
-    const child = spawn(binPath, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, OMARCHY_VOICE_WORKER_SOCK: sockPath },
-    });
-    this.proc = child;
-    child.stdout?.on("error", () => {});
-    child.stderr?.on("error", () => {});
 
     let lineBuf = "";
     let stderr = "";
@@ -554,8 +517,13 @@ export class VoiceWorkerManager {
     };
 
     const finishRun = (status: "done" | "error", step: string, errText: string | null) => {
-      if (this.proc === child) this.proc = null;
       if (!this.latest || this.latest.id !== id || !this.latest.running) return;
+      if (status === "error") {
+        this.conversationId = null;
+        console.error(`[voice] worker #${id} error:`, errText);
+      } else {
+        console.log(`[voice] worker #${id} done`);
+      }
       const done: WorkerSnapshot = {
         ...this.latest,
         steps: finalizeSteps(this.latest.steps, status === "done" ? "done" : "error"),
@@ -569,15 +537,6 @@ export class VoiceWorkerManager {
       this.latest = done;
       this.emitUpdate();
       if (!this.closed) this.callbacks.onComplete?.({ ...done });
-    };
-
-    const failAuthRequired = () => {
-      terminateChild(child);
-      const hint =
-        workerBackend === "codex"
-          ? "codex login required — run 'codex login' in a terminal"
-          : "agy login required — run 'agy' in a terminal to sign in";
-      finishRun("error", "Login required", hint);
     };
 
     const handleCodexEvent = (evt: Record<string, any>) => {
@@ -736,42 +695,154 @@ export class VoiceWorkerManager {
       }
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      if (authRequiredRe.test(text)) {
-        failAuthRequired();
-        return;
+    const spawnAttempt = (useResume: boolean) => {
+      const continuing = useResume && Boolean(this.conversationId);
+      const prompt = buildWorkerPrompt(goal, opts.context, continuing);
+      let args: string[];
+      if (workerBackend === "codex") {
+        args = continuing
+          ? [
+              "exec",
+              "resume",
+              "--json",
+              "-m",
+              defaultWorkerModel,
+              "--dangerously-bypass-approvals-and-sandbox",
+              "--skip-git-repo-check",
+            ]
+          : [
+              "exec",
+              "--json",
+              "-m",
+              defaultWorkerModel,
+              "--dangerously-bypass-approvals-and-sandbox",
+              "--skip-git-repo-check",
+            ];
+        if (workerFastMode) {
+          args.push("--enable", "fast_mode", "-c", 'service_tier="fast"');
+        }
+        if (workerEffort) {
+          args.push("-c", `model_reasoning_effort="${workerEffort}"`);
+        }
+        if (continuing && this.conversationId) {
+          args.push(this.conversationId, prompt);
+        } else {
+          args.push(prompt);
+        }
+      } else {
+        args = [
+          "--model",
+          defaultWorkerModel,
+          "--dangerously-skip-permissions",
+          "--disable-slash-commands",
+          "--output-format",
+          "stream-json",
+        ];
+        if (continuing && this.conversationId) {
+          args.push("--conversation", this.conversationId);
+        }
+        args.push(`--print=${prompt}`);
       }
-      lineBuf += text;
-      let nl = lineBuf.indexOf("\n");
-      while (nl !== -1) {
-        handleLine(lineBuf.slice(0, nl));
-        lineBuf = lineBuf.slice(nl + 1);
-        nl = lineBuf.indexOf("\n");
-      }
-    });
 
-    child.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      if (authRequiredRe.test(text)) {
-        failAuthRequired();
-        return;
-      }
-      if (stderr.length < 4096) stderr += text;
-    });
+      const child = spawn(binPath, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, OMARCHY_VOICE_WORKER_SOCK: sockPath },
+      });
+      this.proc = child;
+      child.stdout?.on("error", () => {});
+      child.stderr?.on("error", () => {});
 
-    child.on("error", (err) => {
-      finishRun("error", "Failed", err.message);
-    });
+      const failAuthRequired = () => {
+        if (this.proc !== child) return;
+        this.proc = null;
+        terminateChild(child);
+        const hint =
+          workerBackend === "codex"
+            ? "codex login required — run 'codex login' in a terminal"
+            : "agy login required — run 'agy' in a terminal to sign in";
+        finishRun("error", "Login required", hint);
+      };
 
-    child.on("exit", (code) => {
-      if (lineBuf.trim()) handleLine(lineBuf);
-      const ok = code === 0 && !streamError;
-      const errText = ok ? null : streamError || stderr.trim().split("\n").pop() || `Worker exited with code ${code}`;
-      finishRun(ok ? "done" : "error", ok ? "Completed" : "Failed", errText);
-    });
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (this.proc !== child) return;
+        const text = chunk.toString("utf8");
+        if (authRequiredRe.test(text)) {
+          failAuthRequired();
+          return;
+        }
+        lineBuf += text;
+        let nl = lineBuf.indexOf("\n");
+        while (nl !== -1) {
+          handleLine(lineBuf.slice(0, nl));
+          lineBuf = lineBuf.slice(nl + 1);
+          nl = lineBuf.indexOf("\n");
+        }
+      });
 
-    return { ok: true, taskId: id, status: "started", backend: workerBackend, model: defaultWorkerModel, fast: workerFastMode };
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (this.proc !== child) return;
+        const text = chunk.toString("utf8");
+        if (authRequiredRe.test(text)) {
+          failAuthRequired();
+          return;
+        }
+        if (stderr.length < 4096) stderr += text;
+      });
+
+      child.on("error", (err) => {
+        if (this.proc !== child) return;
+        this.proc = null;
+        if (workerBackend === "codex" && useResume && !accText.trim()) {
+          console.error("[voice] worker: resume error, retrying fresh thread:", err.message);
+          this.conversationId = null;
+          lineBuf = "";
+          stderr = "";
+          streamError = null;
+          if (this.latest?.id === id && this.latest.running) {
+            this.latest = { ...this.latest, step: "Retrying fresh session…" };
+            this.emitUpdate();
+          }
+          spawnAttempt(false);
+          return;
+        }
+        finishRun("error", "Failed", err.message);
+      });
+
+      child.on("exit", (code) => {
+        if (this.proc !== child) return;
+        this.proc = null;
+        if (!this.latest || this.latest.id !== id || !this.latest.running) return;
+        if (lineBuf.trim()) handleLine(lineBuf);
+        const ok = code === 0 && !streamError;
+        if (!ok && workerBackend === "codex" && useResume && !accText.trim()) {
+          const errReason = streamError || stderr.trim().split("\n").pop() || `exit code ${code}`;
+          console.error("[voice] worker: resume failed, retrying fresh thread:", errReason);
+          this.conversationId = null;
+          lineBuf = "";
+          stderr = "";
+          streamError = null;
+          this.latest = { ...this.latest, step: "Retrying fresh session…" };
+          this.emitUpdate();
+          spawnAttempt(false);
+          return;
+        }
+        const errText = ok ? null : streamError || stderr.trim().split("\n").pop() || `Worker exited with code ${code}`;
+        finishRun(ok ? "done" : "error", ok ? "Completed" : "Failed", errText);
+      });
+    };
+
+    console.log(`[voice] worker start #${id}:`, goal.slice(0, 100), this.conversationId ? "(resume)" : "(new)");
+    spawnAttempt(true);
+
+    return {
+      ok: true,
+      taskId: id,
+      status: "started",
+      ...(replacedTaskId !== undefined ? { replacedTaskId } : {}),
+      backend: workerBackend,
+      model: defaultWorkerModel,
+      fast: workerFastMode,
+    };
   }
 
   getStatus(): Record<string, unknown> {
@@ -793,6 +864,7 @@ export class VoiceWorkerManager {
     const cur = this.latest;
     const child = this.proc;
     this.proc = null;
+    this.conversationId = null;
     terminateChild(child);
     if (cur && cur.running) {
       this.latest = {

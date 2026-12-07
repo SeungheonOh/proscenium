@@ -457,6 +457,7 @@ export const voiceToolDeclarations = [
         goal: { type: "STRING", description: "Clear objective for the autonomous worker agent" },
         context: { type: "STRING", description: "Optional extra details, file paths, or constraints" },
         new_session: { type: "BOOLEAN", description: "Set true to start a fresh worker conversation instead of continuing context" },
+        replace: { type: "BOOLEAN", description: "Default true: cancel any currently running background task to start this new one" },
       },
       required: ["goal"],
     },
@@ -506,7 +507,10 @@ export const voiceToolDeclarations = [
 
 export interface ToolExecContext {
   sendVisualFrame: (frame: CapturedFrame) => void;
-  startWorkerTask?: (goal: string, opts?: { context?: string; newSession?: boolean }) => Record<string, unknown>;
+  startWorkerTask?: (
+    goal: string,
+    opts?: { context?: string; newSession?: boolean; replace?: boolean },
+  ) => Record<string, unknown>;
   getWorkerStatus?: () => Record<string, unknown>;
   cancelWorkerTask?: () => Record<string, unknown>;
   pushUi?: (input: VoiceUiPushInput) => { ok: boolean; count: number; id?: number };
@@ -818,13 +822,15 @@ export async function executeVoiceTool(
     }
 
     case "run_agent_task": {
-      const goal = typeof args.goal === "string" ? args.goal.trim() : "";
+      const rawGoal = args.goal ?? args.task ?? args.prompt ?? args.instruction;
+      const goal = typeof rawGoal === "string" ? rawGoal.trim() : "";
       if (!goal) return { ok: false, error: "Goal is empty" };
       if (!ctx.startWorkerTask) return { ok: false, error: "Background agent worker is unavailable." };
       d.onAction(`Agent: ${goal.slice(0, 24)}${goal.length > 24 ? "…" : ""}`);
       return ctx.startWorkerTask(goal, {
         context: typeof args.context === "string" ? args.context : undefined,
         newSession: Boolean(args.new_session),
+        replace: args.replace !== false,
       });
     }
 

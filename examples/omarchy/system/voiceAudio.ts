@@ -4,7 +4,10 @@
  * and 4-band Goertzel spectral telemetry for shader reactivity.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 export type Bands = [number, number, number, number];
 
@@ -143,7 +146,128 @@ function terminate(child: ChildProcess | null): void {
   }
 }
 
+function pactlListShort(kind: "sources" | "sinks"): Promise<string> {
+  return new Promise((resolve) => {
+    execFile("pactl", ["list", "short", kind], { timeout: 1500 }, (err, stdout) => {
+      resolve(err ? "" : stdout);
+    });
+  });
+}
+
+let aecSeq = 0;
+
+/**
+ * Spawns a session-scoped PipeWire WebRTC Echo Canceller (`aec/libspa-aec-webrtc`)
+ * exposing dedicated virtual mic/speaker nodes without changing system defaults.
+ */
+export class VoiceEchoCanceller {
+  readonly sinkName: string;
+  readonly sourceName: string;
+  readonly ready: Promise<boolean>;
+
+  private readonly confPath: string;
+  private child: ChildProcess | null = null;
+  private closed = false;
+  private active = false;
+  private readonly exitCleanup = () => this.stop();
+
+  constructor() {
+    const seq = ++aecSeq;
+    const tag = `${process.pid}_${seq}`;
+    this.sinkName = `omarchy_voice_aec_sink_${tag}`;
+    this.sourceName = `omarchy_voice_aec_source_${tag}`;
+    this.confPath = join(process.env.XDG_RUNTIME_DIR ?? tmpdir(), `omarchy-voice-aec-${process.pid}-${seq}.conf`);
+
+    const conf = `
+context.properties = { log.level = 0 }
+context.spa-libs = {
+  audio.convert.* = audioconvert/libspa-audioconvert
+  support.* = support/libspa-support
+}
+context.modules = [
+  { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+  { name = libpipewire-module-protocol-native }
+  { name = libpipewire-module-client-node }
+  { name = libpipewire-module-adapter }
+  { name = libpipewire-module-echo-cancel
+    args = {
+      library.name = aec/libspa-aec-webrtc
+      node.latency = 480/48000
+      audio.rate = 48000
+      audio.channels = 1
+      aec.args = {
+        webrtc.gain_control = true
+        webrtc.extended_filter = true
+      }
+      capture.props = { node.name = "${this.sourceName}_cap" node.passive = true }
+      source.props = { node.name = "${this.sourceName}" node.description = "Omarchy Voice AEC Mic" priority.session = 0 priority.driver = 0 }
+      sink.props = { node.name = "${this.sinkName}" node.description = "Omarchy Voice AEC Speaker" priority.session = 0 priority.driver = 0 }
+      playback.props = { node.name = "${this.sinkName}_play" node.passive = true }
+    }
+  }
+]
+`;
+
+    let spawned = false;
+    try {
+      writeFileSync(this.confPath, conf, { mode: 0o600 });
+      const child = spawn("pipewire", ["-c", this.confPath], { stdio: ["ignore", "ignore", "pipe"] });
+      this.child = child;
+      child.stderr?.on("error", () => {});
+      child.on("error", () => {
+        if (this.child === child) this.child = null;
+        this.active = false;
+      });
+      child.on("exit", () => {
+        if (this.child === child) this.child = null;
+        this.active = false;
+      });
+      process.once("exit", this.exitCleanup);
+      spawned = true;
+    } catch {
+      this.stop();
+    }
+
+    this.ready = spawned ? this.waitForNodes() : Promise.resolve(false);
+  }
+
+  private async waitForNodes(): Promise<boolean> {
+    const deadline = Date.now() + 900;
+    while (!this.closed && this.child && this.child.exitCode === null && Date.now() < deadline) {
+      const [sources, sinks] = await Promise.all([pactlListShort("sources"), pactlListShort("sinks")]);
+      if (this.closed || !this.child || this.child.exitCode !== null) return false;
+      if (sources.includes(this.sourceName) && sinks.includes(this.sinkName)) {
+        this.active = true;
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    if (!this.active) this.stop();
+    return false;
+  }
+
+  isActive(): boolean {
+    return this.active && !this.closed && this.child !== null && this.child.exitCode === null;
+  }
+
+  stop(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.active = false;
+    process.removeListener("exit", this.exitCleanup);
+    const c = this.child;
+    this.child = null;
+    terminate(c);
+    try {
+      unlinkSync(this.confPath);
+    } catch {
+      // ignore missing config
+    }
+  }
+}
+
 export interface MicCallbacks {
+  target?: string;
   onAudio: (pcmBase64: string, spectral: SpectralFrame) => void;
   onLevel?: (spectral: SpectralFrame) => void;
   onError?: (reason: string) => void;
@@ -174,9 +298,14 @@ export class MicStream {
     }
     this.backendIndex = index;
     const spec = micBackends[index]!;
+    const args = [...spec.args];
+    if (this.callbacks.target) {
+      if (spec.cmd === "pw-record") args.splice(args.length - 1, 0, "--target", this.callbacks.target);
+      else args.push(`--device=${this.callbacks.target}`);
+    }
     let stderr = "";
     let sawAudio = false;
-    const child = spawn(spec.cmd, [...spec.args], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(spec.cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
     this.child = child;
     child.stdout?.on("error", () => {});
     child.stderr?.on("error", () => {});
@@ -241,6 +370,7 @@ export class MicStream {
 }
 
 export interface SpeakerCallbacks {
+  target?: string;
   onLevel?: (spectral: SpectralFrame, active: boolean) => void;
   onError?: (reason: string) => void;
 }
@@ -277,10 +407,16 @@ export class SpeakerStream {
   private pumpTimer: ReturnType<typeof setInterval> | null = null;
   private readonly smoother = new SpectralSmoother(0.62, 0.2);
 
+  private target: string | undefined;
   private readonly callbacks: SpeakerCallbacks;
 
   constructor(callbacks: SpeakerCallbacks = {}) {
     this.callbacks = callbacks;
+    this.target = callbacks.target;
+  }
+
+  setTarget(target: string | undefined): void {
+    this.target = target;
   }
 
   private ensureProcess(): ChildProcess | null {
@@ -289,8 +425,13 @@ export class SpeakerStream {
     if (this.backendIndex >= speakerBackends.length) return null;
 
     const spec = speakerBackends[this.backendIndex]!;
+    const args = [...spec.args];
+    if (this.target) {
+      if (spec.cmd === "pw-play") args.splice(args.length - 1, 0, "--target", this.target);
+      else args.push(`--device=${this.target}`);
+    }
     let stderr = "";
-    const child = spawn(spec.cmd, [...spec.args], { stdio: ["pipe", "ignore", "pipe"] });
+    const child = spawn(spec.cmd, args, { stdio: ["pipe", "ignore", "pipe"] });
     this.child = child;
     this.wroteAudioToChild = false;
     child.stdin?.on("error", () => {

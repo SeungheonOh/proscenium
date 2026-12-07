@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { useSyncExternalStore } from "react";
 import { createProcessStore } from "./store.js";
-import { MicStream, SpeakerStream, type Bands, type SpectralFrame } from "./voiceAudio.js";
+import { MicStream, SpeakerStream, VoiceEchoCanceller, type Bands, type SpectralFrame } from "./voiceAudio.js";
 import {
   captureScreenFrame,
   executeVoiceTool,
@@ -70,7 +70,7 @@ const envFile = join(configDir, "env");
 const defaultModel =
   process.env.OMARCHY_GEMINI_VOICE_MODEL ??
   process.env.GEMINI_LIVE_MODEL ??
-  "models/gemini-2.5-flash-native-audio-preview-12-2025";
+  "models/gemini-4-live";
 
 const systemInstruction = `You are Omarchy's built-in voice assistant on a Linux Wayland desktop running Proscenium.
 You can handle simple quick actions directly AND delegate any complex multi-step work to a smarter autonomous background agent.
@@ -79,7 +79,7 @@ Guidelines:
 - Keep spoken answers concise, natural, and clear — you are speaking out loud.
 - Handle quick 1-step requests directly with fast tools (volume/brightness/theme/night light via control_system, switching workspace, launching a single app, managing a window, clipboard, quick shell query).
 - When explaining math equations, derivations, formulas, tables, diagrams, or code snippets, call push_ui (kind: "math" with LaTeX, kind: "markdown" with $...$ / $$...$$ / tables / mermaid fences, or kind: "code") so the user sees crisp rendered visuals right inside the transcript card while listening.
-- For complex, multi-step, coding, file editing, browser/web, research, or tricky multi-step GUI tasks, call run_agent_task with a clear goal. It runs asynchronously in the background—immediately tell the user you've started it so you can stay in conversation, and report the summary once notified.
+- Whenever the user asks to start or run a background task/agent, or asks for multi-step coding, file editing, browser/web, research, or complex GUI work, you MUST call run_agent_task — NEVER say you started a background task unless you actually called run_agent_task and received ok: true. It runs asynchronously in the background—once started, tell the user you've kicked it off so you can stay in conversation, and report the summary when notified.
 - When using direct GUI click/drag tools, call take_screenshot first so you have exact logical screen coordinates from (0, 0) top-left.`;
 
 function readSavedPrefs(): { voiceName: VoiceName } {
@@ -173,6 +173,9 @@ if (voiceStore.get().worker === undefined) {
 if (!Array.isArray(voiceStore.get().uiCards)) {
   voiceStore.update({ uiCards: [] });
 }
+if (voiceStore.get().model !== defaultModel) {
+  voiceStore.update({ model: defaultModel });
+}
 
 export function useVoice(): VoiceState {
   return voiceStore.useStore();
@@ -186,6 +189,9 @@ interface VoiceRuntime {
   ws: WebSocket | null;
   mic: MicStream | null;
   speaker: SpeakerStream | null;
+  aec?: VoiceEchoCanceller | null;
+  suppressedTurn?: boolean;
+  cancelledToolIds?: Set<string>;
   worker?: VoiceWorkerManager | null;
   workerDismissTimer?: ReturnType<typeof setTimeout> | null;
   ultra?: { stop: () => void } | null;
@@ -206,6 +212,9 @@ const runtime = ((globalThis as { omarchyVoiceRuntime?: VoiceRuntime }).omarchyV
   ws: null,
   mic: null,
   speaker: null,
+  aec: null,
+  suppressedTurn: false,
+  cancelledToolIds: new Set(),
   visionTimer: null,
   demoTimer: null,
   turnTimer: null,
@@ -327,6 +336,10 @@ function stopStreams(): void {
   runtime.mic = null;
   runtime.speaker?.stop();
   runtime.speaker = null;
+  runtime.aec?.stop();
+  runtime.aec = null;
+  runtime.suppressedTurn = false;
+  runtime.cancelledToolIds?.clear();
   runtime.worker?.stopAll();
   runtime.worker = null;
   voiceStore.update({ worker: null });
@@ -442,14 +455,17 @@ function connectGeminiLive(): void {
 
   stopStreams();
   const gen = ++runtime.sessionGen;
-  const state = voiceStore.get();
+  const model = defaultModel;
   runtime.turnDone = true;
+  runtime.suppressedTurn = false;
+  runtime.cancelledToolIds = new Set();
   runtime.awaitingNewUserTurn = true;
   runtime.awaitingNewAssistantTurn = true;
 
   voiceStore.update({
     open: true,
     phase: "connecting",
+    model,
     hasKey: true,
     editingKey: false,
     error: null,
@@ -457,6 +473,9 @@ function connectGeminiLive(): void {
     level: 0.12,
     bands: [0.1, 0.1, 0.1, 0.1],
   });
+
+  const aec = new VoiceEchoCanceller();
+  runtime.aec = aec;
 
   const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
   const ws = new WebSocket(url);
@@ -526,10 +545,10 @@ function connectGeminiLive(): void {
 
   ws.addEventListener("open", () => {
     if (gen !== runtime.sessionGen) return;
-    console.log("[voice] setup model:", state.model);
+    console.log("[voice] setup model:", model);
     sendJson({
       setup: {
-        model: state.model,
+        model,
         generationConfig: {
           responseModalities: ["AUDIO"],
           speechConfig: {
@@ -539,6 +558,10 @@ function connectGeminiLive(): void {
               },
             },
           },
+        },
+        realtimeInputConfig: {
+          automaticActivityDetection: { disabled: false },
+          activityHandling: "START_OF_ACTIVITY_INTERRUPTS",
         },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
@@ -561,14 +584,48 @@ function connectGeminiLive(): void {
     }
 
     if (msg.setupComplete !== undefined) {
+      const aecReady = await aec.ready;
+      if (gen !== runtime.sessionGen) return;
+      if (aecReady) {
+        speaker.setTarget(aec.sinkName);
+        console.log("[voice] aec: active");
+      } else {
+        console.log("[voice] aec: fallback");
+      }
       voiceStore.update({ phase: "listening", error: null });
+      let fallbackBargeFrames = 0;
       runtime.mic = new MicStream({
+        target: aecReady ? aec.sourceName : undefined,
         onAudio: (pcmBase64, spectral) => {
           if (gen !== runtime.sessionGen) return;
-          const gated = !runtime.turnDone || speaker.isEchoGated() || voiceStore.get().phase === "speaking";
-          if (gated) return;
-          if (voiceStore.get().phase !== "acting") {
-            publishSpectral(spectral);
+          const cur = voiceStore.get();
+          if (aecReady) {
+            if (!speaker.isActive() && cur.phase !== "acting") {
+              publishSpectral(spectral);
+            }
+            sendJson({
+              realtimeInput: {
+                audio: { mimeType: "audio/pcm;rate=16000", data: pcmBase64 },
+              },
+            });
+            return;
+          }
+          const gated = !runtime.turnDone || speaker.isEchoGated() || cur.phase === "speaking";
+          if (gated) {
+            if (spectral.level >= 0.42) {
+              fallbackBargeFrames++;
+              if (fallbackBargeFrames < 4) return;
+              fallbackBargeFrames = 0;
+              interruptVoiceSpeech();
+            } else {
+              fallbackBargeFrames = 0;
+              return;
+            }
+          } else {
+            fallbackBargeFrames = 0;
+            if (cur.phase !== "acting") {
+              publishSpectral(spectral);
+            }
           }
           sendJson({
             realtimeInput: {
@@ -578,7 +635,7 @@ function connectGeminiLive(): void {
         },
         onLevel: (spectral) => {
           if (gen !== runtime.sessionGen) return;
-          if (!speaker.isEchoGated() && runtime.turnDone) publishSpectral(spectral);
+          if (!speaker.isActive() && runtime.turnDone) publishSpectral(spectral);
         },
         onError: (err) => {
           if (gen !== runtime.sessionGen) return;
@@ -599,18 +656,27 @@ function connectGeminiLive(): void {
       return;
     }
 
+    const cancelledIds = msg.toolCallCancellation?.ids;
+    if (Array.isArray(cancelledIds)) {
+      runtime.cancelledToolIds ??= new Set();
+      for (const cid of cancelledIds) runtime.cancelledToolIds.add(String(cid));
+      console.log("[voice] toolCallCancellation:", cancelledIds.join(", "));
+    }
+
     const sc = msg.serverContent;
     if (sc) {
       if (sc.interrupted) {
+        runtime.suppressedTurn = false;
         speaker.interrupt();
         runtime.turnDone = true;
         runtime.awaitingNewAssistantTurn = true;
         if (voiceStore.get().phase === "speaking") {
-          voiceStore.update({ phase: "listening" });
+          voiceStore.update({ phase: "listening", level: 0, bands: [0, 0, 0, 0] });
         }
       }
 
       if (typeof sc.inputTranscription?.text === "string" && sc.inputTranscription.text) {
+        runtime.suppressedTurn = false;
         const chunk = sc.inputTranscription.text;
         const prev = runtime.awaitingNewUserTurn ? "" : voiceStore.get().userTranscript;
         runtime.awaitingNewUserTurn = false;
@@ -633,6 +699,7 @@ function connectGeminiLive(): void {
         for (const part of parts) {
           const inline = part?.inlineData;
           if (inline?.data && typeof inline.mimeType === "string" && inline.mimeType.startsWith("audio/pcm")) {
+            if (runtime.suppressedTurn) continue;
             runtime.turnDone = false;
             runtime.awaitingNewUserTurn = true;
             if (voiceStore.get().phase !== "acting") {
@@ -644,6 +711,7 @@ function connectGeminiLive(): void {
       }
 
       if (sc.turnComplete) {
+        runtime.suppressedTurn = false;
         runtime.turnDone = true;
         speaker.markTurnComplete();
         runtime.awaitingNewUserTurn = true;
@@ -656,11 +724,16 @@ function connectGeminiLive(): void {
 
     const calls = msg.toolCall?.functionCalls;
     if (Array.isArray(calls) && calls.length > 0) {
+      console.log("[voice] toolCall:", calls.map((c: any) => c.name).join(", "));
       voiceStore.update({ phase: "acting", activeTool: calls.map((c: any) => c.name).join(", ") });
       const responses: Array<{ id: string; name: string; response: { output: unknown } }> = [];
       for (const call of calls) {
         const name = String(call.name ?? "");
         const id = String(call.id ?? name);
+        if (runtime.cancelledToolIds?.has(id)) {
+          runtime.cancelledToolIds.delete(id);
+          continue;
+        }
         const args = (call.args && typeof call.args === "object" ? call.args : {}) as Record<string, unknown>;
         voiceStore.update({ activeTool: name.replaceAll("_", " ") });
         try {
@@ -677,8 +750,18 @@ function connectGeminiLive(): void {
             cancelWorkerTask: () => (runtime.worker ? runtime.worker.cancelTask() : { ok: true, cancelledTaskId: null }),
             pushUi: (input) => pushVoiceUi(input),
           });
+          console.log("[voice] toolResult:", name, "ok=" + String((result as { ok?: unknown })?.ok ?? true));
+          if (runtime.cancelledToolIds?.has(id)) {
+            runtime.cancelledToolIds.delete(id);
+            continue;
+          }
           responses.push({ id, name, response: { output: result } });
         } catch (err) {
+          console.error("[voice] toolResult error:", name, err instanceof Error ? err.message : String(err));
+          if (runtime.cancelledToolIds?.has(id)) {
+            runtime.cancelledToolIds.delete(id);
+            continue;
+          }
           responses.push({
             id,
             name,
@@ -687,7 +770,9 @@ function connectGeminiLive(): void {
         }
       }
       if (gen !== runtime.sessionGen) return;
-      sendJson({ toolResponse: { functionResponses: responses } });
+      if (responses.length > 0) {
+        sendJson({ toolResponse: { functionResponses: responses } });
+      }
       voiceStore.update({
         activeTool: null,
         phase: speaker.isActive() ? "speaking" : "thinking",
@@ -782,6 +867,7 @@ export function toggleVoice(): void {
 export function interruptVoiceSpeech(): void {
   const cur = voiceStore.get();
   if (!cur.open) return;
+  runtime.suppressedTurn = true;
   runtime.speaker?.interrupt();
   runtime.turnDone = true;
   runtime.awaitingNewUserTurn = true;

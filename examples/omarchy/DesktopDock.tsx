@@ -339,6 +339,17 @@ function Dock() {
           }}
         />
       )}
+      {/* A tucked dock is off the screen, and an icon not drawn for a while gives up its texture: the first
+          frame of the next reveal would upload them all and stall the slide. A pixel of each, all but
+          transparent, keeps them drawn. */}
+      {shown && tucked && (
+        <Group x={bodyX} y={output.height - 1} opacity={0.004} interactive={false}>
+          {items.map((item) => {
+            const image = iconOf(byId.get(item.key));
+            return image && <Image key={item.key} src={image} width={1} height={1} />;
+          })}
+        </Group>
+      )}
       <Group
         x={0}
         y={0}

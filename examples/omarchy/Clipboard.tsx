@@ -126,9 +126,8 @@ export function Clipboard() {
 /**
  * Omarchy's universal clipboard keys: the window's own copy, paste and cut,
  * pressed for it with exactly Ctrl (and Shift in a terminal), whatever else is
- * held. Over an open surface the keys are its own. They go on the key's release:
- * sent while it is still down, the compositor hands the window the keyboard
- * again and re-offers the clipboard, and foot drops the paste it began.
+ * held. Over an open surface the keys are its own. Each goes once as the key is
+ * pressed, not again as it repeats: Omarchy binds them without `repeating`.
  */
 function UniversalKeys() {
   const meta = useMeta();
@@ -148,10 +147,10 @@ function UniversalKeys() {
   };
   return (
     <>
-      <Shortcut keys="Super+A" onRelease={press("Ctrl+a")} />
-      <Shortcut keys="Super+C" onRelease={press("Ctrl+c", "Ctrl+Shift+c")} />
-      <Shortcut keys="Super+V" onRelease={press("Ctrl+v", "Ctrl+Shift+v")} />
-      <Shortcut keys="Super+X" onRelease={press("Ctrl+x")} />
+      <Shortcut keys="Super+A" onPress={press("Ctrl+a")} />
+      <Shortcut keys="Super+C" onPress={press("Ctrl+c", "Ctrl+Shift+c")} />
+      <Shortcut keys="Super+V" onPress={press("Ctrl+v", "Ctrl+Shift+v")} />
+      <Shortcut keys="Super+X" onPress={press("Ctrl+x")} />
     </>
   );
 }

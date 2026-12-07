@@ -544,11 +544,12 @@ const Tile = memo(function Tile(props: TileProps) {
       animate={nudge}
       // A shader written in the config that does not compile: the window is then drawn plain.
       onError={({ message }) => notify({ icon: "palette", title: "Effect shader", body: shaderError(message) })}
-      onPointerEnter={({ worldX, worldY }) => {
+      onPointerEnter={({ worldX, worldY, warped }) => {
         pointer.x = worldX;
         pointer.y = worldY;
-        // Focus follows the mouse into a window, but not when the window glides in under a still pointer.
-        if (entered && !focused && props.followMouse && performance.now() - movedAt > 450) focus(id);
+        // Focus follows the mouse into a window, but not when the window glides in under a still pointer, nor when
+        // the pointer was put there (a warp follows focus; it does not choose it).
+        if (entered && !focused && !warped && props.followMouse && performance.now() - movedAt > 450) focus(id);
       }}
       onPointerMove={({ worldX, worldY }) => {
         pointer.x = worldX;

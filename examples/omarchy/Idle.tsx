@@ -13,10 +13,14 @@
  * so `omarchy toggle idle` turns it on and off here too, and it is the same
  * under Omarchy's own session.
  *
- * Omarchy also starts its terminal screensaver after 150 seconds and turns the
- * displays off 5 seconds into the lock; neither is here: the screensaver is a
- * layer-shell client, which this compositor does not serve, and the
- * compositor cannot turn a display off.
+ * An application's inhibit and Stay Awake are held in the compositor
+ * (useIdleInhibit), as a window's are, so its count starts again when the last
+ * lets go; a compositor without "idle-inhibit" has the world wait them out
+ * itself. Under the lock nothing is held: Omarchy's lock blanks the displays
+ * whatever inhibits (Blank.ts).
+ *
+ * Omarchy also starts its terminal screensaver after 150 seconds; that is not
+ * here: it is a layer-shell client, which this compositor does not serve.
  */
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
@@ -25,7 +29,7 @@ import { existsSync, mkdirSync, rmSync, watch, writeFileSync, type FSWatcher } f
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { hasFeature, Shortcut, useFeature, useIdle, useIdleInhibited } from "proscenium";
+import { hasFeature, Shortcut, useFeature, useIdle, useIdleInhibit, useIdleInhibited } from "proscenium";
 import { config } from "./config.js";
 import { lockSessionNow, useLocked } from "./Lock.js";
 
@@ -195,23 +199,26 @@ export function Idle() {
   const appInhibited = useAppInhibited();
   const windowInhibited = useIdleInhibited();
   const works = useFeature("idle");
+  const holds = useFeature("idle-inhibit");
   useEffect(attach, []);
+  useIdleInhibit(holds && !locked && (stayAwake || appInhibited));
 
   const seconds = Number.isFinite(config.idleLock) ? Math.max(0, config.idleLock) : 0;
-  const armed = works && seconds > 0 && !stayAwake && !appInhibited && !windowInhibited && !locked;
+  // Where the compositor holds the inhibits its count already waits them out; elsewhere the world does.
+  const armed = works && seconds > 0 && !locked && (holds || (!stayAwake && !appInhibited && !windowInhibited));
   const idle = useIdle(Math.max(1, seconds));
-  // The wait counts from the last input or from when nothing held it off any more, whichever was later:
-  // a video that ends does not lock at once, though no one has touched anything through it.
+  // An older compositor counts from the last input alone: the wait counts from then or from when nothing held
+  // it off any more, whichever was later, so a video that ends does not lock at once.
   const armedAt = useRef(0);
   useEffect(() => {
     if (armed) armedAt.current = performance.now();
   }, [armed]);
   useEffect(() => {
     if (!armed || !idle) return;
-    const wait = Math.max(0, armedAt.current + seconds * 1000 - performance.now());
+    const wait = holds ? 0 : Math.max(0, armedAt.current + seconds * 1000 - performance.now());
     const timer = setTimeout(() => lockSessionNow(), wait);
     return () => clearTimeout(timer);
-  }, [armed, idle, seconds]);
+  }, [armed, idle, seconds, holds]);
 
   // Omarchy's Super+Ctrl+I; it stands down with the shell's other keys under the lock.
   // Bound even where this compositor cannot tell idle (it still marks the choice for Omarchy's own shell), so the key never reaches a window as Ctrl+I.

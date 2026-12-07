@@ -57,6 +57,7 @@ import {
   type StagePointerEvent,
 } from "proscenium";
 import { useTime } from "../lib/system/clock.js";
+import { useBlank } from "./Blank.js";
 import { restPointer } from "./Desk.js";
 import { monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
 import { useSession } from "./session.js";
@@ -286,6 +287,8 @@ export function Lock() {
 
   // The compositor holds the session locked from the commit that shows the lock to the one that takes it away.
   useSessionLock(locked);
+  // The displays go dark a while into the lock, as Omarchy's do.
+  useBlank(locked, checking);
   // A session found locked (the shell's state lost, or another shell locked it) is this lock's to hold and open.
   const sessionLocked = useSessionLocked();
   useEffect(() => {

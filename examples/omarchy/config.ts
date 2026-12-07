@@ -134,6 +134,13 @@ export const config = {
   idleLock: process.env.OMARCHY_IDLE_LOCK ? Number(process.env.OMARCHY_IDLE_LOCK) : 300,
 
   /**
+   * Seconds into the lock, and after the last input under it, before the
+   * displays go dark, as Omarchy's lock does (plugins/lock/Service.qml,
+   * idleBlankTimer: 5); 0 never. Any input lights them. OMARCHY_IDLE_BLANK overrides it.
+   */
+  idleBlank: process.env.OMARCHY_IDLE_BLANK ? Number(process.env.OMARCHY_IDLE_BLANK) : 5,
+
+  /**
    * The dock at the bottom of the screen (Omarchy's plugins/dock), as Omarchy
    * 4.0 ships it; a phone gets its own instead. What the apps button's menu
    * and the icons' menus change is remembered over these.

@@ -116,7 +116,10 @@ export const bindings: readonly Binding[] = [
 /** Super+1 to Super+9, and Super+0 for workspace 10, by their keys. */
 const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const numberKey = (number: number) => String(number % 10);
-/** Omarchy's keyboard resize: Super+minus and Super+equal move an edge 100 px, with Alt 25 and with Ctrl 300; Shift is vertical. */
+/**
+ * Omarchy's keyboard resize: Super+minus and Super+equal move an edge 100 px, with Alt 25 and with Ctrl 300; Shift is vertical.
+ * Bound by key position (code:20 and code:21), as Omarchy binds them, so they stay put on any layout.
+ */
 const resizeSteps = [
   { modifier: "", px: 100 },
   { modifier: "Alt+", px: 25 },
@@ -723,10 +726,10 @@ export function Keys() {
       <Shortcut keys="Alt+Tab" onPress={windowKey(() => cycleWindows(1))} />
       <Shortcut keys="Alt+Shift+Tab" onPress={windowKey(() => cycleWindows(-1))} />
       {resizeSteps.map(({ modifier, px }) => [
-        <Shortcut key={`wider-${px}`} keys={`Super+${modifier}minus`} onPress={windowKey(onFocused((window) => resizeBy(window, -px, 0)))} />,
-        <Shortcut key={`narrower-${px}`} keys={`Super+${modifier}equal`} onPress={windowKey(onFocused((window) => resizeBy(window, px, 0)))} />,
-        <Shortcut key={`up-${px}`} keys={`Super+Shift+${modifier}minus`} onPress={windowKey(onFocused((window) => resizeBy(window, 0, -px)))} />,
-        <Shortcut key={`down-${px}`} keys={`Super+Shift+${modifier}equal`} onPress={windowKey(onFocused((window) => resizeBy(window, 0, px)))} />,
+        <Shortcut key={`wider-${px}`} keys={`Super+${modifier}code:20`} onPress={windowKey(onFocused((window) => resizeBy(window, -px, 0)))} />,
+        <Shortcut key={`narrower-${px}`} keys={`Super+${modifier}code:21`} onPress={windowKey(onFocused((window) => resizeBy(window, px, 0)))} />,
+        <Shortcut key={`up-${px}`} keys={`Super+Shift+${modifier}code:20`} onPress={windowKey(onFocused((window) => resizeBy(window, 0, -px)))} />,
+        <Shortcut key={`down-${px}`} keys={`Super+Shift+${modifier}code:21`} onPress={windowKey(onFocused((window) => resizeBy(window, 0, px)))} />,
       ])}
       <Shortcut keys="Super+R" onPress={windowKey(onStrip({ type: "presetWidth", direction: 1 }))} />
       {/* Omarchy gives Super+Comma to notifications: the strip takes its windows in and out with the brackets. */}

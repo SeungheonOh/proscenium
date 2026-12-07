@@ -259,9 +259,10 @@ export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps
       const from = camera ? { x: camera.x, y: camera.y, zoom: camera.zoom } : undefined;
       dispatch({ type: "enter", output: output.name, room, from });
       if (room === null || (focused !== null && state.roomOf[focused] === room)) return;
-      focus(worldFocus(worldOf(state, room), windowsOf(room), env));
+      // By the windows focused most recently as of now, not as of the last layout.
+      focus(worldFocus(worldOf(state, room), windowsOf(room), envRef.current));
     },
-    [focusOutput, enteredRoom, focused, state, windowsOf, env],
+    [focusOutput, enteredRoom, focused, state, windowsOf],
   );
 
   const addRoom = useCallback(

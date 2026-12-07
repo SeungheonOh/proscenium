@@ -215,16 +215,18 @@ export function reduceWorld(world: World, action: WorldAction, env: RoomEnv): Wo
 }
 
 /**
- * The window WORLD gives the keyboard, of WINDOWS, the room's: hypr's first or
- * fullscreen one, niri's focused one, or the deck's window in play, or its
+ * The window WORLD gives the keyboard, of WINDOWS, the room's: hypr's fullscreen
+ * one, or the one focused last (ENV's `recent`), or its first, niri's focused one, or the deck's window in play, or its
  * newest dialog while it has one.
  */
-export function worldFocus(world: World, windows: readonly number[], env: Env): number | null {
+export function worldFocus(world: World, windows: readonly number[], env: Env & { recent?: readonly number[] }): number | null {
   switch (world.kind) {
     case "hypr": {
       const { fullscreen } = world.state;
       if (fullscreen !== null && windows.includes(fullscreen)) return fullscreen;
-      return workspaceWindows(world.state, hyprWorkspace, new Set(windows))[0] ?? null;
+      // As Hyprland, the window last focused there, so coming back to a room finds the keyboard where it was left.
+      const last = env.recent?.find((id) => windows.includes(id));
+      return last ?? workspaceWindows(world.state, hyprWorkspace, new Set(windows))[0] ?? null;
     }
     case "niri":
       return focusedWindow(world.state);

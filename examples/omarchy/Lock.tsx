@@ -62,7 +62,7 @@ import { restPointer } from "./Desk.js";
 import { monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
 import { useSession, useSurfaceIs } from "./session.js";
 import { lockArrive, lockGlyphs, lockLeave, lockSeconds, lockVeil, unlockSeconds } from "./shaders.js";
-import { alpha, mix, useLook } from "./style.js";
+import { alpha, useLook } from "./style.js";
 import pamHelper from "./system/pamcheck.py?url";
 import { Label } from "./ui.js";
 
@@ -521,7 +521,7 @@ function Face({ output, leaving, arrives, count, checking, refused, refusals }: 
   const size = Math.max(2, Math.round(dot.size * fits));
   const text = Math.round(look.type.heading * 1.125);
   const words = checking ? "Checking…" : refused ? `Authentication failed (${refusals})` : "Enter Password";
-  const tone = checking ? color.text : refused ? color.red : mix(color.text, color.background, 0.34);
+  const tone = checking ? color.text : refused ? color.red : color.dim;
   const left = Math.round((output.width - width) / 2);
   const top = Math.round((output.height - field.height) / 2);
   return (

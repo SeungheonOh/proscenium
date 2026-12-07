@@ -8,7 +8,7 @@
  */
 
 import { Children, createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Box, effectShader, Group, Rect, scale, Text, translate, tween, useOutputs, type StageKeyEvent } from "proscenium";
+import { Box, Group, Rect, scale, Text, translate, tween, useOutputs, type StageKeyEvent } from "proscenium";
 import { Pressable, ScrollView, type ScrollViewHandle } from "proscenium/ui";
 import { config } from "../config.js";
 import type { PopupId } from "../session.js";
@@ -261,55 +261,19 @@ export function PanelSwitch({ value, onChange, cursor, onHover }: { value: boole
 }
 
 /**
- * The soft edge of a list that scrolls: what runs on past its top or its bottom fades out over the last TOP or
- * BOTTOM pixels of the HEIGHT shown, so a list cut at a row's edge still says there is more. At 0 and 0 it is skipped.
- */
-const scrollEdges = effectShader({
-  uniforms: { height: 1, top: 1, bottom: 1 },
-  reads: { local: true },
-  gate: ["top", "bottom"],
-  source: `vec4 effect(vec2 position) {
-  vec4 color = content(position);
-  float above = top > 0.0 ? smoothstep(0.0, top, position.y) : 1.0;
-  float below = bottom > 0.0 ? smoothstep(0.0, bottom, height - position.y) : 1.0;
-  return color * (0.15 + 0.85 * min(above, below));
-}`,
-});
-
-/** The soft edges of a list HEIGHT tall, CONTENT tall in all, scrolled to OFFSET: at an end that has more past it. */
-export function useScrollEdges(height: number, content: number, offset: number) {
-  const look = useLook();
-  const fade = look.px(24);
-  return [
-    {
-      id: "edges",
-      shader: scrollEdges,
-      uniforms: { height, top: offset > 0.5 ? fade : 0, bottom: offset < content - height - 0.5 ? fade : 0 },
-      transition: { default: look.motion.quick, height: look.motion.instant },
-    },
-  ];
-}
-
-/**
  * Content that scrolls once it is taller than MAX HEIGHT, and is otherwise
  * just as tall as it is: for a panel that can outgrow the screen (Omarchy caps
- * the audio panel at 560). Scrolled, its ends have the soft edge of every list
- * that runs on past them.
+ * the audio panel at 560).
  */
 export function PanelScroll({ maxHeight, children }: { maxHeight: number; children: ReactNode }) {
   // Measured in the commit that lays it out, so the first frame already has its height.
   const [height, setHeight] = useState(0);
-  const [offset, setOffset] = useState(0);
-  const shown = Math.min(height, maxHeight);
-  const edges = useScrollEdges(shown, height, offset);
   return (
-    <Box height={shown} flexShrink={0} shaders={height > maxHeight ? edges : undefined}>
-      <ScrollView height={shown} flexShrink={0} onScroll={setOffset}>
-        <Box flexDirection="column" flexShrink={0} onLayout={(box) => setHeight(box.height)}>
-          {children}
-        </Box>
-      </ScrollView>
-    </Box>
+    <ScrollView height={Math.min(height, maxHeight)} flexShrink={0}>
+      <Box flexDirection="column" flexShrink={0} onLayout={(box) => setHeight(box.height)}>
+        {children}
+      </Box>
+    </ScrollView>
   );
 }
 
@@ -678,29 +642,21 @@ export function PanelList({ items, gap, maxHeight, cursor, keys = false, childre
       scroller.current?.scrollTo(edge !== undefined && edge <= from ? edge : least);
     }
   }, [index, content, height]);
-  const [scrolled, setScrolled] = useState(0);
-  const edges = useScrollEdges(height, content, scrolled);
   return (
-    // Its ends have the soft edge of every list that runs on past them.
-    <Box height={height} flexShrink={0} shaders={scrolls ? edges : undefined}>
-      <ScrollView
-        ref={scroller}
-        height={height}
-        flexShrink={0}
-        onScroll={(at) => {
-          offset.current = at;
-          setScrolled(at);
-        }}
-        contentStyle={{ flexDirection: "column", gap }}
-      >
-        {/* An item that grows (a password asked for) or goes moves those below it along with the card's height. */}
-        {Children.map(children, (child) => (
-          <Box flexDirection="column" flexShrink={0} transition={{ y: look.motion.resize }}>
-            {child}
-          </Box>
-        ))}
-      </ScrollView>
-    </Box>
+    <ScrollView
+      ref={scroller}
+      height={height}
+      flexShrink={0}
+      onScroll={(at) => (offset.current = at)}
+      contentStyle={{ flexDirection: "column", gap }}
+    >
+      {/* An item that grows (a password asked for) or goes moves those below it along with the card's height. */}
+      {Children.map(children, (child) => (
+        <Box flexDirection="column" flexShrink={0} transition={{ y: look.motion.resize }}>
+          {child}
+        </Box>
+      ))}
+    </ScrollView>
   );
 }
 

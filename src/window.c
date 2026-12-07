@@ -469,13 +469,14 @@ static void copy_ended(struct window *window) {
                 now_seconds());
 }
 
-/* PROSCENIUM_HOLD_COMMITS=0, for testing: no commit is held, every copy applied as it comes. */
+/* PROSCENIUM_HOLD_COMMITS=1 holds a commit whose copy would make a frame late. Unless it is set
+ * no commit is held and every copy is applied as it comes. */
 static bool holds_commits(void) {
     static int on = -1;
     if (on < 0) {
         const char *setting = getenv("PROSCENIUM_HOLD_COMMITS");
-        on = !setting || strcmp(setting, "0");
-        if (!on) wlr_log(WLR_INFO, "commits are never held (PROSCENIUM_HOLD_COMMITS=0)");
+        on = setting && !strcmp(setting, "1");
+        if (on) wlr_log(WLR_INFO, "commits may be held for a frame (PROSCENIUM_HOLD_COMMITS)");
     }
     return on;
 }

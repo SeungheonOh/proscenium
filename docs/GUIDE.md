@@ -1240,9 +1240,15 @@ refused, to exercise the paths after a failed commit, and
 no program, `PROSCENIUM_SLOW_SLICES=MS` makes each slice of a sliced picture
 take MS longer where it is put in place, so slices queue up behind the main
 thread, and `PROSCENIUM_SLOW_DRAWS=N,MS` makes every Nth frame take MS longer to
-draw, as a frame meeting a driver's slow path does; `PROSCENIUM_CLIENT_UPLOADS=main`
-puts every client buffer in its texture on the main thread at commit, and
-`PROSCENIUM_HOLD_COMMITS=0` never holds a commit back for it. A frame that differs from
+draw, as a frame meeting a driver's slow path does. Two experiments are off unless
+asked for: `PROSCENIUM_CLIENT_UPLOADS=render` puts a window's large shared-memory
+buffers in their textures on the render thread, in frame order, instead of on the
+main thread at commit, and `PROSCENIUM_HOLD_COMMITS=1` holds a commit for up to a
+frame when its copy on the main thread would make a frame late. Measured headless,
+the first takes the worst frame gap with six large windows committing every 40 ms
+from 118 ms to 92 ms and leaves one window at 60 Hz as it is; the second makes a
+client that does not wait for frame callbacks late (7–9 gaps over 25 ms in 5 s
+where there are none without it). Neither has run on real hardware. A frame that differs from
 its full redraw is logged with the box the difference lies in and what the frame
 repaired; `PROSCENIUM_CHECK_DUMP=DIR` also writes both, around the difference,
 to DIR as portable pixmaps. To find where a frame went late, `PROSCENIUM_FRAME_LOG=1` logs each frame's

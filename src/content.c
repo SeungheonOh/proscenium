@@ -1556,16 +1556,16 @@ void client_textures_finish(struct server *server) {
     wlr_renderer_destroy(&owner->base);
 }
 
-/* PROSCENIUM_CLIENT_UPLOADS=main, for testing: every client buffer goes up as wlroots puts
- * it, on the main thread. */
+/* PROSCENIUM_CLIENT_UPLOADS=render puts large client buffers up on the render thread, in frame
+ * order. Unless it is set every client buffer goes up as wlroots puts it, on the main thread. */
 static bool uploads_where_drawn(void) {
     static int on = -1;
     if (on < 0) {
         const char *setting = getenv("PROSCENIUM_CLIENT_UPLOADS");
-        on = !setting || strcmp(setting, "main");
-        if (!on)
+        on = setting && !strcmp(setting, "render");
+        if (on)
             wlr_log(WLR_INFO,
-                    "client buffers go up on the main thread (PROSCENIUM_CLIENT_UPLOADS)");
+                    "large client buffers go up on the render thread (PROSCENIUM_CLIENT_UPLOADS)");
     }
     return on;
 }

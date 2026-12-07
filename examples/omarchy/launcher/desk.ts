@@ -14,14 +14,14 @@ export interface DeskActions {
   layout: Layout | null;
   /** Converts that workspace to a layout, live. */
   setLayout: (to: Layout) => void;
-  /** Converts it to the next layout, as Super+J does. */
+  /** Converts it to the next layout, as Super+L does. */
   cycleLayout: () => void;
   /** Takes the paper out, or puts it away, as Super+P does. */
   togglePaper: () => void;
 }
 
 export function useDeskActions(): DeskActions {
-  const { surface, toggle } = useSession();
+  const session = useSession();
   const workspaces = useWorkspaces();
   const { keyRoom } = useMeta();
   const setLayout = useSetLayout();
@@ -33,8 +33,8 @@ export function useDeskActions(): DeskActions {
     cycleLayout: workspaces.cycleLayout,
     togglePaper() {
       // The paper lies on the canvas: from a workspace, go out to it first.
-      if (surface?.kind !== "paper" && !workspaces.canvas) workspaces.toggleCanvas();
-      toggle({ kind: "paper" });
+      if (session.surface?.kind !== "paper" && !workspaces.canvas) workspaces.toggleCanvas();
+      session.toggle({ kind: "paper" });
     },
   };
 }

@@ -209,13 +209,19 @@ function Grid() {
   const maxTop = Math.max(0, totalRows - rows);
   const index = Math.max(0, Math.min(selected, apps.length - 1));
 
-  /** Selects AT, scrolling by whole rows so its row is in view. */
+  /** Selects AT, scrolling by whole rows so its row is in view, with the row each side of it where there is one. */
   const select = (at: number) => {
     if (apps.length === 0) return;
     const next = Math.max(0, Math.min(apps.length - 1, at));
     setSelected(next);
     const row = Math.floor(next / columns);
-    setTop((was) => Math.max(0, Math.min(maxTop, row < was ? row : row >= was + rows ? row - rows + 1 : was)));
+    const around = rows >= 3 ? 1 : 0;
+    setTop((was) => {
+      let to = was;
+      if (row + around >= to + rows) to = row + around - rows + 1;
+      if (row - around < to) to = row - around;
+      return Math.max(0, Math.min(maxTop, to));
+    });
   };
 
   const type = (text: string) => {

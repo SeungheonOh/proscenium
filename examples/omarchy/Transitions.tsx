@@ -38,9 +38,17 @@ import { bezierAt, easeOut, flightAt, flightEase, flightMotion, flightSeconds, t
 /** How the screen gets from one workspace to another: config.ts's `workspaceMotion`, unless the environment says. */
 export type WorkspaceMotion = "slide" | "fade" | "none";
 
+/** The values already warned of: the motion is read on every change. */
+const motionWarned = new Set<string>();
+
 export function workspaceMotion(): WorkspaceMotion {
   const motion = process.env.OMARCHY_WORKSPACE_MOTION ?? config.workspaceMotion;
-  return motion === "fade" || motion === "none" ? motion : "slide";
+  if (motion === "slide" || motion === "fade" || motion === "none") return motion;
+  if (!motionWarned.has(motion)) {
+    motionWarned.add(motion);
+    console.error(`[omarchy] workspaceMotion: "${motion}" is none of slide, fade, none; using slide`);
+  }
+  return "slide";
 }
 
 /** Seconds of the crossfade of a fade, at speed 1; and of the one under an effect, which hides most of it. */
@@ -304,6 +312,18 @@ export function unsettledFor(): number {
   const { kept } = charge;
   const blendEnd = kept.blend ? kept.blend.startedAt + kept.blend.seconds * 1000 : 0;
   return Math.max(0, kept.transitionUntil, kept.sweepUntil, kept.fadingUntil, blendEnd, kept.swap?.at ?? 0) - performance.now();
+}
+
+/**
+ * The motion the camera flies on, while a slide under way flies it, and until when: what rides along with it, as a
+ * window sent to the workspace it goes to, moves on it, so on the screen it goes straight from where it was to its
+ * new place. Null at rest, and where the picture changes in place.
+ */
+export function cameraRide(): { motion: Motion; until: number } | null {
+  if (!charge) return null;
+  const { flight, transition, transitionUntil } = charge.kept;
+  const now = performance.now();
+  return flight && now < flight.startedAt + flight.seconds * 1000 ? { motion: transition, until: transitionUntil } : null;
 }
 
 export function cameraNow(): { view: View; velocity: Velocity; flying: boolean } | null {

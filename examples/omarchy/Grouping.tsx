@@ -38,7 +38,7 @@ import { shoot, snap } from "./Capture.js";
 import { config } from "./config.js";
 import { gridSpot } from "./Desk.js";
 import { useLocked } from "./Lock.js";
-import { useSession } from "./session.js";
+import { useSession, useSurfaceIs } from "./session.js";
 import { alpha, useLook, type Look } from "./style.js";
 import { advance } from "./system/glyphs.js";
 import { openTerminal } from "./terminal.js";
@@ -189,7 +189,9 @@ export function GroupSelection() {
   const pointerOnStrip = onStrip.use();
   const pointerOnBar = usePointerOnBar();
   const locked = useLocked();
-  const drawing = session.surface?.kind === "paper";
+  // On the canvas only whether anything is open, and whether it is the paper: what else opens draws nothing here again.
+  const over = useSurfaceIs((surface) => (!canvas.on || surface === null ? null : surface.kind === "paper" ? "paper" : "other"));
+  const drawing = over === "paper";
   const output = outputs[0];
 
   function cancel() {
@@ -223,8 +225,8 @@ export function GroupSelection() {
   }, [offer]);
   // Leaving the canvas, or anything but the paper opening over the desktop, lets the selection go.
   useEffect(() => {
-    if (open && (!canvas.on || (session.surface && !drawing))) cancel();
-  }, [canvas.on, session.surface]);
+    if (open && (!canvas.on || (over && !drawing))) cancel();
+  }, [canvas.on, over]);
   // So does the next stroke of the pen.
   const settled = offer !== null;
   useEffect(() => {
@@ -364,7 +366,7 @@ export function GroupSelection() {
   const shown = offer && !offer.held ? offer : null;
   return (
     <>
-      {canvas.on && !locked && (!session.surface || drawing) && !pointerOnStrip && !pointerOnBar && (
+      {canvas.on && !locked && (!over || drawing) && !pointerOnStrip && !pointerOnBar && (
         <PointerBinding button="left" modifiers="super" action="move" onDown={begin} onMove={drag} onUp={end} />
       )}
       {output && <Frame output={output.name} box={band ?? shown?.region ?? null} settled={!band} hidden={taking} />}

@@ -228,7 +228,7 @@ export function BluetoothPopup() {
       )}
       {connected.length > 0 && listed.length > 0 && <Separator />}
       {listed.length > 0 && (
-        <PanelList items={listed} gap={look.space.sm} maxHeight={look.px(400)} cursor={cursor.at}>
+        <PanelList items={listed} gap={look.space.sm} maxHeight={look.px(400)} cursor={cursor.at} keys={cursor.keyboard}>
           {listed.map((item) => item.node)}
         </PanelList>
       )}

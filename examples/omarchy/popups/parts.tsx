@@ -7,7 +7,7 @@
  * puts them in the card that drops from the bar.
  */
 
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { Children, createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Box, Group, Rect, scale, Text, translate, tween, useOutputs, type StageKeyEvent } from "proscenium";
 import { Pressable, ScrollView, type ScrollViewHandle } from "proscenium/ui";
 import { config } from "../config.js";
@@ -597,6 +597,8 @@ interface PanelListProps {
   maxHeight: number;
   /** Where the panel's cursor is: the list scrolls to keep it in view. */
   cursor: string | null;
+  /** The keys put the cursor there: the list keeps the item each side of it in view too, where there is one. */
+  keys?: boolean;
   children: ReactNode;
 }
 
@@ -605,7 +607,8 @@ interface PanelListProps {
  * keys walk it. Its height is the items', so the card grows to it smoothly
  * as rows arrive.
  */
-export function PanelList({ items, gap, maxHeight, cursor, children }: PanelListProps) {
+export function PanelList({ items, gap, maxHeight, cursor, keys = false, children }: PanelListProps) {
+  const look = useLook();
   const scroller = useRef<ScrollViewHandle>(null);
   const offset = useRef(0);
   const tops: number[] = [];
@@ -626,8 +629,18 @@ export function PanelList({ items, gap, maxHeight, cursor, children }: PanelList
     if (index < 0 || !scrolls) return;
     const top = tops[index]!;
     const bottom = top + items[index]!.height;
-    if (top < offset.current) scroller.current?.scrollTo(top);
-    else if (bottom > offset.current + height) scroller.current?.scrollTo(bottom - height);
+    // Under the pointer a row is reached as it is; walked by the keys, the item each side comes into view with it.
+    const before = items[index - 1];
+    const after = items[index + 1];
+    const from = keys && before && bottom - top + gap + before.height <= height ? top - gap - before.height : top;
+    const to = keys && after && bottom - top + gap + after.height <= height ? bottom + gap + after.height : bottom;
+    if (from < offset.current) scroller.current?.scrollTo(from);
+    else if (to > offset.current + height) {
+      // Going down, the top edge lands on an item's top, so no row is left cut there, where one still fits.
+      const least = to - height;
+      const edge = keys ? tops.find((at) => at >= least) : undefined;
+      scroller.current?.scrollTo(edge !== undefined && edge <= from ? edge : least);
+    }
   }, [index, content, height]);
   return (
     <ScrollView
@@ -637,7 +650,12 @@ export function PanelList({ items, gap, maxHeight, cursor, children }: PanelList
       onScroll={(at) => (offset.current = at)}
       contentStyle={{ flexDirection: "column", gap }}
     >
-      {children}
+      {/* An item that grows (a password asked for) or goes moves those below it along with the card's height. */}
+      {Children.map(children, (child) => (
+        <Box flexDirection="column" flexShrink={0} transition={{ y: look.motion.resize }}>
+          {child}
+        </Box>
+      ))}
     </ScrollView>
   );
 }

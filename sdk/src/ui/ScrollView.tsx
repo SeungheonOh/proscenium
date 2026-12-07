@@ -6,7 +6,7 @@ import { decay, instant, spring, type Motion } from "../motion.js";
 import type { BoxProps, Style } from "../props.js";
 import { useFocusable } from "./focus.js";
 import { StyleSheet } from "./styles.js";
-import { makeStyles } from "./theme.js";
+import { makeStyles, useTheme } from "./theme.js";
 
 // Content larger than its viewport, scrolled with notched wheel acceleration,
 // 1:1 touchpad tracking, inertial decay momentum, rubber-band overscroll,
@@ -101,6 +101,7 @@ export function ScrollView({
   ...box
 }: ScrollViewProps) {
   const styles = useStyles();
+  const { radii } = useTheme();
   const [viewport, setViewport] = useState<LayoutBox | null>(null);
   const [contentSize, setContentSize] = useState({ width: 0, height: 0 });
   const [offset, setOffset] = useState(0);
@@ -436,7 +437,8 @@ export function ScrollView({
             y={horizontal ? Math.max(0, viewCross - thick - 2) : thumbPos}
             width={horizontal ? thumbSpan : thick}
             height={horizontal ? thick : thumbSpan}
-            radius={thick / 2}
+            // A pill, unless the theme's corners are sharper than that.
+            radius={Math.min(thick / 2, radii.sm)}
             opacity={barVisible ? 1 : 0}
             interactive={false}
           />

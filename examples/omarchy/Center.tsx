@@ -24,7 +24,7 @@ import { stopRecording, useCapture } from "./Capture.js";
 import { openPopup } from "./launcher/actions.js";
 import { lockSession } from "./Lock.js";
 import { IconButton, LevelRow, LevelSlider, volumeGlyph } from "./popups/parts.js";
-import { nightKelvin, nightTint, useSession, type PastNotice } from "./session.js";
+import { nightKelvin, nightTint, useSession, useSurfaceIs, type PastNotice } from "./session.js";
 import { alpha, iconSize, useLook } from "./style.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
 import { setWifiEnabled, useNetwork } from "./system/network.js";
@@ -53,6 +53,10 @@ vec4 paint(vec2 position) {
 });
 
 const eased = tween(0.6, "ease-in-out");
+
+// Made once: a formatter costs milliseconds to make, which toLocaleTimeString pays on every call.
+const clockFormat = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" });
+const dateFormat = new Intl.DateTimeFormat("en-GB", { weekday: "long", day: "numeric", month: "long" });
 
 /** The night light, over everything the shell draws: mounted last. */
 export function NightLight() {
@@ -328,7 +332,7 @@ function TimerPart() {
   return (
     <>
       <Divider />
-      <SectionHead more={timer ? `until ${new Date(timer.endsAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}` : undefined}>Timer</SectionHead>
+      <SectionHead more={timer ? `until ${clockFormat.format(timer.endsAt)}` : undefined}>Timer</SectionHead>
       {timer ? (
         <Box key="running" height={look.size.control} flexDirection="row" alignItems="center" gap={look.size.controlGap} initial={{ opacity: 0 }} transition={{ opacity: look.motion.popup }}>
           <Label role="heading" tone="bright" weight={600} flexShrink={0} width={Math.ceil(remaining(timer, now).length * look.type.heading * advance) + 1}>
@@ -634,9 +638,9 @@ function Panel({ usage, cpu, memory }: PanelProps) {
         <Part order={0} flexDirection="row" alignItems="center">
           <Box flexDirection="column" flexGrow={1}>
             <Label role="display" tone="bright" weight={600}>
-              {now.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}
+              {clockFormat.format(now)}
             </Label>
-            <Label tone="dim">{now.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" })}</Label>
+            <Label tone="dim">{dateFormat.format(now)}</Label>
           </Box>
           <IconButton
             icon="lock"
@@ -776,8 +780,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
 }
 
 export function Center() {
-  const { surface } = useSession();
-  const shown = surface?.kind === "center";
+  const shown = useSurfaceIs((surface) => surface?.kind === "center");
   // The meters' readings are kept while the panel is away, so it opens with their last minute drawn.
   const usage = useUsage();
   const cpu = useHistory(usage ? usage.cpu / 100 : undefined, shown);

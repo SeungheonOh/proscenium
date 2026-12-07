@@ -5,20 +5,21 @@
  * never stack, so Escape always means "back to the desktop".
  */
 
-import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useOutputs, usePersistentState, useRemote, type OutputInfo } from "proscenium";
 import { backgroundOf } from "./backgrounds.js";
 import { config, type DockBackground, type DockVisibility } from "./config.js";
 import { LookContext, makeLook } from "./style.js";
 import {
   clearHistory,
+  currentHistory,
+  currentNotices,
   dismiss as dismissNotice,
   forget as forgetNotice,
   notify as showNotice,
   remember as rememberNotice,
   setQuiet as quietNotices,
-  useHistory,
-  useNotices,
+  subscribeNotices,
   type Notice,
   type NoticeInput,
   type PastNotice,
@@ -172,26 +173,65 @@ export function useSurfaceIs<T>(select: (surface: Surface | null) => T): T {
   return useSyncExternalStore(subscribeSurface, () => select(openSurface));
 }
 
+/** The session's values kept out of its context value, as the surface is: each with its store. */
+const tracked = {
+  surface: { subscribe: subscribeSurface, read: readSurface },
+  // A notification changes these; only the cards and the control center show them.
+  notices: { subscribe: subscribeNotices, read: currentNotices },
+  history: { subscribe: subscribeNotices, read: currentHistory },
+} as const;
+type Tracked = keyof typeof tracked;
+
 /**
- * The session. Its `surface` is read through the surface store: a component that reads it is drawn again when it
- * changes, one that does not (most of them, which only open and close) is not.
+ * The session. Its `surface`, `notices` and `history` are read through their stores: a component that reads one while
+ * it is drawn is drawn again when it changes, one that does not (most of them, which only open and close) is not.
+ * Read in a handler or an effect, they are the latest and draw nothing again.
  */
 export function useSession(): SessionValue {
   const value = useContext(SessionContext);
   if (!value) throw new Error("useSession must be used inside <Session>.");
-  const reads = useRef(false);
-  useSyncExternalStore(subscribeSurface, () => (reads.current ? openSurface : null));
-  return useMemo(
-    () =>
-      Object.defineProperty({ ...value }, "surface", {
+  const reads = useRef(new Set<Tracked>());
+  // Between this hook and the component's commit it is being drawn; reads after that are a handler's or an effect's.
+  const drawing = useRef(true);
+  drawing.current = true;
+  useLayoutEffect(() => {
+    drawing.current = false;
+  });
+  useSyncExternalStore(subscribeSurface, () => (reads.current.has("surface") ? openSurface : null));
+  useSyncExternalStore(subscribeNotices, () => (reads.current.has("notices") ? currentNotices() : null));
+  useSyncExternalStore(subscribeNotices, () => (reads.current.has("history") ? currentHistory() : null));
+  return useMemo(() => {
+    const session = { ...value };
+    for (const key of Object.keys(tracked) as Tracked[]) {
+      Object.defineProperty(session, key, {
         enumerable: true,
         get: () => {
-          reads.current = true;
-          return openSurface;
+          if (drawing.current) reads.current.add(key);
+          return tracked[key].read();
         },
-      }),
-    [value],
-  );
+      });
+    }
+    return session;
+  }, [value]);
+}
+
+/** The open surface now, without drawing anything again when it changes: for handlers and effects. */
+export const currentSurface = readSurface;
+
+/**
+ * Calls RUN after each commit in which what SELECT makes of the open surface changed (not on mounting): an effect of
+ * the component it is put in, for which only this is drawn again, not that component.
+ */
+export function SurfaceWatch<T>({ select, run }: { select: (surface: Surface | null) => T; run: (value: T) => void }) {
+  const value = useSurfaceIs(select);
+  const latest = useRef(run);
+  latest.current = run;
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) first.current = false;
+    else latest.current(value);
+  }, [value]);
+  return null;
 }
 
 function sameSurface(a: Surface | null, b: Surface): boolean {
@@ -210,8 +250,6 @@ export function Session({ children }: { children: ReactNode }) {
   const [preview, setPreview] = useState<string | null>(null);
   // A reload of the world starts with nothing open.
   useLayoutEffect(() => setOpenSurface(null), []);
-  const notices = useNotices();
-  const history = useHistory();
   const [quiet, setQuiet] = usePersistentState("omarchy.quiet", false);
   // Saved here, across restarts; the notifications read it from their store, which keeps it across reloads.
   useLayoutEffect(() => quietNotices(quiet), [quiet]);
@@ -243,10 +281,11 @@ export function Session({ children }: { children: ReactNode }) {
             open: setOpenSurface,
             close: () => setOpenSurface(null),
             toggle: (next) => setOpenSurface(sameSurface(openSurface, next) ? null : next),
-            notices,
+            // Read through their stores (useSession).
+            notices: [],
             notify,
             dismiss: dismissNotice,
-            history,
+            history: [],
             remember: rememberNotice,
             forget: forgetNotice,
             clearHistory,
@@ -265,7 +304,7 @@ export function Session({ children }: { children: ReactNode }) {
             setDock: (change) => setDockChanges((all) => ({ ...all, ...change })),
           }
         : null,
-    [theme, notices, notify, history, quiet, night, background, output, setChosen, dock],
+    [theme, notify, quiet, night, background, output, setChosen, dock],
   );
 
   if (!value) return null;

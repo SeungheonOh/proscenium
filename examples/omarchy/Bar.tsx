@@ -73,8 +73,10 @@ import { batteryGlyphs, Card, chargingGlyphs, glyph, Label, type GlyphName } fro
 import { config } from "./config.js";
 
 /** What is behind the bar's items: nothing, the theme's color frosted, or the theme's color (config.barBackground). */
-type Backdrop = "clear" | "glass" | "solid";
+export type Backdrop = "clear" | "glass" | "solid";
 const backdrops: readonly Backdrop[] = ["clear", "glass", "solid"];
+/** Where the session's choice of backdrop is kept: the double click here, and Menu Bar › Bar Background, set the same one. */
+export const backdropKey = `omarchy.bar.background.${config.barBackground}`;
 
 /**
  * How much of the theme's background a glassy bar keeps over the blurred
@@ -1025,7 +1027,7 @@ export function Bar() {
   const hasBattery = useKept("battery", useBattery()) !== null;
   const bluetooth = useBluetooth();
   // The session's choice of backdrop, made with a double click, holds until config.ts names another.
-  const [backdrop, setBackdrop] = usePersistentState<Backdrop>(`omarchy.bar.background.${config.barBackground}`, config.barBackground);
+  const [backdrop, setBackdrop] = usePersistentState<Backdrop>(backdropKey, config.barBackground);
   const [format, setFormat] = usePersistentState<string>("omarchy.bar.clockFormat", clockFormats[0]);
   const [showPercent, setShowPercent] = usePersistentState("omarchy.bar.batteryPercent", false);
   const [tip, askTip] = useTips();

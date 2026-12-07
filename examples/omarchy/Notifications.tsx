@@ -50,7 +50,7 @@ import { useMeta } from "../meta/MetaProvider.js";
 import { useWorkspaces } from "./Desk.js";
 import { useLocked } from "./Lock.js";
 import { flashMessage } from "./Osd.js";
-import { useSession, type Notice } from "./session.js";
+import { useSession, useSurfaceIs, type Notice } from "./session.js";
 import { alpha, faint, useLook, type Look } from "./style.js";
 import {
   absorb,
@@ -248,7 +248,7 @@ export function Notifications() {
   const locked = useLocked();
   const panels = usePanelBoxes();
   // The control centre lists the cards: the stack makes way for it, and what comes meanwhile goes to its list.
-  const centre = session.surface?.kind === "center";
+  const centre = useSurfaceIs((surface) => surface?.kind === "center");
 
   useEffect(() => attachServer(), []);
   useLayoutEffect(() => setLinkColor(look.color.accent), [look.color.accent]);
@@ -342,8 +342,13 @@ export function Notifications() {
     clock.current = fresh ? look.motion.notifyIn : leaving.length ? look.motion.notifyOut : clock.current;
     last.current = { notices, places: layout.places, top };
   } else {
-    // A panel opening over the stack, or going: the cards glide below it, and back, as cards arriving do.
-    if (last.current.top !== top) clock.current = look.motion.notifyIn;
+    // A panel opening over the stack, or going: the cards glide below it, and back. They come down on the panel's own
+    // entrance, follow its height as it grows or shrinks on the one it glides on, and wait out its exit before they rise,
+    // so they are never under what is still showing of it.
+    if (last.current.top !== top) {
+      const was = last.current.top > barTop;
+      clock.current = !over.length ? later(look.motion.notifyIn, secondsOf(look.motion.popupOut)) : was ? look.motion.resize : look.motion.popupIn;
+    }
     last.current.places = layout.places;
     last.current.top = top;
   }

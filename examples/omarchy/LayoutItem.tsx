@@ -2,7 +2,7 @@
  * The layout of the workspace in view, as Omarchy's bar shows it: its mark in
  * place of the workspace's number, a square for dwindle, a circle for scroll,
  * and the master layout's quilt. A press on it converts the workspace to the
- * next layout, live, as Super+J does. A strip wider than the screen shows a
+ * next layout, live, as Super+L does. A strip wider than the screen shows a
  * thin track under the mark, its thumb where the view is along the strip.
  */
 

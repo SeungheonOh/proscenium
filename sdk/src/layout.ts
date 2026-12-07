@@ -128,99 +128,106 @@ export function isRelativeVisualOffset(style: Style): boolean {
 }
 
 /**
- * Set layout properties of NODE from STYLE. When PREV is supplied, only properties
- * that changed between PREV and STYLE cross the Yoga WASM boundary.
+ * What a new node holds already: every property unset, which is each one's default (web defaults: row,
+ * flex-shrink 1, stretched lines).
  */
-export function applyLayoutStyle(node: Node, style: Style, container: boolean, prev?: Style): void {
-  const prevAbs = prev ? prev.position === "absolute" : false;
+const unset: Style = Object.freeze({});
+
+/**
+ * Set layout properties of NODE from STYLE. Only properties that changed between PREV and
+ * STYLE cross the Yoga WASM boundary, each call of which costs; without PREV, NODE is new,
+ * so only what STYLE sets does.
+ */
+export function applyLayoutStyle(node: Node, style: Style, container: boolean, prev: Style = unset): void {
+  const prevAbs = prev.position === "absolute";
   const absolute = style.position === "absolute";
-  const prevRelVisual = prev ? isRelativeVisualOffset(prev) : false;
+  const prevRelVisual = isRelativeVisualOffset(prev);
   const relVisual = isRelativeVisualOffset(style);
 
-  if (!prev || prevAbs !== absolute) {
+  if (prevAbs !== absolute) {
     node.setPositionType(absolute ? PositionType.Absolute : PositionType.Relative);
   }
 
   const nextLeft = relVisual ? undefined : (typeof style.x === "number" ? style.x : undefined);
-  const prevLeft = prev ? (prevRelVisual ? undefined : (typeof prev.x === "number" ? prev.x : undefined)) : Symbol();
+  const prevLeft = prevRelVisual ? undefined : (typeof prev.x === "number" ? prev.x : undefined);
   if (nextLeft !== prevLeft) node.setPosition(Edge.Left, nextLeft);
 
   const nextTop = relVisual ? undefined : (typeof style.y === "number" ? style.y : undefined);
-  const prevTop = prev ? (prevRelVisual ? undefined : (typeof prev.y === "number" ? prev.y : undefined)) : Symbol();
+  const prevTop = prevRelVisual ? undefined : (typeof prev.y === "number" ? prev.y : undefined);
   if (nextTop !== prevTop) node.setPosition(Edge.Top, nextTop);
 
-  if (!prev || prev.right !== style.right) {
+  if (prev.right !== style.right) {
     node.setPosition(Edge.Right, typeof style.right === "number" ? style.right : undefined);
   }
-  if (!prev || prev.bottom !== style.bottom) {
+  if (prev.bottom !== style.bottom) {
     node.setPosition(Edge.Bottom, typeof style.bottom === "number" ? style.bottom : undefined);
   }
-  if (!prev || prev.borderWidth !== style.borderWidth) {
+  if (prev.borderWidth !== style.borderWidth) {
     // A border takes room inside the box, as with CSS `box-sizing: border-box`.
     node.setBorder(Edge.All, typeof style.borderWidth === "number" ? style.borderWidth : undefined);
   }
-  if (!prev || prev.display !== style.display) {
+  if (prev.display !== style.display) {
     node.setDisplay(style.display === "none" ? Display.None : Display.Flex);
   }
 
-  if (!prev || prev.width !== style.width) node.setWidth(length(style.width) ?? "auto");
-  if (!prev || prev.height !== style.height) node.setHeight(length(style.height) ?? "auto");
-  if (!prev || prev.minWidth !== style.minWidth) node.setMinWidth(length(style.minWidth) as number | undefined);
-  if (!prev || prev.minHeight !== style.minHeight) node.setMinHeight(length(style.minHeight) as number | undefined);
-  if (!prev || prev.maxWidth !== style.maxWidth) node.setMaxWidth(length(style.maxWidth) as number | undefined);
-  if (!prev || prev.maxHeight !== style.maxHeight) node.setMaxHeight(length(style.maxHeight) as number | undefined);
-  if (!prev || prev.aspectRatio !== style.aspectRatio) {
+  if (prev.width !== style.width) node.setWidth(length(style.width) ?? "auto");
+  if (prev.height !== style.height) node.setHeight(length(style.height) ?? "auto");
+  if (prev.minWidth !== style.minWidth) node.setMinWidth(length(style.minWidth) as number | undefined);
+  if (prev.minHeight !== style.minHeight) node.setMinHeight(length(style.minHeight) as number | undefined);
+  if (prev.maxWidth !== style.maxWidth) node.setMaxWidth(length(style.maxWidth) as number | undefined);
+  if (prev.maxHeight !== style.maxHeight) node.setMaxHeight(length(style.maxHeight) as number | undefined);
+  if (prev.aspectRatio !== style.aspectRatio) {
     node.setAspectRatio(typeof style.aspectRatio === "number" ? style.aspectRatio : undefined);
   }
 
-  if (!prev || prev.flexGrow !== style.flexGrow) {
+  if (prev.flexGrow !== style.flexGrow) {
     node.setFlexGrow(typeof style.flexGrow === "number" ? style.flexGrow : 0);
   }
-  if (!prev || prev.flexShrink !== style.flexShrink) {
+  if (prev.flexShrink !== style.flexShrink) {
     node.setFlexShrink(typeof style.flexShrink === "number" ? style.flexShrink : 1);
   }
-  if (!prev || prev.flexBasis !== style.flexBasis) {
+  if (prev.flexBasis !== style.flexBasis) {
     node.setFlexBasis(length(style.flexBasis) ?? "auto");
   }
-  if (!prev || prev.alignSelf !== style.alignSelf) {
+  if (prev.alignSelf !== style.alignSelf) {
     node.setAlignSelf(lookup(alignments, style.alignSelf, Align.Auto));
   }
 
-  if (!prev || prev.margin !== style.margin) node.setMargin(Edge.All, length(style.margin) ?? undefined);
-  if (!prev || prev.marginX !== style.marginX) node.setMargin(Edge.Horizontal, length(style.marginX) ?? undefined);
-  if (!prev || prev.marginY !== style.marginY) node.setMargin(Edge.Vertical, length(style.marginY) ?? undefined);
-  if (!prev || prev.marginTop !== style.marginTop) node.setMargin(Edge.Top, length(style.marginTop) ?? undefined);
-  if (!prev || prev.marginRight !== style.marginRight) node.setMargin(Edge.Right, length(style.marginRight) ?? undefined);
-  if (!prev || prev.marginBottom !== style.marginBottom) node.setMargin(Edge.Bottom, length(style.marginBottom) ?? undefined);
-  if (!prev || prev.marginLeft !== style.marginLeft) node.setMargin(Edge.Left, length(style.marginLeft) ?? undefined);
+  if (prev.margin !== style.margin) node.setMargin(Edge.All, length(style.margin) ?? undefined);
+  if (prev.marginX !== style.marginX) node.setMargin(Edge.Horizontal, length(style.marginX) ?? undefined);
+  if (prev.marginY !== style.marginY) node.setMargin(Edge.Vertical, length(style.marginY) ?? undefined);
+  if (prev.marginTop !== style.marginTop) node.setMargin(Edge.Top, length(style.marginTop) ?? undefined);
+  if (prev.marginRight !== style.marginRight) node.setMargin(Edge.Right, length(style.marginRight) ?? undefined);
+  if (prev.marginBottom !== style.marginBottom) node.setMargin(Edge.Bottom, length(style.marginBottom) ?? undefined);
+  if (prev.marginLeft !== style.marginLeft) node.setMargin(Edge.Left, length(style.marginLeft) ?? undefined);
 
   if (!container) return;
-  if (!prev || prev.flexDirection !== style.flexDirection) {
+  if (prev.flexDirection !== style.flexDirection) {
     node.setFlexDirection(lookup(directions, style.flexDirection, FlexDirection.Row));
   }
-  if (!prev || prev.flexWrap !== style.flexWrap) {
+  if (prev.flexWrap !== style.flexWrap) {
     node.setFlexWrap(lookup(wraps, style.flexWrap, Wrap.NoWrap));
   }
-  if (!prev || prev.justifyContent !== style.justifyContent) {
+  if (prev.justifyContent !== style.justifyContent) {
     node.setJustifyContent(lookup(justifications, style.justifyContent, Justify.FlexStart));
   }
-  if (!prev || prev.alignItems !== style.alignItems) {
+  if (prev.alignItems !== style.alignItems) {
     node.setAlignItems(lookup(alignments, style.alignItems, Align.Stretch));
   }
-  if (!prev || prev.alignContent !== style.alignContent) {
+  if (prev.alignContent !== style.alignContent) {
     node.setAlignContent(lookup(alignments, style.alignContent, Align.Stretch));
   }
-  if (!prev || prev.gap !== style.gap) node.setGap(Gutter.All, typeof style.gap === "number" ? style.gap : undefined);
-  if (!prev || prev.rowGap !== style.rowGap) node.setGap(Gutter.Row, typeof style.rowGap === "number" ? style.rowGap : undefined);
-  if (!prev || prev.columnGap !== style.columnGap) node.setGap(Gutter.Column, typeof style.columnGap === "number" ? style.columnGap : undefined);
+  if (prev.gap !== style.gap) node.setGap(Gutter.All, typeof style.gap === "number" ? style.gap : undefined);
+  if (prev.rowGap !== style.rowGap) node.setGap(Gutter.Row, typeof style.rowGap === "number" ? style.rowGap : undefined);
+  if (prev.columnGap !== style.columnGap) node.setGap(Gutter.Column, typeof style.columnGap === "number" ? style.columnGap : undefined);
 
-  if (!prev || prev.padding !== style.padding) node.setPadding(Edge.All, length(style.padding) as number | undefined);
-  if (!prev || prev.paddingX !== style.paddingX) node.setPadding(Edge.Horizontal, length(style.paddingX) as number | undefined);
-  if (!prev || prev.paddingY !== style.paddingY) node.setPadding(Edge.Vertical, length(style.paddingY) as number | undefined);
-  if (!prev || prev.paddingTop !== style.paddingTop) node.setPadding(Edge.Top, length(style.paddingTop) as number | undefined);
-  if (!prev || prev.paddingRight !== style.paddingRight) node.setPadding(Edge.Right, length(style.paddingRight) as number | undefined);
-  if (!prev || prev.paddingBottom !== style.paddingBottom) node.setPadding(Edge.Bottom, length(style.paddingBottom) as number | undefined);
-  if (!prev || prev.paddingLeft !== style.paddingLeft) node.setPadding(Edge.Left, length(style.paddingLeft) as number | undefined);
+  if (prev.padding !== style.padding) node.setPadding(Edge.All, length(style.padding) as number | undefined);
+  if (prev.paddingX !== style.paddingX) node.setPadding(Edge.Horizontal, length(style.paddingX) as number | undefined);
+  if (prev.paddingY !== style.paddingY) node.setPadding(Edge.Vertical, length(style.paddingY) as number | undefined);
+  if (prev.paddingTop !== style.paddingTop) node.setPadding(Edge.Top, length(style.paddingTop) as number | undefined);
+  if (prev.paddingRight !== style.paddingRight) node.setPadding(Edge.Right, length(style.paddingRight) as number | undefined);
+  if (prev.paddingBottom !== style.paddingBottom) node.setPadding(Edge.Bottom, length(style.paddingBottom) as number | undefined);
+  if (prev.paddingLeft !== style.paddingLeft) node.setPadding(Edge.Left, length(style.paddingLeft) as number | undefined);
 }
 
 export function createLayoutNode(): Node {

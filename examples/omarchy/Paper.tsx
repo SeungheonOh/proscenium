@@ -29,7 +29,7 @@ import type { PaperDocument } from "../canvas/paper/document.js";
 import type { SceneElement, Tool } from "../canvas/paper/wire.js";
 import { useWorkspaces } from "./Desk.js";
 import { useSelectionShot } from "./Grouping.js";
-import { useSession } from "./session.js";
+import { useSession, useSurfaceIs } from "./session.js";
 import { alpha, useLook, type Look } from "./style.js";
 import { themeById, type Palette } from "./themes.js";
 import { advance } from "./system/glyphs.js";
@@ -91,8 +91,8 @@ function usePaperDesk(): PaperDeskValue {
 
 /** The paper for everything below: out while it is the session's surface. */
 export function PaperDesk({ children }: { children: ReactNode }) {
-  const { surface, open, close, output } = useSession();
-  const isOpen = surface?.kind === "paper";
+  const { open, close, output } = useSession();
+  const isOpen = useSurfaceIs((surface) => surface?.kind === "paper");
   // A reload of the world starts the session with nothing open: the paper that was out comes back
   // out, and is out from the first frame, so nothing of it changes.
   const [kept, setKept] = usePersistentState("omarchy.paper.out", false);
@@ -199,10 +199,10 @@ export function usePaperEscape(): () => void {
 /** Going to a workspace puts the paper away: it lies on the canvas, which is then out of sight. */
 function LeaveWithCanvas() {
   const { canvas } = useWorkspaces();
-  const { surface, close } = useSession();
+  const session = useSession();
   const was = useRef(canvas);
   useEffect(() => {
-    if (was.current && !canvas && surface?.kind === "paper") close();
+    if (was.current && !canvas && session.surface?.kind === "paper") session.close();
     was.current = canvas;
   }, [canvas]);
   return null;

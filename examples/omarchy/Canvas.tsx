@@ -38,7 +38,7 @@ import { useMeta } from "../meta/MetaProvider.js";
 import { config } from "./config.js";
 import { cancelGrouping, holdOffer, offerMarked, selectedNow, shownBoxes, useSelected } from "./Grouping.js";
 import { canvasGround, pulseGround } from "./Ground.js";
-import { useSession } from "./session.js";
+import { useSession, useSurfaceIs } from "./session.js";
 import { chosenEffects, effectSpeed, shaderError, windowEffects } from "./effects.js";
 import { Marked } from "./shaders.js";
 import { cameraNow, canvasFades, restingPlace } from "./Transitions.js";
@@ -484,6 +484,8 @@ export function CanvasWindows() {
   const selected = useSelected();
   const { focused, outputs, windowsOf, reveal } = useMeta();
   const { room, on, boxes } = canvas;
+  // Only on the canvas does what opens matter here.
+  const anyOpen = useSurfaceIs((surface) => on && surface !== null);
   const [unzoom, setUnzoom] = useState(1);
   const [held, setHeld] = useState<number | null>(null);
   // The marked windows carried along with the one being moved: where each is now.
@@ -502,10 +504,10 @@ export function CanvasWindows() {
   const last = useRef<number | null>(null);
   if (focused !== null && members.includes(focused)) last.current = focused;
   useEffect(() => {
-    if (!on || session.surface || (focused !== null && members.includes(focused))) return;
+    if (!on || anyOpen || (focused !== null && members.includes(focused))) return;
     const next = last.current !== null && members.includes(last.current) ? last.current : members.toSorted((a, b) => boxes.get(b)!.order - boxes.get(a)!.order)[0];
     if (next !== undefined) focus(next);
-  }, [on, focused, membersKey, session.surface]);
+  }, [on, focused, membersKey, anyOpen]);
 
   // A window sent here from a workspace starts where it showed there, and travels.
   const known = useRef(new Set(members));
@@ -521,7 +523,7 @@ export function CanvasWindows() {
   const boxOf = (id: number): Rectangle => along?.get(id) ?? boxes.get(id)!;
   for (const id of members) shownBoxes.set(id, boxOf(id));
   const output = outputs[0];
-  const empty = on && members.length === 0 && !session.surface;
+  const empty = on && members.length === 0 && !anyOpen;
 
   return (
     <>

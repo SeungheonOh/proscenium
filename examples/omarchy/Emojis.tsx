@@ -187,9 +187,11 @@ function Grid({ found, selected, onSelect, onPick, cell, columns, width, height,
   const fresh = was.current.resetKey !== resetKey;
   let s = fresh ? 0 : Math.max(0, Math.min(most, scroll));
   if (fresh || was.current.selected !== selected) {
+    // Its row whole, and the row each side of it where there is one.
     const top = Math.floor(selected / columns) * cell;
-    if (top < s) s = top;
-    if (top + cell > s + height) s = Math.min(most, top + cell - height);
+    const around = height >= 3 * cell ? cell : 0;
+    if (top + cell + around > s + height) s = Math.min(most, top + cell + around - height);
+    if (top - around < s) s = Math.max(0, top - around);
   }
   if (s !== scroll) setScroll(s);
   const leap = fresh || Math.abs(s - was.current.scroll) > height;

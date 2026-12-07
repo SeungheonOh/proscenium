@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { Box, Group, launch, tween, useModifiers, usePersistentState, type StageKeyEvent } from "proscenium";
 import { launchApplication } from "../lib/system/applications.js";
 import { quit } from "../lib/system/session.js";
+import { backdropKey, type Backdrop } from "./Bar.js";
 import { captureQr, captureText, pickColor, recordWithAudio, stopRecording, useCapture } from "./Capture.js";
 import { pickBackground } from "./backgrounds.js";
 import { useConfirm, type Confirm } from "./Confirm.js";
@@ -40,6 +41,7 @@ import { foldHeight, layoutRows, PickList } from "./launcher/PickList.js";
 import { Held } from "./launcher/Picker.js";
 import { ListRow } from "./launcher/Row.js";
 import { useInstalled, useRememberLaunch, type Application } from "./Launcher.js";
+import { config } from "./config.js";
 import { type Layout } from "./layouts.js";
 import { lockSession } from "./Lock.js";
 import { useSession, useSurfaceIs, type SessionValue } from "./session.js";
@@ -53,8 +55,8 @@ interface Context {
   desk: DeskActions;
   confirm: Confirm;
   /** The bar's backdrop (Bar.tsx), as Menu Bar › Bar Background sets it. */
-  backdrop: string;
-  setBackdrop: (backdrop: string) => void;
+  backdrop: Backdrop;
+  setBackdrop: (backdrop: Backdrop) => void;
   recording: boolean;
 }
 
@@ -130,7 +132,7 @@ const layoutEntry = (layout: Layout, id: string, label: string, icon: string): E
   run: then(({ desk }) => desk.setLayout(layout)),
 });
 
-const backdropEntry = (backdrop: string, id: string, label: string, icon: string): Entry => ({
+const backdropEntry = (backdrop: Backdrop, id: string, label: string, icon: string): Entry => ({
   id: `appearance.top-bar.background.${id}`,
   label,
   icon,
@@ -218,7 +220,7 @@ const root: Entry = {
               label: "Bar Background",
               icon: "\u{f00b5}",
               children: [
-                backdropEntry("opaque", "opaque", "Opaque Bar", "\u{f0764}"),
+                backdropEntry("solid", "opaque", "Opaque Bar", "\u{f0764}"),
                 backdropEntry("glass", "glassy", "Glassy Bar", "\u{f00b5}"),
                 backdropEntry("clear", "clear", "Clear Bar", "\u{f0763}"),
               ],
@@ -675,7 +677,7 @@ function MenuCard({ route }: { route?: string }) {
   const installed = useInstalled();
   const capture = useCapture();
   const rememberLaunch = useRememberLaunch();
-  const [backdrop, setBackdrop] = usePersistentState<string>("omarchy.bar.backdrop", "glass");
+  const [backdrop, setBackdrop] = usePersistentState<Backdrop>(backdropKey, config.barBackground);
   const m = metrics(look);
   const context: Context = {
     session,

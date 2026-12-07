@@ -3,7 +3,7 @@
  * from it and the hotkeys list (Super+K) shows it, so the list cannot lie.
  */
 
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useMemo, useRef } from "react";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -29,7 +29,7 @@ import { lockSession, useLocked } from "./Lock.js";
 import { OsdKeys } from "./Osd.js";
 import { togglePanel, togglePanelAt } from "./popups/Popups.js";
 import { usePaperBoxes, usePaperEscape } from "./Paper.js";
-import { useSession, type Surface } from "./session.js";
+import { currentSurface, useSession, useSurfaceIs, type Surface } from "./session.js";
 import { themeFade } from "./style.js";
 import { directoryOf, isTerminal, openTerminal, recolorTerminals } from "./terminal.js";
 
@@ -153,7 +153,7 @@ export function Keys() {
   const session = useSession();
   const workspaces = useWorkspaces();
   const { state, dispatch, boxes, focused, activeRoom, keyRoom, rectOf, enter, bump, act, worldOf, windows } = meta;
-  const { theme, toggle, surface } = session;
+  const { theme, toggle } = session;
   const paperEscape = usePaperEscape();
   const paperBoxes = usePaperBoxes();
   const swipe = useRef({ dx: 0, dy: 0 });
@@ -542,10 +542,10 @@ export function Keys() {
   const open = (next: Surface) => () => toggle(next);
   // With something open over the desktop, keys for windows wait; keys for workspaces put it away and go.
   const windowKey = (action: () => void) => () => {
-    if (!surface) action();
+    if (!currentSurface()) action();
   };
   const workspaceKey = (action: () => void) => () => {
-    if (surface) session.close();
+    if (currentSurface()) session.close();
     action();
   };
   /** Sends WINDOW to workspace NUMBER, making it if there are fewer, and follows it there, as Omarchy does; or not, SILENTLY. */
@@ -569,7 +569,7 @@ export function Keys() {
 
   /** Super+P: the paper lies on the canvas, so from a workspace it goes out to it first. */
   const paper = () => {
-    if (surface?.kind !== "paper" && !workspaces.canvas) workspaces.toggleCanvas();
+    if (currentSurface()?.kind !== "paper" && !workspaces.canvas) workspaces.toggleCanvas();
     toggle({ kind: "paper" });
   };
 
@@ -616,74 +616,167 @@ export function Keys() {
   runners.clear();
   for (const [keys, action] of Object.entries(plainActions)) runners.set(keys, action);
 
+  // What each binding does, by its keys (and the gestures' by their names), as of this render. The bindings
+  // themselves (KeyTable) are drawn again only when which of them exist changes: their handlers stay the same
+  // functions and call the latest of these, so a change on the desk does not go through some hundred and fifty.
+  const actions: Record<string, Action> = {
+    Print: () => toggleCapture(session, "picture"),
+    "Shift+Print": () => void shoot(session, null),
+    "Alt+Print": () => toggleCapture(session, "recording"),
+    "Super+Print": () => pickColor(session),
+    "Super+Ctrl+Print": () => captureText(session),
+    "Super+N": open({ kind: "center" }),
+    "pinch:end": ({ scale, cancelled }: { scale: number; cancelled: boolean }) => !cancelled && scale < pinchOut && workspaces.toggleCanvas(),
+    // As Omarchy's Super+wheel: the next workspace that exists down, the one before up, round again.
+    "wheel:step": ({ delta }: { delta: number }) => workspaces.step(Math.sign(delta)),
+    "swipe:begin": () => (swipe.current = { dx: 0, dy: 0 }),
+    "swipe:update": ({ dx, dy }: { dx: number; dy: number }) => {
+      swipe.current.dx += dx;
+      swipe.current.dy += dy;
+    },
+    "swipe3:end": ({ cancelled }: { cancelled: boolean }) => {
+      const { dx, dy } = swipe.current;
+      if (cancelled || Math.max(Math.abs(dx), Math.abs(dy)) < swipeThreshold) return;
+      if (Math.abs(dx) > Math.abs(dy)) {
+        // On a phone windows page side by side, so a swipe goes to the next window first, content following
+        // the fingers.
+        const here = roomBoxes(activeRoom!);
+        const next = focused !== null && here.has(focused) ? neighbour(here, focused, [-Math.sign(dx), 0]) : null;
+        if (meta.area.width < 720 && next !== null) focus(next);
+        // As Omarchy's: left goes to the workspace numbered one before, right to the one after, empty or not.
+        else stepNumber(Math.sign(dx));
+        return;
+      }
+      // Down opens the Omarchy menu. Up is Omarchy's console, which this desktop has yet to have.
+      if (dy > 0) toggle({ kind: "menu" });
+    },
+    "swipe4:end": ({ cancelled }: { cancelled: boolean }) => {
+      const { dx, dy } = swipe.current;
+      if (cancelled || Math.max(Math.abs(dx), Math.abs(dy)) < swipeThreshold || focused === null) return;
+      // Four fingers take the window along to the workspace before or after; down makes it fullscreen.
+      if (Math.abs(dx) > Math.abs(dy)) {
+        const at = workspaces.list.find((each) => each.active)?.number;
+        if (at !== undefined && at + Math.sign(dx) >= 1) send(focused, at + Math.sign(dx));
+      } else if (dy > 0) toggleFullscreen(focused);
+    },
+    "Super+Return": openTerminalHere,
+    "Super+Shift+B": () => launch([installed(config.browser)]),
+    "Super+Shift+Return": () => launch([installed(config.browser)]),
+    "Super+Shift+F": () => launch([installed(config.files)]),
+    "Super+Space": open({ kind: "menu" }),
+    "Super+Alt+Space": open({ kind: "apps" }),
+    "Super+Ctrl+V": open({ kind: "launcher", mode: "clipboard" }),
+    "Super+Ctrl+Shift+Space": open({ kind: "launcher", mode: "themes" }),
+    "Super+Ctrl+T": open({ kind: "launcher", mode: "themes" }),
+    "Super+Ctrl+Space": () => pickBackground(session),
+    "Super+Ctrl+W": () => nextBackground(session),
+    "Super+Escape": () => (liftingWindow() ? putDownLift() : open({ kind: "menu", route: "system" })()),
+    "Super+K": open({ kind: "hotkeys" }),
+    "Super+Ctrl+E": open({ kind: "emoji" }),
+    "Super+Ctrl+L": lockSession,
+    "Super+Ctrl+Alt+D": () => togglePanel(session, "clock"),
+    "Super+Ctrl+A": () => togglePanel(session, "audio"),
+    "Super+Ctrl+B": () => togglePanel(session, "bluetooth"),
+    "Super+Ctrl+N": () => togglePanel(session, "network"),
+    "Super+Ctrl+P": () => togglePanel(session, "power"),
+    "Super+Shift+Space": toggleBar,
+    "escape:paper": paperEscape,
+    "escape:overlay": () => overlayEscape() || session.close(),
+    "Super+W": windowKey(onFocused(close)),
+    "Super+Q": windowKey(onFocused(close)),
+    "Ctrl+Alt+Delete": workspaceKey(closeAll),
+    "Super+F": windowKey(onFocused(toggleFullscreen)),
+    "Super+Ctrl+F": windowKey(onFocused(toggleTiledFullscreen)),
+    "Super+Alt+F": windowKey(onFocused(toggleMaximized)),
+    "Super+T": windowKey(onFocused(toggleFloating)),
+    "Super+O": windowKey(onFocused(togglePop)),
+    "Super+M": windowKey(onFocused(minimize)),
+    "Super+J": windowKey(onFocused((window) => tilingOf(window) && hypr(tilingOf(window)!.room, { type: "toggleSplit", window }))),
+    "Super+L": windowKey(() => cycleLayout(1)),
+    XF86Display: windowKey(() => cycleLayout(1)),
+    "Super+Alt+L": windowKey(() => cycleLayout(-1)),
+    "Super+Backspace": windowKey(onFocused(toggleTransparency)),
+    "Super+Alt+Home": windowKey(onFocused(saveWidth)),
+    "Super+Home": windowKey(onFocused(restoreWidth)),
+    "Alt+Tab": windowKey(() => cycleWindows(1)),
+    "Alt+Shift+Tab": windowKey(cycleBack),
+    "Super+R": windowKey(onStrip({ type: "presetWidth", direction: 1 })),
+    "Super+bracketleft": windowKey(onStrip({ type: "consume" })),
+    "Super+bracketright": windowKey(onStrip({ type: "expel" })),
+    "Super+Tab": workspaceKey(() => workspaces.step(1)),
+    "Super+Shift+Tab": workspaceKey(() => workspaces.step(-1)),
+    "Super+Ctrl+Tab": workspaceKey(workspaces.former),
+    "Super+S": workspaceKey(workspaces.toggleCanvas),
+    "Super+Alt+S": windowKey(onFocused(canvas.send)),
+    "Super+0:canvas": windowKey(() => canvas.showAll(paperBoxes())),
+    "Super+P": paper,
+  };
+  for (const { modifier, px } of resizeSteps) {
+    actions[`Super+${modifier}code:20`] = windowKey(onFocused((window) => resizeBy(window, -px, 0)));
+    actions[`Super+${modifier}code:21`] = windowKey(onFocused((window) => resizeBy(window, px, 0)));
+    actions[`Super+Shift+${modifier}code:20`] = windowKey(onFocused((window) => resizeBy(window, 0, -px)));
+    actions[`Super+Shift+${modifier}code:21`] = windowKey(onFocused((window) => resizeBy(window, 0, px)));
+  }
+  for (let place = 1; place <= 9; place++) actions[`Super+Ctrl+${place}`] = () => togglePanelAt(session, place);
+  for (const number of numbers) {
+    actions[`Super+${numberKey(number)}`] = workspaceKey(() => workspaces.go(number));
+    actions[`Super+Shift+${numberKey(number)}`] = windowKey(onFocused((window) => send(window, number)));
+    actions[`Super+Shift+Alt+${numberKey(number)}`] = windowKey(onFocused((window) => send(window, number, true)));
+  }
+  for (const key of arrows) {
+    const direction = directions[key]!;
+    actions[`Super+${key}`] = windowKey(() => focusToward(direction));
+    actions[`Super+Shift+${key}`] = windowKey(onFocused((window) => moveToward(window, direction)));
+  }
+  const latest = useRef(actions);
+  latest.current = actions;
+  // One function per name for good, calling the latest action of that name.
+  const press = useMemo(() => {
+    const made = new Map<string, Action>();
+    return (name: string) => {
+      let handler = made.get(name);
+      if (!handler) {
+        handler = (...args) => latest.current[name]?.(...args);
+        made.set(name, handler);
+      }
+      return handler;
+    };
+  }, []);
+
   // Locked, no key or binding of the shell reaches the desktop; the media keys still work, as under Omarchy's lock.
   if (locked) return <OsdKeys />;
+  return <KeyTable press={press} inRoom={inRoom} canvasOn={canvas.on} marking={marking} />;
+}
+
+/** What a binding does, given its own event, whichever it is. */
+type Action = (...args: any[]) => void;
+type Press = (name: string) => Action;
+
+/**
+ * The bindings, in the order they are given to the compositor, each calling its action by name. Drawn again only
+ * when which bindings there are changes.
+ */
+const KeyTable = memo(function KeyTable({ press, inRoom, canvasOn, marking }: { press: Press; inRoom: boolean; canvasOn: boolean; marking: boolean }) {
   return (
     <>
       <OsdKeys />
-      <Shortcut keys="Print" onPress={() => toggleCapture(session, "picture")} />
-      <Shortcut keys="Shift+Print" onPress={() => void shoot(session, null)} />
+      <Shortcut keys="Print" onPress={press("Print")} />
+      <Shortcut keys="Shift+Print" onPress={press("Shift+Print")} />
       {/* Omarchy's Alt+Print records; its Super+Print picks a color and Super+Ctrl+Print reads text, both in the viewfinder. */}
-      <Shortcut keys="Alt+Print" onPress={() => toggleCapture(session, "recording")} />
-      <Shortcut keys="Super+Print" onPress={() => pickColor(session)} />
-      <Shortcut keys="Super+Ctrl+Print" onPress={() => captureText(session)} />
-      <Shortcut keys="Super+N" onPress={open({ kind: "center" })} />
+      <Shortcut keys="Alt+Print" onPress={press("Alt+Print")} />
+      <Shortcut keys="Super+Print" onPress={press("Super+Print")} />
+      <Shortcut keys="Super+Ctrl+Print" onPress={press("Super+Ctrl+Print")} />
+      <Shortcut keys="Super+N" onPress={press("Super+N")} />
 
       <PointerBinding button="right" modifiers="super" action="resize" />
       {inRoom ? (
         <>
           {/* On the canvas Super+drag from the ground draws a selection too (Grouping.tsx). */}
           <PointerBinding button="left" modifiers="super" action="move" />
-          <GestureBinding
-            gesture="pinch"
-            fingers={2}
-            onEnd={({ scale, cancelled }) => !cancelled && scale < pinchOut && workspaces.toggleCanvas()}
-          />
-          {/* As Omarchy's Super+wheel: the next workspace that exists down, the one before up, round again. */}
-          <WheelBinding modifiers="super" onWheel={({ delta }) => workspaces.step(Math.sign(delta))} />
-          <GestureBinding
-            gesture="swipe"
-            fingers={3}
-            onBegin={() => (swipe.current = { dx: 0, dy: 0 })}
-            onUpdate={({ dx, dy }) => {
-              swipe.current.dx += dx;
-              swipe.current.dy += dy;
-            }}
-            onEnd={({ cancelled }) => {
-              const { dx, dy } = swipe.current;
-              if (cancelled || Math.max(Math.abs(dx), Math.abs(dy)) < swipeThreshold) return;
-              if (Math.abs(dx) > Math.abs(dy)) {
-                // On a phone windows page side by side, so a swipe goes to the next window first, content following
-                // the fingers.
-                const here = roomBoxes(activeRoom);
-                const next = focused !== null && here.has(focused) ? neighbour(here, focused, [-Math.sign(dx), 0]) : null;
-                if (meta.area.width < 720 && next !== null) focus(next);
-                // As Omarchy's: left goes to the workspace numbered one before, right to the one after, empty or not.
-                else stepNumber(Math.sign(dx));
-                return;
-              }
-              // Down opens the Omarchy menu. Up is Omarchy's console, which this desktop has yet to have.
-              if (dy > 0) toggle({ kind: "menu" });
-            }}
-          />
-          <GestureBinding
-            gesture="swipe"
-            fingers={4}
-            onBegin={() => (swipe.current = { dx: 0, dy: 0 })}
-            onUpdate={({ dx, dy }) => {
-              swipe.current.dx += dx;
-              swipe.current.dy += dy;
-            }}
-            onEnd={({ cancelled }) => {
-              const { dx, dy } = swipe.current;
-              if (cancelled || Math.max(Math.abs(dx), Math.abs(dy)) < swipeThreshold || focused === null) return;
-              // Four fingers take the window along to the workspace before or after; down makes it fullscreen.
-              if (Math.abs(dx) > Math.abs(dy)) {
-                const at = workspaces.list.find((each) => each.active)?.number;
-                if (at !== undefined && at + Math.sign(dx) >= 1) send(focused, at + Math.sign(dx));
-              } else if (dy > 0) toggleFullscreen(focused);
-            }}
-          />
+          <GestureBinding gesture="pinch" fingers={2} onEnd={press("pinch:end")} />
+          <WheelBinding modifiers="super" onWheel={press("wheel:step")} />
+          <GestureBinding gesture="swipe" fingers={3} onBegin={press("swipe:begin")} onUpdate={press("swipe:update")} onEnd={press("swipe3:end")} />
+          <GestureBinding gesture="swipe" fingers={4} onBegin={press("swipe:begin")} onUpdate={press("swipe:update")} onEnd={press("swipe4:end")} />
         </>
       ) : (
         <>
@@ -694,95 +787,87 @@ export function Keys() {
         </>
       )}
 
-      <Shortcut keys="Super+Return" onPress={openTerminalHere} />
-      <Shortcut keys="Super+Shift+B" onPress={() => launch([installed(config.browser)])} />
-      <Shortcut keys="Super+Shift+Return" onPress={() => launch([installed(config.browser)])} />
-      <Shortcut keys="Super+Shift+F" onPress={() => launch([installed(config.files)])} />
-      <Shortcut keys="Super+Space" onPress={open({ kind: "menu" })} />
-      <Shortcut keys="Super+Alt+Space" onPress={open({ kind: "apps" })} />
-      <Shortcut keys="Super+Ctrl+V" onPress={open({ kind: "launcher", mode: "clipboard" })} />
-      <Shortcut keys="Super+Ctrl+Shift+Space" onPress={open({ kind: "launcher", mode: "themes" })} />
-      <Shortcut keys="Super+Ctrl+T" onPress={open({ kind: "launcher", mode: "themes" })} />
+      <Shortcut keys="Super+Return" onPress={press("Super+Return")} />
+      <Shortcut keys="Super+Shift+B" onPress={press("Super+Shift+B")} />
+      <Shortcut keys="Super+Shift+Return" onPress={press("Super+Shift+Return")} />
+      <Shortcut keys="Super+Shift+F" onPress={press("Super+Shift+F")} />
+      <Shortcut keys="Super+Space" onPress={press("Super+Space")} />
+      <Shortcut keys="Super+Alt+Space" onPress={press("Super+Alt+Space")} />
+      <Shortcut keys="Super+Ctrl+V" onPress={press("Super+Ctrl+V")} />
+      <Shortcut keys="Super+Ctrl+Shift+Space" onPress={press("Super+Ctrl+Shift+Space")} />
+      <Shortcut keys="Super+Ctrl+T" onPress={press("Super+Ctrl+T")} />
       {/* Omarchy's background picker, and the next background straight away. The next theme is in the menu. */}
-      <Shortcut keys="Super+Ctrl+Space" onPress={() => pickBackground(session)} />
-      <Shortcut keys="Super+Ctrl+W" onPress={() => nextBackground(session)} />
-      <Shortcut keys="Super+Escape" onPress={() => (liftingWindow() ? putDownLift() : open({ kind: "menu", route: "system" })())} />
-      <Shortcut keys="Super+K" onPress={open({ kind: "hotkeys" })} />
-      <Shortcut keys="Super+Ctrl+E" onPress={open({ kind: "emoji" })} />
-      <Shortcut keys="Super+Ctrl+L" onPress={lockSession} />
-      {(["A", "B", "N", "P"] as const).map((key, index) => <Shortcut key={key} keys={`Super+Ctrl+${key}`} onPress={() => togglePanel(session, (["audio", "bluetooth", "network", "power"] as const)[index])} />)}
-      <Shortcut keys="Super+Ctrl+Alt+D" onPress={() => togglePanel(session, "clock")} />
-      {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((place) => <Shortcut key={place} keys={`Super+Ctrl+${place}`} onPress={() => togglePanelAt(session, place)} />)}
-      <Shortcut keys="Super+Shift+Space" onPress={toggleBar} />
-      {marking ? (
-        // A selection on the canvas is let go first, with the paper out too; with none Escape is the focused window's.
-        <Shortcut keys="Escape" onPress={cancelGrouping} />
-      ) : surface ? (
-        <Shortcut keys="Escape" onPress={surface.kind === "paper" ? paperEscape : () => overlayEscape() || session.close()} />
-      ) : null}
+      <Shortcut keys="Super+Ctrl+Space" onPress={press("Super+Ctrl+Space")} />
+      <Shortcut keys="Super+Ctrl+W" onPress={press("Super+Ctrl+W")} />
+      <Shortcut keys="Super+Escape" onPress={press("Super+Escape")} />
+      <Shortcut keys="Super+K" onPress={press("Super+K")} />
+      <Shortcut keys="Super+Ctrl+E" onPress={press("Super+Ctrl+E")} />
+      <Shortcut keys="Super+Ctrl+L" onPress={press("Super+Ctrl+L")} />
+      {["A", "B", "N", "P"].map((key) => <Shortcut key={key} keys={`Super+Ctrl+${key}`} onPress={press(`Super+Ctrl+${key}`)} />)}
+      <Shortcut keys="Super+Ctrl+Alt+D" onPress={press("Super+Ctrl+Alt+D")} />
+      {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((place) => <Shortcut key={place} keys={`Super+Ctrl+${place}`} onPress={press(`Super+Ctrl+${place}`)} />)}
+      <Shortcut keys="Super+Shift+Space" onPress={press("Super+Shift+Space")} />
+      <EscapeKey press={press} marking={marking} />
 
-      <Shortcut keys="Super+W" onPress={windowKey(onFocused(close))} />
-      <Shortcut keys="Super+Q" onPress={windowKey(onFocused(close))} />
-      <Shortcut keys="Ctrl+Alt+Delete" onPress={workspaceKey(closeAll)} />
-      <Shortcut keys="Super+F" onPress={windowKey(onFocused(toggleFullscreen))} />
-      <Shortcut keys="Super+Ctrl+F" onPress={windowKey(onFocused(toggleTiledFullscreen))} />
-      <Shortcut keys="Super+Alt+F" onPress={windowKey(onFocused(toggleMaximized))} />
-      <Shortcut keys="Super+T" onPress={windowKey(onFocused(toggleFloating))} />
-      <Shortcut keys="Super+O" onPress={windowKey(onFocused(togglePop))} />
-      <Shortcut keys="Super+M" onPress={windowKey(onFocused(minimize))} />
-      <Shortcut keys="Super+J" onPress={windowKey(onFocused((window) => tilingOf(window) && hypr(tilingOf(window)!.room, { type: "toggleSplit", window })))} />
-      <Shortcut keys="Super+L" onPress={windowKey(() => cycleLayout(1))} />
-      <Shortcut keys="XF86Display" onPress={windowKey(() => cycleLayout(1))} />
-      <Shortcut keys="Super+Alt+L" onPress={windowKey(() => cycleLayout(-1))} />
-      <Shortcut keys="Super+Backspace" onPress={windowKey(onFocused(toggleTransparency))} />
-      <Shortcut keys="Super+Alt+Home" onPress={windowKey(onFocused(saveWidth))} />
-      <Shortcut keys="Super+Home" onPress={windowKey(onFocused(restoreWidth))} />
-      <Shortcut keys="Alt+Tab" onPress={windowKey(() => cycleWindows(1))} />
-      <Shortcut keys="Alt+Shift+Tab" onPress={windowKey(cycleBack)} />
+      <Shortcut keys="Super+W" onPress={press("Super+W")} />
+      <Shortcut keys="Super+Q" onPress={press("Super+Q")} />
+      <Shortcut keys="Ctrl+Alt+Delete" onPress={press("Ctrl+Alt+Delete")} />
+      <Shortcut keys="Super+F" onPress={press("Super+F")} />
+      <Shortcut keys="Super+Ctrl+F" onPress={press("Super+Ctrl+F")} />
+      <Shortcut keys="Super+Alt+F" onPress={press("Super+Alt+F")} />
+      <Shortcut keys="Super+T" onPress={press("Super+T")} />
+      <Shortcut keys="Super+O" onPress={press("Super+O")} />
+      <Shortcut keys="Super+M" onPress={press("Super+M")} />
+      <Shortcut keys="Super+J" onPress={press("Super+J")} />
+      <Shortcut keys="Super+L" onPress={press("Super+L")} />
+      <Shortcut keys="XF86Display" onPress={press("XF86Display")} />
+      <Shortcut keys="Super+Alt+L" onPress={press("Super+Alt+L")} />
+      <Shortcut keys="Super+Backspace" onPress={press("Super+Backspace")} />
+      <Shortcut keys="Super+Alt+Home" onPress={press("Super+Alt+Home")} />
+      <Shortcut keys="Super+Home" onPress={press("Super+Home")} />
+      <Shortcut keys="Alt+Tab" onPress={press("Alt+Tab")} />
+      <Shortcut keys="Alt+Shift+Tab" onPress={press("Alt+Shift+Tab")} />
       {resizeSteps.map(({ modifier, px }) => [
-        <Shortcut key={`wider-${px}`} keys={`Super+${modifier}code:20`} onPress={windowKey(onFocused((window) => resizeBy(window, -px, 0)))} />,
-        <Shortcut key={`narrower-${px}`} keys={`Super+${modifier}code:21`} onPress={windowKey(onFocused((window) => resizeBy(window, px, 0)))} />,
-        <Shortcut key={`up-${px}`} keys={`Super+Shift+${modifier}code:20`} onPress={windowKey(onFocused((window) => resizeBy(window, 0, -px)))} />,
-        <Shortcut key={`down-${px}`} keys={`Super+Shift+${modifier}code:21`} onPress={windowKey(onFocused((window) => resizeBy(window, 0, px)))} />,
+        <Shortcut key={`wider-${px}`} keys={`Super+${modifier}code:20`} onPress={press(`Super+${modifier}code:20`)} />,
+        <Shortcut key={`narrower-${px}`} keys={`Super+${modifier}code:21`} onPress={press(`Super+${modifier}code:21`)} />,
+        <Shortcut key={`up-${px}`} keys={`Super+Shift+${modifier}code:20`} onPress={press(`Super+Shift+${modifier}code:20`)} />,
+        <Shortcut key={`down-${px}`} keys={`Super+Shift+${modifier}code:21`} onPress={press(`Super+Shift+${modifier}code:21`)} />,
       ])}
-      <Shortcut keys="Super+R" onPress={windowKey(onStrip({ type: "presetWidth", direction: 1 }))} />
+      <Shortcut keys="Super+R" onPress={press("Super+R")} />
       {/* Omarchy gives Super+Comma to notifications: the strip takes its windows in and out with the brackets. */}
-      <Shortcut keys="Super+bracketleft" onPress={windowKey(onStrip({ type: "consume" }))} />
-      <Shortcut keys="Super+bracketright" onPress={windowKey(onStrip({ type: "expel" }))} />
-      <Shortcut keys="Super+Tab" onPress={workspaceKey(() => workspaces.step(1))} />
-      <Shortcut keys="Super+Shift+Tab" onPress={workspaceKey(() => workspaces.step(-1))} />
-      <Shortcut keys="Super+Ctrl+Tab" onPress={workspaceKey(workspaces.former)} />
-      <Shortcut keys="Super+S" onPress={workspaceKey(workspaces.toggleCanvas)} />
-      <Shortcut keys="Super+Alt+S" onPress={windowKey(onFocused(canvas.send))} />
-      {canvas.on && <Shortcut keys="Super+0" onPress={windowKey(() => canvas.showAll(paperBoxes()))} />}
-      <Shortcut keys="Super+P" onPress={paper} />
+      <Shortcut keys="Super+bracketleft" onPress={press("Super+bracketleft")} />
+      <Shortcut keys="Super+bracketright" onPress={press("Super+bracketright")} />
+      <Shortcut keys="Super+Tab" onPress={press("Super+Tab")} />
+      <Shortcut keys="Super+Shift+Tab" onPress={press("Super+Shift+Tab")} />
+      <Shortcut keys="Super+Ctrl+Tab" onPress={press("Super+Ctrl+Tab")} />
+      <Shortcut keys="Super+S" onPress={press("Super+S")} />
+      <Shortcut keys="Super+Alt+S" onPress={press("Super+Alt+S")} />
+      {canvasOn && <Shortcut keys="Super+0" onPress={press("Super+0:canvas")} />}
+      <Shortcut keys="Super+P" onPress={press("Super+P")} />
 
       {numbers.map((number) => [
         // On the canvas Super+0 shows everything on it instead.
-        number === 10 && canvas.on ? null : (
-          <Shortcut key={`go-${number}`} keys={`Super+${numberKey(number)}`} onPress={workspaceKey(() => workspaces.go(number))} />
-        ),
-        <Shortcut
-          key={`send-${number}`}
-          keys={`Super+Shift+${numberKey(number)}`}
-          onPress={windowKey(onFocused((window) => send(window, number)))}
-        />,
-        <Shortcut
-          key={`send-silently-${number}`}
-          keys={`Super+Shift+Alt+${numberKey(number)}`}
-          onPress={windowKey(onFocused((window) => send(window, number, true)))}
-        />,
+        number === 10 && canvasOn ? null : <Shortcut key={`go-${number}`} keys={`Super+${numberKey(number)}`} onPress={press(`Super+${numberKey(number)}`)} />,
+        <Shortcut key={`send-${number}`} keys={`Super+Shift+${numberKey(number)}`} onPress={press(`Super+Shift+${numberKey(number)}`)} />,
+        <Shortcut key={`send-silently-${number}`} keys={`Super+Shift+Alt+${numberKey(number)}`} onPress={press(`Super+Shift+Alt+${numberKey(number)}`)} />,
       ])}
-      {arrows.map((key) => [key, directions[key]!] as const).map(([key, direction]) => [
-        <Shortcut key={`focus-${key}`} keys={`Super+${key}`} onPress={windowKey(() => focusToward(direction))} />,
-        <Shortcut
-          key={`move-${key}`}
-          keys={`Super+Shift+${key}`}
-          onPress={windowKey(onFocused((window) => moveToward(window, direction)))}
-        />,
+      {arrows.map((key) => [
+        <Shortcut key={`focus-${key}`} keys={`Super+${key}`} onPress={press(`Super+${key}`)} />,
+        <Shortcut key={`move-${key}`} keys={`Super+Shift+${key}`} onPress={press(`Super+Shift+${key}`)} />,
       ])}
     </>
   );
+});
+
+/**
+ * Escape: a selection on the canvas is let go first, with the paper out too; then what is open over the desktop
+ * closes; with nothing open Escape is the focused window's. Only this is drawn again as things open and close.
+ */
+function EscapeKey({ press, marking }: { press: Press; marking: boolean }) {
+  const over = useSurfaceIs((surface) => (surface === null ? null : surface.kind === "paper" ? "paper" : "other"));
+  if (marking) return <Shortcut keys="Escape" onPress={cancelGrouping} />;
+  if (!over) return null;
+  return <Shortcut keys="Escape" onPress={press(over === "paper" ? "escape:paper" : "escape:overlay")} />;
 }
 
 /** BOX drawn in by BY on every side: a tile's window inside its border, which floating draws around it. */

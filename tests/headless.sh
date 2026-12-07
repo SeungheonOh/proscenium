@@ -16,6 +16,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${PROSCENIUM_TEST_SCRATCH:-}" ]; then
     # Unix socket paths are short, so the scratch directory lives right under /tmp.
     # TAG=name puts the name in the directory, so that whoever shares the machine can tell their runs apart.
+    # ONCE=1 loads the world once and never reloads it, for when someone is saving its files during the run.
     scratch=$(mktemp -d "/tmp/prosc-${TAG:+$TAG-}XXXXXX")
     mkdir -p "$scratch/run" "$scratch/state" "$scratch/config" "$scratch/pictures"
     chmod 700 "$scratch/run"
@@ -36,7 +37,7 @@ world=$(realpath "$1") drive=$(realpath "$2") seconds=${3:-30}
 xwayland=--no-xwayland
 [ "${XWAYLAND:-0}" = 1 ] && xwayland=
 PROSCENIUM_CHECK="${CHECK:-1}" "$root/build/meson/proscenium" --headless ${SIZE:+--size "$SIZE"} --outputs "${OUTPUTS:-1}" $xwayland \
-    --run-for "$seconds" --script "$world" > "$scratch/log" 2>&1 &
+    ${ONCE:+--once} --run-for "$seconds" --script "$world" > "$scratch/log" 2>&1 &
 compositor=$!
 # What the drive file spawns talks to this session only.
 export PROSCENIUM_SOCKET="$scratch/run/proscenium-$compositor.sock"

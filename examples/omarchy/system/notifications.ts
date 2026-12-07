@@ -147,6 +147,13 @@ function subscribe(listener: () => void): () => void {
   return () => store.listeners.delete(listener);
 }
 
+/** Calls LISTENER whenever the cards, the history or do not disturb change. */
+export const subscribeNotices = subscribe;
+/** The cards on screen now, for a reader that subscribes itself. */
+export const currentNotices = (): readonly Notice[] => store.cards;
+/** The history now, for a reader that subscribes itself. */
+export const currentHistory = (): readonly PastNotice[] => store.history;
+
 /** The cards on screen, newest first. */
 export function useNotices(): readonly Notice[] {
   return useSyncExternalStore(subscribe, () => store.cards);

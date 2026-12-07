@@ -58,7 +58,7 @@ import { config } from "./config.js";
 import { useMeta } from "../meta/MetaProvider.js";
 import { shownBoxes } from "./Grouping.js";
 import { encodeShot } from "./system/pngencode.js";
-import { nightTint, useSession, type CaptureMode, type SessionValue } from "./session.js";
+import { nightTint, useSession, useSurfaceIs, type CaptureMode, type SessionValue } from "./session.js";
 import { alpha, iconSize, useLook, type Look } from "./style.js";
 import { advance } from "./system/glyphs.js";
 import { call } from "./system/exec.js";
@@ -1121,13 +1121,13 @@ function Chip({ startedAt }: { startedAt: number }) {
 }
 
 export function Capture() {
-  const { surface } = useSession();
+  const mode = useSurfaceIs((surface) => (surface?.kind === "capture" ? surface.mode : null));
   const { recording, taken, bare, ending } = useCapture();
   const edged = recording?.area ?? ending;
   return (
     <>
       {/* The screen stays as the chooser goes, so that the chooser can fade from it. */}
-      <Screen>{surface?.kind === "capture" && <Chooser key="chooser" mode={surface.mode} />}</Screen>
+      <Screen>{mode !== null && <Chooser key="chooser" mode={mode} />}</Screen>
       <Screen>
         {taken && <TakenCard key={taken.serial} taken={taken} hidden={bare} />}
         {edged && <RecordingEdge key="edge" area={edged} />}

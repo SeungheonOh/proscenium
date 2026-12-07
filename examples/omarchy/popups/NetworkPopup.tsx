@@ -92,11 +92,13 @@ function unmasked(password: string, shown: string): string {
 const promptHeight = (look: ReturnType<typeof useLook>) => look.size.control + look.size.rowGap + look.space.sm;
 
 /** The password of a network joined for the first time, under its row: Return or ✓ joins, ✕ puts it away. */
-function Password({ onJoin, onCancel }: { onJoin: (password: string) => void; onCancel: () => void }) {
+function Password({ wrong: refused, onJoin, onCancel }: { wrong: boolean; onJoin: (password: string) => void; onCancel: () => void }) {
   const look = useLook();
   const { color } = look;
   const [password, setPassword] = useState("");
   const [revealed, setRevealed] = useState(false);
+  // Asked again after a password was refused: the field says so until something is typed.
+  const [wrong, setWrong] = useState(refused);
   // Escape puts the prompt away and keeps the panel, as Omarchy's field does.
   useEscape(() => {
     onCancel();
@@ -120,9 +122,12 @@ function Password({ onJoin, onCancel }: { onJoin: (password: string) => void; on
       <Box flexGrow={1} flexShrink={1} flexBasis={0} marginRight={look.space.md}>
         <TextField
           value={revealed ? password : mask.repeat(password.length)}
-          onChangeText={(text) => setPassword(revealed ? text : unmasked(password, text))}
+          onChangeText={(text) => {
+            setWrong(false);
+            setPassword(revealed ? text : unmasked(password, text));
+          }}
           onSubmit={() => valid && onJoin(password)}
-          placeholder="Passphrase"
+          placeholder={wrong ? "Wrong password, try again" : "Passphrase"}
           autoFocus
           width="100%"
           style={({ focused }) => ({
@@ -131,10 +136,10 @@ function Password({ onJoin, onCancel }: { onJoin: (password: string) => void; on
             paddingY: (look.size.control - Math.round(look.type.body * 1.5)) / 2,
             radius: look.radius,
             fill: color.fill,
-            border: { width: 1, color: focused ? color.lineHover : color.line },
+            border: { width: 1, color: wrong ? color.urgent : focused ? color.lineHover : color.line },
           })}
           textStyle={{ color: color.text }}
-          placeholderStyle={{ color: faint(look, 1.5) }}
+          placeholderStyle={{ color: wrong ? color.urgent : faint(look, 1.5) }}
         />
       </Box>
       <ActionButton icon={revealed ? "eyeOff" : "eye"} onPress={() => setRevealed(!revealed)} />
@@ -211,7 +216,7 @@ function NetworkRow({ point, list, portal, cursor, asking, onPress, onForget, on
           )
         }
       />
-      {asking && <Password onJoin={onJoin} onCancel={onCancel} />}
+      {asking && <Password wrong={list.failed?.ssid === point.ssid && list.failed.reason === "Wrong password"} onJoin={onJoin} onCancel={onCancel} />}
     </Box>
   );
 }
@@ -419,7 +424,7 @@ export function NetworkPopup() {
       {adapter && !adapter.enabled && <Note>Wi-Fi is off.</Note>}
       {listed && list.scanning && <SectionHeader title="Scanning Wi-Fi…" />}
       {listed && items.length > 0 && (
-        <PanelList items={items} gap={look.space.sm} maxHeight={look.px(252)} cursor={cursor.at}>
+        <PanelList items={items} gap={look.space.sm} maxHeight={look.px(252)} cursor={cursor.at} keys={cursor.keyboard}>
           {items.map((item) => item.node)}
         </PanelList>
       )}

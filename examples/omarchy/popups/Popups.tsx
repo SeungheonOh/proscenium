@@ -123,8 +123,17 @@ const SectionCard = memo(function SectionCard({ placed, live, built }: { placed:
   const anchor = placed?.anchor ?? output.width / 2;
   const fullWidth = output.width < narrowScreen;
   const x = fullWidth ? gap : Math.round(Math.min(Math.max(anchor - width / 2, gap), output.width - width - gap));
+  // A snap is for the card's coming only: once it has come (a task later, so the two never go in one commit), what
+  // changes its size, a list arriving, glides.
+  const [landed, setLanded] = useState<Placed | null>(null);
+  useEffect(() => {
+    if (!live) return setLanded(null);
+    const timer = setTimeout(() => setLanded(placed), 0);
+    return () => clearTimeout(timer);
+  }, [live, placed]);
+  const snap = placed?.snap === true && landed !== placed;
   const pop = live ? look.motion.popupIn : look.motion.popupOut;
-  const glide = placed?.snap ? look.motion.instant : morphMotion;
+  const glide = snap ? look.motion.instant : morphMotion;
   const arrive = look.reduced ? look.motion.instant : tween(0.14, easeOut, { delay: 0.07 });
   const inner = (panel: PopupId) => Math.min(panelWidth(panel, look), output.width - 2 * gap) - 2 * look.size.popupPad - 4;
   return (
@@ -159,7 +168,7 @@ const SectionCard = memo(function SectionCard({ placed, live, built }: { placed:
         onLayout={(box) => reportPanel(key, box)}
         transition={{
           default: glide,
-          height: placed?.snap ? look.motion.instant : look.motion.resize,
+          height: snap ? look.motion.instant : look.motion.resize,
           opacity: pop,
           transform: pop,
           fill: look.motion.theme,
@@ -184,7 +193,7 @@ const SectionCard = memo(function SectionCard({ placed, live, built }: { placed:
                 opacity={current ? 1 : 0}
                 // In a switch, the old panel's text is gone (contentOut, 80 ms) before the new one's starts to show, so
                 // the two are never read at once; the new one is in well before the card lands.
-                transition={{ opacity: placed?.snap ? look.motion.instant : current ? arrive : look.motion.contentOut }}
+                transition={{ opacity: snap ? look.motion.instant : current ? arrive : look.motion.contentOut }}
               >
                 <Panel />
               </Box>

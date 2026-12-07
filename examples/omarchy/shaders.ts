@@ -933,13 +933,25 @@ const switchNamed: Record<string, SwitchKind> = {
 /** Shaders written in the config, by their source: a save that leaves one as it was makes nothing new. */
 const switchWritten = new Map<string, Shader>();
 
-/** The effect EFFECT names or is, or null for none ("none", and "slide" and "zoom" of older configs). */
+/** The names that play no shader: "none", "zoom" (the canvas's plain flight), and "slide" of older configs. */
+const switchPlain = new Set(["", "none", "zoom", "slide"]);
+/** The names already warned of: a config read on every change says it once. */
+const switchWarned = new Set<string>();
+
+/** The effect EFFECT names or is, or null for one that plays no shader; a name that is none of them is said once and is none. */
 export function switchKind(effect: SwitchEffect): SwitchKind | null {
   const source = typeof effect === "string" ? effect : effect.shader;
   const seconds = typeof effect === "string" ? undefined : effect.seconds;
   const known = switchNamed[source.trim()];
   if (known) return seconds ? { ...known, seconds } : known;
-  if (!source.includes("paint")) return null;
+  if (switchPlain.has(source.trim())) return null;
+  if (!source.includes("paint")) {
+    if (!switchWarned.has(source)) {
+      switchWarned.add(source);
+      console.error(`[omarchy] effects: "${source.trim()}" is no effect (none, zoom, ${Object.keys(switchNamed).join(", ")}, or GLSL with paint); using none`);
+    }
+    return null;
+  }
   let shader = switchWritten.get(source);
   if (!shader) {
     shader = paintShader({

@@ -60,7 +60,7 @@ import { useTime } from "../lib/system/clock.js";
 import { useBlank } from "./Blank.js";
 import { restPointer } from "./Desk.js";
 import { monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
-import { useSession } from "./session.js";
+import { useSession, useSurfaceIs } from "./session.js";
 import { lockArrive, lockGlyphs, lockLeave, lockSeconds, lockVeil, unlockSeconds } from "./shaders.js";
 import { alpha, mix, useLook } from "./style.js";
 import pamHelper from "./system/pamcheck.py?url";
@@ -230,6 +230,8 @@ export function Lock() {
   const session = useSession();
   const outputs = useOutputs();
   const [locked, setLocked] = useLockState();
+  // Only while locked does what opens matter here.
+  const anyOpen = useSurfaceIs((surface) => locked && surface !== null);
   const [stage, setStage] = useState<Stage>(locked ? "held" : "away");
   // Whether it came by being locked just now, and so arrives; what a reload finds locked is simply there.
   const [arrives, setArrives] = useState(false);
@@ -300,8 +302,8 @@ export function Lock() {
   // Whatever opens over the desktop while locked (a timer, a recording ending) is closed at once:
   // the lock's hold on the keyboard is the only one.
   useEffect(() => {
-    if (locked && session.surface) session.close();
-  }, [locked, session.surface]);
+    if (locked && anyOpen) session.close();
+  }, [locked, anyOpen]);
 
   // Once it has come, an output plugged in meanwhile is simply covered, not played to.
   useEffect(() => {

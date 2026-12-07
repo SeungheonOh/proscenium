@@ -59,7 +59,7 @@ import { useInstalled, type Application } from "./Launcher.js";
 import { installed as installedProgram } from "./launcher/actions.js";
 import { fullscreenOf, layoutOf, stripOf, useSetLayout, type Layout } from "./layouts.js";
 import { useLocked } from "./Lock.js";
-import { useSession } from "./session.js";
+import { SurfaceWatch, useSession, type Surface } from "./session.js";
 import { frosted } from "./shaders.js";
 import { alpha, easeOut, useLook, type Look } from "./style.js";
 import { openTerminal } from "./terminal.js";
@@ -137,6 +137,8 @@ export function DesktopDock() {
   if (look.touch) return null;
   return <Dock />;
 }
+
+const theSurface = (surface: Surface | null) => surface;
 
 function Dock() {
   const look = useLook();
@@ -233,10 +235,11 @@ function Dock() {
     setMenu(null);
     setRevealed(false);
   }, [shown]);
-  // Anything opened over the desktop takes the menu away.
-  useEffect(() => {
-    if (session.surface) closeMenu();
-  }, [session.surface]);
+  // Anything opened over the desktop takes the menu away, and a bar panel opening ends every pulse (DockWatch).
+  const onSurface = (over: Surface | null) => {
+    if (over) closeMenu();
+    if (over?.kind === "popup" && launching) setLaunches({});
+  };
 
   // It slides in and out, a change of workspace included. Going to a workspace where it is out, it comes as the
   // camera lands there, not over the workspace being left; going where it is tucked, it goes as the camera leaves.
@@ -253,7 +256,12 @@ function Dock() {
     const delay = (Math.max(0, unsettledFor() - slideSettle) * riseInto) / 1000;
     rising.current = { motion: tween(0.18, outCubic, delay > 0 ? { delay } : undefined), until: performance.now() + delay * 1000 + slideSettle };
   } else if (tucked || (rising.current && performance.now() > rising.current.until)) rising.current = null;
-  const slide: Motion = look.reduced ? instant : (rising.current?.motion ?? tween(tucked ? 0.156 : 0.18, outCubic));
+  // With no workspace motion the change is a cut: the dock is out or tucked, its shelf on or off, in the frame the
+  // workspaces swap. For a moment after, not just in the render that saw it, which may reach the compositor with the next.
+  const cutAt = useRef(-Infinity);
+  if (switched && workspaceMotion() === "none") cutAt.current = performance.now();
+  const cut = performance.now() - cutAt.current < 120;
+  const slide: Motion = look.reduced || cut ? instant : (rising.current?.motion ?? tween(tucked ? 0.156 : 0.18, outCubic));
 
   // The shelf: glassy by its mode, or for "auto" once the workspace has a window. A dock on its way out keeps
   // the look it had, so the window that sends it away does not flash a shelf onto it as it goes.
@@ -284,10 +292,6 @@ function Dock() {
     const timer = setInterval(settle, 1000);
     return () => clearInterval(timer);
   }, [launching, countKey]);
-  // A bar panel opening ends every pulse.
-  useEffect(() => {
-    if (session.surface?.kind === "popup" && launching) setLaunches({});
-  }, [session.surface]);
 
   // ---------------------------------------------------------------- actions
 
@@ -362,6 +366,7 @@ function Dock() {
 
   return (
     <Screen>
+      <SurfaceWatch select={theSurface} run={onSurface} />
       {menu && <Shortcut keys="Escape" onPress={closeMenu} />}
       {/* A press anywhere off the menu closes it, as Omarchy's focus grab does. */}
       {menu && shown && (
@@ -403,10 +408,10 @@ function Dock() {
         y={0}
         opacity={shown ? 1 : 0}
         interactive={shown}
-        transition={{ opacity: shown ? look.motion.fade : look.motion.fadeOut }}
+        transition={{ opacity: cut ? instant : shown ? look.motion.fade : look.motion.fadeOut }}
       >
         <Group x={bodyX} y={bodyY} width={width} height={m.cell} transition={{ x: moving, y: slide }}>
-          <Shelf on={shelf} width={width} />
+          <Shelf on={shelf} width={width} cut={cut} />
           <Group
             width={width}
             height={m.cell}
@@ -521,7 +526,7 @@ function isMaximized(world: ReturnType<ReturnType<typeof useMeta>["worldOf"]>, w
  * wraps the icons, not their slots, so it is slim and clear of the edge, with
  * a little more room past the ends than across.
  */
-function Shelf({ on, width }: { on: boolean; width: number }) {
+function Shelf({ on, width, cut }: { on: boolean; width: number; cut: boolean }) {
   const look = useLook();
   const m = dockMetrics(look);
   const shaders = useMemo(() => (look.glass ? [frosted(look, look.color.background, 0.35)] : undefined), [look]);
@@ -536,7 +541,7 @@ function Shelf({ on, width }: { on: boolean; width: number }) {
       shaders={shaders}
       opacity={on ? 1 : 0}
       interactive={false}
-      transition={{ default: look.motion.window, opacity: look.motion.popupIn, fill: look.motion.theme }}
+      transition={{ default: look.motion.window, opacity: cut ? instant : look.motion.popupIn, fill: look.motion.theme }}
     />
   );
 }

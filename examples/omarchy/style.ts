@@ -7,6 +7,7 @@
 import { createContext, useContext } from "react";
 import { instant, spring, tween, type Motion, type Paint, type Shadow } from "proscenium";
 import { config } from "./config.js";
+import { advance } from "./system/glyphs.js";
 import type { Palette } from "./themes.js";
 
 /** A color with ALPHA (0..1) in place of its own: "#7aa2f7" at 0.25 is "#7aa2f740". */
@@ -131,7 +132,12 @@ const parts = {
   /** Around a bar popup's content, and around a panel's. */
   popupPad: 14,
   panelPad: 18,
-  panelGap: 14,
+  /** Between top-level sections of a bar popup, and between two-column info pairs. */
+  popupSectionGap: 14,
+  infoGridGap: 20,
+  /** Contextual floating toolbars (capture, paper, grouping). */
+  toolbarPad: 8,
+  toolbarGap: 6,
   /** A bar popup's usual width. */
   popupWidth: 300,
   // The rest after Omarchy's Commons/Style.qml.
@@ -141,6 +147,9 @@ const parts = {
   /** Between rows of a list, and between a label and what it labels. */
   rowGap: 8,
   labelGap: 4,
+  /** Compact popup/center rows and two-line detail rows. */
+  rowCompact: 28,
+  rowDetail: 40,
   /** A row of the menu, the clipboard and the key list; the menu's search line. */
   menuRow: 50,
   menuHeader: 34,
@@ -148,15 +157,9 @@ const parts = {
   menuIconSlot: 36,
   menuIconInset: 8,
   menuBorder: 2,
-  /** A popup card's own width; a bar panel's (audio, Bluetooth, network, power), the clock's, the weather's, media's. */
-  cardWidth: 280,
+  /** A bar panel's (audio, Bluetooth, network, power) and the clock's width. */
   panelWidth: 380,
   clockPanelWidth: 560,
-  weatherPanelWidth: 480,
-  mediaPanelWidth: 320,
-  dropdownWidth: 240,
-  searchDropdownWidth: 260,
-  numberFieldWidth: 120,
   /** The room a panel header's display-size icon takes before its title. */
   heroIconSlot: 28,
   /** An on/off switch: its track and the knob that slides in it. */
@@ -196,17 +199,30 @@ const parts = {
  */
 export const iconSize = { small: 12, body: 14, large: 18, hero: 24 } as const;
 
+/** Wayland Linux evdev mouse button codes shared across pointer handlers. */
+export const mouseButton = { left: 272, right: 273, middle: 274 } as const;
+
+/** Unscaled border widths drawn by Card and bar status chips. */
+export const cardBorderSize = { card: 2, tooltip: 1, barChip: 1 } as const;
+
+/** Codepoint-safe width estimate for monospace shell text at font SIZE. */
+export function measureMonospace(text: string, size: number): number {
+  return Math.ceil([...text].length * size * advance);
+}
+
 type Scaled<T> = { readonly [K in keyof T]: number };
 
 export interface Look {
   palette: Palette;
   /** Whether a finger drives the shell: a phone or tablet is watching. Everything is larger. */
   touch: boolean;
+  /** Output device pixel scale for snapping glyphs and strokes to device pixels. */
+  scale: number;
   /** Pixels for a length given at font size 12. */
   px: (length: number) => number;
   space: Scaled<typeof spacing>;
   type: Scaled<typeof typeScale>;
-  size: Scaled<typeof parts>;
+  size: Scaled<typeof parts> & { readonly cardBorder: number; readonly barChipBorder: number };
   font: string;
   /** Corner radius of windows and panels. */
   radius: number;
@@ -261,10 +277,13 @@ export interface Look {
     fill: string;
     fillHover: string;
     fillSelected: string;
+    fillActiveHover: string;
     fillPressed: string;
     line: string;
     lineHover: string;
-    /** A hairline between sections. */
+    /** Progress, slider and meter tracks. */
+    track: string;
+    /** A hairline between sections (alias of hairline). */
     divider: string;
     /** Window borders. */
     activeBorder: Paint;
@@ -336,6 +355,14 @@ export interface Look {
     /** A tooltip showing (after its delay) and going: 140 ms in, 100 ms out. */
     tipIn: Motion;
     tipOut: Motion;
+    /** Revealed content inside a growing box: non-front-loaded S-curve so words fade in after the frame opens. */
+    revealIn: Motion;
+    /** Selection highlight gliding between rows. */
+    glide: Motion;
+    /** Scrollable list row fade / scroll settle. */
+    scroll: Motion;
+    /** Capture / grouping shutter flash. */
+    shutter: Motion;
     /** What Omarchy shows and hides at once. */
     instant: Motion;
   };
@@ -358,6 +385,29 @@ export const contentFade = tween(0.14, easeOut);
  * nine tenths of its opacity in its first third and read as a pop followed by a ghost of the rest.
  */
 export const easeExit: [number, number, number, number] = [0.4, 0, 0.6, 1];
+/** Smooth non-front-loaded curve for text/content revealed inside an expanding container. */
+export const easeReveal: [number, number, number, number] = [0.4, 0, 0.2, 1];
+
+/** MOTION delayed by DELAY seconds; instant motions stay instant. */
+export function after(motion: Motion, delay: number): Motion {
+  return delay <= 0 || motion.type === "instant" ? motion : { ...motion, delay: (motion.delay ?? 0) + delay };
+}
+
+/** Approximate wall duration of MOTION in seconds, used to stagger dependent reveals. */
+export function motionSeconds(motion: Motion): number {
+  if (motion.type === "instant") return 0;
+  if (motion.type === "spring") {
+    const settle = motion.stiffness > 0 ? Math.min(0.6, 4 * Math.sqrt(motion.mass / motion.stiffness)) : 0.25;
+    return settle + (motion.delay ?? 0);
+  }
+  return motion.duration + (motion.delay ?? 0);
+}
+
+/** Content reveal fade timed to follow a container resizing on BOX-MOTION. */
+export function revealAfter(look: Look, boxMotion: Motion, share = 0.42): Motion {
+  if (look.reduced) return instant;
+  return after(look.motion.revealIn, motionSeconds(boxMotion) * share);
+}
 
 /** How far the desktop under the scrim goes out of focus. */
 export const scrimBlur = 6;
@@ -440,32 +490,35 @@ export const themeFade = 0.28;
  * The look of PALETTE, made once per theme: stepping through the theme picker comes back to the same themes, and
  * every derived color (the legible inks above all) is then already worked out.
  */
-export function makeLook(palette: Palette, touch: boolean): Look {
+export function makeLook(palette: Palette, touch: boolean, deviceScale = 1): Look {
   let made = looks.get(config);
   if (!made) looks.set(config, (made = new Map()));
-  const key = `${palette.id}${touch ? " touch" : ""}`;
+  const key = `${palette.id}:${deviceScale}${touch ? " touch" : ""}`;
   const known = made.get(key);
   if (known && known.palette === palette) return known;
-  const look = lookOf(palette, touch);
+  const look = lookOf(palette, touch, deviceScale);
   made.set(key, look);
   return look;
 }
 const looks = new WeakMap<object, Map<string, Look>>();
 
-function lookOf(palette: Palette, touch: boolean): Look {
+function lookOf(palette: Palette, touch: boolean, deviceScale: number): Look {
   const scale = (config.fontSize / 12) * (touch ? 1.35 : 1);
   const px = (length: number) => Math.round(length * scale);
   const scaled = <T extends Record<string, number>>(values: T) =>
     Object.fromEntries(Object.entries(values).map(([key, value]) => [key, px(value)])) as Scaled<T>;
   const p = palette;
   const dark = p.mode === "dark";
+  const hairline = alpha(p.foreground, 0.12);
+  const bright = contrast(p.brightForeground, p.background) >= contrast(p.foreground, p.background) ? p.brightForeground : p.foreground;
   return {
     palette,
     touch,
+    scale: deviceScale,
     px,
     space: scaled(spacing),
     type: scaled(typeScale),
-    size: scaled(parts),
+    size: { ...scaled(parts), cardBorder: cardBorderSize.card, barChipBorder: cardBorderSize.barChip },
     font: config.font,
     radius: config.rounding,
     barHeight: px(config.barHeight) + (touch ? 6 : 0),
@@ -474,7 +527,7 @@ function lookOf(palette: Palette, touch: boolean): Look {
       sunken: p.darkBackground,
       raised: p.lighterBackground,
       text: p.foreground,
-      bright: p.brightForeground,
+      bright,
       dim: legible(p.darkForeground, p.foreground, p.background, legibility.label),
       faint: legible(p.muted, p.foreground, p.background, legibility.quiet),
       accent: p.accent,
@@ -487,7 +540,7 @@ function lookOf(palette: Palette, touch: boolean): Look {
       magenta: p.magenta,
       orange: p.orange,
       scrim: alpha(p.background, 0.5),
-      hairline: alpha(p.foreground, 0.12),
+      hairline,
       value: p.foreground,
       current: p.accent,
       urgent: p.red,
@@ -495,12 +548,14 @@ function lookOf(palette: Palette, touch: boolean): Look {
       fill: alpha(p.foreground, 0.04),
       fillHover: alpha(p.foreground, 0.08),
       fillSelected: alpha(p.foreground, 0.18),
-      fillPressed: alpha(p.foreground, 0.22),
-      line: alpha(p.foreground, 0.4),
-      lineHover: alpha(p.foreground, 0.25),
-      divider: alpha(p.foreground, 0.12),
+      fillActiveHover: alpha(p.foreground, 0.24),
+      fillPressed: alpha(p.foreground, 0.28),
+      line: alpha(p.foreground, 0.22),
+      lineHover: alpha(p.foreground, 0.42),
+      track: alpha(p.foreground, 0.16),
+      divider: hairline,
       activeBorder: p.activeBorder ?? p.accent,
-      inactiveBorder: p.inactiveBorder ?? "#595959aa",
+      inactiveBorder: p.inactiveBorder ?? alpha(p.foreground, dark ? 0.28 : 0.22),
       popupBorder: (p.windowBordersOnly ? undefined : p.activeBorder) ?? p.accent,
       menuBorder: p.foreground,
       foregroundBorder: (p.windowBordersOnly ? undefined : p.activeBorder) ?? p.foreground,
@@ -536,6 +591,10 @@ function lookOf(palette: Palette, touch: boolean): Look {
       contentOut: tween(0.08, easeExit),
       tipIn: tween(0.14, easeOut),
       tipOut: tween(0.1, easeExit),
+      revealIn: tween(0.14, easeReveal),
+      glide: tween(0.14, easeOut),
+      scroll: tween(0.2, easeOut),
+      shutter: tween(0.18, easeOut),
       instant,
     }),
   };

@@ -8,13 +8,13 @@
 import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Box,
+  effectShader,
   Group,
   instant,
   Rect,
   scale,
   Text,
   translate,
-  useOutputs,
   type BoxProps,
   type LayoutBox,
   type Paint,
@@ -31,7 +31,7 @@ import {
   type Theme,
 } from "proscenium/ui";
 import { frosted } from "./shaders.js";
-import { alpha, mix, useLook, type Look } from "./style.js";
+import { alpha, cardBorderSize, mix, useLook, type Look } from "./style.js";
 import { inkShift } from "./system/glyphs.js";
 
 /** Nerd Font glyphs the shell uses, by what they mean. */
@@ -211,9 +211,13 @@ export function Label({ role = "body", tone = "text", color, maxLines = 1, ...pr
 }
 
 interface GlyphProps extends Omit<TextProps, "size" | "font" | "children"> {
-  icon: GlyphName;
+  icon?: GlyphName;
+  /** Raw glyph character when the icon is not in the named `glyph` map. */
+  char?: string;
   /** Pixels at font size 12: 14 unless given. */
   size?: number;
+  /** Explicit cell width in logical pixels (defaults to `Math.round(px(size) * 1.25)`). */
+  slot?: number;
   tone?: LabelProps["tone"];
 }
 
@@ -221,21 +225,22 @@ interface GlyphProps extends Omit<TextProps, "size" | "font" | "children"> {
  * One icon. Nerd Font icons are drawn in a square cell as wide as the size is
  * tall, so icons of a column line up whatever their own widths.
  */
-export function Glyph({ icon, size = 14, tone = "text", color, ...props }: GlyphProps) {
+export function Glyph({ icon, char, size = 14, slot, tone = "text", color, ...props }: GlyphProps) {
   const look = useLook();
   const pixels = look.px(size);
+  const text = char ?? (icon ? glyph[icon] : "");
   return (
     <Text
       font={icon === "omarchy" ? "omarchy" : look.font}
       size={pixels}
-      width={Math.round(pixels * 1.25)}
+      width={slot ?? Math.round(pixels * 1.25)}
       align="center"
       color={color ?? look.color[tone]}
       maxLines={1}
       transition={{ color: look.motion.theme }}
       {...props}
     >
-      {glyph[icon]}
+      {text}
     </Text>
   );
 }
@@ -248,9 +253,9 @@ export function Glyph({ icon, size = 14, tone = "text", color, ...props }: Glyph
  */
 export function Icon(props: GlyphProps) {
   const look = useLook();
-  const scale = useOutputs()[0]?.scale ?? 1;
-  const shift = props.icon === "omarchy" ? 0 : inkShift(glyph[props.icon]) * look.px(props.size ?? 14);
-  return <Glyph {...props} transform={translate(Math.round(shift * scale) / scale, 0)} />;
+  const text = props.char ?? (props.icon ? glyph[props.icon] : "");
+  const shift = props.icon === "omarchy" || !text ? 0 : inkShift(text) * look.px(props.size ?? 14);
+  return <Glyph {...props} transform={translate(Math.round(shift * look.scale) / look.scale, 0)} />;
 }
 
 /**
@@ -277,11 +282,33 @@ interface CardProps extends BoxProps {
 /** How opaque each kind of card is when flat (config.glass off), after Omarchy's shell.toml. */
 const flatAlpha: Record<CardVariant, number> = { popup: 1, menu: 1, launcher: 0.95, tooltip: 0.97 };
 
+/** The border width drawn around a Card of VARIANT. */
+export function cardBorderWidth(variant: CardVariant): number {
+  return variant === "tooltip" ? cardBorderSize.tooltip : cardBorderSize.card;
+}
+
+/** Inner usable dimensions inside a Card of outer WIDTH x HEIGHT, accounting for border + padding. */
+export function cardInnerSize(
+  look: Look,
+  variant: CardVariant,
+  width: number,
+  height: number,
+  pad: number = look.size.popupPad,
+): { width: number; height: number; inset: number } {
+  const inset = pad + cardBorderWidth(variant);
+  return {
+    width: Math.max(0, width - 2 * inset),
+    height: Math.max(0, height - 2 * inset),
+    inset,
+  };
+}
+
 /** The edge of a card of VARIANT: 2 pixels, as Omarchy's popups and menus; a tooltip's 1. */
 export function cardBorder(look: Look, variant: CardVariant): { width: number; color: Paint } {
   const { color } = look;
-  if (variant === "popup") return { width: 2, color: color.popupBorder };
-  return { width: variant === "tooltip" ? 1 : 2, color: color.foregroundBorder };
+  const width = cardBorderWidth(variant);
+  if (variant === "popup") return { width, color: color.popupBorder };
+  return { width, color: color.foregroundBorder };
 }
 
 /**
@@ -292,7 +319,7 @@ export function cardBorder(look: Look, variant: CardVariant): { width: number; c
  * Omarchy's flat card. A card given a `fill` of its own is filled with that and
  * is not frosted.
  */
-export function Card({ variant = "popup", children, shaders, ...props }: CardProps) {
+export function Card({ variant = "popup", clip = true, children, shaders, ...props }: CardProps) {
   const look = useLook();
   const { color } = look;
   const glass = look.glass && variant !== "tooltip" && props.fill === undefined;
@@ -301,6 +328,7 @@ export function Card({ variant = "popup", children, shaders, ...props }: CardPro
   return (
     <Box
       flexDirection="column"
+      clip={clip}
       fill={glass ? alpha(color.background, 0) : alpha(color.background, flatAlpha[variant])}
       shaders={glass ? [frost, ...(shaders ?? [])] : shaders}
       radius={look.radius}
@@ -310,7 +338,7 @@ export function Card({ variant = "popup", children, shaders, ...props }: CardPro
       // A tooltip's text keeps Omarchy's 10 and 7 pixels from its outer edge, the line included.
       paddingX={tooltip ? look.size.tooltipPadX - 1 : undefined}
       paddingY={tooltip ? look.size.tooltipPadY - 1 : undefined}
-      transition={{ default: look.motion.layout, fill: look.motion.theme, border: look.motion.theme }}
+      transition={{ default: look.motion.resize, fill: look.motion.theme, border: look.motion.theme }}
       {...props}
     >
       {children}
@@ -321,7 +349,16 @@ export function Card({ variant = "popup", children, shaders, ...props }: CardPro
 /** A hairline across a card. */
 export function Divider({ margin }: { margin?: number }) {
   const look = useLook();
-  return <Rect height={1} fill={look.color.hairline} marginTop={margin ?? look.space.lg} marginBottom={margin ?? look.space.lg} />;
+  return (
+    <Rect
+      height={1}
+      flexShrink={0}
+      fill={look.color.hairline}
+      marginTop={margin ?? look.space.lg}
+      marginBottom={margin ?? look.space.lg}
+      transition={{ fill: look.motion.theme }}
+    />
+  );
 }
 
 /** What a row, a cell or a menu item is in: the one selection and hover language of every list in the shell. */
@@ -338,7 +375,9 @@ export interface RowState {
  */
 export function rowFill(look: Look, { selected = false, hovered = false, pressed = false }: RowState): string {
   const { color } = look;
-  return pressed ? color.fillPressed : selected || hovered ? color.fillHover : alpha(color.text, 0);
+  if (pressed) return color.fillPressed;
+  if (selected && hovered) return color.fillActiveHover;
+  return selected || hovered ? color.fillHover : alpha(color.text, 0);
 }
 
 /** A row's text in STATE: the accent when selected, the text color otherwise. */
@@ -346,14 +385,41 @@ export function rowInk(look: Look, { selected = false }: RowState): string {
   return selected ? look.color.current : look.color.text;
 }
 
-/** A small caption over a group of rows. */
-export function SectionLabel({ children }: { children: ReactNode }) {
+/** A small caption over a group of rows, with an optional right-aligned detail/action. */
+export function SectionHeader({
+  children,
+  trailing,
+  marginBottom,
+}: {
+  children: ReactNode;
+  trailing?: ReactNode;
+  marginBottom?: number;
+}) {
   const look = useLook();
-  return (
-    <Label role="caption" tone="dim" weight={600} marginBottom={look.space.sm}>
+  const label = (
+    <Label role="caption" tone="dim" weight={600}>
       {String(children).toUpperCase()}
     </Label>
   );
+  if (!trailing) {
+    return (
+      <Label role="caption" tone="dim" weight={600} marginBottom={marginBottom ?? look.space.sm}>
+        {String(children).toUpperCase()}
+      </Label>
+    );
+  }
+  return (
+    <Box flexDirection="row" alignItems="center" marginBottom={marginBottom ?? look.space.sm}>
+      {label}
+      <Box flexGrow={1} />
+      {trailing}
+    </Box>
+  );
+}
+
+/** A small caption over a group of rows. */
+export function SectionLabel({ children }: { children: ReactNode }) {
+  return <SectionHeader>{children}</SectionHeader>;
 }
 
 interface RowProps {
@@ -391,7 +457,7 @@ export const Row = memo(function Row({
   width,
 }: RowProps) {
   const look = useLook();
-  const { color, space, size } = look;
+  const { space, size } = look;
   return (
     <Pressable
       onPress={onPress}
@@ -404,14 +470,14 @@ export const Row = memo(function Row({
         alignItems: "center",
         gap: space.lg,
         paddingX: size.rowPadX,
-        radius: look.radius,
-        fill: pressed ? color.fillPressed : selected || hovered ? color.fillHover : alpha(color.text, 0),
+        radius: innerRadius(look),
+        fill: rowFill(look, { selected, hovered, pressed }),
         cursor: onPress && !disabled ? "pointer" : undefined,
         opacity: disabled ? 0.45 : 1,
         transition: { default: look.motion.control, fill: look.motion.control },
       })}
     >
-      {icon && <Glyph icon={icon} tone={selected ? "accent" : (iconTone ?? "text")} />}
+      {icon && <Icon icon={icon} tone={selected ? "accent" : (iconTone ?? "text")} />}
       <Label tone={selected ? "accent" : "text"} flexShrink={1}>
         {label}
       </Label>
@@ -468,7 +534,7 @@ export function Button({ label, icon, onPress, primary = false, active = false, 
           gap: space.md,
           paddingX: label ? size.controlPadX : 0,
           minWidth: size.control,
-          radius: look.radius,
+          radius: innerRadius(look),
           fill: primary
             ? pressed
               ? alpha(color.accent, 0.8)
@@ -477,14 +543,16 @@ export function Button({ label, icon, onPress, primary = false, active = false, 
                 : color.accent
             : pressed
               ? color.fillPressed
-              : hot
-                ? color.fillHover
+              : active && hot
+                ? color.fillActiveHover
                 : active
                   ? color.fillSelected
-                  : color.fill,
+                  : hot
+                    ? color.fillHover
+                    : color.fill,
           border: {
             width: 1,
-            color: primary ? color.accent : hot ? color.lineHover : active ? color.fillSelected : color.line,
+            color: primary ? color.accent : active ? color.fillSelected : hot ? color.lineHover : color.line,
           },
           transform: scale(pressed ? 0.97 : 1),
           cursor: disabled ? undefined : "pointer",
@@ -493,13 +561,279 @@ export function Button({ label, icon, onPress, primary = false, active = false, 
         };
       }}
     >
-      {icon && <Glyph icon={icon} tone={ink} />}
+      {icon && <Icon icon={icon} tone={ink} />}
       {label && (
         <Label tone={ink} weight={primary || active ? 600 : 400}>
           {label}
         </Label>
       )}
     </Pressable>
+  );
+}
+
+interface IconButtonProps {
+  icon?: GlyphName;
+  char?: string;
+  onPress?: () => void;
+  onHoverChange?: (hovered: boolean) => void;
+  size?: "sm" | "md";
+  iconSizePx?: number;
+  variant?: "subtle" | "ghost";
+  tone?: LabelProps["tone"];
+  color?: string;
+  danger?: boolean;
+  active?: boolean;
+  disabled?: boolean;
+  focusable?: boolean;
+}
+
+/** A square icon button with consistent ink-centered icon, border, hover and press feedback. */
+export function IconButton({
+  icon,
+  char,
+  onPress,
+  onHoverChange,
+  size = "md",
+  iconSizePx = 14,
+  variant = "subtle",
+  tone,
+  color,
+  danger = false,
+  active = false,
+  disabled = false,
+  focusable = false,
+}: IconButtonProps) {
+  const look = useLook();
+  const { color: themeColor } = look;
+  const side = size === "sm" ? look.px(23) : look.size.control;
+  const ghost = variant === "ghost";
+  return (
+    <Pressable
+      onPress={onPress}
+      onHoverChange={onHoverChange}
+      disabled={disabled}
+      focusable={focusable}
+      style={({ hovered, pressed, focusVisible }) => {
+        const hot = hovered || focusVisible;
+        return {
+          width: side,
+          height: side,
+          flexShrink: 0,
+          alignItems: "center",
+          justifyContent: "center",
+          radius: innerRadius(look),
+          fill: pressed
+            ? themeColor.fillPressed
+            : active && hot
+              ? themeColor.fillActiveHover
+              : active
+                ? themeColor.fillSelected
+                : hot
+                  ? themeColor.fillHover
+                  : ghost
+                    ? alpha(themeColor.text, 0)
+                    : themeColor.fill,
+          border: {
+            width: 1,
+            color: hot ? themeColor.lineHover : active ? themeColor.fillSelected : ghost ? alpha(themeColor.text, 0) : themeColor.line,
+          },
+          transform: scale(pressed ? 0.97 : 1),
+          cursor: disabled ? undefined : "pointer",
+          opacity: disabled ? 0.45 : 1,
+          transition: { default: look.motion.control, transform: look.motion.press },
+        };
+      }}
+    >
+      {({ hovered }) => (
+        <Icon
+          icon={icon}
+          char={char}
+          size={iconSizePx}
+          color={color}
+          tone={
+            color
+              ? undefined
+              : (tone ??
+                (hovered && danger
+                  ? "red"
+                  : active
+                    ? "accent"
+                    : ghost && hovered
+                      ? "text"
+                      : ghost
+                        ? "dim"
+                        : "text"))
+          }
+        />
+      )}
+    </Pressable>
+  );
+}
+
+/** Unified progress/level bar shared across OSD, notifications, control center and popups. */
+export function ProgressBar({
+  value,
+  max = 100,
+  width,
+  height,
+  fillColor,
+  trackColor,
+  radius,
+  motion,
+}: {
+  value: number;
+  max?: number;
+  width?: BoxProps["width"];
+  height?: number;
+  fillColor?: string;
+  trackColor?: string;
+  radius?: number;
+  motion?: BoxProps["transition"];
+}) {
+  const look = useLook();
+  const [measuredWidth, setMeasuredWidth] = useState(0);
+  const barHeight = height ?? look.px(4);
+  const r = radius ?? (look.radius > 0 ? barHeight / 2 : 0);
+  const fraction = Math.min(Math.max(value / (max || 1), 0), 1);
+  const totalWidth = typeof width === "number" ? width : measuredWidth;
+  return (
+    <Box
+      width={width}
+      height={barHeight}
+      flexGrow={width === undefined ? 1 : 0}
+      flexShrink={width === undefined ? 1 : 0}
+      flexBasis={width === undefined ? 0 : undefined}
+      clip
+      radius={r}
+      fill={trackColor ?? look.color.track}
+      transition={{ fill: look.motion.theme }}
+      onLayout={typeof width === "number" ? undefined : (box) => setMeasuredWidth(Math.round(box.width))}
+    >
+      <Rect
+        position="absolute"
+        x={0}
+        y={0}
+        width={Math.round(totalWidth * fraction)}
+        height={barHeight}
+        radius={r}
+        fill={fillColor ?? look.color.value}
+        transition={motion ?? { width: look.motion.slider, fill: look.motion.theme }}
+      />
+    </Box>
+  );
+}
+
+export interface ContextMenuRowSpec {
+  label: string;
+  mark?: "check" | "submenu";
+  highlighted?: boolean;
+  onPress: () => void;
+  onHover?: () => void;
+}
+
+function contextMenuInset(look: Look): number {
+  return cardBorderWidth("popup") + look.space.sm;
+}
+
+export function contextMenuHeight(look: Look, rows: number): number {
+  return rows * look.size.row + contextMenuInset(look) * 2;
+}
+
+function ContextMenuRow({ label, mark, highlighted = false, onPress, onHover }: ContextMenuRowSpec) {
+  const look = useLook();
+  const [hovered, setHovered] = useState(false);
+  const [pressed, setPressed] = useState(false);
+  const state = { selected: highlighted, hovered, pressed };
+  return (
+    <Box
+      height={look.size.row}
+      flexShrink={0}
+      flexDirection="row"
+      alignItems="center"
+      paddingX={look.size.controlPadX}
+      radius={innerRadius(look)}
+      fill={rowFill(look, state)}
+      cursor="pointer"
+      transition={{ fill: look.motion.control }}
+      onPointerEnter={() => {
+        setHovered(true);
+        onHover?.();
+      }}
+      onPointerLeave={() => {
+        setHovered(false);
+        setPressed(false);
+      }}
+      onPointerDown={() => setPressed(true)}
+      onPointerUp={(event: StagePointerEvent) => {
+        setPressed(false);
+        const box = event.currentTarget.layout;
+        if (box && event.localX >= 0 && event.localY >= 0 && event.localX <= box.width && event.localY <= box.height)
+          onPress();
+      }}
+    >
+      <Text
+        font={look.font}
+        size={look.type.body}
+        color={rowInk(look, state)}
+        maxLines={1}
+        flexShrink={1}
+        interactive={false}
+        transition={{ color: look.motion.control }}
+      >
+        {label}
+      </Text>
+      <Box flexGrow={1} />
+      {mark && (
+        <Text
+          font={look.font}
+          size={look.type.body}
+          color={mark === "check" ? look.color.accent : look.color.quiet}
+          interactive={false}
+          transition={{ color: look.motion.theme }}
+        >
+          {mark === "check" ? "✓" : "›"}
+        </Text>
+      )}
+    </Box>
+  );
+}
+
+/** A compact contextual menu card used by the dock and app grid. */
+export function ContextMenu({
+  x,
+  y,
+  width,
+  rows,
+  origin = 1,
+}: {
+  x: number;
+  y: number;
+  width: number;
+  rows: readonly ContextMenuRowSpec[];
+  origin?: number;
+}) {
+  const look = useLook();
+  return (
+    <Card
+      variant="popup"
+      x={x}
+      y={y}
+      width={width}
+      height={contextMenuHeight(look, rows.length)}
+      padding={look.space.sm}
+      border={cardBorder(look, "popup")}
+      transform={scale(1)}
+      originX={0.5}
+      originY={origin}
+      initial={{ opacity: 0, transform: scale(0.97) }}
+      exit={{ opacity: 0, transform: scale(0.97), transition: look.motion.popupOut }}
+      transition={{ default: look.motion.popupIn, fill: look.motion.theme, border: look.motion.theme }}
+      onPointerDown={(event: StagePointerEvent) => event.stopPropagation()}
+    >
+      {rows.map((row) => (
+        <ContextMenuRow key={row.label} {...row} />
+      ))}
+    </Card>
   );
 }
 
@@ -636,7 +970,7 @@ export function Slider({ value, onChange, width, max = 1, step = 0.05, off = fal
   const height = size.sliderHeight;
   const knob = size.sliderKnob;
   const track = size.sliderTrack;
-  const device = useOutputs()[0]?.scale ?? 1;
+  const device = look.scale;
   const whole = (length: number) => Math.round(length * device) / device;
   const span = Math.max((width ?? laidWidth) - knob, 0);
   const fraction = Math.min(Math.max(value / (max || 1), 0), 1);
@@ -655,14 +989,23 @@ export function Slider({ value, onChange, width, max = 1, step = 0.05, off = fal
       opacity={disabled ? 0.45 : 1}
       onLayout={width === undefined ? (box: LayoutBox) => setLaidWidth(box.width) : undefined}
     >
-      <Rect position="absolute" x={knob / 2} y={trackTop} width={span} height={track} radius={track / 2} fill={color.fillSelected} />
+      <Rect
+        position="absolute"
+        x={knob / 2}
+        y={trackTop}
+        width={span}
+        height={track}
+        radius={look.radius > 0 ? track / 2 : 0}
+        fill={color.track}
+        transition={{ fill: look.motion.theme }}
+      />
       <Rect
         position="absolute"
         x={knob / 2}
         y={trackTop}
         width={at}
         height={track}
-        radius={track / 2}
+        radius={look.radius > 0 ? track / 2 : 0}
         fill={color.text}
         opacity={off ? 0.35 : 1}
         transition={{ default: motion, fill: look.motion.theme, opacity: look.motion.control }}
@@ -729,7 +1072,8 @@ export function Keycap({ children, color: ink }: { children: string; color?: str
       justifyContent="center"
       radius={innerRadius(look)}
       fill={color.fill}
-      border={{ width: 1, color: alpha(color.text, 0.25) }}
+      border={{ width: 1, color: color.line }}
+      transition={{ fill: look.motion.theme, border: look.motion.theme }}
     >
       <Label role="caption" tone="dim" color={ink} weight={600}>
         {children}
@@ -813,4 +1157,42 @@ export function KitTheme({ children }: { children: ReactNode }) {
   const look = useLook();
   const theme = useMemo(() => kitTheme(look), [look]);
   return <ThemeProvider theme={theme}>{children}</ThemeProvider>;
+}
+
+/**
+ * Fades clipped scrollable content smoothly at top/bottom edges when more lies beyond.
+ */
+export const edgeFade = effectShader({
+  uniforms: { top: 1, bottom: 1 },
+  reads: { local: true },
+  gate: ["top", "bottom"],
+  source: `vec4 effect(vec2 position) {
+  float above = top > 0.0 ? smoothstep(0.0, top, position.y) : 1.0;
+  float below = bottom > 0.0 ? smoothstep(0.0, bottom, size.y - position.y) : 1.0;
+  return content(position) * above * below;
+}`,
+});
+
+/**
+ * Returns ScrollView `onScroll` + `shaders` props to fade overflowing edges cleanly.
+ */
+export function useEdgeFade(content: number, view: number) {
+  const look = useLook();
+  const [offset, setOffset] = useState(0);
+  const most = Math.max(0, content - view);
+  const reach = look.px(20);
+  const [above, below] = [Math.min(offset, most) > 0.5, Math.min(offset, most) < most - 0.5];
+  return {
+    onScroll: (at: number) => {
+      if (at > 0.5 !== above || at < most - 0.5 !== below) setOffset(at);
+    },
+    shaders: [
+      {
+        id: "edges",
+        shader: edgeFade,
+        uniforms: { top: above ? reach : 0, bottom: below ? reach : 0 },
+        transition: look.motion.quick,
+      },
+    ],
+  };
 }

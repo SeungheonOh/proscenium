@@ -12,7 +12,18 @@ const time = new Source(new Date(), (source) => {
   return () => clearTimeout(timer);
 });
 
-/** The current time, updated at the start of every minute. */
-export function useTime(): Date {
-  return useSyncExternalStore(time.subscribe, time.read);
+const secondTime = new Source(new Date(), (source) => {
+  let timer: NodeJS.Timeout;
+  const tick = () => {
+    source.set(new Date());
+    timer = setTimeout(tick, 1000 - (Date.now() % 1000) + 20);
+  };
+  tick();
+  return () => clearTimeout(timer);
+});
+
+/** The current time, updated every second when SECONDS is true, or at the start of every minute. */
+export function useTime(seconds = false): Date {
+  const source = seconds ? secondTime : time;
+  return useSyncExternalStore(source.subscribe, source.read);
 }

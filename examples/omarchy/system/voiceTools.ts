@@ -23,6 +23,28 @@ import { setDisplayBrightness, setOutputMuted, setOutputVolume, useOutputVolume 
 import { openTerminal } from "../terminal.js";
 import { themes } from "../themes.js";
 
+export type VoiceUiKind = "math" | "markdown" | "code" | "html";
+
+export interface VoiceUiCard {
+  id: number;
+  kind: VoiceUiKind;
+  title?: string;
+  content: string;
+  caption?: string;
+  language?: string;
+  at: number;
+}
+
+export interface VoiceUiPushInput {
+  kind?: VoiceUiKind;
+  content?: string;
+  title?: string;
+  caption?: string;
+  language?: string;
+  mode?: "replace" | "append";
+  clear?: boolean;
+}
+
 export interface VoiceDeskBridge {
   session: SessionValue;
   meta: MetaContextValue;
@@ -31,6 +53,7 @@ export interface VoiceDeskBridge {
   volumePercent: number | null;
   volumeMuted: boolean;
   onAction: (label: string, point?: { x: number; y: number }) => void;
+  onPushUi?: (input: VoiceUiPushInput) => { ok: boolean; count: number; id?: number };
   onCloseAssistant: () => void;
 }
 
@@ -455,6 +478,23 @@ export const voiceToolDeclarations = [
     },
   },
   {
+    name: "push_ui",
+    description:
+      "Render rich visual UI inside the voice transcript card — LaTeX math expressions (kind: 'math'), Markdown with inline $...$ and block $$...$$ LaTeX / tables / Mermaid diagrams (kind: 'markdown'), code snippets (kind: 'code'), or sanitized HTML/SVG widgets (kind: 'html'). Set clear: true to dismiss.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        kind: { type: "STRING", description: "Visual kind: math | markdown | code | html" },
+        content: { type: "STRING", description: "LaTeX formula, Markdown (with $...$/$$...$$ math or ```mermaid), code, or HTML/SVG" },
+        title: { type: "STRING", description: "Optional short title shown in card header" },
+        caption: { type: "STRING", description: "Optional caption shown below the visual" },
+        language: { type: "STRING", description: "Optional code language when kind is 'code'" },
+        mode: { type: "STRING", description: "replace (default) or append" },
+        clear: { type: "BOOLEAN", description: "Set true to clear all rich UI cards" },
+      },
+    },
+  },
+  {
     name: "close_voice_assistant",
     description: "Close and disconnect the voice assistant when the user says goodbye or asks to turn voice mode off.",
     parameters: {
@@ -469,6 +509,7 @@ export interface ToolExecContext {
   startWorkerTask?: (goal: string, opts?: { context?: string; newSession?: boolean }) => Record<string, unknown>;
   getWorkerStatus?: () => Record<string, unknown>;
   cancelWorkerTask?: () => Record<string, unknown>;
+  pushUi?: (input: VoiceUiPushInput) => { ok: boolean; count: number; id?: number };
 }
 
 function runBash(command: string, timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
@@ -796,6 +837,30 @@ export async function executeVoiceTool(
       if (!ctx.cancelWorkerTask) return { ok: false, error: "Background agent worker is unavailable." };
       d.onAction("Cancelled agent task");
       return ctx.cancelWorkerTask();
+    }
+
+    case "push_ui": {
+      const clear = Boolean(args.clear);
+      const rawKind = typeof args.kind === "string" ? args.kind.trim().toLowerCase() : "markdown";
+      const kind: VoiceUiKind =
+        rawKind === "math" || rawKind === "markdown" || rawKind === "code" || rawKind === "html"
+          ? rawKind
+          : "markdown";
+      const pushFn = ctx.pushUi ?? d.onPushUi;
+      if (!pushFn) return { ok: false, error: "Voice transcript UI bridge is unavailable." };
+      const res = pushFn({
+        kind,
+        content: typeof args.content === "string" ? args.content : undefined,
+        title: typeof args.title === "string" ? args.title : undefined,
+        caption: typeof args.caption === "string" ? args.caption : undefined,
+        language: typeof args.language === "string" ? args.language : undefined,
+        mode: args.mode === "append" ? "append" : "replace",
+        clear,
+      });
+      if (res.ok) {
+        d.onAction(clear ? "Cleared visual card" : kind === "math" ? "Rendered math" : "Updated transcript UI");
+      }
+      return res;
     }
 
     case "close_voice_assistant": {

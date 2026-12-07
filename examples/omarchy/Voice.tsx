@@ -20,6 +20,7 @@ import {
   tween,
   useKeyboardGrab,
   useOutputs,
+  Web,
   type StageKeyEvent,
   type StagePointerEvent,
 } from "proscenium";
@@ -32,11 +33,13 @@ import { useSession } from "./session.js";
 import { alpha, mouseButton, useLook, type Look } from "./style.js";
 import {
   cancelVoiceWorker,
+  clearVoiceUi,
   closeVoice,
   cycleVoiceName,
   dismissVoiceWorker,
   loadGeminiApiKey,
   openVoiceKeyEditor,
+  pushVoiceUi,
   recordVoiceAction,
   retryVoiceConnection,
   saveGeminiApiKey,
@@ -51,6 +54,8 @@ import {
 } from "./system/voice.js";
 import { registerVoiceDesk, voiceDeskOutputSync } from "./system/voiceTools.js";
 import { Button, Card, cardBorderWidth, cardInnerSize, controlPaint, Divider, Icon, IconButton, innerRadius, Label } from "./ui.js";
+import richCardPage from "./voice/richCard.tsx?url";
+import type { RichCardTheme } from "./voice/richCard.js";
 import { voiceAuraShader, voiceOrbShader, voicePalette } from "./voice/shaders.js";
 
 type StateVec = readonly [number, number, number, number]; // [listening, thinking, speaking, acting]
@@ -147,6 +152,7 @@ function VoiceDeskSync() {
         return bridgeRef.current.volume?.muted ?? false;
       },
       onAction: (label, point) => recordVoiceAction(label, point),
+      onPushUi: (input) => pushVoiceUi(input),
       onCloseAssistant: () => closeVoice(),
     });
     return () => registerVoiceDesk(null);
@@ -367,15 +373,52 @@ function ApiKeyCard({
   );
 }
 
-/** Native Omarchy frosted caption & action card rendered above the voice loop when active content exists. */
+/** Manages clipboard copy with a short visual confirmation pulse. */
+function useCopyFlash(resetKey: unknown) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setCopied(false);
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, [resetKey]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const copyText = (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    void copyData("text/plain;charset=utf-8", new TextEncoder().encode(clean));
+    setCopied(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      setCopied(false);
+    }, 1600);
+  };
+
+  return { copied, copyText };
+}
+
+/** Native Omarchy frosted caption & rich visual card rendered above the voice loop when active content exists. */
 function SpokenHud({
   voice,
   width,
+  outputHeight,
   accentDot,
   actionBadge,
 }: {
   voice: VoiceState;
   width: number;
+  outputHeight: number;
   accentDot: string;
   actionBadge: string | null;
 }) {
@@ -385,9 +428,44 @@ function SpokenHud({
   const borderWidth = cardBorderWidth("popup");
   const textWidth = cardInnerSize(look, "popup", width, 0, pad).width;
   const statusText = statusLabel(voice);
+  const hasRichUi = voice.uiCards.length > 0;
+  const maxRichHeight = Math.min(look.px(340), Math.max(look.px(160), Math.round(outputHeight * 0.44)));
+  const [richHeight, setRichHeight] = useState(() => look.px(96));
+  const clampedRichHeight = Math.min(maxRichHeight, Math.max(look.px(48), richHeight));
+  const firstCardId = voice.uiCards[0]?.id ?? 0;
+  const { copied: copiedUi, copyText: copyUi } = useCopyFlash(firstCardId);
+
+  const richTheme: RichCardTheme = useMemo(
+    () => ({
+      mode: look.palette.mode === "dark" ? "dark" : "light",
+      text: color.text,
+      bright: color.bright,
+      dim: color.dim,
+      faint: color.faint,
+      accent: color.accent,
+      border: alpha(color.text, 0.14),
+      surface: alpha(color.text, 0.04),
+      codeBg: alpha(color.background, 0.55),
+      font: look.font,
+    }),
+    [look.palette.mode, color.text, color.bright, color.dim, color.faint, color.accent, color.background, look.font],
+  );
+
+  const firstCard = voice.uiCards[0];
+  const richKind = firstCard?.kind ?? "markdown";
+  const richIcon = richKind === "math" ? "calculator" : richKind === "html" ? "window" : "fileDoc";
+  const richTitle =
+    voice.uiCards.length === 1 && firstCard?.title
+      ? firstCard.title
+      : richKind === "math"
+        ? "Math"
+        : richKind === "code"
+          ? "Code"
+          : "Visual";
+
+  const hasTranscriptAbove = voice.error !== null || voice.userTranscript !== "" || voice.assistantTranscript !== "";
   const showHeader =
     voice.error !== null ||
-    Boolean(voice.worker?.running) ||
     actionBadge !== null ||
     voice.phase === "connecting" ||
     voice.phase === "thinking";
@@ -409,6 +487,7 @@ function SpokenHud({
         fill: look.motion.theme,
       }}
       onPointerDown={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
     >
       {showHeader && (
         <Box width={textWidth} flexDirection="row" alignItems="center" gap={look.space.sm}>
@@ -452,9 +531,6 @@ function SpokenHud({
               </Label>
             </Box>
           )}
-          {voice.worker?.running && voice.phase !== "error" && (
-            <IconButton icon="close" variant="ghost" size="sm" danger onPress={cancelVoiceWorker} />
-          )}
           {voice.phase === "error" && (
             <Box flexDirection="row" alignItems="center" gap={look.space.xs}>
               <Button label="Key" onPress={() => openVoiceKeyEditor(true)} />
@@ -485,6 +561,53 @@ function SpokenHud({
           )}
         </>
       )}
+
+      {hasRichUi && (
+        <>
+          {hasTranscriptAbove && <Divider margin={look.px(2)} />}
+          <Box width={textWidth} flexDirection="row" alignItems="center" gap={look.space.xs}>
+            <Icon icon={richIcon} size={12} color={color.accent} />
+            <Label role="caption" tone="accent" weight={600} maxLines={1} flexShrink={1}>
+              {richTitle}
+            </Label>
+            <Box flexGrow={1} />
+            <IconButton
+              icon={copiedUi ? "check" : "copy"}
+              variant="ghost"
+              size="sm"
+              tone={copiedUi ? "accent" : "text"}
+              onPress={() => copyUi(voice.uiCards.map((c) => c.content).join("\n\n"))}
+            />
+            <IconButton icon="close" variant="ghost" size="sm" onPress={clearVoiceUi} />
+          </Box>
+          <Box
+            width={textWidth}
+            padding={look.px(6)}
+            radius={innerRadius(look)}
+            fill={alpha(color.text, 0.035)}
+            border={{ width: 1, color: alpha(color.accent, 0.16) }}
+            clip
+          >
+            <Web
+              src={richCardPage}
+              props={{ cards: voice.uiCards, theme: richTheme }}
+              width={Math.max(120, textWidth - look.px(12))}
+              height={clampedRichHeight}
+              radius={Math.max(2, innerRadius(look) - look.px(2))}
+              focusable={false}
+              interactive
+              transition={{ height: look.motion.resize }}
+              onMessage={(name, val) => {
+                if (name === "resize" && typeof val === "number" && Number.isFinite(val) && val > 0) {
+                  setRichHeight(Math.ceil(val));
+                }
+              }}
+            />
+          </Box>
+        </>
+      )}
+
+      {voice.worker && <AgentStrip worker={voice.worker} width={textWidth} outputHeight={outputHeight} />}
     </Card>
   );
 }
@@ -497,26 +620,23 @@ function formatElapsed(ms: number): string {
 }
 
 /**
- * Native Omarchy bottom-right live output & progress viewer showing the autonomous
- * background worker's model, goal, live step timeline with command outputs, elapsed
- * time, copy action, expand/collapse controls, and full scrollable final response.
+ * Slim single-line inline background-agent status strip embedded inside SpokenHud:
+ * shows the live tool call at a glance with an optional click-to-expand drawer.
  */
-function AgentActivityCard({
+function AgentStrip({
   worker,
-  outputWidth,
+  width,
   outputHeight,
 }: {
   worker: WorkerSnapshot;
-  outputWidth: number;
+  width: number;
   outputHeight: number;
 }) {
   const look = useLook();
   const { color } = look;
-  const [collapsed, setCollapsed] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copyText } = useCopyFlash(worker.id);
   const [now, setNow] = useState(() => Date.now());
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setNow(Date.now());
@@ -524,32 +644,6 @@ function AgentActivityCard({
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [worker.id, worker.running]);
-
-  useEffect(() => {
-    setCopied(false);
-    if (copyTimerRef.current) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-  }, [worker.id]);
-
-  useEffect(
-    () => () => {
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    },
-    [],
-  );
-
-  const margin = look.size.edgeMargin;
-  const targetWidth = expanded ? look.px(540) : look.px(368);
-  const minWidth = expanded ? look.px(320) : look.px(260);
-  const cardWidth = Math.min(targetWidth, Math.max(minWidth, outputWidth - 2 * margin));
-  const pad = look.px(12);
-  const borderWidth = cardBorderWidth("popup");
-  const innerWidth = cardInnerSize(look, "popup", cardWidth, 0, pad).width;
-  const scrollMaxHeight = expanded
-    ? Math.min(look.px(500), Math.max(look.px(260), Math.round(outputHeight * 0.7)))
-    : Math.min(look.px(300), Math.max(look.px(160), Math.round(outputHeight * 0.42)));
 
   const statusTone =
     worker.status === "error"
@@ -559,266 +653,162 @@ function AgentActivityCard({
         : worker.status === "done"
           ? color.accent
           : color.dim;
-  const borderColor = worker.status === "error" ? color.red : worker.running ? color.green : color.popupBorder;
-  const statusWord =
-    worker.running
-      ? "Working"
-      : worker.status === "done"
-        ? "Done"
-        : worker.status === "error"
-          ? "Failed"
-          : "Cancelled";
+  const rowIcon =
+    worker.status === "error"
+      ? "alert"
+      : worker.running
+        ? "bolt"
+        : worker.status === "done"
+          ? "check"
+          : "close";
 
-  const elapsed = formatElapsed((worker.finishedAt ?? now) - worker.startedAt);
+  const latestStep = [...worker.steps].reverse().find((s) => s.state === "active") ?? worker.steps[worker.steps.length - 1];
+  const stepText = latestStep ? (latestStep.detail ? `${latestStep.label} · ${latestStep.detail}` : latestStep.label) : worker.step;
+  const flatOut = worker.output.replace(/\s+/g, " ").trim();
+  const summaryText =
+    worker.status === "error"
+      ? worker.error || worker.step || "Agent failed"
+      : worker.running
+        ? stepText
+        : flatOut
+          ? `Done · ${flatOut}`
+          : latestStep
+            ? `${worker.status === "done" ? "Done" : "Cancelled"} · ${latestStep.label}`
+            : worker.step;
+
   const hasOutput = worker.output !== "" || worker.error !== null;
-  const outputBody = worker.error ?? worker.output;
-
-  const copyOutput = () => {
-    const text = [worker.error, worker.output].filter(Boolean).join("\n\n").trim();
-    if (!text) return;
-    void copyData("text/plain;charset=utf-8", new TextEncoder().encode(text));
-    setCopied(true);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopied(false);
-    }, 1600);
-  };
+  const hasDrawer = hasOutput || worker.steps.length > 0;
+  const innerWidth = Math.max(120, width - look.px(16) - 2);
+  const elapsed = formatElapsed((worker.finishedAt ?? now) - worker.startedAt);
+  const drawerMaxHeight = Math.min(look.px(220), Math.max(look.px(120), Math.round(outputHeight * 0.3)));
 
   return (
     <Box
-      position="absolute"
-      x={0}
-      y={0}
-      width={outputWidth}
-      height={outputHeight}
-      interactive={false}
-      alignItems="flex-end"
-      justifyContent="flex-end"
-      paddingRight={margin}
-      paddingBottom={margin}
+      width={width}
+      paddingX={look.px(8)}
+      paddingY={look.px(5)}
+      radius={innerRadius(look)}
+      fill={alpha(statusTone, worker.running ? 0.08 : 0.05)}
+      border={{ width: 1, color: alpha(statusTone, worker.running ? 0.28 : 0.16) }}
+      flexDirection="column"
+      gap={look.px(6)}
+      transition={{ default: look.motion.resize, border: look.motion.control, fill: look.motion.control }}
     >
-      <Card
-        variant="popup"
-        width={cardWidth}
-        padding={borderWidth + pad}
-        gap={look.space.xs}
-        border={{ width: borderWidth, color: borderColor }}
-        initial={look.reduced ? undefined : { opacity: 0, transform: [translate(look.px(14), 0), scale(0.97)] }}
-        exit={look.reduced ? undefined : { opacity: 0, transform: [translate(look.px(10), 0), scale(0.98)], transition: look.motion.popupOut }}
-        transition={{
-          default: look.motion.resize,
-          opacity: look.motion.popupIn,
-          transform: look.motion.popupIn,
-          border: look.motion.control,
-          fill: look.motion.theme,
-        }}
-        onPointerDown={(e) => e.stopPropagation()}
-        onWheel={(e) => e.stopPropagation()}
-      >
-        {/* Header: status dot + Agent title + status + timer + copy/expand/collapse/close */}
-        <Box width={innerWidth} flexDirection="row" alignItems="center" gap={look.space.xs}>
-          <Rect
-            width={look.px(7)}
-            height={look.px(7)}
-            radius={999}
-            fill={statusTone}
-            flexShrink={0}
-            transition={{ fill: look.motion.control }}
-          />
-          <Label role="caption" tone="bright" weight={700}>
-            Agent
+      <Box width={innerWidth} flexDirection="row" alignItems="center" gap={look.space.xs}>
+        <Pressable
+          cursor={hasDrawer ? "pointer" : undefined}
+          onPress={hasDrawer ? () => setExpanded((v) => !v) : undefined}
+          flexGrow={1}
+          flexShrink={1}
+          minWidth={0}
+          flexDirection="row"
+          alignItems="center"
+          gap={look.space.xs}
+          clip
+        >
+          <Box flexShrink={0}>
+            <Icon icon={rowIcon} size={11} color={statusTone} />
+          </Box>
+          <Label
+            role="caption"
+            tone={worker.status === "error" ? "red" : "bright"}
+            weight={500}
+            maxLines={1}
+            flexShrink={1}
+            minWidth={0}
+          >
+            {summaryText}
           </Label>
-          <Label role="caption" color={statusTone} weight={600}>
-            {statusWord}
-          </Label>
-          <Box flexGrow={1} />
-          <Label role="caption" tone="dim" marginRight={look.px(2)}>
-            {elapsed}
-          </Label>
-          {hasOutput && (
-            <IconButton
-              icon={copied ? "check" : "copy"}
-              variant="ghost"
-              size="sm"
-              tone={copied ? "accent" : "text"}
-              onPress={copyOutput}
-            />
-          )}
+        </Pressable>
+
+        <Label role="caption" tone="faint" flexShrink={0} marginLeft={look.px(2)}>
+          {elapsed}
+        </Label>
+        {hasDrawer && (
           <IconButton
-            icon="window"
+            icon={expanded ? "chevronUp" : "chevronDown"}
             variant="ghost"
             size="sm"
-            active={expanded}
-            onPress={() => {
-              setCollapsed(false);
-              setExpanded((v) => !v);
-            }}
+            onPress={() => setExpanded((v) => !v)}
           />
-          <IconButton
-            icon={collapsed ? "chevronUp" : "chevronDown"}
-            variant="ghost"
-            size="sm"
-            onPress={() => setCollapsed((v) => !v)}
-          />
-          <IconButton
-            icon="close"
-            variant="ghost"
-            size="sm"
-            danger
-            onPress={() => (worker.running ? cancelVoiceWorker() : dismissVoiceWorker())}
-          />
-        </Box>
-
-        {!collapsed && (
-          <>
-            {worker.model !== "" && (
-              <Label role="caption" tone="faint" width={innerWidth} maxLines={1}>
-                {worker.model}
-              </Label>
-            )}
-
-            {expanded ? (
-              <Text font={look.font} size={look.type.small} weight={500} color={color.bright} width={innerWidth}>
-                {worker.goal}
-              </Text>
-            ) : (
-              <Label role="small" tone="bright" weight={500} maxLines={2} width={innerWidth}>
-                {worker.goal}
-              </Label>
-            )}
-
-            {(hasOutput || worker.steps.length > 0 || (worker.running && worker.reasoning !== "")) && (
-              <PanelScroll maxHeight={scrollMaxHeight}>
-                <Box width={innerWidth} flexDirection="column" gap={look.space.xs}>
-                  {hasOutput && (
-                    <Box
-                      width={innerWidth}
-                      padding={look.px(9)}
-                      radius={innerRadius(look)}
-                      fill={alpha(worker.error ? color.red : color.text, worker.error ? 0.1 : 0.05)}
-                      border={{
-                        width: 1,
-                        color: alpha(worker.error ? color.red : color.accent, worker.error ? 0.35 : 0.16),
-                      }}
-                      flexDirection="column"
-                      gap={look.px(4)}
-                    >
-                      <Box width={innerWidth - look.px(18)} flexDirection="row" alignItems="center">
-                        <Label role="caption" tone={worker.error ? "red" : "accent"} weight={600}>
-                          {worker.error ? "Error" : "Output"}
-                        </Label>
-                        <Box flexGrow={1} />
-                        {worker.running && (
-                          <Label role="caption" tone="faint">
-                            Live
-                          </Label>
-                        )}
-                      </Box>
-                      <Text
-                        font={look.font}
-                        size={look.type.small}
-                        color={worker.error ? color.red : color.bright}
-                        width={Math.max(80, innerWidth - look.px(18))}
-                      >
-                        {outputBody}
-                      </Text>
-                      {worker.error && worker.output !== "" && worker.output !== worker.error && (
-                        <Text
-                          font={look.font}
-                          size={look.type.small}
-                          color={color.text}
-                          width={Math.max(80, innerWidth - look.px(18))}
-                        >
-                          {worker.output}
-                        </Text>
-                      )}
-                    </Box>
-                  )}
-
-                  {worker.steps.length > 0 && (
-                    <>
-                      <Divider margin={look.px(3)} />
-                      <Label role="caption" tone="faint" width={innerWidth}>
-                        {`Activity (${worker.steps.length})`}
-                      </Label>
-                      <Box width={innerWidth} flexDirection="column" gap={look.px(5)}>
-                        {worker.steps.map((step) => {
-                          const icon = step.state === "done" ? "check" : step.state === "error" ? "alert" : "bolt";
-                          const iconColor =
-                            step.state === "done" ? color.green : step.state === "error" ? color.red : color.accent;
-                          const bodyWidth = Math.max(80, innerWidth - look.px(15) - look.space.sm);
-                          return (
-                            <Box
-                              key={step.id}
-                              width={innerWidth}
-                              flexDirection="row"
-                              alignItems="flex-start"
-                              gap={look.space.sm}
-                            >
-                              <Box paddingTop={look.px(2)} flexShrink={0}>
-                                <Icon icon={icon} size={11} color={iconColor} />
-                              </Box>
-                              <Box width={bodyWidth} flexDirection="column" gap={look.px(2)}>
-                                <Label
-                                  role="caption"
-                                  tone={step.state === "active" ? "bright" : "dim"}
-                                  weight={step.state === "active" ? 600 : 400}
-                                  maxLines={1}
-                                  width={bodyWidth}
-                                >
-                                  {step.label}
-                                </Label>
-                                {step.detail !== "" && (
-                                  <Label role="caption" tone="faint" maxLines={1} width={bodyWidth}>
-                                    {step.detail}
-                                  </Label>
-                                )}
-                                {step.output !== undefined && step.output !== "" && (
-                                  <Box
-                                    width={bodyWidth}
-                                    paddingX={look.px(6)}
-                                    paddingY={look.px(3)}
-                                    radius={look.px(4)}
-                                    fill={alpha(color.text, 0.035)}
-                                  >
-                                    <Label
-                                      role="caption"
-                                      tone="faint"
-                                      maxLines={expanded ? 6 : 2}
-                                      width={Math.max(60, bodyWidth - look.px(12))}
-                                    >
-                                      {step.output}
-                                    </Label>
-                                  </Box>
-                                )}
-                              </Box>
-                            </Box>
-                          );
-                        })}
-                      </Box>
-                    </>
-                  )}
-
-                  {worker.running && worker.steps.length === 0 && worker.output === "" && worker.reasoning !== "" && (
-                    <Box
-                      width={innerWidth}
-                      paddingX={look.px(6)}
-                      paddingY={look.px(4)}
-                      radius={look.px(4)}
-                      fill={alpha(color.text, 0.03)}
-                    >
-                      <Label role="caption" tone="faint" maxLines={3} width={Math.max(80, innerWidth - look.px(12))}>
-                        {worker.reasoning}
-                      </Label>
-                    </Box>
-                  )}
-                </Box>
-              </PanelScroll>
-            )}
-          </>
         )}
-      </Card>
+        <IconButton
+          icon="close"
+          variant="ghost"
+          size="sm"
+          danger={worker.running}
+          onPress={() => (worker.running ? cancelVoiceWorker() : dismissVoiceWorker())}
+        />
+      </Box>
+
+      {expanded && hasDrawer && (
+        <>
+          <Divider margin={look.px(1)} />
+          <Box width={innerWidth} flexDirection="row" alignItems="center" gap={look.space.xs}>
+            <Label role="caption" tone="faint" maxLines={1} flexShrink={1}>
+              {worker.model || "Agent"}
+            </Label>
+            <Box flexGrow={1} />
+            {hasOutput && (
+              <IconButton
+                icon={copied ? "check" : "copy"}
+                variant="ghost"
+                size="sm"
+                tone={copied ? "accent" : "text"}
+                onPress={() => copyText([worker.error, worker.output].filter(Boolean).join("\n\n"))}
+              />
+            )}
+          </Box>
+
+          <PanelScroll maxHeight={drawerMaxHeight}>
+            <Box width={innerWidth} flexDirection="column" gap={look.space.xs}>
+              {hasOutput && (
+                <Text
+                  font={look.font}
+                  size={look.type.small}
+                  color={worker.error ? color.red : color.bright}
+                  width={innerWidth}
+                >
+                  {worker.error ?? worker.output}
+                </Text>
+              )}
+
+              {worker.steps.length > 0 && (
+                <Box width={innerWidth} flexDirection="column" gap={look.px(4)}>
+                  {worker.steps.map((step) => {
+                    const icon = step.state === "done" ? "check" : step.state === "error" ? "alert" : "bolt";
+                    const iconColor = step.state === "done" ? color.green : step.state === "error" ? color.red : color.accent;
+                    const bodyWidth = Math.max(80, innerWidth - look.px(15) - look.space.xs);
+                    return (
+                      <Box key={step.id} width={innerWidth} flexDirection="row" alignItems="flex-start" gap={look.space.xs}>
+                        <Box paddingTop={look.px(2)} flexShrink={0}>
+                          <Icon icon={icon} size={10} color={iconColor} />
+                        </Box>
+                        <Box width={bodyWidth} flexDirection="column" gap={look.px(1)}>
+                          <Label
+                            role="caption"
+                            tone={step.state === "active" ? "bright" : "dim"}
+                            weight={step.state === "active" ? 600 : 400}
+                            maxLines={1}
+                            width={bodyWidth}
+                          >
+                            {step.detail ? `${step.label} · ${step.detail}` : step.label}
+                          </Label>
+                          {step.output !== undefined && step.output !== "" && (
+                            <Label role="caption" tone="faint" maxLines={2} width={bodyWidth}>
+                              {step.output}
+                            </Label>
+                          )}
+                        </Box>
+                      </Box>
+                    );
+                  })}
+                </Box>
+              )}
+            </Box>
+          </PanelScroll>
+        </>
+      )}
     </Box>
   );
 }
@@ -981,14 +971,18 @@ export function Voice() {
     : [output.width / 2, output.height - look.px(100)];
 
   const orbSize = look.px(148);
-  const hudWidth = Math.min(look.px(440), Math.max(look.px(260), output.width - look.px(64)));
+  const hasRichUi = voice.uiCards.length > 0;
+  const maxHudWidth = hasRichUi ? look.px(540) : look.px(440);
+  const hudWidth = Math.min(maxHudWidth, Math.max(look.px(260), output.width - look.px(64)));
   const showKeyCard = voice.open && (voice.editingKey || voice.phase === "needs_key");
   const actionBadge = voice.activeTool ?? (!staleActionExpired ? (voice.recentActions[0]?.label ?? null) : null);
   const showHud =
     voice.open &&
     revealed &&
     !showKeyCard &&
-    (voice.error !== null ||
+    (hasRichUi ||
+      Boolean(voice.worker) ||
+      voice.error !== null ||
       actionBadge !== null ||
       voice.userTranscript !== "" ||
       voice.assistantTranscript !== "" ||
@@ -1098,7 +1092,15 @@ export function Voice() {
                 />
               )}
 
-              {showHud && <SpokenHud voice={voice} width={hudWidth} accentDot={accentDot} actionBadge={actionBadge} />}
+              {showHud && (
+                <SpokenHud
+                  voice={voice}
+                  width={hudWidth}
+                  outputHeight={out.height}
+                  accentDot={accentDot}
+                  actionBadge={actionBadge}
+                />
+              )}
 
               <Box
                 width={orbSize}
@@ -1143,10 +1145,6 @@ export function Voice() {
             </Box>
           )}
 
-          {/* 3. Bottom-right autonomous worker progress panel */}
-          {out.name === output.name && voice.worker && revealed && (
-            <AgentActivityCard worker={voice.worker} outputWidth={out.width} outputHeight={out.height} />
-          )}
         </Screen>
       ))}
     </>

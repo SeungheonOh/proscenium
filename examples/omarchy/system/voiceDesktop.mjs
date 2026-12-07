@@ -85,9 +85,26 @@ function toRequest(cmd, args) {
         name: "clipboard",
         args: { action: args[0] || "read", ...(args.length > 1 ? { text: args.slice(1).join(" ") } : {}) },
       };
+    case "math":
+      return {
+        name: "push_ui",
+        args: {
+          kind: "math",
+          content: args[0] ?? "",
+          ...(args.length > 1 ? { title: args.slice(1).join(" ") } : {}),
+        },
+      };
+    case "ui": {
+      if (args[0] === "clear") {
+        return { name: "push_ui", args: { clear: true } };
+      }
+      const raw = args.join(" ").trim();
+      const parsed = raw ? JSON.parse(raw) : {};
+      return { name: "push_ui", args: parsed };
+    }
     default:
       throw new Error(
-        `Unknown subcommand "${cmd ?? ""}". Use: open-url | screenshot | click | move | drag | scroll | type | keys | launch | window | workspace | system | clipboard`,
+        `Unknown subcommand "${cmd ?? ""}". Use: open-url | screenshot | click | move | drag | scroll | type | keys | launch | window | workspace | system | clipboard | math | ui`,
       );
   }
 }

@@ -89,6 +89,8 @@ const desktopSubLabels: Record<string, string> = {
   workspace: "Switching workspace",
   system: "Adjusting system",
   clipboard: "Clipboard",
+  math: "Rendering math",
+  ui: "Updating UI",
 };
 
 function clipDetail(text: string, max = 60): string {
@@ -245,6 +247,8 @@ Use your built-in tools (shell commands, file editing, web search) AND control t
 - \`node ${voiceDesktopPath} workspace <1..10|canvas>\`
 - \`node ${voiceDesktopPath} system '{"volume":50,"brightness":70,"night_light":true,"theme":"tokyo-night"}'\`
 - \`node ${voiceDesktopPath} clipboard <read|write> [text]\`
+- \`node ${voiceDesktopPath} math '<latex>' [title]\` -> renders a crisp KaTeX math formula directly inside the user's transcript UI
+- \`node ${voiceDesktopPath} ui '{"kind":"markdown|math|code|html","title":"...","content":"...","caption":"...","mode":"replace|append"}'\` -> pushes rich Markdown (with \`$...$\` / \`$$...$$\` LaTeX, tables, \`\\\`\\\`\\\`mermaid\` diagrams), code, or SVG/HTML UI into the transcript card (or \`ui clear\` to dismiss)
 
 Give a clear, concrete final answer describing what you did and what you found.
 

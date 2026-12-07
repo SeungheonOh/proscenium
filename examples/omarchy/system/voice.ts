@@ -8,7 +8,14 @@ import { join } from "node:path";
 import { useSyncExternalStore } from "react";
 import { createProcessStore } from "./store.js";
 import { MicStream, SpeakerStream, type Bands, type SpectralFrame } from "./voiceAudio.js";
-import { captureScreenFrame, executeVoiceTool, voiceToolDeclarations } from "./voiceTools.js";
+import {
+  captureScreenFrame,
+  executeVoiceTool,
+  voiceToolDeclarations,
+  type VoiceUiCard,
+  type VoiceUiKind,
+  type VoiceUiPushInput,
+} from "./voiceTools.js";
 import { VoiceWorkerManager, type WorkerSnapshot } from "./voiceWorker.js";
 
 export type VoicePhase =
@@ -32,6 +39,7 @@ export interface VoiceAction {
 }
 
 export type { WorkerSnapshot, WorkerStep } from "./voiceWorker.js";
+export type { VoiceUiCard, VoiceUiKind, VoiceUiPushInput } from "./voiceTools.js";
 
 export interface VoiceState {
   open: boolean;
@@ -46,6 +54,7 @@ export interface VoiceState {
   bands: Bands;
   userTranscript: string;
   assistantTranscript: string;
+  uiCards: readonly VoiceUiCard[];
   activeTool: string | null;
   worker: WorkerSnapshot | null;
   recentActions: readonly VoiceAction[];
@@ -69,6 +78,7 @@ You can handle simple quick actions directly AND delegate any complex multi-step
 Guidelines:
 - Keep spoken answers concise, natural, and clear — you are speaking out loud.
 - Handle quick 1-step requests directly with fast tools (volume/brightness/theme/night light via control_system, switching workspace, launching a single app, managing a window, clipboard, quick shell query).
+- When explaining math equations, derivations, formulas, tables, diagrams, or code snippets, call push_ui (kind: "math" with LaTeX, kind: "markdown" with $...$ / $$...$$ / tables / mermaid fences, or kind: "code") so the user sees crisp rendered visuals right inside the transcript card while listening.
 - For complex, multi-step, coding, file editing, browser/web, research, or tricky multi-step GUI tasks, call run_agent_task with a clear goal. It runs asynchronously in the background—immediately tell the user you've started it so you can stay in conversation, and report the summary once notified.
 - When using direct GUI click/drag tools, call take_screenshot first so you have exact logical screen coordinates from (0, 0) top-left.`;
 
@@ -148,6 +158,7 @@ const voiceStore = createProcessStore<VoiceState>("omarchyVoiceState", {
   bands: [0, 0, 0, 0],
   userTranscript: "",
   assistantTranscript: "",
+  uiCards: [],
   activeTool: null,
   worker: null,
   recentActions: [],
@@ -155,9 +166,12 @@ const voiceStore = createProcessStore<VoiceState>("omarchyVoiceState", {
   error: null,
 });
 
-// Clean up any stale worker field shape after hot reload.
+// Clean up any stale worker / UI card shape after hot reload.
 if (voiceStore.get().worker === undefined) {
   voiceStore.update({ worker: null });
+}
+if (!Array.isArray(voiceStore.get().uiCards)) {
+  voiceStore.update({ uiCards: [] });
 }
 
 export function useVoice(): VoiceState {
@@ -181,6 +195,8 @@ interface VoiceRuntime {
   turnDone: boolean;
   actionSeq: number;
   rippleSeq: number;
+  uiCardSeq?: number;
+  lastWorkerUiTaskId?: number;
   awaitingNewUserTurn: boolean;
   awaitingNewAssistantTurn: boolean;
   sessionGen: number;
@@ -196,6 +212,7 @@ const runtime = ((globalThis as { omarchyVoiceRuntime?: VoiceRuntime }).omarchyV
   turnDone: true,
   actionSeq: 0,
   rippleSeq: 0,
+  uiCardSeq: 0,
   awaitingNewUserTurn: true,
   awaitingNewAssistantTurn: true,
   sessionGen: 0,
@@ -209,6 +226,57 @@ if (runtime.ultra) {
     // ignore
   }
   runtime.ultra = null;
+}
+
+function stripMathDelimiters(raw: string): string {
+  let s = raw.trim();
+  if (s.startsWith("$$") && s.endsWith("$$") && s.length >= 4) s = s.slice(2, -2).trim();
+  else if (s.startsWith("\\[") && s.endsWith("\\]") && s.length >= 4) s = s.slice(2, -2).trim();
+  return s;
+}
+
+function normalizeLatexDelimiters(text: string): string {
+  return text
+    .replace(/\\\[([\s\S]+?)\\\]/g, (_, inner: string) => `\n$$\n${inner.trim()}\n$$\n`)
+    .replace(/\\\((.+?)\\\)/g, (_, inner: string) => `$${inner.trim()}$`);
+}
+
+export function clearVoiceUi(): void {
+  voiceStore.update({ uiCards: [] });
+}
+
+export function pushVoiceUi(input: VoiceUiPushInput): { ok: boolean; count: number; id?: number } {
+  const cur = voiceStore.get();
+  const cards = Array.isArray(cur.uiCards) ? cur.uiCards : [];
+  if (input.clear) {
+    voiceStore.update({ uiCards: [] });
+    return { ok: true, count: 0 };
+  }
+  const kind: VoiceUiKind =
+    input.kind === "math" || input.kind === "markdown" || input.kind === "code" || input.kind === "html"
+      ? input.kind
+      : "markdown";
+  const rawContent = typeof input.content === "string" ? input.content.trim() : "";
+  const content = kind === "math" ? stripMathDelimiters(rawContent) : rawContent;
+  if (!content) {
+    return { ok: false, count: cards.length };
+  }
+  const id = (runtime.uiCardSeq = (runtime.uiCardSeq ?? 0) + 1);
+  if (cur.worker?.running) {
+    runtime.lastWorkerUiTaskId = cur.worker.id;
+  }
+  const card: VoiceUiCard = {
+    id,
+    kind,
+    ...(input.title?.trim() ? { title: input.title.trim() } : {}),
+    content: content.slice(0, 12000),
+    ...(input.caption?.trim() ? { caption: input.caption.trim() } : {}),
+    ...(input.language?.trim() ? { language: input.language.trim() } : {}),
+    at: Date.now(),
+  };
+  const next = input.mode === "append" ? [...cards, card].slice(-4) : [card];
+  voiceStore.update({ uiCards: next });
+  return { ok: true, count: next.length, id };
 }
 
 export function recordVoiceAction(label: string, point?: { x: number; y: number }): void {
@@ -417,6 +485,20 @@ function connectGeminiLive(): void {
           if (gen !== runtime.sessionGen) return;
           stopWorkerDismissTimer();
           voiceStore.update({ worker: snap });
+          if (
+            snap.status === "done" &&
+            snap.output &&
+            runtime.lastWorkerUiTaskId !== snap.id &&
+            /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])/.test(snap.output)
+          ) {
+            runtime.lastWorkerUiTaskId = snap.id;
+            pushVoiceUi({
+              kind: "markdown",
+              title: snap.goal.slice(0, 48),
+              content: normalizeLatexDelimiters(snap.output),
+              mode: "replace",
+            });
+          }
           if (snap.status === "cancelled" || runtime.ws?.readyState !== WebSocket.OPEN) return;
           const full = snap.output || "Completed with no text output.";
           const summary =
@@ -591,6 +673,7 @@ function connectGeminiLive(): void {
             startWorkerTask: (goal, opts) => ensureWorker().startTask(goal, opts),
             getWorkerStatus: () => (runtime.worker ? runtime.worker.getStatus() : { ok: true, running: false, status: "idle" }),
             cancelWorkerTask: () => (runtime.worker ? runtime.worker.cancelTask() : { ok: true, cancelledTaskId: null }),
+            pushUi: (input) => pushVoiceUi(input),
           });
           responses.push({ id, name, response: { output: result } });
         } catch (err) {
@@ -677,6 +760,7 @@ export function closeVoice(): void {
     activeTool: null,
     userTranscript: "",
     assistantTranscript: "",
+    uiCards: [],
     recentActions: [],
     error: null,
     level: 0,
@@ -759,23 +843,48 @@ export function dismissVoiceWorker(): void {
   voiceStore.update({ worker: null });
 }
 
-// Optional headless screenshot preview hook (OMARCHY_VOICE_DEMO=listening|thinking|speaking|acting|worker|needs_key|demo)
-const demoEnv = process.env.OMARCHY_VOICE_DEMO as (VoicePhase | "worker") | undefined;
+// Optional headless screenshot preview hook (OMARCHY_VOICE_DEMO=listening|thinking|speaking|acting|worker|math|needs_key|demo)
+const demoEnv = process.env.OMARCHY_VOICE_DEMO as (VoicePhase | "worker" | "math") | undefined;
 if (demoEnv) {
   setTimeout(() => {
     if (demoEnv === "needs_key") {
       voiceStore.update({ open: true, phase: "needs_key", editingKey: true, hasKey: false });
+    } else if (demoEnv === "math") {
+      const now = Date.now();
+      startSyntheticDemoWave("speaking");
+      voiceStore.update({
+        userTranscript: "Show me the Gaussian integral and Euler's identity.",
+        assistantTranscript: "Here is the Gaussian integral alongside Euler's identity.",
+        uiCards: [
+          {
+            id: 1,
+            kind: "math",
+            title: "Gaussian Integral",
+            content: String.raw`\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi} \qquad\text{and}\qquad e^{i\pi} + 1 = 0`,
+            caption: "Exact closed-form evaluation in Cartesian & polar coordinates.",
+            at: now - 1000,
+          },
+          {
+            id: 2,
+            kind: "markdown",
+            title: "Key Identities",
+            content:
+              "For a normal distribution with variance $\\sigma^2$:\n\n| Identity | Expression |\n| --- | --- |\n| Standard Normal PDF | $f(x) = \\frac{1}{\\sqrt{2\\pi}\\sigma} e^{-x^2/(2\\sigma^2)}$ |\n| Euler's Formula | $e^{i\\theta} = \\cos\\theta + i\\sin\\theta$ |",
+            at: now,
+          },
+        ],
+      });
     } else if (demoEnv === "worker") {
       const now = Date.now();
       startSyntheticDemoWave("listening");
       voiceStore.update({
         userTranscript: "Open Chrome, go to YouTube, and play an Omarchy video.",
-        assistantTranscript: "Found an Omarchy walkthrough video and opened it in Chrome.",
+        assistantTranscript: "On it — finding an Omarchy video and opening it in Chrome.",
         worker: {
           id: 1,
           goal: "Open Google Chrome, go to YouTube, and play an Omarchy video",
           model: "GPT-6 Luna · Fast",
-          step: "Completed",
+          step: "Opening URL",
           reasoning: "",
           steps: [
             { id: 1, label: "Searching web", detail: "Omarchy youtube video", state: "done", at: now - 8000 },
@@ -791,18 +900,16 @@ if (demoEnv) {
               id: 3,
               label: "Opening URL",
               detail: "youtube.com/watch?v=oXJIPs3X55o chrome",
-              output: "Focused Google Chrome (ws 2) and navigated to youtube.com/watch?v=oXJIPs3X55o",
-              state: "done",
+              state: "active",
               at: now - 2000,
             },
           ],
-          running: false,
-          status: "done",
-          output:
-            "Opened \"Omarchy Linux Setup & Workflow Tour\" in Google Chrome on workspace 2.\n\nPlayback started automatically after focusing the existing browser window.",
+          running: true,
+          status: "running",
+          output: "",
           error: null,
           startedAt: now - 9000,
-          finishedAt: now - 1000,
+          finishedAt: null,
         },
       });
     } else if (demoEnv === "listening" || demoEnv === "thinking" || demoEnv === "speaking" || demoEnv === "acting" || demoEnv === "demo") {

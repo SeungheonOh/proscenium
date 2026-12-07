@@ -40,6 +40,8 @@ double content_raster_scale(double exact, bool changing, double extent);
  */
 enum content_upload_kind {
     CONTENT_RASTER,
+    /* Rows Y to Y + ROWS of a raster, uploaded a slice a frame; the last owns the pixels. */
+    CONTENT_RASTER_ROWS,
     CONTENT_GLYPH,
     CONTENT_DROP_RASTER,
     CONTENT_CLEAR_ATLAS,
@@ -52,8 +54,8 @@ struct content_upload {
     /* The pixels, owned: a raster's in FORMAT, a glyph's premultiplied RGBA. */
     struct media_pixels pixels;
     GLenum format;
-    /* Glyphs: where on which atlas page. */
-    int page, x, y;
+    /* Glyphs: where on which atlas page; raster rows: from where, how many. */
+    int page, x, y, rows;
 };
 
 /* A glyph a text item draws: its place on the atlas, its box in the text's units,
@@ -71,6 +73,8 @@ struct content_glyph {
 
 /* Keep SLOT's raster, if any: its text is shown, if not drawn again. */
 void content_touch_raster(struct server *server, uint64_t slot);
+/* A frame started drawing: the next slice of a large raster goes up behind it. */
+void content_frame_started(struct server *server);
 /* Start preparing a frame: UPLOADS takes what earlier work left (rasters dropped, the atlas
  * starting over), and the frame's time for rasterizing new text starts. */
 void content_frame_begin(struct server *server, struct vec *uploads);

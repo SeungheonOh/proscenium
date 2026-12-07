@@ -540,8 +540,11 @@ struct render_shader {
     struct batch_layout layout;
     struct shaded *batch_program;
     /* Its paint's or effect's program built and linked: what the scene may rely on.
-     * Programs start building on first use, where the drawing happens. */
+     * Programs start building as the shader is defined (render_shader_start), or else on
+     * first use, where the drawing happens. */
     atomic_bool usable;
+    /* PROGRAMS that a draw has asked for: the first ask waits for its build (first_use). */
+    bool asked[2];
 };
 
 struct renderer {
@@ -1046,26 +1049,36 @@ bool render_shader_ready(const struct render_shader *shader) {
 /* A program first used is built while the frame waits: drawn without it, a node would show
  * for a frame as it never should, its content plain or its paint missing (a lock's face
  * over the desktop). Building one costs 1 to 40 ms once per process, a few with the
- * driver's shader cache warm; started at STARTED. */
+ * driver's shader cache warm, mostly spent on the driver's threads from the shader's
+ * definition on (render_shader_start), so little is left by its first use; asked for at
+ * STARTED. */
 static struct shaded *first_use(struct renderer *renderer, const struct shader *shader,
                                 struct shaded *shaded, struct render_report *report,
                                 int64_t started) {
     struct shaded *built = ready(renderer, shader, shaded, report, true);
-    wlr_log(WLR_DEBUG, "a shader program took %.2f ms to build",
+    wlr_log(trace_motion() ? WLR_INFO : WLR_DEBUG,
+            "trace: shader %s's first use waited %.2f ms for its build", shader->id,
             (now_nanoseconds() - started) / 1e6);
     return built;
 }
 
-/* OWNER's paint or effect program once it can run, built on first use; NULL once it failed,
- * as REPORT says. Its batched program builds meanwhile, without waiting. */
+void render_shader_start(struct renderer *renderer, struct render_shader *owner) {
+    if (owner->programs[0]) return;
+    owner->batched = batch_layout_for(renderer, owner->shader, &owner->layout);
+    if (owner->batched) owner->batch_program = start_shaded(owner, owner->shader, false, true);
+    owner->programs[0] = start_shaded(owner, owner->shader, false, false);
+}
+
+/* OWNER's paint or effect program once it can run, built by its first use at the latest;
+ * NULL once it failed, as REPORT says. Its batched program builds meanwhile, without
+ * waiting. */
 static struct shaded *main_program(struct renderer *renderer, struct render_shader *owner,
                                    struct render_report *report) {
     struct shaded *shaded;
-    if (!owner->programs[0]) {
-        owner->batched = batch_layout_for(renderer, owner->shader, &owner->layout);
-        if (owner->batched) owner->batch_program = start_shaded(owner, owner->shader, false, true);
+    if (!owner->asked[0]) {
         int64_t started = now_nanoseconds();
-        owner->programs[0] = start_shaded(owner, owner->shader, false, false);
+        render_shader_start(renderer, owner);
+        owner->asked[0] = true;
         shaded = first_use(renderer, owner->shader, owner->programs[0], report, started);
     } else {
         shaded = ready(renderer, owner->shader, owner->programs[0], report, false);
@@ -1226,6 +1239,7 @@ struct renderer *render_create(void) {
 
 static void destroy_raster(struct render_raster *raster) {
     gl_delete_texture(raster->texture);
+    gl_delete_texture(raster->filling);
     free(raster);
 }
 
@@ -1870,9 +1884,11 @@ static void uv_filter(const double uv[8], int from, int to, double local_length,
 static struct shaded *filter_program(struct renderer *renderer, const struct render_shading *filter,
                                      bool external, struct render_report *report) {
     struct render_shader *shader = filter->shader;
-    if (!shader->programs[external]) {
+    if (!shader->asked[external]) {
         int64_t started = now_nanoseconds();
-        shader->programs[external] = start_shaded(shader, shader->shader, external, false);
+        if (!shader->programs[external])
+            shader->programs[external] = start_shaded(shader, shader->shader, external, false);
+        shader->asked[external] = true;
         return first_use(renderer, shader->shader, shader->programs[external], report, started);
     }
     return ready(renderer, shader->shader, shader->programs[external], report, false);
@@ -2044,6 +2060,34 @@ void render_install_raster(struct renderer *renderer, uint64_t slot, const void 
     } else {
         raster->texture = gl_create_texture(width, height, pixels, format);
     }
+    raster->width = width;
+    raster->height = height;
+}
+
+void render_install_raster_rows(struct renderer *renderer, uint64_t slot, const void *pixels,
+                                int width, int height, int y, int rows, GLenum format) {
+    flush_batch(renderer);
+    struct render_raster *raster = render_slot_raster(renderer, slot);
+    if (!raster) {
+        /* Dropped while it was being filled: the rest has nowhere to go. */
+        if (y > 0) return;
+        raster = xcalloc(1, sizeof(*raster));
+        slot_insert(&renderer->rasters, slot, raster);
+    }
+    if (y == 0) {
+        gl_delete_texture(raster->filling);
+        raster->filling = gl_create_texture(width, height, NULL, format);
+    }
+    if (!raster->filling) return;
+    glBindTexture(GL_TEXTURE_2D, raster->filling);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, width, rows, format, GL_UNSIGNED_BYTE,
+                    (const uint8_t *)pixels + (size_t)y * width * 4);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (y + rows < height) return;
+    gl_delete_texture(raster->texture);
+    raster->texture = raster->filling;
+    raster->filling = 0;
     raster->width = width;
     raster->height = height;
 }

@@ -129,6 +129,10 @@ struct render_shading {
 
 /* Whether SHADER's program is built and ran, so what it draws can be relied on. */
 bool render_shader_ready(const struct render_shader *shader);
+/* Start building SHADER's program, as soon as it is defined: the driver builds it on threads
+ * of its own (KHR_parallel_shader_compile) while frames go on, so its first use need not
+ * wait as long, if at all. On the renderer's thread. */
+void render_shader_start(struct renderer *renderer, struct render_shader *shader);
 
 /* What became of the shader a draw asked for. */
 struct render_report {
@@ -191,6 +195,8 @@ bool render_draw_surface(struct renderer *renderer, const struct render_surface 
 struct render_raster {
     GLuint texture;
     int width, height;
+    /* The texture render_install_raster_rows is filling, taking TEXTURE's place when full. */
+    GLuint filling;
 };
 
 /* The raster SLOT holds, or NULL. */
@@ -199,6 +205,11 @@ struct render_raster *render_slot_raster(struct renderer *renderer, uint64_t slo
  * premultiplied), as SLOT's raster. */
 void render_install_raster(struct renderer *renderer, uint64_t slot, const void *pixels, int width,
                            int height, GLenum format);
+/* Upload ROWS rows of PIXELS from row Y on, PIXELS being as render_install_raster's, into the
+ * texture that becomes SLOT's raster once its last row is in: row 0 starts it, and SLOT's
+ * texture till then, if any, is drawn meanwhile. */
+void render_install_raster_rows(struct renderer *renderer, uint64_t slot, const void *pixels,
+                                int width, int height, int y, int rows, GLenum format);
 /* Delete SLOT's raster, if any. */
 void render_drop_raster(struct renderer *renderer, uint64_t slot);
 /* Delete blur chains, effect targets and mipmaps unused for two seconds before NOW. Rasters

@@ -46,7 +46,7 @@ struct media_job {
     void (*text_done)(void *data, struct media_text_raster raster, const char *error);
     void *data;
     char *path;
-    int size; /* Of a vector image, as media_decode_image_at. */
+    int size, floor; /* As media_decode_image_at. */
     struct media_image *image; /* Owner thread only. */
 
     /* Results, written by the worker before it finishes the job. */
@@ -112,6 +112,7 @@ struct glyph_font {
 struct media {
     void (*image_done)(void *data, struct media_image *image, bool first);
     void *data;
+    int raster_floor; /* media_set_raster_floor */
     PangoContext *context;
     uint64_t text_serial, image_serial;
     /* struct media_laid_out *, by hash; and how many no layout holds. */
@@ -1238,11 +1239,11 @@ int media_vector_size(double need) {
 
 bool media_decode_image(const char *path, struct media_pixels *pixels, int *width, int *height,
                         char **error) {
-    return media_decode_image_at(path, 0, pixels, width, height, NULL, error);
+    return media_decode_image_at(path, 0, 0, pixels, width, height, NULL, error);
 }
 
-bool media_decode_image_at(const char *path, int size, struct media_pixels *pixels, int *width,
-                           int *height, bool *scalable, char **error) {
+bool media_decode_image_at(const char *path, int size, int floor, struct media_pixels *pixels,
+                           int *width, int *height, bool *scalable, char **error) {
     if (scalable) *scalable = false;
     *pixels = (struct media_pixels){0};
     *width = *height = 0;
@@ -1258,7 +1259,9 @@ bool media_decode_image_at(const char *path, int size, struct media_pixels *pixe
     int64_t natural = MAX(1, MAX(natural_width, natural_height));
     /* Vector images get four times their natural size, at least 256 pixels:
      * sharp when shown larger or zoomed, small for icons. */
-    int64_t limit = natural;
+    /* A raster image asked for smaller than it is comes scaled down here, on the worker, so
+     * the copy into a texture and the texture are no larger than it is drawn; never larger. */
+    int64_t limit = size > 0 ? MIN(MAX(size, floor), natural) : natural;
     if (gdk_pixbuf_format_is_scalable(format)) {
         limit = size > 0 ? size : MAX(natural, MIN(1024, MAX(256, 4 * natural)));
         if (scalable) *scalable = true;
@@ -1316,8 +1319,8 @@ static void run_job(struct media_job *job, PangoContext **context) {
         render_text(*context, NULL, &job->style, &job->metrics, job->color, job->scale,
                     &job->raster, &job->error);
     } else {
-        media_decode_image_at(job->path, job->size, &job->pixels, &job->width, &job->height,
-                              &job->scalable, &job->error);
+        media_decode_image_at(job->path, job->size, job->floor, &job->pixels, &job->width,
+                              &job->height, &job->scalable, &job->error);
     }
 }
 
@@ -1420,6 +1423,7 @@ static void queue_decode(struct media *media, struct media_image *image) {
     job->kind = JOB_IMAGE;
     job->path = xstrdup(image->path);
     job->size = image->size;
+    job->floor = media->raster_floor;
     job->image = image;
     image->state = MEDIA_IMAGE_DECODING;
     image->job = job;
@@ -1533,7 +1537,7 @@ struct media_image *media_image_acquire_at(struct media *media, const char *path
     image->stamp_nanoseconds = nanoseconds;
     image->refs = 1;
     image->registered = true;
-    /* Whether it is a vector image the decode tells; one that is not ignores the size. */
+    /* A vector image is rasterized at the size, a raster image scaled down to it. */
     image->size = need > 0 ? media_vector_size(need) : 0;
     *(struct media_image **)vec_push(&media->images) = image;
     if (path[0] == '/') {
@@ -1571,16 +1575,30 @@ bool media_image_show(struct media_image *image, bool has_texture) {
     return shown;
 }
 
+/* Pixels along the longest side IMAGE would be decoded at now: a raster image no larger
+ * than it is, and whole when no size was asked for. */
+static int wanted_size(const struct media_image *image) {
+    if (image->scalable) return image->size;
+    int natural = MIN(MAX(image->width, image->height), MEDIA_MAX_RASTER_PIXELS);
+    return image->size > 0 ? MIN(MAX(image->size, image->media->raster_floor), natural) : natural;
+}
+
+void media_set_raster_floor(struct media *media, int pixels) {
+    media->raster_floor = pixels;
+}
+
 /* Decode IMAGE again if it is wanted larger than it was last decoded. */
 static void decode_larger(struct media_image *image) {
-    if (image->scalable && image->registered && image->size > image->raster_size &&
+    if (image->registered && wanted_size(image) > image->raster_size &&
         image->state == MEDIA_IMAGE_READY)
         queue_decode(image->media, image);
 }
 
 void media_image_want(struct media_image *image, double need) {
-    if (!(need > 0) || (image->width && !image->scalable)) return;
-    /* Bigger than drawn already: nothing to do, whatever steps the size would take. */
+    if (!(need > 0)) return;
+    /* Bigger than drawn already: nothing to do, whatever steps the size would take. A raster
+     * image decoded whole, or asked for whole (size 0), has nothing larger to give. */
+    if (!image->scalable && image->width && image->size == 0) return;
     if (need <= MAX(image->size, image->raster_size)) return;
     image->size = media_vector_size(need);
     decode_larger(image);

@@ -597,7 +597,7 @@ uniforms they name, `transition.grid` the plane's.
 | --- | --- |
 | `Image` `src` | The path, resolved against the world file |
 | `Web` `props` | `data` (JSON text) |
-| `Shortcut` `keys="Super+Shift+Enter"` | `key: "Return"`, `modifiers: ["logo", "shift"]` (sorted; `super`/`meta` mean `logo`, `ctrl` means `control`). Punctuation is spelled as its keysym (`-` → `minus`, `=` → `equal`, `` ` `` → `grave`, ...); `code:N` passes as is. The compositor matches `key` against the keysyms the key produces with the modifiers held and at its first shift level, so `Super+Shift+Tab` and `Super+Shift+minus` match; `code:N` matches xkb keycode N (evdev N − 8). |
+| `Shortcut` `keys="Super+Shift+Enter"` | `key: "Return"`, `modifiers: ["logo", "shift"]` (sorted; `super`/`meta` mean `logo`, `ctrl` means `control`). Punctuation is spelled as its keysym (`-` → `minus`, `=` → `equal`, `` ` `` → `grave`, ...); `code:N` passes as is. The compositor matches `key` against the keysyms the key produces with the modifiers held and at its first level when Shift, Caps Lock, Control, Alt or Super chose another (not AltGr or Num Lock), so `Super+Shift+Tab`, `Super+Shift+minus` and `Alt+Print` (`Sys_Req` in the usual keymaps) match; `code:N` matches xkb keycode N (evdev N − 8). |
 | `PointerBinding` `button` | `left`/`right`/`middle` → 272/273/274 |
 
 **Layout and visibility**
@@ -666,7 +666,7 @@ A compositor without the list has none of them. So far:
 | `idle` | `idle-watch`, `idle`, `idle-inhibited` (also in the welcome) |
 | `warp-window` | `warp-pointer` with `window` |
 | `window-pid` | `pid` and `xwayland` in windows |
-| `key-codes` | Shortcut keys `code:N`, and matching a key's keysyms at its first shift level |
+| `key-codes` | Shortcut keys `code:N`, and matching a key's keysyms at its first level |
 | `session-lock` | The `session-lock` message, `locked` in the welcome, shortcuts' `whileLocked` |
 | `send-keys` | The `send-keys` message and its answer, `keys-sent` |
 | `idle-inhibit` | The `idle-inhibit` message |

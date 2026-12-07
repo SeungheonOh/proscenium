@@ -2057,24 +2057,31 @@ static void handle_key(struct wl_listener *listener, void *data) {
         xkb_state_key_get_utf8(xkb, event->keycode + 8, names.text, sizeof names.text);
         names.repeats = xkb_keymap_key_repeats(xkb_state_get_keymap(xkb), event->keycode + 8);
     }
-    /* Shortcuts also match the key's keysyms at the first shift level, so Shift chords
-     * name the key as printed on it: Super+Shift+minus, not Super+underscore. Only Shift
-     * and Caps Lock fall back so: AltGr+q on a German layout is @, not q, and with Num Lock
-     * on the keypad's 1 is KP_1, not KP_End. */
+    /* Shortcuts also match the key's keysyms at its first level, so a chord names the key as
+     * printed on it, whatever level its modifiers choose: Super+Shift+minus, not
+     * Super+underscore, and Alt+Print, which the usual keymaps make Sys_Req. Only Shift, Caps
+     * Lock, Control, Alt and Super fall back so: AltGr+q on a German layout is @, not q, and
+     * with Num Lock on the keypad's 1 is KP_1, not KP_End. */
     xkb_keysym_t match[16];
     int match_count = 0;
     for (int i = 0; i < count && match_count < 8; i++) match[match_count++] = syms[i];
     if (xkb) {
         struct xkb_keymap *keymap = xkb_state_get_keymap(xkb);
-        xkb_mod_mask_t shift = 1u << xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_SHIFT) |
-                               1u << xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_CAPS);
+        xkb_mod_mask_t chord = 0;
+        static const char *const CHORD_MODS[] = {XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_CAPS,
+                                                 XKB_MOD_NAME_CTRL, XKB_MOD_NAME_ALT,
+                                                 XKB_MOD_NAME_LOGO};
+        for (size_t i = 0; i < sizeof CHORD_MODS / sizeof *CHORD_MODS; i++) {
+            xkb_mod_index_t index = xkb_keymap_mod_get_index(keymap, CHORD_MODS[i]);
+            if (index != XKB_MOD_INVALID) chord |= 1u << index;
+        }
         /* The modifiers held that chose the key's level. */
         xkb_mod_mask_t consumed =
             xkb_state_key_get_consumed_mods2(xkb, event->keycode + 8, XKB_CONSUMED_MODE_XKB) &
             xkb_state_serialize_mods(xkb, XKB_STATE_MODS_EFFECTIVE);
         xkb_layout_index_t layout = xkb_state_key_get_layout(xkb, event->keycode + 8);
         const xkb_keysym_t *base;
-        int base_count = layout == XKB_LAYOUT_INVALID || !consumed || (consumed & ~shift)
+        int base_count = layout == XKB_LAYOUT_INVALID || !consumed || (consumed & ~chord)
                              ? 0
                              : xkb_keymap_key_get_syms_by_level(keymap, event->keycode + 8,
                                                                 layout, 0, &base);
@@ -2446,6 +2453,9 @@ static void drag_frames(struct server *server) {
 }
 
 static void after_motion(struct server *server) {
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: pointer at %.0f,%.0f at=%.4f", server->cursor->x,
+                server->cursor->y, now_seconds());
     pointer_moved(server);
     /* Displays with shaders reading the pointer are rebuilt as it moves. */
     struct output *output;

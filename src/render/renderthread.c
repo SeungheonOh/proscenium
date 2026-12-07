@@ -229,21 +229,6 @@ void render_thread_fence_main(struct render_thread *thread) {
     thread->fence = new_fence(thread);
 }
 
-EGLSyncKHR render_thread_fence_create(struct render_thread *thread) {
-    return new_fence(thread);
-}
-
-void render_thread_fence_wait(struct render_thread *thread, EGLSyncKHR fence) {
-    if (!thread || fence == EGL_NO_SYNC_KHR) return;
-    if (thread->wait_sync) thread->wait_sync(thread->display, fence, 0);
-    if (thread->destroy_sync) thread->destroy_sync(thread->display, fence);
-}
-
-void render_thread_fence_destroy(struct render_thread *thread, EGLSyncKHR fence) {
-    if (!thread || fence == EGL_NO_SYNC_KHR) return;
-    if (thread->destroy_sync) thread->destroy_sync(thread->display, fence);
-}
-
 static void enqueue(struct render_thread *thread, struct job *job) {
     job->fence = thread->fence;
     thread->fence = EGL_NO_SYNC_KHR;

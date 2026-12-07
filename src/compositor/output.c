@@ -10,8 +10,12 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <EGL/egl.h>
+#include <drm/drm.h>
 #include <errno.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 #include <wlr/backend.h>
@@ -25,6 +29,7 @@
 #include <wlr/types/wlr_output_power_management_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/util/addon.h>
+#include <wlr/util/box.h>
 #include <wlr/util/log.h>
 #include <wlr/util/region.h>
 #include <wlr/util/transform.h>
@@ -893,6 +898,43 @@ static const char *cursor_plane(struct wlr_output *wlr_output) {
     return cursor->enabled && cursor->visible ? "shown" : "empty";
 }
 
+static bool is_msm_drm_output(struct wlr_output *wlr_output) {
+    int drm_fd = wlr_backend_get_drm_fd(wlr_output->backend);
+    if (drm_fd < 0) return false;
+    char name[32] = {0};
+    struct drm_version ver = {.name_len = sizeof(name) - 1, .name = name};
+    if (ioctl(drm_fd, DRM_IOCTL_VERSION, &ver) != 0) return false;
+    return strcmp(name, "msm") == 0;
+}
+
+static void add_software_cursor_damage(struct output *output, pixman_region32_t *damage) {
+    struct wlr_output *wlr_output = output->wlr_output;
+    int width, height;
+    wlr_output_transformed_resolution(wlr_output, &width, &height);
+    pixman_region32_t cursor_damage;
+    pixman_region32_init(&cursor_damage);
+    struct wlr_output_cursor *c;
+    wl_list_for_each(c, &wlr_output->cursors, link) {
+        if (!c->enabled || !c->visible || c == wlr_output->hardware_cursor || !c->width || !c->height)
+            continue;
+        struct wlr_box box = {
+            .x = (int)floor(c->x) - c->hotspot_x,
+            .y = (int)floor(c->y) - c->hotspot_y,
+            .width = (int)c->width + 1,
+            .height = (int)c->height + 1,
+        };
+        wlr_box_transform(&box, &box, wlr_output_transform_invert(wlr_output->transform), width,
+                          height);
+        pixman_region32_union_rect(&cursor_damage, &cursor_damage, box.x, box.y, box.width,
+                                   box.height);
+    }
+    if (pixman_region32_not_empty(&cursor_damage)) {
+        pixman_region32_union(damage, damage, &cursor_damage);
+        display_add_damage(output, &cursor_damage);
+    }
+    pixman_region32_fini(&cursor_damage);
+}
+
 /* A failed commit, a line a second at most (counting those left out): what the journal needs
  * to tell a refused commit after a flip from anything else. */
 static void log_failed_commit(struct output *output, int error, bool injected) {
@@ -961,17 +1003,18 @@ static bool commit_frame(struct output *output) {
         /* Once, whatever tries follow: a cursor drawn again where it moved meanwhile would
          * show twice. */
         pending->tried = now;
-        /* What the render thread drew reaches the buffer before wlroots uses it. */
-        if (server->render_thread && server_gl_current(server))
-            display_frame_wait(frame);
         if (wlr_output->software_cursor_locks > 0 || !wlr_output->hardware_cursor) {
-            /* Cursors without a plane are drawn over the frame, as wlroots tracks them. */
+            /* Cursors without a plane are drawn over the frame, as wlroots tracks them.
+             * Draw unclipped (NULL damage) so a cursor that moved or fell back while the frame
+             * was in flight is never clipped out, and record its rect for DRM + next-frame repair. */
             struct wlr_render_pass *pass =
                 wlr_renderer_begin_buffer_pass(server->wlr_renderer, buffer, NULL);
             if (pass) {
-                wlr_output_add_software_cursors_to_render_pass(wlr_output, pass, &damage);
+                wlr_output_add_software_cursors_to_render_pass(wlr_output, pass, NULL);
                 wlr_render_pass_submit(pass);
+                if (server_gl_current(server)) glFinish();
             }
+            add_software_cursor_damage(output, &damage);
         }
         /* Presentation feedback goes with the next commit that takes, which is this frame's
          * unless it is dropped. */
@@ -1466,6 +1509,14 @@ static void handle_new_output(struct wl_listener *listener, void *data) {
             camera_apply_node(output, *camera, server_time(server));
     }
     wlr_xcursor_manager_load(server->xcursor_manager, wlr_output->scale);
+    const char *hw_cursor = getenv("PROSCENIUM_HARDWARE_CURSOR");
+    if ((!hw_cursor || strcmp(hw_cursor, "1") != 0) && is_msm_drm_output(wlr_output)) {
+        wlr_output_lock_software_cursors(wlr_output, true);
+        wlr_log(WLR_INFO,
+                "output %s: using software cursors (msm; set PROSCENIUM_HARDWARE_CURSOR=1 to "
+                "override)",
+                output_name(output));
+    }
     if (first) input_center_pointer(server, output);
     else input_clamp_pointer(server);
     outputs_report(server);

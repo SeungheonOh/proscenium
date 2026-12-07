@@ -45,11 +45,3 @@ void render_thread_dispatch(struct render_thread *thread);
  * fences. Call with the main context current.
  */
 void render_thread_fence_main(struct render_thread *thread);
-
-/* From a job: fence what the render thread drew so far, returning an EGL sync object
- * (or EGL_NO_SYNC_KHR when EGL has no fences, after glFinish). */
-EGLSyncKHR render_thread_fence_create(struct render_thread *thread);
-/* Make the main context wait (on the GPU) for FENCE and destroy it. */
-void render_thread_fence_wait(struct render_thread *thread, EGLSyncKHR fence);
-/* Destroy FENCE without waiting on it (e.g. if the frame was dropped before commit). */
-void render_thread_fence_destroy(struct render_thread *thread, EGLSyncKHR fence);

@@ -294,7 +294,6 @@ struct display_frame {
     bool has_dmabuf;
     _Atomic bool drawn;
     GLuint framebuffer;
-    EGLSyncKHR fence;
     /* The cursor in buffer pixels when it was built, which its check leaves out. */
     double cursor[2];
     /* Its display's count of frames when it was built. */
@@ -2913,7 +2912,6 @@ static struct display_frame *frame_new(struct output *output) {
     pixman_region32_init(&frame->damage);
     frame->width = display->buffer_width;
     frame->height = display->buffer_height;
-    frame->fence = EGL_NO_SYNC_KHR;
     *(struct display_frame **)vec_push(&display->frames) = frame;
     frame->serial = ++display->frame_serial;
     return frame;
@@ -2948,11 +2946,6 @@ static void take_results(struct display_frame *frame) {
 void display_frame_free(struct display_frame *frame) {
     if (!frame) return;
     struct display *display = frame->output->display;
-    struct server *server = frame->output->server;
-    if (frame->fence != EGL_NO_SYNC_KHR && server->render_thread) {
-        render_thread_fence_destroy(server->render_thread, frame->fence);
-        frame->fence = EGL_NO_SYNC_KHR;
-    }
     take_results(frame);
     for (size_t i = 0; i < display->frames.length; i++) {
         if (*(struct display_frame **)vec_at(&display->frames, i) == frame) {
@@ -3181,12 +3174,14 @@ static void draw_frame(void *data) {
         render_finish_frame(renderer);
         output_draw_end(output);
         if (frame->check) check_frame(frame, framebuffer);
-        /* Unbind the scanout FBO before fencing and sweeps so tiled GPUs finish the render pass
+        /* Unbind the scanout FBO before finishing and sweeps so tiled GPUs finish the render pass
          * cleanly and later jobs never touch the scanned-out buffer. */
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        if (server->render_thread)
-            frame->fence = render_thread_fence_create(server->render_thread);
-        /* After the fence the output's commit waits on, so the tap's copy never holds it up. */
+        /* Wait on the render thread for the scanout buffer's GPU work to finish before the main
+         * thread commits it to DRM: eglWaitSyncKHR only orders main-context GL commands, not
+         * drmModeAtomicCommit, so without glFinish() here tiled GPUs (freedreno/msm) can scan out
+         * an unfinished DMA-BUF and blink on heavy full-screen shaders. */
+        if (server->render_thread) glFinish();
         if (frame->tap) {
             glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             frame->tap(framebuffer, frame->width, frame->height, frame->time, frame->tap_data);
@@ -3386,13 +3381,6 @@ bool display_frame_shown(const struct display_frame *frame) {
 
 bool display_frame_drew(const struct display_frame *frame) {
     return atomic_load_explicit(&frame->drawn, memory_order_acquire) || !frame->passes.length;
-}
-
-void display_frame_wait(struct display_frame *frame) {
-    struct server *server = frame->output->server;
-    if (frame->fence == EGL_NO_SYNC_KHR) return;
-    if (server->render_thread) render_thread_fence_wait(server->render_thread, frame->fence);
-    frame->fence = EGL_NO_SYNC_KHR;
 }
 
 const pixman_region32_t *display_frame_damage(const struct display_frame *frame) {

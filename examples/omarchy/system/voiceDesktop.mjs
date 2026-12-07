@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 /**
- * CLI bridge for `agy` (Google AI Ultra backend) to invoke Omarchy desktop
- * control actions via the local Unix socket created by voiceTools.ts.
+ * Desktop-control CLI bridge invoked by the background `agy` worker via run_command.
+ * Connects over Unix domain socket (`OMARCHY_VOICE_WORKER_SOCK`) to execute live
+ * screenshots, virtual input, window/workspace/system controls in voiceTools.ts.
  */
 
 import { connect } from "node:net";
 
-const socketPath = process.env.OMARCHY_VOICE_CTL_SOCK;
+const socketPath = process.env.OMARCHY_VOICE_WORKER_SOCK;
 if (!socketPath) {
-  console.error("OMARCHY_VOICE_CTL_SOCK is not set.");
+  console.error("OMARCHY_VOICE_WORKER_SOCK is not set.");
   process.exit(1);
 }
 
@@ -79,11 +80,9 @@ function toRequest(cmd, args) {
         name: "clipboard",
         args: { action: args[0] || "read", ...(args.length > 1 ? { text: args.slice(1).join(" ") } : {}) },
       };
-    case "close":
-      return { name: "close_voice_assistant", args: {} };
     default:
       throw new Error(
-        `Unknown subcommand "${cmd ?? ""}". Use: screenshot | click | move | drag | scroll | type | keys | launch | window | workspace | system | clipboard | close`,
+        `Unknown subcommand "${cmd ?? ""}". Use: screenshot | click | move | drag | scroll | type | keys | launch | window | workspace | system | clipboard`,
       );
   }
 }
@@ -105,13 +104,12 @@ client.on("data", (chunk) => {
   buf += chunk.toString("utf8");
   const nl = buf.indexOf("\n");
   if (nl !== -1) {
-    const line = buf.slice(0, nl);
-    console.log(line);
+    console.log(buf.slice(0, nl));
     client.end();
   }
 });
 
 client.on("error", (err) => {
-  console.error(`voiceCtl socket error: ${err.message}`);
+  console.error(`voiceDesktop socket error: ${err.message}`);
   process.exit(1);
 });

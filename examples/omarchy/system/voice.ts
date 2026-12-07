@@ -8,8 +8,8 @@ import { join } from "node:path";
 import { useSyncExternalStore } from "react";
 import { createProcessStore } from "./store.js";
 import { MicStream, SpeakerStream, type Bands, type SpectralFrame } from "./voiceAudio.js";
-import { captureScreenFrame, captureScreenPngFile, executeVoiceTool, voiceToolDeclarations } from "./voiceTools.js";
-import { hasAgyCli, UltraVoiceSession } from "./voiceUltra.js";
+import { captureScreenFrame, executeVoiceTool, voiceToolDeclarations } from "./voiceTools.js";
+import { VoiceWorkerManager, type WorkerSnapshot } from "./voiceWorker.js";
 
 export type VoicePhase =
   | "closed"
@@ -22,8 +22,6 @@ export type VoicePhase =
   | "demo"
   | "error";
 
-export type VoiceBackend = "ultra" | "live";
-
 export const voiceNames = ["Aoede", "Puck", "Kore", "Fenrir", "Charon", "Zephyr"] as const;
 export type VoiceName = (typeof voiceNames)[number];
 
@@ -33,10 +31,15 @@ export interface VoiceAction {
   at: number;
 }
 
+export interface VoiceWorkerInfo {
+  id: number;
+  goal: string;
+  step: string;
+  running: boolean;
+}
+
 export interface VoiceState {
   open: boolean;
-  backend: VoiceBackend;
-  ultraAvailable: boolean;
   phase: VoicePhase;
   muted: boolean;
   visionLive: boolean;
@@ -49,6 +52,7 @@ export interface VoiceState {
   userTranscript: string;
   assistantTranscript: string;
   activeTool: string | null;
+  worker: VoiceWorkerInfo | null;
   recentActions: readonly VoiceAction[];
   actionRipple: { serial: number; x: number; y: number } | null;
   error: string | null;
@@ -65,38 +69,30 @@ const defaultModel =
   "models/gemini-2.5-flash-native-audio-preview-12-2025";
 
 const systemInstruction = `You are Omarchy's built-in voice assistant on a Linux Wayland desktop running Proscenium.
-You can see the screen, move and click the mouse, type text, press keyboard shortcuts, manage windows and workspaces, adjust volume/brightness/theme, and run bash commands.
+You can handle simple quick actions directly AND delegate any complex multi-step work to a smarter autonomous background agent.
 
 Guidelines:
 - Keep spoken answers concise, natural, and clear — you are speaking out loud.
-- When asked to inspect or interact with visual UI on screen, call take_screenshot first to see exact coordinates and open windows.
-- Coordinates for mouse_click, mouse_move, mouse_drag, and mouse_scroll are in logical screen pixels with (0, 0) at the top-left corner.
-- For system tasks, git/file checks, or launching CLI workflows, prefer run_shell when faster and cleaner than clicking.
-- Report briefly what you did once finished, rather than narrating every intermediate tool parameter.`;
+- Handle quick 1-step requests directly with fast tools (volume/brightness/theme/night light via control_system, switching workspace, launching a single app, managing a window, clipboard, quick shell query).
+- For complex, multi-step, coding, file editing, browser/web, research, or tricky multi-step GUI tasks, call run_agent_task with a clear goal. It runs asynchronously in the background—immediately tell the user you've started it so you can stay in conversation, and report the summary once notified.
+- When using direct GUI click/drag tools, call take_screenshot first so you have exact logical screen coordinates from (0, 0) top-left.`;
 
-const ultraDetected = hasAgyCli();
-
-function readSavedPrefs(): { voiceName: VoiceName; backend: VoiceBackend } {
-  let voiceName: VoiceName = "Aoede";
-  let backend: VoiceBackend = ultraDetected ? "ultra" : "live";
+function readSavedPrefs(): { voiceName: VoiceName } {
   try {
-    const parsed = JSON.parse(readFileSync(prefsFile, "utf8")) as { voiceName?: string; backend?: string };
+    const parsed = JSON.parse(readFileSync(prefsFile, "utf8")) as { voiceName?: string };
     if (parsed.voiceName && (voiceNames as readonly string[]).includes(parsed.voiceName)) {
-      voiceName = parsed.voiceName as VoiceName;
-    }
-    if (parsed.backend === "live" || (parsed.backend === "ultra" && ultraDetected)) {
-      backend = parsed.backend;
+      return { voiceName: parsed.voiceName as VoiceName };
     }
   } catch {
     // ignore missing/corrupt prefs
   }
-  return { voiceName, backend };
+  return { voiceName: "Aoede" };
 }
 
-function writeSavedPrefs(voiceName: VoiceName, backend: VoiceBackend): void {
+function writeSavedPrefs(voiceName: VoiceName): void {
   try {
     mkdirSync(configDir, { recursive: true, mode: 0o700 });
-    writeFileSync(prefsFile, JSON.stringify({ voiceName, backend }, null, 2) + "\n", { mode: 0o600 });
+    writeFileSync(prefsFile, JSON.stringify({ voiceName }, null, 2) + "\n", { mode: 0o600 });
   } catch {
     // ignore write failures
   }
@@ -136,12 +132,7 @@ export function saveGeminiApiKey(key: string): void {
   } catch {
     // ignore
   }
-  const cur = voiceStore.get();
-  const nextBackend: VoiceBackend = clean.length > 0 ? "live" : cur.backend;
-  if (clean.length > 0 && cur.backend !== "live") {
-    writeSavedPrefs(cur.voiceName, "live");
-  }
-  voiceStore.update({ hasKey: clean.length > 0, editingKey: false, backend: nextBackend });
+  voiceStore.update({ hasKey: clean.length > 0, editingKey: false });
   if (clean && voiceStore.get().open) {
     connectGeminiLive();
   }
@@ -151,8 +142,6 @@ const initialPrefs = readSavedPrefs();
 
 const voiceStore = createProcessStore<VoiceState>("omarchyVoiceState", {
   open: false,
-  backend: initialPrefs.backend,
-  ultraAvailable: ultraDetected,
   phase: "closed",
   muted: false,
   visionLive: false,
@@ -165,10 +154,16 @@ const voiceStore = createProcessStore<VoiceState>("omarchyVoiceState", {
   userTranscript: "",
   assistantTranscript: "",
   activeTool: null,
+  worker: null,
   recentActions: [],
   actionRipple: null,
   error: null,
 });
+
+// Clean up any stale worker field shape after hot reload.
+if (voiceStore.get().worker === undefined) {
+  voiceStore.update({ worker: null });
+}
 
 export function useVoice(): VoiceState {
   return voiceStore.useStore();
@@ -182,7 +177,8 @@ interface VoiceRuntime {
   ws: WebSocket | null;
   mic: MicStream | null;
   speaker: SpeakerStream | null;
-  ultra: UltraVoiceSession | null;
+  worker?: VoiceWorkerManager | null;
+  ultra?: { stop: () => void } | null;
   visionTimer: ReturnType<typeof setInterval> | null;
   demoTimer: ReturnType<typeof setInterval> | null;
   turnTimer: ReturnType<typeof setTimeout> | null;
@@ -198,7 +194,6 @@ const runtime = ((globalThis as { omarchyVoiceRuntime?: VoiceRuntime }).omarchyV
   ws: null,
   mic: null,
   speaker: null,
-  ultra: null,
   visionTimer: null,
   demoTimer: null,
   turnTimer: null,
@@ -209,6 +204,16 @@ const runtime = ((globalThis as { omarchyVoiceRuntime?: VoiceRuntime }).omarchyV
   awaitingNewAssistantTurn: true,
   sessionGen: 0,
 });
+
+// Clean up any stale Ultra session left over from a previous hot reload.
+if (runtime.ultra) {
+  try {
+    runtime.ultra.stop();
+  } catch {
+    // ignore
+  }
+  runtime.ultra = null;
+}
 
 export function recordVoiceAction(label: string, point?: { x: number; y: number }): void {
   const id = ++runtime.actionSeq;
@@ -241,12 +246,13 @@ function stopStreams(): void {
     clearTimeout(runtime.turnTimer);
     runtime.turnTimer = null;
   }
-  runtime.ultra?.stop();
-  runtime.ultra = null;
   runtime.mic?.stop();
   runtime.mic = null;
   runtime.speaker?.stop();
   runtime.speaker = null;
+  runtime.worker?.stopAll();
+  runtime.worker = null;
+  voiceStore.update({ worker: null });
   if (runtime.ws) {
     const ws = runtime.ws;
     runtime.ws = null;
@@ -294,7 +300,7 @@ function startSyntheticDemoWave(phase: VoicePhase, label?: string): void {
     muted: false,
     editingKey: false,
     error: null,
-    userTranscript: phase === "speaking" || phase === "acting" ? "Open a terminal and check system load." : "Say something to see the shader react…",
+    userTranscript: phase === "speaking" || phase === "acting" ? "Open a terminal and check system load." : "",
     assistantTranscript:
       phase === "speaking"
         ? "Launching Foot terminal now and checking CPU and memory load for you."
@@ -394,6 +400,44 @@ function connectGeminiLive(): void {
     },
   });
   runtime.speaker = speaker;
+
+  const ensureWorker = (): VoiceWorkerManager => {
+    if (!runtime.worker) {
+      runtime.worker = new VoiceWorkerManager({
+        onUpdate: (snap: WorkerSnapshot) => {
+          if (gen !== runtime.sessionGen) return;
+          voiceStore.update({
+            worker: snap.running ? { id: snap.id, goal: snap.goal, step: snap.step, running: true } : null,
+          });
+        },
+        onComplete: (snap: WorkerSnapshot) => {
+          if (gen !== runtime.sessionGen) return;
+          voiceStore.update({ worker: null });
+          if (snap.status === "cancelled" || runtime.ws?.readyState !== WebSocket.OPEN) return;
+          const summary =
+            snap.status === "done"
+              ? snap.output || "Completed with no text output."
+              : `Error: ${snap.error || snap.output || "Task failed."}`;
+          sendJson({
+            clientContent: {
+              turns: [
+                {
+                  role: "user",
+                  parts: [
+                    {
+                      text: `[Background agent task #${snap.id} finished]\nGoal: ${snap.goal}\nStatus: ${snap.status}\nResult: ${summary}\n\nBriefly report this result to the user out loud in 1-2 natural spoken sentences.`,
+                    },
+                  ],
+                },
+              ],
+              turnComplete: true,
+            },
+          });
+        },
+      });
+    }
+    return runtime.worker;
+  };
 
   ws.addEventListener("open", () => {
     if (gen !== runtime.sessionGen) return;
@@ -537,6 +581,9 @@ function connectGeminiLive(): void {
                 },
               });
             },
+            startWorkerTask: (goal, opts) => ensureWorker().startTask(goal, opts),
+            getWorkerStatus: () => (runtime.worker ? runtime.worker.getStatus() : { ok: true, running: false, status: "idle" }),
+            cancelWorkerTask: () => (runtime.worker ? runtime.worker.cancelTask() : { ok: true, cancelledTaskId: null }),
           });
           responses.push({ id, name, response: { output: result } });
         } catch (err) {
@@ -593,58 +640,11 @@ function startVisionLoop(): void {
   }, 3500);
 }
 
-function connectUltra(): void {
-  if (!hasAgyCli()) {
-    voiceStore.update({ open: true, backend: "live", ultraAvailable: false, phase: "needs_key", editingKey: true, error: "agy CLI not found." });
-    return;
-  }
-  stopStreams();
-  const gen = ++runtime.sessionGen;
-  const cur = voiceStore.get();
-  voiceStore.update({
-    open: true,
-    backend: "ultra",
-    phase: "listening",
-    editingKey: false,
-    error: null,
-    activeTool: null,
-    level: 0.08,
-    bands: [0.06, 0.06, 0.06, 0.06],
-  });
-
-  runtime.ultra = new UltraVoiceSession(cur.voiceName, {
-    onPhase: (phase, activeTool = null) => {
-      if (gen !== runtime.sessionGen) return;
-      voiceStore.update({ phase, activeTool: activeTool ?? null });
-    },
-    onSpectral: (frame) => {
-      if (gen !== runtime.sessionGen) return;
-      publishSpectral(frame);
-    },
-    onUserTranscript: (text) => {
-      if (gen !== runtime.sessionGen) return;
-      voiceStore.update({ userTranscript: text.slice(-240) });
-    },
-    onAssistantDelta: (text, reset) => {
-      if (gen !== runtime.sessionGen) return;
-      const next = reset ? text : voiceStore.get().assistantTranscript + text;
-      voiceStore.update({ assistantTranscript: next.slice(-360) });
-    },
-    onError: (msg) => {
-      if (gen !== runtime.sessionGen) return;
-      voiceStore.update({ error: msg });
-    },
-  });
-  if (cur.muted) runtime.ultra.setMuted(true);
-}
-
-/** Opens Voice Assistant Mode (connects via Google AI Ultra or Gemini Live API). */
+/** Opens Voice Assistant Mode (connects to Gemini Live if configured, otherwise shows setup card). */
 export function openVoice(): void {
   const cur = voiceStore.get();
   if (cur.open && cur.phase !== "closed" && cur.phase !== "error") return;
-  if (cur.backend === "ultra" && hasAgyCli()) {
-    connectUltra();
-  } else if (loadGeminiApiKey()) {
+  if (loadGeminiApiKey()) {
     connectGeminiLive();
   } else {
     stopStreams();
@@ -668,6 +668,9 @@ export function closeVoice(): void {
     muted: false,
     editingKey: false,
     activeTool: null,
+    userTranscript: "",
+    assistantTranscript: "",
+    recentActions: [],
     error: null,
     level: 0,
     bands: [0, 0, 0, 0],
@@ -684,51 +687,18 @@ export function toggleVoiceMute(): void {
   if (!cur.open) return;
   const muted = !cur.muted;
   runtime.mic?.setMuted(muted);
-  runtime.ultra?.setMuted(muted);
   voiceStore.update({
     muted,
     ...(muted ? { level: 0, bands: [0, 0, 0, 0] } : {}),
   });
 }
 
-export function handleVoiceOrbPress(): void {
-  const cur = voiceStore.get();
-  if (!cur.open) return;
-  if (cur.phase === "needs_key") {
-    startVoiceDemo();
-    return;
-  }
-  if (cur.backend === "ultra" && runtime.ultra) {
-    const res = runtime.ultra.handleOrbAction();
-    if (res !== "toggle_mute") return;
-  }
-  toggleVoiceMute();
-}
-
-export function setVoiceBackend(backend: VoiceBackend): void {
-  const target: VoiceBackend = backend === "ultra" && !hasAgyCli() ? "live" : backend;
-  const cur = voiceStore.get();
-  writeSavedPrefs(cur.voiceName, target);
-  voiceStore.update({ backend: target, editingKey: false, error: null });
-  if (!cur.open) return;
-  if (target === "ultra") connectUltra();
-  else retryVoiceConnection();
-}
-
-export function toggleVoiceBackend(): void {
-  const cur = voiceStore.get();
-  if (cur.backend === "live" && hasAgyCli()) setVoiceBackend("ultra");
-  else setVoiceBackend("live");
-}
-
 export function toggleVisionLive(): void {
   const cur = voiceStore.get();
   const next = !cur.visionLive;
   voiceStore.update({ visionLive: next });
-  if (cur.backend === "live") {
-    if (next) startVisionLoop();
-    else stopVisionTimer();
-  }
+  if (next) startVisionLoop();
+  else stopVisionTimer();
 }
 
 export async function sendVoiceSnapshot(): Promise<void> {
@@ -736,11 +706,6 @@ export async function sendVoiceSnapshot(): Promise<void> {
   if (!cur.open) return;
   recordVoiceAction("Captured screen snapshot");
   try {
-    if (cur.backend === "ultra" && runtime.ultra) {
-      const saved = await captureScreenPngFile();
-      runtime.ultra.sendTextTurn(`Look at my current screen (${saved.path}) and briefly summarize what you see.`);
-      return;
-    }
     const frame = await captureScreenFrame();
     if (runtime.ws?.readyState === WebSocket.OPEN) {
       sendJson({
@@ -757,10 +722,9 @@ export async function sendVoiceSnapshot(): Promise<void> {
 export function cycleVoiceName(): void {
   const cur = voiceStore.get();
   const next = voiceNames[(voiceNames.indexOf(cur.voiceName) + 1) % voiceNames.length]!;
-  writeSavedPrefs(next, cur.backend);
+  writeSavedPrefs(next);
   voiceStore.update({ voiceName: next });
-  runtime.ultra?.setVoiceName(next);
-  if (cur.open && cur.backend === "live" && cur.phase !== "needs_key" && cur.phase !== "demo" && loadGeminiApiKey()) {
+  if (cur.open && cur.phase !== "needs_key" && cur.phase !== "demo" && loadGeminiApiKey()) {
     connectGeminiLive();
   }
 }
@@ -770,10 +734,13 @@ export function openVoiceKeyEditor(open = true): void {
 }
 
 export function retryVoiceConnection(): void {
-  const cur = voiceStore.get();
-  if (cur.backend === "ultra" && hasAgyCli()) connectUltra();
-  else if (loadGeminiApiKey()) connectGeminiLive();
+  if (loadGeminiApiKey()) connectGeminiLive();
   else voiceStore.update({ phase: "needs_key", editingKey: true, hasKey: false, error: null });
+}
+
+export function cancelVoiceWorker(): void {
+  runtime.worker?.cancelTask();
+  voiceStore.update({ worker: null });
 }
 
 // Optional headless screenshot preview hook (OMARCHY_VOICE_DEMO=listening|thinking|speaking|acting|needs_key|demo)
@@ -781,7 +748,7 @@ const demoEnv = process.env.OMARCHY_VOICE_DEMO as VoicePhase | undefined;
 if (demoEnv) {
   setTimeout(() => {
     if (demoEnv === "needs_key") {
-      voiceStore.update({ open: true, backend: "live", phase: "needs_key", editingKey: true, hasKey: false });
+      voiceStore.update({ open: true, phase: "needs_key", editingKey: true, hasKey: false });
     } else if (demoEnv === "listening" || demoEnv === "thinking" || demoEnv === "speaking" || demoEnv === "acting" || demoEnv === "demo") {
       startSyntheticDemoWave(demoEnv);
     }

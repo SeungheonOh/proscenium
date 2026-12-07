@@ -188,12 +188,12 @@ export async function captureScreenFrame(): Promise<CapturedFrame> {
   };
 }
 
-/** Captures the active output and writes a PNG file on disk (for Ultra / view_file inspection). */
+/** Captures the active output to a PNG file on disk (for worker vision via view_file). */
 export async function captureScreenPngFile(destPath?: string): Promise<{ path: string; logicalWidth: number; logicalHeight: number }> {
   const { session } = desk();
   const shot = await screenshot({ output: session.output.name });
   const png = await encodePng(shot);
-  const path = destPath && destPath.trim() !== "" ? destPath.trim() : join(tmpdir(), `omarchy-voice-screen-${process.pid}.png`);
+  const path = destPath && destPath.trim() !== "" ? destPath.trim() : join(tmpdir(), `omarchy-voice-worker-${process.pid}.png`);
   await writeFile(path, png);
   return { path, logicalWidth: session.output.width, logicalHeight: session.output.height };
 }
@@ -382,6 +382,36 @@ export const voiceToolDeclarations = [
     },
   },
   {
+    name: "run_agent_task",
+    description:
+      "Delegate any complex, multi-step, coding, file, web/browser, research, or intricate GUI task to the smart autonomous background agent (non-blocking). Returns immediately so you can keep talking with the user while it works and announces completion when done.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        goal: { type: "STRING", description: "Clear objective for the autonomous worker agent" },
+        context: { type: "STRING", description: "Optional extra details, file paths, or constraints" },
+        new_session: { type: "BOOLEAN", description: "Set true to start a fresh worker conversation instead of continuing context" },
+      },
+      required: ["goal"],
+    },
+  },
+  {
+    name: "check_agent_task",
+    description: "Check the current status, step, or output of the background worker task.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "cancel_agent_task",
+    description: "Cancel the currently running background agent task.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
     name: "close_voice_assistant",
     description: "Close and disconnect the voice assistant when the user says goodbye or asks to turn voice mode off.",
     parameters: {
@@ -393,6 +423,9 @@ export const voiceToolDeclarations = [
 
 export interface ToolExecContext {
   sendVisualFrame: (frame: CapturedFrame) => void;
+  startWorkerTask?: (goal: string, opts?: { context?: string; newSession?: boolean }) => Record<string, unknown>;
+  getWorkerStatus?: () => Record<string, unknown>;
+  cancelWorkerTask?: () => Record<string, unknown>;
 }
 
 function runBash(command: string, timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
@@ -652,6 +685,28 @@ export async function executeVoiceTool(
       return { ok: true, action: "read", text };
     }
 
+    case "run_agent_task": {
+      const goal = typeof args.goal === "string" ? args.goal.trim() : "";
+      if (!goal) return { ok: false, error: "Goal is empty" };
+      if (!ctx.startWorkerTask) return { ok: false, error: "Background agent worker is unavailable." };
+      d.onAction(`Agent: ${goal.slice(0, 24)}${goal.length > 24 ? "…" : ""}`);
+      return ctx.startWorkerTask(goal, {
+        context: typeof args.context === "string" ? args.context : undefined,
+        newSession: Boolean(args.new_session),
+      });
+    }
+
+    case "check_agent_task": {
+      if (!ctx.getWorkerStatus) return { ok: false, error: "Background agent worker is unavailable." };
+      return ctx.getWorkerStatus();
+    }
+
+    case "cancel_agent_task": {
+      if (!ctx.cancelWorkerTask) return { ok: false, error: "Background agent worker is unavailable." };
+      d.onAction("Cancelled agent task");
+      return ctx.cancelWorkerTask();
+    }
+
     case "close_voice_assistant": {
       d.onAction("Closing voice assistant");
       setTimeout(() => d.onCloseAssistant(), 1400);
@@ -668,12 +723,12 @@ export function voiceDeskOutputSync() {
 }
 
 /**
- * Starts a local Unix domain socket bridge allowing `agy` (via voiceCtl.mjs)
- * to invoke `executeVoiceTool` asynchronously for full computer control.
+ * Starts a local 0600 Unix domain socket bridge allowing the background `agy` worker
+ * (via voiceDesktop.mjs) to invoke `executeVoiceTool` asynchronously for desktop control.
  */
-export function startVoiceControlServer(): { socketPath: string; stop: () => void } {
+export function startVoiceDesktopServer(): { socketPath: string; stop: () => void } {
   const dir = process.env.XDG_RUNTIME_DIR ?? tmpdir();
-  const socketPath = join(dir, `omarchy-voice-ctl-${process.pid}-${Date.now()}.sock`);
+  const socketPath = join(dir, `omarchy-voice-worker-${process.pid}-${Date.now()}.sock`);
   try {
     unlinkSync(socketPath);
   } catch {
@@ -710,7 +765,7 @@ export function startVoiceControlServer(): { socketPath: string; stop: () => voi
     try {
       chmodSync(socketPath, 0o600);
     } catch {
-      // ignore chmod errors
+      // ignore chmod failure
     }
   });
 

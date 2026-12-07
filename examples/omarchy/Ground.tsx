@@ -7,12 +7,12 @@
  * is drawn.
  */
 
-import { useSyncExternalStore } from "react";
 import { Background, type StagePointerEvent } from "proscenium";
 import { pickBackground } from "./backgrounds.js";
 import { currentSurface, useSession } from "./session.js";
 import { groundDot, groundGap, groundLight } from "./shaders.js";
 import { alpha, darker, mouseButton, useLook, type Look } from "./style.js";
+import { createStore } from "./system/store.js";
 
 /** The ground's color. */
 export function canvasGround(look: Look): string {
@@ -20,12 +20,7 @@ export function canvasGround(look: Look): string {
 }
 
 /** The last ring sent through the ground: where from, on the canvas, how long it waits, and which one it is. */
-let pulse: { x: number; y: number; delay: number; count: number } = { x: 0, y: 0, delay: 0, count: 0 };
-const listeners = new Set<() => void>();
-const subscribe = (listener: () => void) => {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-};
+const pulseStore = createStore({ x: 0, y: 0, delay: 0, count: 0 });
 
 /** Seconds a ring takes to cross the ground and fade. */
 const pulseTime = 0.7;
@@ -36,8 +31,7 @@ const pulseTime = 0.7;
  * leaves after DELAY seconds, for windows that are still on their way there.
  */
 export function pulseGround(x: number, y: number, delay = 0): void {
-  pulse = { x, y, delay, count: pulse.count + 1 };
-  for (const listener of listeners) listener();
+  pulseStore.update((prev) => ({ x, y, delay, count: prev.count + 1 }));
 }
 
 interface GroundProps {
@@ -49,7 +43,7 @@ interface GroundProps {
 export function Ground({ canvas, onPointerDown }: GroundProps) {
   const look = useLook();
   const session = useSession();
-  const ring = useSyncExternalStore(subscribe, () => pulse);
+  const ring = pulseStore.useStore();
   return (
     <Background
       fill={canvasGround(look)}

@@ -1,7 +1,8 @@
-import { createContext, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createContext, useCallback, useEffect, useRef, useState } from "react";
 import { Screen } from "proscenium";
 import { useLook } from "../style.js";
 import { advance } from "../system/glyphs.js";
+import { createStore } from "../system/store.js";
 import { Card, Label } from "../ui.js";
 
 /** A tooltip's text and screen X anchor; WARM skips the hover delay while sliding along the bar. */
@@ -56,23 +57,17 @@ export function useTips(): [Tip | null, TipRequest] {
   return [tip, request];
 }
 
-let shownTip: { tip: Tip; screen: number } | null = null;
-const tipListeners = new Set<() => void>();
+const shownTipStore = createStore<{ tip: Tip; screen: number } | null>(null);
 
 function publishTip(next: { tip: Tip; screen: number } | null): void {
-  if (next === shownTip || (next && shownTip && next.tip === shownTip.tip && next.screen === shownTip.screen)) return;
-  shownTip = next;
-  for (const listener of tipListeners) listener();
+  const prev = shownTipStore.get();
+  if (next === prev || (next && prev && next.tip === prev.tip && next.screen === prev.screen)) return;
+  shownTipStore.set(next);
 }
-
-const subscribeTip = (listener: () => void) => {
-  tipListeners.add(listener);
-  return () => tipListeners.delete(listener);
-};
 
 /** Renders the active bar tooltip above notifications and overlays. */
 export function BarTips() {
-  const shown = useSyncExternalStore(subscribeTip, () => shownTip);
+  const shown = shownTipStore.useStore();
   return <Screen>{shown && <BarTip key={shown.tip.text + shown.tip.x} tip={shown.tip} screen={shown.screen} />}</Screen>;
 }
 

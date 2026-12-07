@@ -13,7 +13,7 @@ import { Box, Rect, scale, Text, type StageKeyEvent } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useEscape, useLeaving, type OverlayFrame } from "./launcher/Overlay.js";
 import { alpha, useLook } from "./style.js";
-import { Card, cardBorderWidth, cardInnerSize, innerRadius, rowInk } from "./ui.js";
+import { Card, cardBorderWidth, cardInnerSize, controlPaint, innerRadius, rowInk } from "./ui.js";
 
 export interface Question {
   message: string;
@@ -184,18 +184,21 @@ function Choice({ label, selected, destructive, onHover, onPress }: ChoiceProps)
     <Pressable
       onPress={onPress}
       onHoverChange={(hovered) => hovered && onHover()}
-      style={({ pressed }) => ({
-        width: look.px(88),
-        height: look.size.control,
-        alignItems: "center",
-        justifyContent: "center",
-        radius: innerRadius(look),
-        fill: pressed ? color.fillPressed : selected ? color.fillHover : color.fill,
-        border: { width: 1, color: selected ? ink : color.line },
-        cursor: "pointer",
-        transform: scale(pressed ? 0.97 : 1),
-        transition: { default: look.motion.control, transform: look.motion.press },
-      })}
+      style={({ pressed }) => {
+        const paint = controlPaint(look, { hovered: selected, pressed, danger: destructive });
+        return {
+          width: look.px(88),
+          height: look.size.control,
+          alignItems: "center",
+          justifyContent: "center",
+          radius: innerRadius(look),
+          fill: paint.fill,
+          border: { width: 1, color: selected ? ink : paint.border },
+          cursor: "pointer",
+          transform: scale(paint.scale),
+          transition: { default: look.motion.control, transform: look.motion.press },
+        };
+      }}
     >
       <Text font={look.font} size={look.type.body} color={ink} transition={{ color: look.motion.theme }}>
         {label}

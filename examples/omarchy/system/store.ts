@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 
-export interface ProcessStore<T> {
+export interface Store<T> {
   get: () => T;
   set: (next: T) => void;
   update: (patch: Partial<T> | ((prev: T) => T)) => void;
@@ -8,20 +8,14 @@ export interface ProcessStore<T> {
   useStore: () => T;
 }
 
-/** Process-wide store persisted on globalThis so world hot-reloads keep live state. */
-export function createProcessStore<T>(globalKey: string, initial: T): ProcessStore<T> {
-  interface Holder {
-    state: T;
-    listeners: Set<() => void>;
-  }
-  const root = globalThis as typeof globalThis & { __omarchyStores?: Map<string, Holder> };
-  const stores = (root.__omarchyStores ??= new Map());
-  let holder = stores.get(globalKey);
-  if (!holder) {
-    holder = { state: initial, listeners: new Set() };
-    stores.set(globalKey, holder);
-  }
+export type ProcessStore<T> = Store<T>;
 
+interface Holder<T> {
+  state: T;
+  listeners: Set<() => void>;
+}
+
+function makeStore<T>(holder: Holder<T>): Store<T> {
   const subscribe = (listener: () => void) => {
     holder.listeners.add(listener);
     return () => {
@@ -45,6 +39,23 @@ export function createProcessStore<T>(globalKey: string, initial: T): ProcessSto
   const useStore = () => useSyncExternalStore(subscribe, get);
 
   return { get, set, update, subscribe, useStore };
+}
+
+/** Module-local reactive store backed by useSyncExternalStore. */
+export function createStore<T>(initial: T): Store<T> {
+  return makeStore({ state: initial, listeners: new Set() });
+}
+
+/** Process-wide store persisted on globalThis so world hot-reloads keep live state. */
+export function createProcessStore<T>(globalKey: string, initial: T): Store<T> {
+  const root = globalThis as typeof globalThis & { __omarchyStores?: Map<string, Holder<unknown>> };
+  const stores = (root.__omarchyStores ??= new Map());
+  let holder = stores.get(globalKey) as Holder<T> | undefined;
+  if (!holder) {
+    holder = { state: initial, listeners: new Set() };
+    stores.set(globalKey, holder as Holder<unknown>);
+  }
+  return makeStore(holder);
 }
 
 export const sleep = (milliseconds: number): Promise<void> =>

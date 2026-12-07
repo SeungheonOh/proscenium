@@ -18,7 +18,12 @@ import type { GlyphName } from "./ui.js";
 export const layouts = ["dwindle", "master", "floating", "scroll"] as const;
 export type Layout = (typeof layouts)[number];
 
-export const layoutNames: Record<Layout, string> = { dwindle: "Dwindle", master: "Master", floating: "Floating", scroll: "Scroll" };
+export const layoutInfo: Record<Layout, { label: string; menuLabel: string; message: string; glyph: GlyphName }> = {
+  dwindle: { label: "Dwindle", menuLabel: "Tiling", message: "tiling", glyph: "layoutDwindle" },
+  master: { label: "Master", menuLabel: "Master", message: "master", glyph: "layoutMaster" },
+  floating: { label: "Floating", menuLabel: "Floating", message: "floating", glyph: "layoutFloating" },
+  scroll: { label: "Scroll", menuLabel: "Scrolling", message: "scrolling", glyph: "layoutScroll" },
+};
 export const layoutGlyphs: Record<Layout, GlyphName> = {
   dwindle: "layoutDwindle",
   master: "layoutMaster",

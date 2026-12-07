@@ -157,7 +157,7 @@ function UniversalKeys() {
 }
 
 /** One line of TEXT: its whitespace, newlines too, as single spaces. */
-const oneLine = (text: string) => text.trim().replace(/\s+/g, " ");
+export const oneLine = (text: string) => text.trim().replace(/\s+/g, " ");
 
 /** Whether TEXT is something Alt+Return can open: a link, or a path. */
 const openable = (text: string) => /^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(text.trim()) || /^(?:~|\.{1,2})?\/\S*$/.test(text.trim());

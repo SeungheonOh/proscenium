@@ -30,7 +30,7 @@ import {
   type Traffic,
   type WifiList,
 } from "../system/network.js";
-import { Icon, innerRadius, type GlyphName } from "../ui.js";
+import { Divider, Icon, innerRadius, type GlyphName } from "../ui.js";
 import {
   ActionButton,
   faint,
@@ -42,11 +42,9 @@ import {
   PanelRow,
   PanelSwitch,
   SectionHeader,
-  Separator,
   usePanelCursor,
   type CursorTarget,
   type PanelCursor,
-  type PanelGlyph,
 } from "./parts.js";
 
 const phrases = ["Wiring bits", "Handling packets", "Sorting frames", "Hauling bytes", "Routing crumbs", "Counting collisions", "Bending light"];
@@ -174,7 +172,7 @@ function NetworkRow({ point, list, portal, cursor, asking, onPress, onForget, on
   const forgettable = point.known && list.busy === null;
   // A lock says the network wants a password; on a known one the pointer turns it into Forget.
   const showForget = forgettable && (lit || overForget);
-  const end: PanelGlyph | null = showForget ? "closeCircle" : point.secured ? "lock" : null;
+  const end: GlyphName | null = showForget ? "closeCircle" : point.secured ? "lock" : null;
   return (
     // The password's line opens and closes in step with the rows below making room or closing up, cut at its edge, so a
     // prompt on its way out is covered rather than overlapped.
@@ -348,7 +346,7 @@ export function NetworkPopup() {
           : link
             ? activePhrase
             : "Not connected";
-  const icon: PanelGlyph = link
+  const icon: GlyphName = link
     ? link.kind === "ethernet"
       ? restricted
         ? "ethernetLimited"
@@ -418,7 +416,7 @@ export function NetworkPopup() {
       />
       {portal && <PortalButton cursor={cursor.at === "portal"} onHover={() => cursor.set("portal")} onPress={signIn} />}
       {link && <Details traffic={traffic} address={link.address} gateway={link.gateway} />}
-      {adapter && <Separator />}
+      {adapter && <Divider />}
       {adapter && !adapter.enabled && <Note>Wi-Fi is off.</Note>}
       {listed && list.scanning && <SectionHeader title="Scanning Wi-Fi…" />}
       {listed && items.length > 0 && (

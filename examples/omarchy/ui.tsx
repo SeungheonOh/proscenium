@@ -5,7 +5,7 @@
  * so the bar, its popups, the menu and the launcher read as one hand.
  */
 
-import { memo, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Box,
   effectShader,
@@ -179,6 +179,17 @@ export const glyph = {
   web: "\u{f059f}",
   batteryFull: "\u{f0079}",
   batteryFullCharging: "\u{f0085}",
+  agents: "\u{f16a3}",
+  robot: "\u{f06a9}",
+  terminalPrompt: "\u{f07b7}",
+  star: "\u{f04ce}",
+  starOutline: "\u{f04d2}",
+  fileDoc: "\u{f0219}",
+  puzzle: "\u{f0431}",
+  appsTile: "\u{f08c6}",
+  gameTile: "\u{f02b4}",
+  key: "\u{f0306}",
+  mediaNote: "\u{f075a}",
 } as const;
 
 /** Battery glyphs by tenths, as Omarchy's power panel and bar show them: plain, and charging. */
@@ -385,6 +396,63 @@ export function rowInk(look: Look, { selected = false }: RowState): string {
   return selected ? look.color.current : look.color.text;
 }
 
+/** Shared hover/press/active/border/scale styling for Omarchy interactive controls. */
+export function controlPaint(
+  look: Look,
+  {
+    hovered = false,
+    pressed = false,
+    active = false,
+    primary = false,
+    ghost = false,
+    danger = false,
+    focusVisible = false,
+  }: {
+    hovered?: boolean;
+    pressed?: boolean;
+    active?: boolean;
+    primary?: boolean;
+    ghost?: boolean;
+    danger?: boolean;
+    focusVisible?: boolean;
+  },
+): { fill: string; border: string; ink: string; scale: number } {
+  const { color } = look;
+  const hot = hovered || focusVisible;
+  const fill = primary
+    ? pressed
+      ? alpha(color.accent, 0.8)
+      : hot
+        ? alpha(color.accent, 0.9)
+        : color.accent
+    : pressed
+      ? color.fillPressed
+      : active && hot
+        ? color.fillActiveHover
+        : active
+          ? color.fillSelected
+          : hot
+            ? color.fillHover
+            : ghost
+              ? alpha(color.text, 0)
+              : color.fill;
+  const border = primary
+    ? color.accent
+    : danger && hot
+      ? color.red
+      : active && hot
+        ? color.lineHover
+        : active
+          ? color.fillSelected
+          : hot
+            ? color.lineHover
+            : ghost
+              ? alpha(color.text, 0)
+              : color.line;
+  const ink = primary ? color.onAccent : danger && hot ? color.urgent : active ? color.accent : color.text;
+  return { fill, border, ink, scale: pressed ? 0.97 : 1 };
+}
+
 /** A small caption over a group of rows, with an optional right-aligned detail/action. */
 export function SectionHeader({
   children,
@@ -396,101 +464,25 @@ export function SectionHeader({
   marginBottom?: number;
 }) {
   const look = useLook();
-  const label = (
-    <Label role="caption" tone="dim" weight={600}>
-      {String(children).toUpperCase()}
-    </Label>
-  );
+  const content = typeof children === "string" ? children.toUpperCase() : children;
+  const bottom = marginBottom ?? look.space.sm;
   if (!trailing) {
     return (
-      <Label role="caption" tone="dim" weight={600} marginBottom={marginBottom ?? look.space.sm}>
-        {String(children).toUpperCase()}
+      <Label role="caption" tone="dim" weight={600} marginBottom={bottom}>
+        {content}
       </Label>
     );
   }
   return (
-    <Box flexDirection="row" alignItems="center" marginBottom={marginBottom ?? look.space.sm}>
-      {label}
+    <Box flexDirection="row" alignItems="center" marginBottom={bottom}>
+      <Label role="caption" tone="dim" weight={600}>
+        {content}
+      </Label>
       <Box flexGrow={1} />
       {trailing}
     </Box>
   );
 }
-
-/** A small caption over a group of rows. */
-export function SectionLabel({ children }: { children: ReactNode }) {
-  return <SectionHeader>{children}</SectionHeader>;
-}
-
-interface RowProps {
-  icon?: GlyphName;
-  /** Tints the icon, e.g. the accent for something on. */
-  iconTone?: LabelProps["tone"];
-  label: string;
-  /** Dimmer text after the label: a state, a value. */
-  detail?: string;
-  /** At the row's end: a shortcut, a chevron, a switch. */
-  trailing?: ReactNode;
-  /** The keyboard's choice, or the thing that is on: accent text on the hover wash, as Omarchy's menu marks it. */
-  selected?: boolean;
-  disabled?: boolean;
-  onPress?: () => void;
-  onHoverChange?: (hovered: boolean) => void;
-  width?: BoxProps["width"];
-}
-
-/**
- * One row of a menu or a popup's list: icon, label, detail, and something at
- * the end. Under the pointer or the keyboard it takes the 8% wash; held, 22%;
- * no border in any state, and the card's own corners.
- */
-export const Row = memo(function Row({
-  icon,
-  iconTone,
-  label,
-  detail,
-  trailing,
-  selected = false,
-  disabled = false,
-  onPress,
-  onHoverChange,
-  width,
-}: RowProps) {
-  const look = useLook();
-  const { space, size } = look;
-  return (
-    <Pressable
-      onPress={onPress}
-      onHoverChange={onHoverChange}
-      disabled={disabled || !onPress}
-      style={({ hovered, pressed }) => ({
-        width,
-        height: size.row,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: space.lg,
-        paddingX: size.rowPadX,
-        radius: innerRadius(look),
-        fill: rowFill(look, { selected, hovered, pressed }),
-        cursor: onPress && !disabled ? "pointer" : undefined,
-        opacity: disabled ? 0.45 : 1,
-        transition: { default: look.motion.control, fill: look.motion.control },
-      })}
-    >
-      {icon && <Icon icon={icon} tone={selected ? "accent" : (iconTone ?? "text")} />}
-      <Label tone={selected ? "accent" : "text"} flexShrink={1}>
-        {label}
-      </Label>
-      {detail !== undefined && (
-        <Label role="small" tone="dim" flexShrink={1}>
-          {detail}
-        </Label>
-      )}
-      <Box flexGrow={1} />
-      {trailing}
-    </Pressable>
-  );
-});
 
 interface ButtonProps {
   label?: string;
@@ -515,7 +507,7 @@ interface ButtonProps {
  */
 export function Button({ label, icon, onPress, primary = false, active = false, disabled = false, focusable = false, flexGrow, width }: ButtonProps) {
   const look = useLook();
-  const { color, space, size } = look;
+  const { space, size } = look;
   const ink = primary ? "onAccent" : "text";
   return (
     <Pressable
@@ -523,7 +515,7 @@ export function Button({ label, icon, onPress, primary = false, active = false, 
       disabled={disabled}
       focusable={focusable}
       style={({ hovered, pressed, focusVisible }) => {
-        const hot = hovered || focusVisible;
+        const paint = controlPaint(look, { hovered, pressed, active, primary, focusVisible });
         return {
           height: size.control,
           width,
@@ -535,26 +527,9 @@ export function Button({ label, icon, onPress, primary = false, active = false, 
           paddingX: label ? size.controlPadX : 0,
           minWidth: size.control,
           radius: innerRadius(look),
-          fill: primary
-            ? pressed
-              ? alpha(color.accent, 0.8)
-              : hot
-                ? alpha(color.accent, 0.9)
-                : color.accent
-            : pressed
-              ? color.fillPressed
-              : active && hot
-                ? color.fillActiveHover
-                : active
-                  ? color.fillSelected
-                  : hot
-                    ? color.fillHover
-                    : color.fill,
-          border: {
-            width: 1,
-            color: primary ? color.accent : active ? color.fillSelected : hot ? color.lineHover : color.line,
-          },
-          transform: scale(pressed ? 0.97 : 1),
+          fill: paint.fill,
+          border: { width: 1, color: paint.border },
+          transform: scale(paint.scale),
           cursor: disabled ? undefined : "pointer",
           opacity: disabled ? 0.45 : 1,
           transition: { default: look.motion.control, transform: look.motion.press },
@@ -604,7 +579,6 @@ export function IconButton({
   focusable = false,
 }: IconButtonProps) {
   const look = useLook();
-  const { color: themeColor } = look;
   const side = size === "sm" ? look.px(23) : look.size.control;
   const ghost = variant === "ghost";
   return (
@@ -614,7 +588,7 @@ export function IconButton({
       disabled={disabled}
       focusable={focusable}
       style={({ hovered, pressed, focusVisible }) => {
-        const hot = hovered || focusVisible;
+        const paint = controlPaint(look, { hovered, pressed, active, ghost, danger, focusVisible });
         return {
           width: side,
           height: side,
@@ -622,22 +596,9 @@ export function IconButton({
           alignItems: "center",
           justifyContent: "center",
           radius: innerRadius(look),
-          fill: pressed
-            ? themeColor.fillPressed
-            : active && hot
-              ? themeColor.fillActiveHover
-              : active
-                ? themeColor.fillSelected
-                : hot
-                  ? themeColor.fillHover
-                  : ghost
-                    ? alpha(themeColor.text, 0)
-                    : themeColor.fill,
-          border: {
-            width: 1,
-            color: hot ? themeColor.lineHover : active ? themeColor.fillSelected : ghost ? alpha(themeColor.text, 0) : themeColor.line,
-          },
-          transform: scale(pressed ? 0.97 : 1),
+          fill: paint.fill,
+          border: { width: 1, color: paint.border },
+          transform: scale(paint.scale),
           cursor: disabled ? undefined : "pointer",
           opacity: disabled ? 0.45 : 1,
           transition: { default: look.motion.control, transform: look.motion.press },
@@ -741,60 +702,53 @@ export function contextMenuHeight(look: Look, rows: number): number {
 
 function ContextMenuRow({ label, mark, highlighted = false, onPress, onHover }: ContextMenuRowSpec) {
   const look = useLook();
-  const [hovered, setHovered] = useState(false);
-  const [pressed, setPressed] = useState(false);
-  const state = { selected: highlighted, hovered, pressed };
   return (
-    <Box
-      height={look.size.row}
-      flexShrink={0}
-      flexDirection="row"
-      alignItems="center"
-      paddingX={look.size.controlPadX}
-      radius={innerRadius(look)}
-      fill={rowFill(look, state)}
-      cursor="pointer"
-      transition={{ fill: look.motion.control }}
-      onPointerEnter={() => {
-        setHovered(true);
-        onHover?.();
+    <Pressable
+      onPress={onPress}
+      onHoverChange={(hovered) => {
+        if (hovered) onHover?.();
       }}
-      onPointerLeave={() => {
-        setHovered(false);
-        setPressed(false);
-      }}
-      onPointerDown={() => setPressed(true)}
-      onPointerUp={(event: StagePointerEvent) => {
-        setPressed(false);
-        const box = event.currentTarget.layout;
-        if (box && event.localX >= 0 && event.localY >= 0 && event.localX <= box.width && event.localY <= box.height)
-          onPress();
-      }}
+      focusable={false}
+      style={({ hovered, pressed }) => ({
+        height: look.size.row,
+        flexShrink: 0,
+        flexDirection: "row",
+        alignItems: "center",
+        paddingX: look.size.controlPadX,
+        radius: innerRadius(look),
+        fill: rowFill(look, { selected: highlighted, hovered, pressed }),
+        cursor: "pointer",
+        transition: { fill: look.motion.control },
+      })}
     >
-      <Text
-        font={look.font}
-        size={look.type.body}
-        color={rowInk(look, state)}
-        maxLines={1}
-        flexShrink={1}
-        interactive={false}
-        transition={{ color: look.motion.control }}
-      >
-        {label}
-      </Text>
-      <Box flexGrow={1} />
-      {mark && (
-        <Text
-          font={look.font}
-          size={look.type.body}
-          color={mark === "check" ? look.color.accent : look.color.quiet}
-          interactive={false}
-          transition={{ color: look.motion.theme }}
-        >
-          {mark === "check" ? "✓" : "›"}
-        </Text>
+      {({ hovered, pressed }) => (
+        <>
+          <Text
+            font={look.font}
+            size={look.type.body}
+            color={rowInk(look, { selected: highlighted, hovered, pressed })}
+            maxLines={1}
+            flexShrink={1}
+            interactive={false}
+            transition={{ color: look.motion.control }}
+          >
+            {label}
+          </Text>
+          <Box flexGrow={1} />
+          {mark && (
+            <Text
+              font={look.font}
+              size={look.type.body}
+              color={mark === "check" ? look.color.accent : look.color.quiet}
+              interactive={false}
+              transition={{ color: look.motion.theme }}
+            >
+              {mark === "check" ? "✓" : "›"}
+            </Text>
+          )}
+        </>
       )}
-    </Box>
+    </Pressable>
   );
 }
 
@@ -1078,20 +1032,6 @@ export function Keycap({ children, color: ink }: { children: string; color?: str
       <Label role="caption" tone="dim" color={ink} weight={600}>
         {children}
       </Label>
-    </Box>
-  );
-}
-
-/** Keys of a shortcut side by side: "Super+Space" as two caps. */
-export function Keys({ keys, color }: { keys: string; color?: string }) {
-  const look = useLook();
-  return (
-    <Box flexDirection="row" gap={look.space.xs} flexShrink={0}>
-      {keys.split("+").map((key) => (
-        <Keycap key={key} color={color}>
-          {key}
-        </Keycap>
-      ))}
     </Box>
   );
 }

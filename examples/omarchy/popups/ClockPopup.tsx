@@ -13,9 +13,9 @@ import { Pressable } from "proscenium/ui";
 import { useTime } from "../../lib/system/clock.js";
 import { useSession } from "../session.js";
 import { alpha, useLook } from "../style.js";
-import { cardInnerSize, innerRadius, Label, ProgressBar } from "../ui.js";
+import { cardInnerSize, Icon, innerRadius, Label, ProgressBar } from "../ui.js";
 import { monthGrid, monthNames, sameDay, weekdaysFrom, type WeekStart } from "./calendar.js";
-import { ActionButton, Caps, PanelLive, faint, narrowScreen, panelGap, PanelIcon, usePopupKeys } from "./parts.js";
+import { ActionButton, Caps, PanelLive, faint, narrowScreen, panelGap, usePopupKeys } from "./parts.js";
 
 type Month = { year: number; month: number };
 
@@ -65,39 +65,48 @@ export function ClockPopup() {
   // The minute's tick carries the date over midnight.
   const now = useTime();
   const today: Month = { year: now.getFullYear(), month: now.getMonth() };
-  const [shown, setShown] = useState(today);
+  const [calendar, setCalendar] = useState<{ shown: Month; direction: number; next: Month | null }>({
+    shown: today,
+    direction: 0,
+    next: null,
+  });
   const [weekStart, setWeekStart] = usePersistentState<WeekStart>("omarchy.calendar.weekStart", "monday");
-  // Which way the months move: the one shown leaves that way as the next comes in after it.
-  const [direction, setDirection] = useState(0);
-  // The month to show next. It waits one render, in which the month on screen learns which way to leave.
-  const [next, setNext] = useState<Month | null>(null);
   useEffect(() => {
-    if (!next) return;
-    setShown(next);
-    setNext(null);
-  }, [next]);
-  // Kept after it closes, it opens again on today's month.
+    if (!calendar.next) return;
+    setCalendar((current) => (current.next ? { shown: current.next, direction: current.direction, next: null } : current));
+  }, [calendar.next]);
+  // Kept after closing, it resets to today's month whenever it opens again (even across midnight).
   const live = useContext(PanelLive);
   useEffect(() => {
-    if (!live) {
-      setNext(null);
-      setShown(today);
+    if (live) {
+      setCalendar({
+        shown: { year: now.getFullYear(), month: now.getMonth() },
+        direction: 0,
+        next: null,
+      });
     }
   }, [live]);
+  const { shown, direction } = calendar;
   const weeks = useMemo(() => monthGrid(shown.year, shown.month, weekStart), [shown.year, shown.month, weekStart]);
   const names = weekdaysFrom(weekStart);
 
   function show(target: Month) {
-    const from = next ?? shown;
-    const months = (target.year - from.year) * 12 + target.month - from.month;
-    if (months === 0) return;
-    setDirection(Math.sign(months));
-    setNext(target);
+    setCalendar((current) => {
+      const from = current.next ?? current.shown;
+      const months = (target.year - from.year) * 12 + target.month - from.month;
+      if (months === 0) return current;
+      return { ...current, direction: Math.sign(months), next: target };
+    });
   }
   function step(months: number) {
-    const from = next ?? shown;
-    const target = new Date(from.year, from.month + months, 1);
-    show({ year: target.getFullYear(), month: target.getMonth() });
+    setCalendar((current) => {
+      const from = current.next ?? current.shown;
+      const target = new Date(from.year, from.month + months, 1);
+      const next = { year: target.getFullYear(), month: target.getMonth() };
+      const delta = (next.year - from.year) * 12 + next.month - from.month;
+      if (delta === 0) return current;
+      return { ...current, direction: Math.sign(delta), next };
+    });
   }
   const goToday = () => show(today);
   const flipWeek = () => setWeekStart(weekStart === "monday" ? "sunday" : "monday");
@@ -143,7 +152,7 @@ export function ClockPopup() {
           transition: { default: look.motion.press },
         })}
       >
-        <PanelIcon icon={{ char: "\u{f00ed}" }} size={48} />
+        <Icon icon="calendar" size={48} />
         <Text font={look.font} size={look.px(52)} weight={700} color={color.text} maxLines={1} transition={{ color: look.motion.theme }}>
           {`${monthNames[now.getMonth()]} ${now.getDate()}`}
         </Text>

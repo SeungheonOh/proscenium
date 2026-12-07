@@ -32,7 +32,7 @@ import { useSelectionShot } from "./Grouping.js";
 import { currentSurface, useSession, useSurfaceIs } from "./session.js";
 import { measureMonospace, useLook, type Look } from "./style.js";
 import { themeById, type Palette } from "./themes.js";
-import { Button, Card, cardBorderWidth, innerRadius, type GlyphName } from "./ui.js";
+import { Button, Card, cardBorderWidth, controlPaint, innerRadius, type GlyphName } from "./ui.js";
 
 /** The theme's colors a drawing is inked in, by role. */
 const inks = ["text", "red", "yellow", "green", "blue", "magenta"] as const;
@@ -401,33 +401,24 @@ function Toolbar() {
 /** A control showing a thing to pick, as a button does: a wash and a hairline, stronger when it is the pick. */
 function Swatch({ selected, onPress, children }: { selected: boolean; onPress: () => void; children: ReactNode }) {
   const look = useLook();
-  const { color } = look;
   return (
     <Pressable
       onPress={onPress}
-      style={({ hovered, pressed }) => ({
-        width: look.size.control,
-        height: look.size.control,
-        alignItems: "center",
-        justifyContent: "center",
-        radius: innerRadius(look),
-        fill: pressed
-          ? color.fillPressed
-          : selected && hovered
-            ? color.fillActiveHover
-            : selected
-              ? color.fillSelected
-              : hovered
-                ? color.fillHover
-                : color.fill,
-        border: {
-          width: 1,
-          color: hovered ? color.lineHover : selected ? color.fillSelected : color.line,
-        },
-        transform: scale(pressed ? 0.97 : 1),
-        cursor: "pointer",
-        transition: { default: look.motion.control, transform: look.motion.press },
-      })}
+      style={({ hovered, pressed }) => {
+        const paint = controlPaint(look, { hovered, pressed, active: selected });
+        return {
+          width: look.size.control,
+          height: look.size.control,
+          alignItems: "center",
+          justifyContent: "center",
+          radius: innerRadius(look),
+          fill: paint.fill,
+          border: { width: 1, color: paint.border },
+          transform: scale(paint.scale),
+          cursor: "pointer",
+          transition: { default: look.motion.control, transform: look.motion.press },
+        };
+      }}
     >
       {children}
     </Pressable>

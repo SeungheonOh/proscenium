@@ -6,9 +6,10 @@
  */
 
 import { existsSync } from "node:fs";
-import { createContext, useContext, useSyncExternalStore } from "react";
+import { createContext, useContext } from "react";
 import type { ApplicationInfo } from "../lib/system/applications.js";
 import { call } from "./system/exec.js";
+import { createStore } from "./system/store.js";
 
 // ---------------------------------------------------------------- minimized windows
 
@@ -57,35 +58,24 @@ export function dockSlotOf(window: number): ScreenBox | null {
 }
 
 /** Whether a tucked dock is temporarily peeking out, and when that peek ends. */
-let peekState = { active: false, until: 0 };
+const peekStore = createStore({ active: false, until: 0 });
 let peekTimer: ReturnType<typeof setTimeout> | null = null;
-const peekListeners = new Set<() => void>();
 
 /** Brings a tucked dock out for MS milliseconds, from now: it then tucks again of itself. */
 export function peekDock(ms: number): void {
-  const until = Math.max(peekState.until, performance.now() + ms);
-  peekState = { active: true, until };
+  const until = Math.max(peekStore.get().until, performance.now() + ms);
+  peekStore.set({ active: true, until });
   if (peekTimer) clearTimeout(peekTimer);
   peekTimer = setTimeout(() => {
     peekTimer = null;
-    if (performance.now() >= peekState.until) {
-      peekState = { active: false, until: 0 };
-      for (const listener of peekListeners) listener();
-    }
+    if (performance.now() >= peekStore.get().until) peekStore.set({ active: false, until: 0 });
   }, Math.max(0, until - performance.now()) + 1);
   peekTimer.unref?.();
-  for (const listener of peekListeners) listener();
 }
 
 /** Whether the dock is out of its own accord just now (peekDock). */
 export function useDockPeek(): boolean {
-  return useSyncExternalStore(
-    (listener) => {
-      peekListeners.add(listener);
-      return () => peekListeners.delete(listener);
-    },
-    () => peekState.active,
-  );
+  return peekStore.useStore().active;
 }
 
 // ---------------------------------------------------------------- windows and entries
@@ -329,8 +319,7 @@ export function searchApps<T extends ApplicationInfo>(entries: readonly T[], que
 // ---------------------------------------------------------------- versions
 
 /** Each app's package version by desktop id, from Omarchy's omarchy-launch-versions; read again when the grid opens. */
-let versions = new Map<string, string>();
-const listeners = new Set<() => void>();
+const versionsStore = createStore<ReadonlyMap<string, string>>(new Map());
 let reading = false;
 
 export function refreshVersions(): void {
@@ -340,22 +329,17 @@ export function refreshVersions(): void {
   void call(existsSync(installed) ? installed : "omarchy-launch-versions", [], 10).then((outcome) => {
     reading = false;
     if (!outcome.ok) return;
-    versions = new Map(
-      outcome.stdout
-        .split("\n")
-        .map((line) => line.split("\t"))
-        .filter((parts): parts is [string, string] => parts.length === 2 && parts[0] !== "" && parts[1] !== ""),
+    versionsStore.set(
+      new Map(
+        outcome.stdout
+          .split("\n")
+          .map((line) => line.split("\t"))
+          .filter((parts): parts is [string, string] => parts.length === 2 && parts[0] !== "" && parts[1] !== ""),
+      ),
     );
-    listeners.forEach((listener) => listener());
   });
 }
 
 export function useVersions(): ReadonlyMap<string, string> {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => versions,
-  );
+  return versionsStore.useStore();
 }

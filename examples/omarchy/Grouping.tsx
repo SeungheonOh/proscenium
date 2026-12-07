@@ -12,7 +12,7 @@
 
 import { homedir } from "node:os";
 import { dirname, isAbsolute, relative } from "node:path";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   focus,
   getCamera,
@@ -41,66 +41,38 @@ import { useLocked } from "./Lock.js";
 import { useSession, useSurfaceIs } from "./session.js";
 import { alpha, measureMonospace, useLook, type Look } from "./style.js";
 import { openTerminal } from "./terminal.js";
+import { createStore, sleep } from "./system/store.js";
 import { Button, Card, cardBorderWidth, Label } from "./ui.js";
 
 /** Where every window last showed, in the world: a window sent elsewhere starts from there. */
 export const shownBoxes = new Map<number, Rectangle>();
 
 const none: ReadonlySet<number> = new Set();
-let selected = none;
-const listeners = new Set<() => void>();
-function select(next: ReadonlySet<number>) {
-  selected = next;
-  for (const listener of listeners) listener();
-}
-const subscribe = (listener: () => void) => {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-};
+const selectedStore = createStore<ReadonlySet<number>>(none);
+const select = selectedStore.set;
 
 /** The windows marked by the box being drawn, or waiting to be grouped. */
 export function useSelected(): ReadonlySet<number> {
-  return useSyncExternalStore(subscribe, () => selected);
+  return selectedStore.useStore();
 }
 
 /** The windows marked now, outside React: for a drag that starts on one of them. */
 export function selectedNow(): ReadonlySet<number> {
-  return selected;
+  return selectedStore.get();
 }
 
-/** A flag told to whoever listens for it. */
-function flag() {
-  let on = false;
-  const heard = new Set<() => void>();
-  return {
-    set(next: boolean) {
-      if (on === next) return;
-      on = next;
-      for (const listener of heard) listener();
-    },
-    use: () =>
-      useSyncExternalStore(
-        (listener) => {
-          heard.add(listener);
-          return () => heard.delete(listener);
-        },
-        () => on,
-      ),
-  };
-}
-
-const selecting = flag();
-const shooting = flag();
-const onStrip = flag();
+const selecting = createStore(false);
+const shooting = createStore(false);
+const onStrip = createStore(false);
 
 /** Whether there is a selection: Escape then lets it go instead of reaching the paper or the window with the keyboard. */
 export function useMarking(): boolean {
-  return selecting.use();
+  return selecting.useStore();
 }
 
 /** Whether a selection's picture is being taken: what the shell draws over the canvas steps out of it. */
 export function useSelectionShot(): boolean {
-  return shooting.use();
+  return shooting.useStore();
 }
 
 let cancelOpen: (() => void) | null = null;
@@ -138,8 +110,6 @@ interface Offer {
   /** Put away while the marked windows are moved. */
   held: boolean;
 }
-
-const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 /** A box drawn smaller than this on screen, each way, with no window in it, was a press, not a selection. */
 const least = 12;
@@ -185,7 +155,7 @@ export function GroupSelection() {
   const [flash, setFlash] = useState<{ serial: number; box: Rectangle } | null>(null);
   const from = useRef<{ x: number; y: number } | null>(null);
   const serial = useRef(0);
-  const pointerOnStrip = onStrip.use();
+  const pointerOnStrip = onStrip.useStore();
   const pointerOnBar = usePointerOnBar();
   const locked = useLocked();
   // On the canvas only whether anything is open, and whether it is the paper: what else opens draws nothing here again.
@@ -201,14 +171,14 @@ export function GroupSelection() {
     select(none);
   }
 
-  const open = band !== null || offer !== null || selected.size > 0;
+  const open = band !== null || offer !== null || selectedStore.get().size > 0;
   useEffect(() => {
     selecting.set(open);
     if (!open) return;
     cancelOpen = cancel;
     hold = () => setOffer((before) => (before ? { ...before, region: null, held: true } : before));
     offerAt = () => {
-      const windows = [...selected].filter((id) => present.has(id));
+      const windows = [...selectedStore.get()].filter((id) => present.has(id));
       if (windows.length > 0) setOffer({ serial: ++serial.current, region: null, windows, held: false });
     };
     return () => {
@@ -266,7 +236,7 @@ export function GroupSelection() {
     if (!from.current || !band) return;
     from.current = null;
     setBand(null);
-    const windows = [...selected].filter((id) => present.has(id));
+    const windows = [...selectedStore.get()].filter((id) => present.has(id));
     const zoom = getCamera(event.output)?.zoom ?? 1;
     const drawn = band.width * zoom >= least && band.height * zoom >= least;
     if (!drawn && windows.length === 0) select(none);
@@ -303,7 +273,7 @@ export function GroupSelection() {
     const right = Math.min(output.width, Math.round(seen.x + seen.width));
     const bottom = Math.min(output.height, Math.round(seen.y + seen.height));
     if (right - left < 2 || bottom - top < 2) return null;
-    const marked = selected.size > 0;
+    const marked = selectedStore.get().size > 0;
     setTaking(true);
     shooting.set(true);
     select(none);

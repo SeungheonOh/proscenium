@@ -15,7 +15,7 @@
  * does what they do. OMARCHY_OSD_FIXTURE=1 shows it without hardware.
  */
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Box, Screen, Shortcut, Text, instant, scale, type Motion } from "proscenium";
 import type { Level } from "../components/LevelIndicator.js";
 import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
@@ -31,25 +31,11 @@ import {
   type LevelReading,
 } from "./system/levels.js";
 import { inkShift, inkTop, inkWidth, placed } from "./system/glyphs.js";
-import { Card, cardBorderWidth, ProgressBar } from "./ui.js";
-
-/** Omarchy's OSD glyphs (OsdModel.js iconFor). */
-const marks = {
-  volume: "\u{f028}",
-  volumeMuted: "\u{eee8}",
-  brightness: "\u{f0379}",
-  keyboard: "\u{f030c}",
-  microphone: "\u{f036c}",
-  microphoneMuted: "\u{f036d}",
-  media: "\u{f075a}",
-  play: "\u{f040a}",
-  pause: "\u{f03e4}",
-  next: "\u{f04ad}",
-  previous: "\u{f04ae}",
-} as const;
+import { createProcessStore } from "./system/store.js";
+import { Card, cardBorderWidth, glyph, ProgressBar } from "./ui.js";
 
 /** The glyphs a level shows: its column is as wide as the widest, so the bar keeps its place. */
-const levelMarks = [marks.volume, marks.volumeMuted, marks.brightness, marks.keyboard];
+const levelMarks = [glyph.speakerHigh, glyph.speakerMuted, glyph.monitor, glyph.keyboard];
 
 /** What the OSD says: a level with its bar, or a glyph and words. KIND names what it is about, for the morph. */
 export type Shown =
@@ -71,28 +57,23 @@ function swapIn(look: Look): Motion {
 const showMilliseconds = 1200;
 
 
-interface Flash {
+interface FlashState {
   shown: Shown | null;
   timer: NodeJS.Timeout | null;
-  listeners: Set<() => void>;
+  liveLevel: Level | null;
 }
 
-// Kept on the process: a key pressed during a reload still finds the card it updates.
-const flash = ((globalThis as { omarchyOsd?: Flash }).omarchyOsd ??= { shown: null, timer: null, listeners: new Set() });
-
-function setShown(shown: Shown | null): void {
-  flash.shown = shown;
-  for (const listener of flash.listeners) listener();
-}
+// Kept on the process: a key pressed during a reload still finds the card and live level it updates.
+const flashStore = createProcessStore<FlashState>("omarchyOsd", { shown: null, timer: null, liveLevel: null });
 
 /** Shows SHOWN for 1.2 s, in place of whatever the OSD shows; each call starts the time again. */
 export function show(shown: Shown): void {
-  if (flash.timer) clearTimeout(flash.timer);
-  flash.timer = setTimeout(() => {
-    flash.timer = null;
-    setShown(null);
+  const prev = flashStore.get();
+  if (prev.timer) clearTimeout(prev.timer);
+  const timer = setTimeout(() => {
+    flashStore.update({ shown: null, timer: null });
   }, showMilliseconds);
-  setShown(shown);
+  flashStore.update({ shown, timer });
 }
 
 /** Shows a glyph and a few words: "Microphone muted", "Notifications silenced". */
@@ -100,25 +81,24 @@ export function flashMessage(mark: string, message: string): void {
   show({ kind: `message.${mark}`, mark, message });
 }
 
-/** The live reading of LEVEL, for what changes it other than a key here (the wheel over the bar's volume). */
-let liveLevel: Level | null = null;
-
 /** Shows LEVEL as it is now, read from the system as it changes. */
 export function flashLevel(level: Level): void {
-  liveLevel = level;
+  flashStore.update({ liveLevel: level });
   show({ kind: `live.${level}`, mark: "", percent: -1 });
-}
-
-function subscribe(listener: () => void): () => void {
-  flash.listeners.add(listener);
-  return () => flash.listeners.delete(listener);
 }
 
 /** A level as shown: the volume's glyph is the muted one when muted or at 0 (MediaModel.js volumeOsdIcon). */
 function showLevel(kind: "volume" | "brightness" | "keyboard", reading: LevelReading | null): void {
   if (!reading) return;
   const muted = kind === "volume" && !!reading.muted;
-  const mark = kind === "volume" ? (muted || reading.percent === 0 ? marks.volumeMuted : marks.volume) : marks[kind];
+  const mark =
+    kind === "volume"
+      ? muted || reading.percent === 0
+        ? glyph.speakerMuted
+        : glyph.speakerHigh
+      : kind === "brightness"
+        ? glyph.monitor
+        : glyph.keyboard;
   show({ kind, mark, percent: reading.percent, muted });
 }
 
@@ -144,14 +124,14 @@ function useMeasures() {
 type Measures = ReturnType<typeof useMeasures>;
 
 /** The live reading behind flashLevel. */
-function useLive(): Shown | null {
+function useLive(liveLevel: Level | null): Shown | null {
   const volume = useOutputVolume();
   const brightness = useDisplayBrightness();
   if (liveLevel === "volume" && volume) {
     const percent = Math.round(Math.min(volume.volume, 1) * 100);
-    return { kind: "volume", mark: volume.muted || percent === 0 ? marks.volumeMuted : marks.volume, percent, muted: volume.muted };
+    return { kind: "volume", mark: volume.muted || percent === 0 ? glyph.speakerMuted : glyph.speakerHigh, percent, muted: volume.muted };
   }
-  if (liveLevel === "brightness" && brightness) return { kind: "brightness", mark: marks.brightness, percent: brightness.percent };
+  if (liveLevel === "brightness" && brightness) return { kind: "brightness", mark: glyph.monitor, percent: brightness.percent };
   return null;
 }
 
@@ -327,8 +307,8 @@ function OsdCard({ shown, up }: { shown: Shown; up: boolean }) {
   );
 }
 
-function LiveProbe({ kind, onChange }: { kind: string; onChange: (shown: Shown | null) => void }) {
-  const live = useLive();
+function LiveProbe({ kind, liveLevel, onChange }: { kind: string; liveLevel: Level | null; onChange: (shown: Shown | null) => void }) {
+  const live = useLive(liveLevel);
   useEffect(() => {
     onChange(live);
   }, [live, kind, onChange]);
@@ -340,7 +320,7 @@ function LiveProbe({ kind, onChange }: { kind: string; onChange: (shown: Shown |
  * as it goes turns it round where it is rather than starting it over.
  */
 export function Osd() {
-  const own = useSyncExternalStore(subscribe, () => flash.shown);
+  const { shown: own, liveLevel } = flashStore.useStore();
   const [live, setLive] = useState<Shown | null>(null);
   const isLive = Boolean(own?.kind.startsWith("live."));
   const shown = isLive ? live : own;
@@ -348,7 +328,7 @@ export function Osd() {
   if (shown) last.current = shown;
   return (
     <Screen>
-      {isLive && own && <LiveProbe kind={own.kind} onChange={setLive} />}
+      {isLive && own && <LiveProbe kind={own.kind} liveLevel={liveLevel} onChange={setLive} />}
       {last.current && <OsdCard key="osd" shown={shown ?? last.current} up={shown !== null} />}
     </Screen>
   );
@@ -387,8 +367,8 @@ export function OsdKeys() {
   }, [signature]);
 
   const step = (command: "Next" | "Previous") => () => {
-    if (!media) return show({ kind: "media", mark: marks.media, message: "Nothing playing", media: true });
-    const mark = command === "Next" ? marks.next : marks.previous;
+    if (!media) return show({ kind: "media", mark: glyph.mediaNote, message: "Nothing playing", media: true });
+    const mark = command === "Next" ? glyph.next : glyph.previous;
     const label = command === "Next" ? "Next" : "Previous";
     if (pending.current) clearTimeout(pending.current.timer);
     const timer = setTimeout(() => {
@@ -399,16 +379,16 @@ export function OsdKeys() {
     mediaCommand(command);
   };
   const playPause = () => {
-    if (!media) return show({ kind: "media", mark: marks.media, message: "Nothing playing", media: true });
+    if (!media) return show({ kind: "media", mark: glyph.mediaNote, message: "Nothing playing", media: true });
     const playing = media.playing;
     mediaCommand("PlayPause");
-    show({ kind: "media", mark: playing ? marks.pause : marks.play, message: trackOf(media, playing ? "Pause" : "Play"), media: true });
+    show({ kind: "media", mark: playing ? glyph.pause : glyph.play, message: trackOf(media, playing ? "Pause" : "Play"), media: true });
   };
   const microphone = () =>
     void toggleMicrophone().then((muted) =>
       muted === null
-        ? flashMessage(marks.microphoneMuted, "No microphone found")
-        : flashMessage(muted ? marks.microphoneMuted : marks.microphone, muted ? "Microphone muted" : "Microphone on"),
+        ? flashMessage(glyph.microphoneOff, "No microphone found")
+        : flashMessage(muted ? glyph.microphoneOff : glyph.microphone, muted ? "Microphone muted" : "Microphone on"),
     );
   const sound = (action: Parameters<typeof stepVolume>[0]) => () => showLevel("volume", stepVolume(action, volume));
   const light = (action: Parameters<typeof stepBrightness>[0]) => () => showLevel("brightness", stepBrightness(action, brightness));

@@ -6,16 +6,18 @@
 
 import { accessSync, constants } from "node:fs";
 import { delimiter, join } from "node:path";
+import { launch } from "proscenium";
+import { launchApplication } from "../../lib/system/applications.js";
 import { config } from "../config.js";
-import { bindings } from "../Keys.js";
-import type { PopupId, SessionValue } from "../session.js";
-import type { Look } from "../style.js";
+import type { SessionValue } from "../session.js";
 import { openTerminal } from "../terminal.js";
-import { themes } from "../themes.js";
+import { themes, type Palette } from "../themes.js";
 
-/** KEYS if the shell binds them: a hint beside an entry never names keys that do nothing. */
-export function bound(keys: string): string | undefined {
-  return bindings.some((binding) => binding.keys === keys) ? keys : undefined;
+/** Starts the app with desktop id ID: the shell's own terminal and browser for Omarchy's Terminal and Browser. */
+export function launchApp(id: string, theme: Palette): void {
+  if (id === "omarchy-terminal") openTerminal(theme);
+  else if (id === "omarchy-browser") launch([installed(config.browser)]);
+  else launchApplication(id);
 }
 
 /** Whether COMMAND is a program on PATH. */
@@ -58,17 +60,6 @@ export const previewRest = 100;
 /** Opens the chooser for a picture of the screen (Capture.tsx), in place of the surface that asked for it. */
 export function takeScreenshot(session: SessionValue): void {
   session.open({ kind: "capture", mode: "picture" });
-}
-
-/**
- * Opens a bar popup from somewhere other than its bar item: the calendar drops
- * under the clock in the middle of the bar, the others at the bar's right end,
- * where their items are.
- */
-export function openPopup(session: SessionValue, look: Look, id: PopupId): void {
-  const { width } = session.output;
-  const anchor = id === "clock" ? width / 2 : width - look.px(config.gapsOut) - look.size.panelWidth / 2;
-  session.open({ kind: "popup", id, anchor });
 }
 
 /** The theme after the current one, around the list. */

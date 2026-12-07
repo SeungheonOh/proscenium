@@ -12,7 +12,7 @@
  * in place rather than a flight between two far places.
  */
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   focus,
   getCamera,
@@ -38,6 +38,7 @@ import type { Room } from "../meta/geometry.js";
 import { useMeta } from "../meta/MetaProvider.js";
 import { config } from "./config.js";
 import { cancelGrouping, holdOffer, offerMarked, selectedNow, shownBoxes, useSelected } from "./Grouping.js";
+import { createStore } from "./system/store.js";
 import { canvasGround, pulseGround } from "./Ground.js";
 import { useSession, useSurfaceIs } from "./session.js";
 import { chosenEffects, effectSpeed, shaderError, windowEffects } from "./effects.js";
@@ -188,25 +189,23 @@ interface Departure extends Rectangle {
   count: number;
 }
 
-let departures: readonly Departure[] = [];
+const departureStore = createStore<{ departures: readonly Departure[]; landed: number }>({
+  departures: [],
+  landed: 0,
+});
 let departed = 0;
-let landed = 0;
-const departureListeners = new Set<() => void>();
-function tellDepartures() {
-  for (const listener of departureListeners) listener();
-}
-function subscribeDepartures(listener: () => void) {
-  departureListeners.add(listener);
-  return () => departureListeners.delete(listener);
-}
+
 function depart(leaving: Omit<Departure, "count">) {
   const count = ++departed;
-  departures = [...departures.filter((each) => each.window !== leaving.window), { ...leaving, count }];
-  tellDepartures();
+  departureStore.update((prev) => ({
+    ...prev,
+    departures: [...prev.departures.filter((each) => each.window !== leaving.window), { ...leaving, count }],
+  }));
   setTimeout(() => {
-    departures = departures.filter((each) => each.count !== count);
-    landed++;
-    tellDepartures();
+    departureStore.update((prev) => ({
+      departures: prev.departures.filter((each) => each.count !== count),
+      landed: prev.landed + 1,
+    }));
   }, departSeconds * 1000);
 }
 
@@ -218,7 +217,7 @@ const departSmall = 0.035;
 
 /** How many windows have landed in the canvas's button since the shell loaded: the bar lights the button at each. */
 export function useLanded(): number {
-  return useSyncExternalStore(subscribeDepartures, () => landed);
+  return departureStore.useStore().landed;
 }
 
 /**
@@ -226,7 +225,7 @@ export function useLanded(): number {
  * into the canvas's button in the bar, so it is seen where it went. The window itself is on the canvas already.
  */
 export function SentToCanvas() {
-  const leaving = useSyncExternalStore(subscribeDepartures, () => departures);
+  const leaving = departureStore.useStore().departures;
   const look = useLook();
   return (
     <Screen>
@@ -360,19 +359,15 @@ export function CanvasProvider({ children }: { children: ReactNode }) {
     setPlaced(next);
   }, [membersKey, room, state.instance]);
 
-  const value: Canvas = {
-    room,
-    on,
-    rooms,
-    offset: offset.current,
-    boxes,
-    toggle() {
-      if (room === null) return;
-      const home = rooms.find((each) => each.id === back.current)?.id ?? rooms[0]?.id;
-      if (!on) enter(room);
-      else if (home !== undefined) enter(home);
-    },
-    send(window) {
+  const toggle = useCallback(() => {
+    if (room === null) return;
+    const home = rooms.find((each) => each.id === back.current)?.id ?? rooms[0]?.id;
+    if (!on) enter(room);
+    else if (home !== undefined) enter(home);
+  }, [room, rooms, on, enter]);
+
+  const send = useCallback(
+    (window: number) => {
       if (room === null) return;
       const from = state.roomOf[window];
       if (from === room) {
@@ -398,41 +393,78 @@ export function CanvasProvider({ children }: { children: ReactNode }) {
       // The workspace it left gives the keyboard to the window beside it.
       if (focused === window) focus(null);
     },
-    place(moved) {
-      setPlaced((before) => {
-        const next = new Map(before);
-        let top = Math.max(0, ...before.map(([, each]) => each.order));
-        for (const [id, box] of moved) next.set(id, { x: Math.round(box.x), y: Math.round(box.y), width: box.width, height: box.height, order: ++top });
-        return [...next];
-      });
-    },
-    fit(window, width, height) {
-      setPlaced((before) => before.map(([id, box]) => (id === window ? [id, { ...box, width, height }] : [id, box])));
-    },
-    expect(at) {
-      // A window that takes longer than this to open was not that one.
-      expected.current = { ...at, until: performance.now() + 8000 };
-    },
-    entering: remembered,
-    showAll(also = []) {
+    [room, state.roomOf, rooms, on, look.reduced, activeRoom, rectOf, dispatch, focused, size, output],
+  );
+
+  const place = useCallback((moved: Iterable<readonly [number, Rectangle]>) => {
+    setPlaced((before) => {
+      const next = new Map(before);
+      let top = Math.max(0, ...before.map(([, each]) => each.order));
+      for (const [id, box] of moved) next.set(id, { x: Math.round(box.x), y: Math.round(box.y), width: box.width, height: box.height, order: ++top });
+      return [...next];
+    });
+  }, []);
+
+  const fit = useCallback((window: number, width: number, height: number) => {
+    setPlaced((before) => before.map(([id, box]) => (id === window ? [id, { ...box, width, height }] : [id, box])));
+  }, []);
+
+  const expect = useCallback((at: { x: number; y: number }) => {
+    // A window that takes longer than this to open was not that one.
+    expected.current = { ...at, until: performance.now() + 8000 };
+  }, []);
+
+  const showAll = useCallback(
+    (also: readonly Rectangle[] = []) => {
       const windows = members.map((id) => boxes.get(id)).filter((box) => box !== undefined);
       const all = output ? viewOf([...windows, ...also], output, look.barHeight) : null;
       if (all && output) moveCamera(all, { output: output.name });
     },
-    flyTo(window) {
+    [members, boxes, output, look.barHeight],
+  );
+
+  const flyTo = useCallback(
+    (window: number) => {
       const box = boxes.get(window);
       const close = box && output ? viewOf([box], output, look.barHeight) : null;
       if (close && output) moveCamera(close, { output: output.name });
     },
-    bringIntoView(window) {
+    [boxes, output, look.barHeight],
+  );
+
+  const bringIntoView = useCallback(
+    (window: number) => {
       const box = boxes.get(window);
       if (box) show(box);
     },
-    shift(dx, dy) {
-      offset.current = { x: offset.current.x + dx, y: offset.current.y + dy };
-      setKept((before) => ({ ...before, offset: offset.current }));
-    },
-  };
+    [boxes, output, look.barHeight],
+  );
+
+  const shift = useCallback((dx: number, dy: number) => {
+    offset.current = { x: offset.current.x + dx, y: offset.current.y + dy };
+    setKept((before) => ({ ...before, offset: offset.current }));
+  }, []);
+
+  const value = useMemo<Canvas>(
+    () => ({
+      room,
+      on,
+      rooms,
+      offset: offset.current,
+      boxes,
+      toggle,
+      send,
+      place,
+      fit,
+      expect,
+      entering: remembered,
+      showAll,
+      flyTo,
+      bringIntoView,
+      shift,
+    }),
+    [room, on, rooms, boxes, toggle, send, place, fit, expect, showAll, flyTo, bringIntoView, shift],
+  );
   return (
     <CanvasContext.Provider value={value}>
       {on && output && (

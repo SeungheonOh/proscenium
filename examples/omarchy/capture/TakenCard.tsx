@@ -4,7 +4,7 @@ import { Pressable } from "proscenium/ui";
 import { useSession } from "../session.js";
 import { after, alpha, iconSize, measureMonospace, useLook } from "../style.js";
 import { clearTaken, openTaken, secondAction, type Taken } from "../system/capture.js";
-import { Card, Icon, cardBorderWidth, innerRadius, Label } from "../ui.js";
+import { Card, Icon, cardBorderWidth, controlPaint, innerRadius, Label } from "../ui.js";
 
 const thumbMost = { width: 248, height: 156 };
 
@@ -164,18 +164,21 @@ export function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) 
                 action.run();
                 clearTaken();
               }}
-              style={({ hovered: over, pressed }) => ({
-                width: actionWidths[index],
-                height: actionHeight,
-                alignItems: "center",
-                justifyContent: "center",
-                radius: innerRadius(look),
-                cursor: "pointer",
-                fill: pressed ? look.color.fillPressed : over ? look.color.fillHover : look.color.fill,
-                border: { width: 1, color: over ? look.color.lineHover : look.color.line },
-                transform: scale(pressed ? 0.97 : 1),
-                transition: { default: look.motion.control, transform: look.motion.press },
-              })}
+              style={({ hovered: over, pressed }) => {
+                const paint = controlPaint(look, { hovered: over, pressed });
+                return {
+                  width: actionWidths[index],
+                  height: actionHeight,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  radius: innerRadius(look),
+                  cursor: "pointer",
+                  fill: paint.fill,
+                  border: { width: 1, color: paint.border },
+                  transform: scale(paint.scale),
+                  transition: { default: look.motion.control, transform: look.motion.press },
+                };
+              }}
             >
               <Label role="small" tone="bright">
                 {action.label}

@@ -9,7 +9,7 @@ import { hasAbout, showAbout, takeScreenshot } from "../launcher/actions.js";
 import type { DeskActions } from "../launcher/desk.js";
 import { answer, hasCommand, holds, omarchyPath, openWebApp, run, runInTerminal } from "../launcher/omarchy.js";
 import type { Application } from "../Launcher.js";
-import type { Layout } from "../layouts.js";
+import { layoutInfo, type Layout } from "../layouts.js";
 import { lockSession } from "../Lock.js";
 import type { SessionValue } from "../session.js";
 import type { Look } from "../style.js";
@@ -191,12 +191,9 @@ export const root: Entry = {
           label: "Workspace Layout",
           icon: "\u{f10ac}",
           when: ({ desk }) => desk.layout !== null,
-          children: [
-            layoutEntry("dwindle", "dwindle", "Tiling", glyph.layoutDwindle),
-            layoutEntry("master", "master", "Master", glyph.layoutMaster),
-            layoutEntry("floating", "floating", "Floating", glyph.layoutFloating),
-            layoutEntry("scroll", "scrolling", "Scrolling", glyph.layoutScroll),
-          ],
+          children: (["dwindle", "master", "floating", "scroll"] as const).map((id) =>
+            layoutEntry(id, id === "scroll" ? "scrolling" : id, layoutInfo[id].menuLabel, layoutInfo[id].glyph),
+          ),
         },
       ],
     },

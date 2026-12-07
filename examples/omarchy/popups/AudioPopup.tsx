@@ -20,7 +20,7 @@ import {
   useAudioGraph,
   type AudioNode,
 } from "../system/audio.js";
-import { cardInnerSize, Icon, innerRadius, Label, Slider, type GlyphName } from "../ui.js";
+import { cardInnerSize, Divider, Icon, innerRadius, Label, Slider, type GlyphName } from "../ui.js";
 import {
   faint,
   Note,
@@ -30,7 +30,6 @@ import {
   PanelScroll,
   PanelSwitch,
   SectionHeader,
-  Separator,
   usePanelCursor,
   volumeGlyph,
   type CursorTarget,
@@ -220,7 +219,7 @@ export function AudioPopup() {
             ) : undefined
           }
         />
-        <Separator />
+        <Divider />
         {audio.ready && audio.outputs.length === 0 ? (
           <Note>No sound devices. Is PipeWire running?</Note>
         ) : (
@@ -228,13 +227,13 @@ export function AudioPopup() {
         )}
         {audio.inputs.length > 0 && (
           <>
-            <Separator />
+            <Divider />
             <Direction title="Input" node={input} devices={audio.inputs} prefix="input" cursor={cursor} />
           </>
         )}
         {audio.streams.length > 0 && (
           <>
-            <Separator />
+            <Divider />
             <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
               <SectionHeader title="Sources" />
               {audio.streams.map((stream) => (

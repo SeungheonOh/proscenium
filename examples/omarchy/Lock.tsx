@@ -63,6 +63,7 @@ import { monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
 import { useSession, useSurfaceIs } from "./session.js";
 import { lockArrive, lockGlyphs, lockLeave, lockSeconds, lockVeil, unlockSeconds } from "./shaders.js";
 import { alpha, useLook } from "./style.js";
+import { pad2 } from "./system/store.js";
 import pamHelper from "./system/pamcheck.py?url";
 import { cardBorderWidth, Label } from "./ui.js";
 
@@ -618,8 +619,6 @@ function Face({ output, leaving, arrives, count, checking, refused, refusals }: 
   );
 }
 
-const pad = (value: number) => String(value).padStart(2, "0");
-
 /** The time and the date: what changes by itself, once a minute, so it renders alone. */
 const Clock = memo(function Clock() {
   const look = useLook();
@@ -628,7 +627,7 @@ const Clock = memo(function Clock() {
   return (
     <>
       <Text font={look.font} size={look.px(72)} weight={300} color={color.bright} maxLines={1} transition={{ color: motion.theme }}>
-        {`${pad(now.getHours())}:${pad(now.getMinutes())}`}
+        {`${pad2(now.getHours())}:${pad2(now.getMinutes())}`}
       </Text>
       <Label role="heading" tone="text" marginTop={look.px(2)}>
         {`${weekdayNames[weekdayIndex(now)]} ${now.getDate()} ${monthNames[now.getMonth()]}`}

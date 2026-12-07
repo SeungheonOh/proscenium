@@ -119,6 +119,16 @@ export function useLeaving(): boolean {
   return useContext(LeavingContext);
 }
 
+/** False for the moment an overlay takes to arrive, then true: what can wait is built after its first frames. */
+export function useSettled(milliseconds = 260): boolean {
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(true), milliseconds);
+    return () => clearTimeout(timer);
+  }, []);
+  return settled;
+}
+
 /**
  * Shows CHILDREN while OPEN. When OPEN turns false they are drawn once more,
  * leaving, with the motions an exit takes, and removed in the same commit: the

@@ -44,6 +44,7 @@ import {
   dockPeek,
   dropHold,
   fromDock,
+  GhostTile,
   inset,
   markMovedNow,
   minimizeTime,
@@ -162,7 +163,7 @@ export function Carried() {
     if (!Number.isFinite(next)) return;
     const timer = setTimeout(() => tick((count) => count + 1), Math.max(next - performance.now(), 0) + 1);
     return () => clearTimeout(timer);
-  });
+  }, [carried.size, next]);
   if (carried.size === 0) return null;
   return (
     <Screen>
@@ -737,48 +738,7 @@ export const Room = memo(function Room({ room, shown, fading, live, going, held 
             ];
           }
           const ghost = ghosts.current.get(id);
-          if (ghost) {
-            return (
-              <Tile
-                key={id}
-                id={id}
-                box={ghost.box}
-                floating={false}
-                fullscreen={false}
-                focused={false}
-                hidden={false}
-                shown={shown}
-                fading={fading}
-                live={false}
-                entered={entered}
-                from={null}
-                phone={area.width < 720}
-                nudge={null}
-                clientFullscreen={false}
-                alpha={0}
-                ownAlpha={false}
-                radius={null}
-                noBorder={false}
-                scrollTouchpad={null}
-                followMouse={false}
-                minimizing
-                ride={null}
-                tracking={false}
-                lifted={null}
-                settling={false}
-                resizable={false}
-                resizeBorder={0}
-                onDragStart={() => undefined}
-                onDrag={() => undefined}
-                onDrop={() => undefined}
-                onResizeStart={() => undefined}
-                onResize={() => undefined}
-                onResizeEnd={() => undefined}
-                onFullscreen={() => undefined}
-                onActivate={() => undefined}
-              />
-            );
-          }
+          if (ghost) return <GhostTile key={id} id={id} box={ghost.box} />;
           const box = boxes.get(id)!;
           const outside = box.x < 0 || box.x + box.width > rect.width;
           const info = infos.get(id);

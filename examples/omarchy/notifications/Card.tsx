@@ -3,7 +3,7 @@ import { Box, Image, Rect, Text, scale, type LayoutBox, type Motion, type StageP
 import { Expand } from "../Reveal.js";
 import type { Notice } from "../session.js";
 import { alpha, faint, measureMonospace, mouseButton, useLook } from "../style.js";
-import { Card, Icon, ProgressBar, glyph, innerRadius } from "../ui.js";
+import { Card, Icon, ProgressBar, controlPaint, glyph, innerRadius } from "../ui.js";
 import { ago, cardFont, type Measures, type Place } from "./layout.js";
 
 /** How far a card drops in from; and how far it rises, or slides toward the edge, on its way out. */
@@ -460,7 +460,7 @@ function Deed(props: {
   const { color } = look;
   const [hot, setHot] = useState(false);
   const [held, setHeld] = useState(false);
-  const lit = hot || props.focused;
+  const paint = controlPaint(look, { hovered: hot || props.focused, pressed: held });
   return (
     <Box
       flexGrow={1}
@@ -472,9 +472,9 @@ function Deed(props: {
       paddingX={look.size.controlPadX}
       clip
       radius={innerRadius(look)}
-      fill={held ? color.fillPressed : lit ? color.fillHover : color.fill}
-      border={{ width: 1, color: props.focused ? color.accent : hot ? color.lineHover : color.line }}
-      transform={scale(held ? 0.97 : 1)}
+      fill={paint.fill}
+      border={{ width: 1, color: props.focused ? color.accent : paint.border }}
+      transform={scale(paint.scale)}
       transition={{ default: look.motion.control, transform: look.motion.press }}
       cursor="pointer"
       onPointerEnter={() => setHot(true)}

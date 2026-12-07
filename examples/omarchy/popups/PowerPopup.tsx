@@ -26,22 +26,17 @@ import { Expand } from "../Reveal.js";
 import { faint, measureMonospace, useLook } from "../style.js";
 import { fixtures } from "../system/fixtures.js";
 import { useRotatingPhrase } from "../system/store.js";
-import { cardInnerSize, innerRadius, Label } from "../ui.js";
+import { cardInnerSize, controlPaint, Divider, Icon, innerRadius, Label, batteryGlyphs, chargingGlyphs, type GlyphName } from "../ui.js";
 import {
-  batteryGlyphs,
-  chargingGlyphs,
   InfoPair,
   Note,
   PanelLive,
   PanelHeader,
-  PanelIcon,
   PanelSwitch,
   SectionHeader,
-  Separator,
   usePanelCursor,
   type CursorTarget,
   type PanelCursor,
-  type PanelGlyph,
 } from "./parts.js";
 
 const chargingPhrases = [
@@ -68,7 +63,7 @@ const dischargingPhrases = [
 ];
 const phraseSeconds = 2.8;
 
-const profiles: Record<string, { label: string; icon: PanelGlyph | { char: string } }> = {
+const profiles: Record<string, { label: string; icon: GlyphName }> = {
   "power-saver": { label: "Power-saver", icon: "leaf" },
   balanced: { label: "Balanced", icon: "gauge" },
   performance: { label: "Performance", icon: "speedometer" },
@@ -256,7 +251,7 @@ function ProfileButton({ name, width, active, cursor, onHover, onPress }: Profil
   const look = useLook();
   const { color } = look;
   const live = useContext(PanelLive);
-  const profile = profiles[name] ?? { label: name.charAt(0).toUpperCase() + name.slice(1), icon: { char: "\u{f0084}" } };
+  const profile = profiles[name] ?? { label: name.charAt(0).toUpperCase() + name.slice(1), icon: "batteryCharging" as GlyphName };
   // As Omarchy's buttons of a fixed width fit their label: the full padding if it fits, else half of
   // it, and then a smaller size, down to three quarters, before anything is cut off.
   const icon = Math.round(look.px(14) * 1.25);
@@ -276,6 +271,7 @@ function ProfileButton({ name, width, active, cursor, onHover, onPress }: Profil
       focusable={false}
       style={({ hovered, pressed }) => {
         const hot = hovered || cursor;
+        const paint = controlPaint(look, { hovered: hot, pressed, active });
         return {
           width,
           flexShrink: 0,
@@ -286,23 +282,15 @@ function ProfileButton({ name, width, active, cursor, onHover, onPress }: Profil
           gap,
           paddingX: pad,
           radius: innerRadius(look),
-          fill: pressed
-            ? color.fillPressed
-            : active && hot
-              ? color.fillActiveHover
-              : active
-                ? color.fillSelected
-                : hot
-                  ? color.fillHover
-                  : color.fill,
-          border: { width: 1, color: hot ? color.lineHover : active ? color.fillSelected : color.line },
-          transform: scale(pressed ? 0.97 : 1),
+          fill: paint.fill,
+          border: { width: 1, color: paint.border },
+          transform: scale(paint.scale),
           cursor: "pointer",
           transition: { default: look.motion.control, transform: look.motion.press },
         };
       }}
     >
-      <PanelIcon icon={profile.icon} size={14} />
+      <Icon icon={profile.icon} size={14} />
       <Text font={look.font} size={size} weight={active ? 700 : 400} color={color.text} maxLines={1} flexShrink={1} transition={{ color: look.motion.theme }}>
         {profile.label}
       </Text>
@@ -369,7 +357,7 @@ export function PowerPopup() {
     return (
       <Box flexDirection="column" gap={look.space.xxxl}>
         <PanelHeader icon="plug" title="Power" status="On AC power" />
-        <Separator />
+        <Divider />
         <Profiles profile={profile} cursor={cursor} setProfile={setProfile} />
       </Box>
     );
@@ -421,7 +409,7 @@ export function PowerPopup() {
           </Box>
         </Box>
       )}
-      <Separator />
+      <Divider />
       <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
         <SectionHeader title="Battery history" />
         <HistoryChart history={history} />
@@ -432,7 +420,7 @@ export function PowerPopup() {
       </Box>
       {limitSupported && (
         <>
-          <Separator />
+          <Divider />
           <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
             <SectionHeader title="Battery saver" />
             <Box flexDirection="column" flexShrink={0} gap={look.size.labelGap}>
@@ -458,7 +446,7 @@ export function PowerPopup() {
           </Box>
         </>
       )}
-      <Separator />
+      <Divider />
       <Profiles profile={profile} cursor={cursor} setProfile={setProfile} />
     </Box>
   );

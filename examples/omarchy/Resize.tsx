@@ -18,6 +18,7 @@ import { type ReactNode } from "react";
 import { Group, type Rectangle, type StagePointerEvent } from "proscenium";
 import { splitLines, type MinimumSize } from "../hypr/dwindle.js";
 import { masterLines, moveMasterLine } from "../hypr/master.js";
+import { mouseButton } from "./style.js";
 import { workspaceWindows } from "../hypr/tiling.js";
 import { hyprWorkspace, type World, type WorldAction } from "../meta/worlds.js";
 import { defaultWidth } from "../niri/config.js";
@@ -276,7 +277,7 @@ export function Dividers({
   onRelease: () => void;
   onReset: (lines: Line[]) => void;
 }): ReactNode {
-  const left = (event: StagePointerEvent) => event.button === undefined || event.button === 272;
+  const left = (event: StagePointerEvent) => event.button === undefined || event.button === mouseButton.left;
   return handlesOf(lines, area).map((handle) => (
     <Group
       key={handle.key}

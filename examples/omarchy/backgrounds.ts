@@ -108,11 +108,6 @@ export function backgroundAfter(theme: string, shown: string | null, step = 1): 
   return list[(((at + step) % list.length) + list.length) % list.length]!;
 }
 
-/** Shows PATH as the theme's background, and keeps it as the theme's choice. */
-export function setBackground(session: SessionValue, path: string): void {
-  session.setBackground(path);
-}
-
 /** The theme's next background (STEP -1: the one before), as Super+Ctrl+Space under Omarchy 3 and `omarchy-theme-bg-next`. */
 export function nextBackground(session: SessionValue, step = 1): void {
   const next = backgroundAfter(session.theme.id, session.background, step);

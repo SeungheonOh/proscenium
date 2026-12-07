@@ -150,6 +150,27 @@ export interface TileProps {
   onOwnSize?: ((width: number, height: number) => void) | null;
 }
 
+export const GhostTile = memo(function GhostTile({ id, box }: { id: number; box: Rectangle }) {
+  const look = useLook();
+  const minWay = look.reduced ? instant : minimizeWay;
+  const minFade = look.reduced ? instant : minimizeFade;
+  const borderWidth = config.border;
+  const inner = borderWidth > 0 ? inset(box, borderWidth) : box;
+  return (
+    <Window
+      window={id}
+      {...inner}
+      radius={look.radius}
+      tiled
+      interactive={false}
+      opacity={0}
+      border={{ width: borderWidth, color: look.color.inactiveBorder }}
+      blur={config.blur}
+      transition={{ opacity: minFade, x: minWay, y: minWay, width: minWay, height: minWay }}
+    />
+  );
+});
+
 export const Tile = memo(function Tile(props: TileProps) {
   const { id, floating, fullscreen, focused, hidden, shown, entered, nudge } = props;
   const bleed = props.phone && !floating && entered;

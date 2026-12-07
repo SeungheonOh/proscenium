@@ -16,14 +16,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Group, Image, instant, Preload, Rect, Text, type StageKeyEvent, type StagePointerEvent, type StageWheelEvent } from "proscenium";
 import { largeIconFile } from "../lib/system/applications.js";
-import { launchApp } from "./DesktopDock.js";
+import { launchApp } from "./launcher/actions.js";
 import { refreshVersions, searchApps, useVersions } from "./dockModel.js";
 import { useInstalled, useRememberLaunch, type Application } from "./Launcher.js";
-import { Field, isModifier, Overlay, OverlayLayer, Presence, useEscape, useInkMotion, useLeaving } from "./launcher/Overlay.js";
+import { Field, isModifier, Overlay, OverlayLayer, Presence, useEscape, useInkMotion, useLeaving, useSettled } from "./launcher/Overlay.js";
 import { Held } from "./launcher/Picker.js";
 import { useSession, useSurfaceIs } from "./session.js";
 import { alpha, measureMonospace, mouseButton, useLook, type Look } from "./style.js";
-import { cardBorderWidth, ContextMenu, contextMenuHeight, edgeFade, Icon, innerRadius, rowFill, rowInk } from "./ui.js";
+import { cardBorderWidth, ContextMenu, contextMenuHeight, Icon, innerRadius, rowFill, rowInk, useEdgeFade } from "./ui.js";
 
 /** The grid's sizes, after AppGrid.qml:31-52 at font size 12. */
 interface GridMetrics {
@@ -116,15 +116,6 @@ export function wrapName(name: string, letters: number): string[] {
 
 /** An app's large icon file, looked up once: the search of the icon theme takes a while, and every opening asks for all of them. */
 const icons = new Map<string, string | null>();
-/** False for the moment an overlay takes to arrive, then true: what can wait is built after its first frames. */
-export function useSettled(milliseconds = 260): boolean {
-  const [settled, setSettled] = useState(false);
-  useEffect(() => {
-    const timer = setTimeout(() => setSettled(true), milliseconds);
-    return () => clearTimeout(timer);
-  }, []);
-  return settled;
-}
 
 const iconOf = (app: Application) => {
   const key = app.icon ?? "";
@@ -322,7 +313,13 @@ function Grid() {
       2 * (look.space.sm + 1),
   );
   const gaps = look.space.xs;
-  const reach = look.px(20);
+  const contentHeight = Math.ceil(apps.length / columns) * m.cellHeight;
+  const edgeFadeTop = top > 0 ? look.px(20) : 0;
+  const edgeFadeBottom = top < maxTop ? look.px(20) : 0;
+  const { shaders: edgeShaders } = useEdgeFade(contentHeight, gridHeight);
+  // Keep AppGrid's exact discrete-row edge state while sharing edgeFade shader definition.
+  edgeShaders[0]!.uniforms.top = edgeFadeTop;
+  edgeShaders[0]!.uniforms.bottom = edgeFadeBottom;
 
   // Rows near those in view: a glide of a page has the next one drawn as it comes. Opening, only the rows in
   // view (and the one under them) are built, so the card's first frame is not held up by rows nobody sees yet;
@@ -375,14 +372,7 @@ function Grid() {
           flexShrink={0}
           clip
           onWheel={onWheel}
-          shaders={[
-            {
-              id: "edges",
-              shader: edgeFade,
-              uniforms: { top: top > 0 ? reach : 0, bottom: top < maxTop ? reach : 0 },
-              transition: look.motion.quick,
-            },
-          ]}
+          shaders={edgeShaders}
         >
           {apps.length === 0 ? (
             <Box width={gridWidth} height={gridHeight} alignItems="center" justifyContent="center">

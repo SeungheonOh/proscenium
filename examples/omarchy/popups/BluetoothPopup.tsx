@@ -22,6 +22,7 @@ import {
 } from "../system/bluetooth.js";
 import type { Outcome } from "../system/exec.js";
 import { useRotatingPhrase } from "../system/store.js";
+import { Divider } from "../ui.js";
 import {
   ActionButton,
   faint,
@@ -32,7 +33,6 @@ import {
   PanelRow,
   PanelSwitch,
   SectionHeader,
-  Separator,
   usePanelCursor,
   type CursorTarget,
   type PanelCursor,
@@ -181,7 +181,7 @@ export function BluetoothPopup() {
     ["available", available, "Available"],
   ] as const) {
     if (devices.length === 0) continue;
-    if (listed.length > 0) listed.push({ key: `rule-${section}`, height: 1 + look.space.md, node: <Box key={`rule-${section}`} paddingTop={look.space.md}><Separator /></Box> });
+    if (listed.length > 0) listed.push({ key: `rule-${section}`, height: 1 + look.space.md, node: <Box key={`rule-${section}`} paddingTop={look.space.md}><Divider /></Box> });
     listed.push({ key: `title-${section}`, height: titleHeight, node: <SectionHeader key={`title-${section}`} title={title} /> });
     for (const device of devices) {
       listed.push({ key: device.path, height, node: <DeviceRow key={device.path} device={device} section={section} cursor={cursor} act={act} /> });
@@ -211,7 +211,7 @@ export function BluetoothPopup() {
           ) : undefined
         }
       />
-      <Separator />
+      <Divider />
       {connected.length > 0 && (
         <Box flexDirection="column" flexShrink={0} gap={look.space.sm}>
           <Box paddingBottom={look.space.md}>
@@ -222,7 +222,7 @@ export function BluetoothPopup() {
           ))}
         </Box>
       )}
-      {connected.length > 0 && listed.length > 0 && <Separator />}
+      {connected.length > 0 && listed.length > 0 && <Divider />}
       {listed.length > 0 && (
         <PanelList items={listed} gap={look.space.sm} maxHeight={look.px(400)} cursor={cursor.at} keys={cursor.keyboard}>
           {listed.map((item) => item.node)}

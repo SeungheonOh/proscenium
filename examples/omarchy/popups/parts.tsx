@@ -11,14 +11,11 @@ import { Children, createContext, useContext, useEffect, useLayoutEffect, useRef
 import { Box, Group, type StageKeyEvent } from "proscenium";
 import { Pressable, ScrollView, type ScrollViewHandle } from "proscenium/ui";
 import type { PopupId } from "../session.js";
-import { contentFade, faint, morphMotion, mouseButton, revealAfter, useLook, type Look } from "../style.js";
+import { faint, mouseButton, revealAfter, useLook, type Look } from "../style.js";
 import { advance } from "../system/glyphs.js";
 import {
-  batteryGlyphs,
-  chargingGlyphs,
-  Divider,
   Icon,
-  IconButton as SharedIconButton,
+  IconButton,
   innerRadius,
   Label,
   rowFill,
@@ -37,9 +34,6 @@ export function panelGap(look: Look): number {
 
 /** Screens narrower than this (a phone) give a panel their whole width. */
 export const narrowScreen = 520;
-
-/** The morph and the content fade, now in style.ts (also look.motion.morph and look.motion.contentFade). */
-export { contentFade, morphMotion };
 
 /** Where each bar item that opens a panel is, by the middle of the item: written by the bar, read for Tab and the panel keys. */
 export const panelAnchors = new Map<PopupId, number>();
@@ -65,39 +59,8 @@ export function prebuildPanels(): void {
   panelPrebuild.all?.();
 }
 
-export type PanelGlyph = GlyphName;
-
-/** Battery glyphs by tenths, plain and charging: now in ui.tsx. */
-export { batteryGlyphs, chargingGlyphs };
-
-interface PanelIconProps {
-  icon: PanelGlyph | { char: string };
-  /** Pixels at font size 12: 14 unless given. */
-  size?: number;
-  color?: string;
-  opacity?: number;
-  marginLeft?: number;
-}
-
-/** One icon, centered on its ink via shared Icon primitive. */
-export function PanelIcon({ icon, size = 14, color, opacity, marginLeft }: PanelIconProps) {
-  const look = useLook();
-  return (
-    <Icon
-      icon={typeof icon === "object" ? undefined : icon}
-      char={typeof icon === "object" ? icon.char : undefined}
-      size={size}
-      color={color ?? look.color.text}
-      opacity={opacity}
-      marginLeft={marginLeft}
-    />
-  );
-}
-
-// The panels' quieter text, as Omarchy's Qt.darker but toward the background (style.ts).
-export { darker, faint } from "../style.js";
-
 /** Whether the panel is open rather than fading out: a closing panel takes no input. */
+export { faint } from "../style.js";
 export const PanelLive = createContext(true);
 
 /** The glyph of a volume: how loud, or muted. */
@@ -307,7 +270,7 @@ export function Caps({ children, role = "caption", color, spacing = 0, weight = 
 }
 
 interface PanelHeaderProps {
-  icon: PanelGlyph | { char: string };
+  icon: GlyphName | { char: string };
   /** Dims the icon: what it stands for is off or muted. */
   iconOff?: boolean;
   iconTone?: string;
@@ -335,7 +298,13 @@ export function PanelHeader({ icon, iconOff = false, iconTone, title, status, st
     <Box flexDirection="row" alignItems="center" flexShrink={0} minHeight={look.px(34)}>
       {/* The icon's ink starts at the left edge, as Omarchy's, and the title stands a slot and a gap after it. */}
       <Box width={size.heroIconSlot} flexShrink={0} height={iconPixels}>
-        <PanelIcon icon={icon} size={24} color={iconOff ? color.quiet : (iconTone ?? color.text)} marginLeft={Math.round(iconPixels / 2 - cell / 2)} />
+        <Icon
+          icon={typeof icon === "object" ? undefined : icon}
+          char={typeof icon === "object" ? icon.char : undefined}
+          size={24}
+          color={iconOff ? color.quiet : (iconTone ?? color.text)}
+          marginLeft={Math.round(iconPixels / 2 - cell / 2)}
+        />
       </Box>
       <Box flexDirection="column" flexGrow={1} flexShrink={1} marginLeft={look.space.xxxl} gap={look.space.xxs}>
         <Label role="title" weight={700} flexShrink={1}>
@@ -358,11 +327,6 @@ export function PanelHeader({ icon, iconOff = false, iconTone, title, status, st
   );
 }
 
-/** The 1-pixel rule between a panel's sections. */
-export function Separator() {
-  return <Divider />;
-}
-
 /** A section's title in small capitals, with a value (a level's percent) at its right end. */
 export function SectionHeader({ title, value, valueOff = false }: { title: string; value?: string; valueOff?: boolean }) {
   const look = useLook();
@@ -378,7 +342,7 @@ export function SectionHeader({ title, value, valueOff = false }: { title: strin
           ) : undefined
         }
       >
-        <Caps>{title}</Caps>
+        {title}
       </SharedSectionHeader>
     </Box>
   );
@@ -421,7 +385,7 @@ function rowPaint(look: Look, { cursor, current, pressed }: { cursor: boolean; c
 }
 
 interface PanelRowProps {
-  icon?: PanelGlyph | { char: string };
+  icon?: GlyphName | { char: string };
   /** The icon's size at font size 12: 14 unless given. */
   iconSize?: number;
   /** The width the icon is centered in, so labels line up down a list. */
@@ -497,7 +461,12 @@ export function PanelRow({
     >
       {icon && (
         <Box width={iconSlot} flexShrink={0} alignItems="center">
-          <PanelIcon icon={icon} size={iconSize} color={iconColor} />
+          <Icon
+            icon={typeof icon === "object" ? undefined : icon}
+            char={typeof icon === "object" ? icon.char : undefined}
+            size={iconSize}
+            color={iconColor ?? look.color.text}
+          />
         </Box>
       )}
       <Box flexDirection="column" flexGrow={1} flexShrink={1} gap={look.px(1)}>
@@ -542,7 +511,7 @@ export function PanelRow({
 }
 
 interface ActionButtonProps {
-  icon: PanelGlyph;
+  icon: GlyphName;
   onPress: () => void;
   /** Red under the pointer: it forgets something. */
   danger?: boolean;
@@ -563,7 +532,7 @@ export function ActionButton({ icon, onPress, danger = false, color, cursor = fa
   const hotColor = danger ? look.color.red : look.color.text;
   const [hovered, setHovered] = useState(false);
   return (
-    <SharedIconButton
+    <IconButton
       icon={icon}
       iconSizePx={iconSize}
       size="sm"
@@ -643,8 +612,9 @@ export function PanelList({ items, gap, maxHeight, cursor, keys = false, childre
   useEffect(() => {
     if (!scrolls && offset.current > 0) scroller.current?.scrollTo(0);
   }, [scrolls]);
+  const targetKey = index >= 0 && scrolls ? `${index}:${items[index]!.key}:${Math.round(tops[index]!)}:${items[index]!.height}:${height}:${keys ? 1 : 0}` : "";
   useEffect(() => {
-    if (index < 0 || !scrolls) return;
+    if (!targetKey) return;
     const top = tops[index]!;
     const bottom = top + items[index]!.height;
     // Under the pointer a row is reached as it is; walked by the keys, the item each side comes into view with it.
@@ -659,7 +629,7 @@ export function PanelList({ items, gap, maxHeight, cursor, keys = false, childre
       const edge = keys ? tops.find((at) => at >= least) : undefined;
       scroller.current?.scrollTo(edge !== undefined && edge <= from ? edge : least);
     }
-  }, [index, content, height, gap, keys, scrolls, tops, items]);
+  }, [targetKey]);
   const reveal = revealAfter(look, look.motion.resize, 0.35);
   return (
     <ScrollView
@@ -724,33 +694,6 @@ export function InfoPair({ label, value, valueColor, onPress, half = false }: { 
   );
 }
 
-// What the control center (Center.tsx) shares with the panels.
-
-interface IconButtonProps {
-  icon: GlyphName;
-  onPress: () => void;
-  /** Dims the icon: the thing it stands for is off. */
-  off?: boolean;
-}
-
-/** A square control holding one icon: delegates to shared IconButton. */
-export function IconButton({ icon, onPress, off = false }: IconButtonProps) {
-  return <SharedIconButton icon={icon} onPress={onPress} tone={off ? "dim" : "text"} focusable />;
-}
-
-interface LevelSliderProps {
-  /** 0..1. */
-  value: number;
-  onChange: (value: number) => void;
-  /** Draws the level faint, where it is: it is muted. */
-  off?: boolean;
-}
-
-/** A level as wide as the room it is given: the shell's slider, reachable with Tab. */
-export function LevelSlider({ value, onChange, off = false }: LevelSliderProps) {
-  return <Slider value={value} onChange={onChange} off={off} />;
-}
-
 interface LevelRowProps {
   icon: GlyphName;
   /** 0..1. */
@@ -761,14 +704,11 @@ interface LevelRowProps {
 }
 
 /**
- * A volume: its mute button, its slider, and its percentage, or "Muted", in a
- * slot as wide as the longer of the two, so the slider keeps its length. Muted,
- * the level stays where it is, faint; setting a level unmutes, as moving
- * GNOME's volume slider does: whoever sets a level means to hear it.
+ * A volume row: mute button, slider, and level label. Moving the slider while
+ * muted unmutes automatically once per drag.
  */
 export function LevelRow({ icon, value, muted, onChange, onMute }: LevelRowProps) {
   const look = useLook();
-  // Asked once per mute: the level changes many times in a drag, before the unmuting is heard of.
   const unmuting = useRef(false);
   if (!muted) unmuting.current = false;
   const change = (level: number) => {
@@ -780,8 +720,8 @@ export function LevelRow({ icon, value, muted, onChange, onMute }: LevelRowProps
   };
   return (
     <Box height={look.size.row} flexShrink={0} flexDirection="row" alignItems="center" gap={look.size.controlGap}>
-      <IconButton icon={icon} off={muted} onPress={() => onMute(!muted)} />
-      <LevelSlider value={value} onChange={change} off={muted} />
+      <IconButton icon={icon} tone={muted ? "dim" : "text"} focusable onPress={() => onMute(!muted)} />
+      <Slider value={value} onChange={change} off={muted} />
       <Label tone={muted ? "dim" : "bright"} width={Math.ceil("Muted".length * look.type.body * advance) + 1} align="end">
         {muted ? "Muted" : `${Math.round(value * 100)}%`}
       </Label>

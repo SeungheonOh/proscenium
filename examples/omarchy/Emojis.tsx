@@ -18,11 +18,10 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Group, instant, Rect, Text, useClipboard, useFocusedWindow, type StageKeyEvent, type StagePointerEvent, type StageWheelEvent } from "proscenium";
 import { pasteInto } from "./Clipboard.js";
 import { omarchyPath } from "./launcher/omarchy.js";
-import { EmptyState, Field, metrics, Overlay, OverlayLayer, Presence, useFixedFrame } from "./launcher/Overlay.js";
+import { EmptyState, Field, metrics, Overlay, OverlayLayer, Presence, useFixedFrame, useSettled } from "./launcher/Overlay.js";
 import { useSession, useSurfaceIs } from "./session.js";
 import { useLook } from "./style.js";
-import { cardBorderWidth, cardInnerSize, edgeFade, innerRadius, rowFill } from "./ui.js";
-import { useSettled } from "./AppGrid.js";
+import { cardBorderWidth, cardInnerSize, innerRadius, rowFill, useEdgeFade } from "./ui.js";
 
 interface Emoji {
   /** The emoji. */
@@ -202,9 +201,6 @@ function Grid({ found, selected, onSelect, onPick, cell, columns, width, height,
     if (top + cell + around > s + height) s = Math.min(most, top + cell + around - height);
     if (top - around < s) s = Math.max(0, top - around);
   }
-  if (s !== scroll) {
-    // Sync scroll offset in commit phase instead of calling setState during render.
-  }
   const leap = fresh || Math.abs(s - was.current.scroll) > height;
   useLayoutEffect(() => {
     was.current = { selected, resetKey, scroll: s };
@@ -221,7 +217,10 @@ function Grid({ found, selected, onSelect, onPick, cell, columns, width, height,
     const index = row * columns + column;
     return column < columns && index < found.length ? index : -1;
   };
+  const { shaders: edgeShaders } = useEdgeFade(total, height);
   const reach = look.px(20);
+  edgeShaders[0]!.uniforms.top = s > 0.5 ? reach : 0;
+  edgeShaders[0]!.uniforms.bottom = s < most - 0.5 ? reach : 0;
 
   return (
     <Box
@@ -230,14 +229,7 @@ function Grid({ found, selected, onSelect, onPick, cell, columns, width, height,
       flexShrink={0}
       alignSelf="center"
       clip
-      shaders={[
-        {
-          id: "edges",
-          shader: edgeFade,
-          uniforms: { top: s > 0.5 ? reach : 0, bottom: s < most - 0.5 ? reach : 0 },
-          transition: look.motion.quick,
-        },
-      ]}
+      shaders={edgeShaders}
     >
       <Group position="absolute" x={0} y={-s} transition={leap ? instant : { default: look.motion.scroll }}>
         {selected >= 0 && (

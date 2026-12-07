@@ -15,28 +15,25 @@
  * and reserves no space, as Omarchy's reserves none. A phone has Dock.tsx.
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Box,
   close,
   Group,
   Image,
   instant,
-  launch,
-  Preload,
   Rect,
   scale,
   Screen,
   Shortcut,
   tween,
-  useFeature,
   type Motion,
   type StagePointerEvent,
 } from "proscenium";
-import { launchApplication, largeIconFile } from "../lib/system/applications.js";
+import { largeIconFile } from "../lib/system/applications.js";
 import { useMeta } from "../meta/MetaProvider.js";
 import { useCanvas } from "./Canvas.js";
-import { config, type DockBackground, type DockVisibility } from "./config.js";
+import { type DockBackground, type DockVisibility } from "./config.js";
 import { useWorkspaces } from "./Desk.js";
 import {
   buildItems,
@@ -55,15 +52,14 @@ import {
   type DockWindow,
 } from "./dockModel.js";
 import { useInstalled, type Application } from "./Launcher.js";
-import { installed as installedProgram } from "./launcher/actions.js";
-import { fullscreenOf, layoutOf, stripOf, useSetLayout, type Layout } from "./layouts.js";
+import { launchApp } from "./launcher/actions.js";
+import { Held } from "./launcher/Picker.js";
+import { fullscreenOf, layoutInfo, layoutOf, stripOf, useSetLayout, type Layout } from "./layouts.js";
 import { useLocked } from "./Lock.js";
 import { SurfaceWatch, useSession, type Surface } from "./session.js";
 import { frosted } from "./shaders.js";
 import { alpha, easeOut, measureMonospace, mouseButton, useLook, type Look } from "./style.js";
-import { openTerminal } from "./terminal.js";
 import { unsettledFor, useChange, workspaceMotion } from "./Transitions.js";
-import type { Palette } from "./themes.js";
 import { cardBorder, ContextMenu, contextMenuHeight, Icon, type ContextMenuRowSpec } from "./ui.js";
 
 /** Omarchy's OutCubic, which the dock's hover and slide ease on. */
@@ -118,13 +114,6 @@ export function dockMetrics(look: Look): DockMetrics {
   };
 }
 
-/** Starts the app with desktop id ID: the shell's own terminal and browser for Omarchy's Terminal and Browser. */
-export function launchApp(id: string, theme: Palette): void {
-  if (id === "omarchy-terminal") openTerminal(theme);
-  else if (id === "omarchy-browser") launch([installedProgram(config.browser)]);
-  else launchApplication(id);
-}
-
 /** An app's icon file for drawing large, or null for the fallback glyph. */
 const iconOf = (entry: Application | undefined) => (entry ? largeIconFile(entry.icon) : null);
 
@@ -160,37 +149,40 @@ function Dock() {
   // A pinned app that is not installed has nothing to launch: it is left out until it is.
   const pinned = useMemo(() => pins.filter((id) => byId.has(id)), [pins, byId]);
   const [order, setOrder] = useState<string[]>([]);
-  const minimizedSet = new Set(minimized.windows);
-
-  const windows: DockWindow[] = [];
-  // Which item each window would go to, its own or one it would add, for a window going down into the dock.
-  const keyOf = new Map<number, string>();
-  const ids = new Set([...[...meta.windows.keys()].filter((id) => meta.present.has(id)), ...minimized.windows]);
-  for (const id of [...ids].sort((a, b) => a - b)) {
-    const info = meta.windows.get(id);
-    if (!info || !info.appId) continue;
-    const entry = entryForAppId(info.appId, installed);
-    const key = entry ? standInKey(entry.id, entry.categories ?? [], pinned) : info.appId;
-    keyOf.set(id, key);
-    const isMinimized = minimizedSet.has(id);
-    // A dialog belongs to its parent's window, unless it is minimized: the dock is then the only way back to it.
-    if (info.parent !== null && !isMinimized) continue;
-    const room = meta.state.roomOf[id];
-    windows.push({
-      id,
-      key,
-      hasEntry: !!entry,
-      room: isMinimized || room === undefined || room === canvas.room ? -1 : room,
-      minimized: isMinimized,
-      focused: meta.focused === id,
-    });
-  }
-  const sessionOrder = orderKeepsPins(order, pinned) ? order : [];
-  const items = orderItems(buildItems(pinned, windows), sessionOrder);
-  const shownKeys = items.map((item) => item.key);
-  // Every icon the shelf draws, kept while it is up: a dozen at 36 pixels cost about 60 kilobytes (4 bytes x side^2 each).
-  const preloads = useFeature("image-preload");
-  const held = items.flatMap((item) => iconOf(byId.get(item.key)) ?? []);
+  const { items, keyOf, held } = useMemo(() => {
+    const minimizedSet = new Set(minimized.windows);
+    const windows: DockWindow[] = [];
+    // Which item each window would go to, its own or one it would add, for a window going down into the dock.
+    const nextKeyOf = new Map<number, string>();
+    const ids = new Set([...[...meta.windows.keys()].filter((id) => meta.present.has(id)), ...minimized.windows]);
+    for (const id of [...ids].sort((a, b) => a - b)) {
+      const info = meta.windows.get(id);
+      if (!info || !info.appId) continue;
+      const entry = entryForAppId(info.appId, installed);
+      const key = entry ? standInKey(entry.id, entry.categories ?? [], pinned) : info.appId;
+      nextKeyOf.set(id, key);
+      const isMinimized = minimizedSet.has(id);
+      // A dialog belongs to its parent's window, unless it is minimized: the dock is then the only way back to it.
+      if (info.parent !== null && !isMinimized) continue;
+      const room = meta.state.roomOf[id];
+      windows.push({
+        id,
+        key,
+        hasEntry: !!entry,
+        room: isMinimized || room === undefined || room === canvas.room ? -1 : room,
+        minimized: isMinimized,
+        focused: meta.focused === id,
+      });
+    }
+    const sessionOrder = orderKeepsPins(order, pinned) ? order : [];
+    const nextItems = orderItems(buildItems(pinned, windows), sessionOrder);
+    return {
+      items: nextItems,
+      keyOf: nextKeyOf,
+      held: nextItems.flatMap((item) => iconOf(byId.get(item.key)) ?? []),
+    };
+  }, [minimized.windows, meta.windows, meta.present, meta.state.roomOf, meta.focused, installed, pinned, canvas.room, order, byId]);
+  const shownKeys = useMemo(() => items.map((item) => item.key), [items]);
 
   // ---------------------------------------------------------------- when it is out
 
@@ -350,15 +342,17 @@ function Dock() {
   const menuSlot = menu?.kind === "app" ? shownKeys.indexOf(menu.key) + 1 : 0;
 
   // Where a window goes down to, and comes back from: its app's icon with the dock out, a new item at the end.
-  setDockSlots((window) => {
-    const key = keyOf.get(window);
-    if (!present || key === undefined) return null;
-    const at = shownKeys.indexOf(key);
-    const total = at < 0 ? items.length + 1 : items.length;
-    const left = Math.round((output.width - (total + 1) * m.slot) / 2);
-    const index = at < 0 ? items.length : at;
-    return { x: left + (index + 1) * m.slot + m.inset, y: output.height - m.cell + m.inset, width: m.icon, height: m.icon };
-  });
+  useLayoutEffect(() => {
+    setDockSlots((window) => {
+      const key = keyOf.get(window);
+      if (!present || key === undefined) return null;
+      const at = shownKeys.indexOf(key);
+      const total = at < 0 ? items.length + 1 : items.length;
+      const left = Math.round((output.width - (total + 1) * m.slot) / 2);
+      const index = at < 0 ? items.length : at;
+      return { x: left + (index + 1) * m.slot + m.inset, y: output.height - m.cell + m.inset, width: m.icon, height: m.icon };
+    });
+  }, [present, keyOf, shownKeys, items.length, output.width, output.height, m.slot, m.cell, m.inset, m.icon]);
 
   const edgeMargin = Math.round((m.slot + m.gap) / 2);
   const edgeDepth = tucked ? (m.gap + look.space.xxs) * 2 : m.gap + m.slot + edgeMargin;
@@ -390,18 +384,8 @@ function Dock() {
           }}
         />
       )}
-      {/* A tucked dock is off the screen, and an icon not drawn for a while gives up its texture: the first
-          frame of the next reveal would upload them all and stall the slide. The compositor keeps them
-          when asked to preload; failing that, a pixel of each, all but transparent, keeps them drawn. */}
-      {shown && preloads && <Preload sources={held} size={m.icon} />}
-      {shown && !preloads && tucked && (
-        <Group x={bodyX} y={output.height - 1} opacity={0.004} interactive={false}>
-          {items.map((item) => {
-            const image = iconOf(byId.get(item.key));
-            return image && <Image key={item.key} src={image} width={1} height={1} />;
-          })}
-        </Group>
-      )}
+      {/* Keep icons decoded while mounted so first reveal never stutters. */}
+      {shown && <Held sources={held} size={m.icon} />}
       <Group
         x={0}
         y={0}
@@ -429,7 +413,6 @@ function Dock() {
                 setSubmenu("");
                 setMenu({ kind: "apps" });
               }}
-              lifted={false}
             />
             {items.map((item, index) => (
               <AppSlot
@@ -704,7 +687,7 @@ function pulse(t: number): number {
  * The apps button: a drawn 3 × 3 grid of squares, which reads as "all apps" in
  * any icon theme and fills its slot like the icons beside it (DockWindow.qml:655-690).
  */
-function AppsSlot({ onPress, onMenu, lifted }: { onPress: () => void; onMenu: () => void; lifted: boolean }) {
+function AppsSlot({ onPress, onMenu }: { onPress: () => void; onMenu: () => void }) {
   const look = useLook();
   const m = dockMetrics(look);
   const { hovered, handlers } = useSlotPointer({ onPress: () => onPress(), onMenu });
@@ -715,7 +698,7 @@ function AppsSlot({ onPress, onMenu, lifted }: { onPress: () => void; onMenu: ()
   const corner = Math.max(1, Math.round(square * 0.2));
   return (
     <Group x={0} y={0} width={m.slot} height={m.cell} cursor="pointer" {...handlers}>
-      <Group x={m.inset} y={m.inset} width={m.icon} height={m.icon} interactive={false} {...iconTransform(look, hovered || lifted)}>
+      <Group x={m.inset} y={m.inset} width={m.icon} height={m.icon} interactive={false} {...iconTransform(look, hovered)}>
         {Array.from({ length: 9 }, (_, index) => (
           <Rect
             key={index}
@@ -782,12 +765,7 @@ function AppMenu({ center, bottom, item, hasEntry, onNewWindow, onPin, onQuit }:
   return <ContextMenu x={placeMenu(look, output.width, center, width)} y={bottom - height} width={width} rows={rows} />;
 }
 
-const layoutChoices: readonly [Layout, string][] = [
-  ["dwindle", "Tiling"],
-  ["master", "Master"],
-  ["floating", "Floating"],
-  ["scroll", "Scrolling"],
-];
+const layoutChoices: readonly [Layout, string][] = (["dwindle", "master", "floating", "scroll"] as const).map((id) => [id, layoutInfo[id].menuLabel]);
 const visibilityChoices: readonly [DockVisibility, string][] = [
   ["always", "Always on"],
   ["first-app", "First app hides"],

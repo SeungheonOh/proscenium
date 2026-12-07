@@ -16,10 +16,6 @@ import { useSession } from "../session.js";
 import { useLook } from "../style.js";
 import { glyph } from "../ui.js";
 
-function wallpaperOf(theme: string): readonly string[] {
-  return backgroundsOf(theme);
-}
-
 /**
  * A workspace's wallpaper: the theme's background, or without one the Omarchy
  * mark over the theme's background.
@@ -39,7 +35,7 @@ export const Wallpaper = memo(function Wallpaper({
   const look = useLook();
   useEffect(() => wantBackground(background), [background]);
   const layers = useSyncExternalStore(subscribeLayers, currentLayers);
-  const list = wallpaperOf(theme.id);
+  const list = backgroundsOf(theme.id);
   const [wiped, setWiped] = useState(true);
   useEffect(() => {
     setWiped(false);

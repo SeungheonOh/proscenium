@@ -9,8 +9,8 @@ import { Box, useClipboard, usePeers, type RemotePosture } from "proscenium";
 import { useSession } from "../session.js";
 import { measureMonospace, useLook, type Look } from "../style.js";
 import { remoteAccess, type RemoteAddress } from "../system/remote.js";
-import { cardBorderWidth, type GlyphName } from "../ui.js";
-import { faint, Note, panelGap, PanelHeader, PanelLive, PanelRow, SectionHeader, Separator, usePanelCursor, type PanelCursor } from "./parts.js";
+import { cardBorderWidth, Divider, type GlyphName } from "../ui.js";
+import { faint, Note, panelGap, PanelHeader, PanelLive, PanelRow, SectionHeader, usePanelCursor, type PanelCursor } from "./parts.js";
 
 interface Viewer {
   id: number;
@@ -80,19 +80,18 @@ function Address({ address, roomy, cursor, copied, onCopy }: { address: RemoteAd
   );
 }
 
-/** The panel's width: Omarchy's 380, or enough for the longest address beside what reaches it. */
-const widestRead = { at: -Infinity, widest: 0 };
+/** Cached address width so render never polls OS network interfaces repeatedly. */
+let cachedWidest = 0;
+
+function updateWidest(addresses: readonly RemoteAddress[] | undefined): number {
+  cachedWidest = Math.max(0, ...(addresses ?? []).map((address) => address.url.length + address.via.length));
+  return cachedWidest;
+}
 
 export function remoteWidth(look: Look): number {
-  // Asked on every render of the panels' card: the addresses are read from the system at most every few seconds.
-  if (Date.now() - widestRead.at > 5000) {
-    widestRead.widest = Math.max(0, ...(remoteAccess()?.addresses ?? []).map((address) => address.url.length + address.via.length));
-    widestRead.at = Date.now();
-  }
-  const widest = widestRead.widest;
   return Math.max(
     look.size.panelWidth,
-    measureMonospace("W".repeat(widest + 6), look.type.body) +
+    measureMonospace("W".repeat(cachedWidest + 6), look.type.body) +
       2 * (look.size.popupPad + cardBorderWidth("popup")) +
       3 * look.space.xl +
       look.px(16),
@@ -104,10 +103,17 @@ export function RemotePopup() {
   const live = useContext(PanelLive);
   const { output } = useSession();
   const viewers = useViewers();
-  // Read when the panel opens: the machine's addresses change with its networks.
-  const [access, setAccess] = useState(remoteAccess);
+  // Read when mounted and when opened: addresses change with networks, never polled on every render.
+  const [access, setAccess] = useState<ReturnType<typeof remoteAccess>>(() => {
+    const initial = remoteAccess();
+    updateWidest(initial?.addresses);
+    return initial;
+  });
   useEffect(() => {
-    if (live) setAccess(remoteAccess());
+    if (!live) return;
+    const next = remoteAccess();
+    updateWidest(next?.addresses);
+    setAccess(next);
   }, [live]);
   // A phone's screen holds the address alone.
   const roomy = remoteWidth(look) <= output.width - 2 * panelGap(look);
@@ -132,12 +138,12 @@ export function RemotePopup() {
         title="Remote"
         status={!access ? "Not served" : viewers.length === 0 ? "Nobody attached" : driving ? `${driving.name || "Someone"} driving` : `${viewers.length} watching`}
       />
-      <Separator />
+      <Divider />
       <Box flexDirection="column" flexShrink={0} gap={look.space.sm}>
         <SectionHeader title="Attached" />
         <Viewers viewers={viewers} />
       </Box>
-      <Separator />
+      <Divider />
       <Box flexDirection="column" flexShrink={0} gap={look.space.sm}>
         <SectionHeader title="Attach from" />
         {access ? (

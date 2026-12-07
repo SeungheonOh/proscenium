@@ -5,11 +5,12 @@
  * does not stop the tea.
  */
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState } from "react";
 import { scale, translate } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useSession, type SessionValue } from "./session.js";
 import { alpha, iconSize, mix, useLook, type Look } from "./style.js";
+import { createProcessStore, pad2 } from "./system/store.js";
 import { Icon, Label } from "./ui.js";
 
 /** The timer under way: when it is up, as `Date.now()` counts, and how long it was set for, in seconds. */
@@ -18,39 +19,31 @@ export interface Timer {
   seconds: number;
 }
 
-interface Store {
+interface TimerState {
   timer: Timer | null;
   alarm: ReturnType<typeof setTimeout> | null;
-  listeners: Set<() => void>;
 }
 
 // Kept on the process, not the module: a reload of the world loads this file anew.
-const store = ((globalThis as { omarchyTimer?: Store }).omarchyTimer ??= { timer: null, alarm: null, listeners: new Set() });
+const timerStore = createProcessStore<TimerState>("omarchyTimer", { timer: null, alarm: null });
 
 function set(timer: Timer | null, tell?: SessionValue["notify"]): void {
-  if (store.alarm) clearTimeout(store.alarm);
-  store.alarm = null;
-  store.timer = timer;
+  const prev = timerStore.get();
+  if (prev.alarm) clearTimeout(prev.alarm);
+  let alarm: ReturnType<typeof setTimeout> | null = null;
   if (timer && tell) {
     const minutes = Math.round(timer.seconds / 60);
-    store.alarm = setTimeout(() => {
-      store.timer = null;
-      store.alarm = null;
-      for (const listener of store.listeners) listener();
+    alarm = setTimeout(() => {
+      timerStore.set({ timer: null, alarm: null });
       tell({ icon: "timer", title: "Time is up", body: `${minutes} ${minutes === 1 ? "minute" : "minutes"} have passed` }, true);
     }, Math.max(0, timer.endsAt - Date.now()));
   }
-  for (const listener of store.listeners) listener();
-}
-
-function subscribe(listener: () => void) {
-  store.listeners.add(listener);
-  return () => void store.listeners.delete(listener);
+  timerStore.set({ timer, alarm });
 }
 
 /** The timer under way, or null. */
 export function useTimer(): Timer | null {
-  return useSyncExternalStore(subscribe, () => store.timer);
+  return timerStore.useStore().timer;
 }
 
 /** Starts a timer of MINUTES, in place of the one under way. */
@@ -60,7 +53,7 @@ export function startTimer(session: SessionValue, minutes: number): void {
 
 /** Gives the timer under way MINUTES more. */
 export function extendTimer(session: SessionValue, minutes: number): void {
-  const { timer } = store;
+  const { timer } = timerStore.get();
   if (timer) set({ endsAt: timer.endsAt + minutes * 60_000, seconds: timer.seconds + minutes * 60 }, session.notify);
 }
 
@@ -72,8 +65,7 @@ export function stopTimer(): void {
 export function remaining(timer: Timer, now = Date.now()): string {
   const left = Math.max(0, Math.ceil((timer.endsAt - now) / 1000));
   const [hours, minutes, seconds] = [Math.floor(left / 3600), Math.floor((left % 3600) / 60), left % 60];
-  const two = (value: number) => String(value).padStart(2, "0");
-  return hours > 0 ? `${hours}:${two(minutes)}:${two(seconds)}` : `${minutes}:${two(seconds)}`;
+  return hours > 0 ? `${hours}:${pad2(minutes)}:${pad2(seconds)}` : `${minutes}:${pad2(seconds)}`;
 }
 
 /** Draws its caller anew as the seconds of a running timer pass. */

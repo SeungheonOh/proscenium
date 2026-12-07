@@ -41,6 +41,7 @@ import { pulseGround } from "./Ground.js";
 import { useSession } from "./session.js";
 import { chosenEffects, effectSpeed, shaderError, windowEffects } from "./effects.js";
 import { Marked } from "./shaders.js";
+import { cameraNow, canvasFades, restingPlace } from "./Transitions.js";
 import { useLook } from "./style.js";
 
 /** How far out and in the canvas zooms. */
@@ -106,6 +107,8 @@ export interface Canvas {
   showAll: (also?: readonly Rectangle[]) => void;
   /** Flies to WINDOW, as large as it gets up to 100%. */
   flyTo: (window: number) => void;
+  /** Moves where the workspaces are drawn by DX and DY: so one moved in the grid by as much stays where it is seen. */
+  shift: (dx: number, dy: number) => void;
   /** Pans, at the zoom there is, just far enough that WINDOW is in view. */
   bringIntoView: (window: number) => void;
 }
@@ -274,19 +277,24 @@ export function CanvasProvider({ children }: { children: ReactNode }) {
 
   // Going from the canvas into a workspace remembers the view, and puts the workspaces under it: read as this
   // renders, before the workspaces draw, so the one entered is already there for the camera to close in on.
+  // Where the camera is, and how fast it goes, is the changes' own word (Transitions.tsx), not where it is headed:
+  // a canvas still coming on screen is left from the picture it shows.
   const was = useRef<number | null | undefined>(undefined);
   const arrived = useRef(0);
   const view = useRef(kept.view);
   const offset = useRef(kept.offset);
   const back = useRef(kept.back);
   if (was.current !== activeRoom) {
-    if (room !== null && was.current === room && activeRoom !== null && output) {
-      const camera = getCamera(output.name);
+    const here = room !== null && was.current === room && activeRoom !== null ? cameraNow() : null;
+    if (here && activeRoom !== null) {
       const rect = rectOf(activeRoom);
-      if (camera) {
-        // A view still on its way out to the canvas is not one to come back to.
-        if (performance.now() - arrived.current > 600) view.current = { x: camera.x, y: camera.y, zoom: camera.zoom };
-        offset.current = { x: Math.round(camera.x - rect.x - rect.width / 2), y: Math.round(camera.y - rect.y - rect.height / 2) };
+      // A view still on its way out to the canvas is not one to come back to.
+      if (!here.flying) view.current = here.view;
+      // Back to the workspace it came from before it got there, that one is still where it was: the camera turns back to it.
+      if (!(here.flying && activeRoom === back.current)) {
+        // Otherwise the one entered is put where the camera comes to rest, so the camera only closes in on it.
+        const rest = restingPlace(here.view, here.velocity);
+        offset.current = { x: Math.round(rest.x - rect.x - rect.width / 2), y: Math.round(rest.y - rect.y - rect.height / 2) };
       }
     }
     if (activeRoom === room) arrived.current = performance.now();
@@ -377,9 +385,9 @@ export function CanvasProvider({ children }: { children: ReactNode }) {
         const box = freeSpot(at, sizeOnCanvas(shownBoxes.get(window), size), others.map(([, each]) => each));
         return [...others, [window, { ...box, order: Math.max(0, ...others.map(([, each]) => each.order)) + 1 }]];
       });
-      // Sent from a workspace on screen, it is seen leaving for the canvas's button in the bar.
+      // Sent from a workspace on screen, it is seen leaving for the canvas's button in the bar; with motion off it is just gone.
       const showed = shownBoxes.get(window);
-      if (!on && showed && from === activeRoom && from !== null && from !== undefined) {
+      if (!on && !look.reduced && showed && from === activeRoom && from !== null && from !== undefined) {
         const home = rectOf(from);
         depart({ window, x: showed.x - home.x - offset.current.x, y: showed.y - home.y - offset.current.y, width: showed.width, height: showed.height });
       }
@@ -413,6 +421,10 @@ export function CanvasProvider({ children }: { children: ReactNode }) {
     bringIntoView(window) {
       const box = boxes.get(window);
       if (box) show(box);
+    },
+    shift(dx, dy) {
+      offset.current = { x: offset.current.x + dx, y: offset.current.y + dy };
+      setKept((before) => ({ ...before, offset: offset.current }));
     },
   };
   return (
@@ -484,6 +496,7 @@ export function CanvasWindows() {
   const chosen = chosenEffects(config);
   const speed = effectSpeed(config);
   const fx = useMemo(() => windowEffects(look, chosen.open, chosen.close, config.border, 0, speed), [look, chosen.open, chosen.close, config.border, speed]);
+  const fades = canvasFades(look);
 
   // The canvas gives the keyboard back to the window that last had it there; with that one gone, to the top one.
   const last = useRef<number | null>(null);
@@ -542,7 +555,7 @@ export function CanvasWindows() {
               initial={from ? { ...from, opacity: 1, transform: scale(1) } : fx.appear ? { shaders: fx.initial.shaders } : fx.initial}
               shaders={fx.shaders}
               exit={fx.exit}
-              transition={{ default: look.motion.window, ...(carried ? { x: instant, y: instant } : null), opacity: look.motion.camera, border: look.motion.quick, shadow: look.motion.quick, ...fx.transition }}
+              transition={{ default: look.motion.window, ...(carried ? { x: instant, y: instant } : null), opacity: on ? fades.canvasIn : fades.canvasOut, border: look.motion.quick, shadow: look.motion.quick, ...fx.transition }}
               onError={({ message }) => session.notify({ icon: "palette", title: "Effect shader", body: shaderError(message) })}
               onPointerEnter={() => {
                 // Focus follows the mouse, as in a workspace.

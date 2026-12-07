@@ -4,16 +4,21 @@
  * copied on the left, the selected entry in full on the right. The history is
  * kept across reloads and restarts, the newest 100 entries.
  *
- * Omarchy's Return pastes into the window that had the keyboard by typing
- * Shift+Insert into it (wtype); here no program but the compositor's own
- * drive may type into a window, so Return copies the entry and closes, and
- * the window's own paste puts it in. Shift+Return copies too, Alt+Return
- * opens a link or a path, Delete forgets the selected entry and Shift+Delete
- * all of them, after asking.
+ * Return pastes the entry into the window that had the keyboard, as
+ * omarchy-clipboard-paste-text does: the card goes, the entry goes on the
+ * clipboard and Shift+Insert is pressed in that window. Shift+Return only
+ * copies, Alt+Return opens a link or a path, Delete forgets the selected entry
+ * and Shift+Delete all of them, after asking. On a compositor that cannot send
+ * keys, Return copies and says so, for the window's own paste.
+ *
+ * Omarchy's universal clipboard keys are here too (bindings/clipboard.lua):
+ * Super+C, Super+V and Super+X press Ctrl+C, Ctrl+V and Ctrl+X in the focused
+ * window, Ctrl+Shift+C and Ctrl+Shift+V in a terminal, and Super+A Ctrl+A.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Box, launch, Rect, Text, useClipboard, usePersistentState, type StageKeyEvent } from "proscenium";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Box, hasFeature, launch, Rect, sendKeys, Shortcut, Text, useClipboard, useFeature, useFocusedWindow, usePersistentState, type StageKeyEvent } from "proscenium";
+import { useMeta } from "../meta/MetaProvider.js";
 import { Pressable, ScrollView } from "proscenium/ui";
 import { useConfirm } from "./Confirm.js";
 import {
@@ -29,6 +34,8 @@ import {
   useInkMotion,
 } from "./launcher/Overlay.js";
 import { layoutRows, PickList } from "./launcher/PickList.js";
+import { useLocked } from "./Lock.js";
+import { resolveRules } from "./rules.js";
 import { useSession } from "./session.js";
 import { alpha, useLook } from "./style.js";
 
@@ -64,6 +71,29 @@ export function useClipHistory(): ClipHistory {
   );
 }
 
+/** What was put on the clipboard only to be pasted, and is not kept: an emoji, as Omarchy copies it marked sensitive. */
+let unkept: string | null = null;
+
+/**
+ * Puts TEXT into WINDOW, as Omarchy's pickers do (omarchy-clipboard-paste-text,
+ * omarchy-menu-emoji-insert): it goes on the clipboard, and Shift+Insert, which
+ * GTK, Qt, Chromium and Omarchy's terminals all take as paste, is pressed in
+ * the window, whatever keys are held. The clipboard is the compositor's before
+ * the key is sent, so nothing waits (Omarchy waits 150 ms for wl-copy). Call it
+ * after closing the picker, in the same handler: the key goes out after the
+ * commit that lets go of the keyboard. Returns whether it is pasted: without
+ * "send-keys" or a window, TEXT is only copied. KEEP false leaves what is pasted out of the history.
+ */
+export function pasteInto(window: number | null, text: string, copy: (text: string) => void, keep = true): boolean {
+  const pastes = window !== null && hasFeature("send-keys");
+  // Only copied, it is kept: it is what the user will paste.
+  if (!keep && pastes) unkept = text;
+  copy(text);
+  if (!pastes) return false;
+  void sendKeys("Shift+Insert", window);
+  return true;
+}
+
 /** Takes what is copied into the kept history as it is copied, whether or not the card is open. */
 function Keeper() {
   const { history } = useClipboard();
@@ -71,6 +101,10 @@ function Keeper() {
   const newest = history[0];
   useEffect(() => {
     if (newest === undefined || newest.trim() === "") return;
+    if (newest === unkept) {
+      unkept = null;
+      return;
+    }
     setClips((all) => (all[0] === newest ? all : [newest, ...all.filter((each) => each !== newest)].slice(0, kept)));
   }, [newest]);
   return null;
@@ -81,10 +115,44 @@ export function Clipboard() {
   return (
     <OverlayLayer>
       <Keeper />
+      <UniversalKeys />
       <Presence open={surface?.kind === "launcher" && surface.mode === "clipboard"}>
         <ClipboardCard key="clipboard" />
       </Presence>
     </OverlayLayer>
+  );
+}
+
+/**
+ * Omarchy's universal clipboard keys: the window's own copy, paste and cut,
+ * pressed for it with exactly Ctrl (and Shift in a terminal), whatever else is
+ * held. Over an open surface the keys are its own. They go on the key's release:
+ * sent while it is still down, the compositor hands the window the keyboard
+ * again and re-offers the clipboard, and foot drops the paste it began.
+ */
+function UniversalKeys() {
+  const meta = useMeta();
+  const sends = useFeature("send-keys");
+  const locked = useLocked();
+  const { surface } = useSession();
+  if (locked || surface) return null;
+  // Held even by a compositor that cannot press keys for a window, as Omarchy always binds them: no stray letter reaches the window.
+  const press = (chord: string, inTerminal = chord) => () => {
+    const id = meta.focused;
+    if (!sends) return;
+    const info = id !== null ? meta.windows.get(id) : undefined;
+    if (id === null || !info) return;
+    // A terminal is what Omarchy's rules tag one (apps/terminals.lua).
+    const terminal = resolveRules(info, meta.state.tags?.[id] ?? []).tags.includes("terminal");
+    void sendKeys(terminal ? inTerminal : chord, id);
+  };
+  return (
+    <>
+      <Shortcut keys="Super+A" onRelease={press("Ctrl+a")} />
+      <Shortcut keys="Super+C" onRelease={press("Ctrl+c", "Ctrl+Shift+c")} />
+      <Shortcut keys="Super+V" onRelease={press("Ctrl+v", "Ctrl+Shift+v")} />
+      <Shortcut keys="Super+X" onRelease={press("Ctrl+x")} />
+    </>
   );
 }
 
@@ -103,6 +171,9 @@ function ClipboardCard() {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const frame = useFixedFrame(875, 600);
+  // The window the keyboard was in as the card came: what it pastes into.
+  const focusedNow = useFocusedWindow();
+  const target = useRef(focusedNow);
 
   const shown = useMemo(() => {
     const wanted = query.trim().toLowerCase();
@@ -121,6 +192,10 @@ function ClipboardCard() {
     copy(text);
     session.notify({ icon: "clipboard", title: "Copied", body: oneLine(text) });
     session.close();
+  };
+  const paste = (text: string) => {
+    session.close();
+    if (!pasteInto(target.current, text, copy)) session.notify({ icon: "clipboard", title: "Copied", body: oneLine(text) });
   };
   const open = (text: string) => {
     if (!openable(text)) return;
@@ -153,7 +228,8 @@ function ClipboardCard() {
     }
     if ((event.key === "Return" || event.key === "KP_Enter") && current !== null) {
       if (alt) open(current);
-      else take(current);
+      else if (shift) take(current);
+      else paste(current);
       return true;
     }
     const meaning = listKey(event);
@@ -197,7 +273,7 @@ function ClipboardCard() {
               layout={rows}
               selected={index}
               onSelect={setSelected}
-              onActivate={(at) => shown[at] !== undefined && take(shown[at]!)}
+              onActivate={(at) => shown[at] !== undefined && paste(shown[at]!)}
               width={listWidth}
               height={body}
               resetKey={query}

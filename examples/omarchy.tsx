@@ -25,16 +25,20 @@ import { Center, NightLight } from "./omarchy/Center.js";
 import { Desk, DeskCamera, DeskRooms } from "./omarchy/Desk.js";
 import { DevShots } from "./omarchy/Dev.js";
 import { AppGrid } from "./omarchy/AppGrid.js";
+import { AppKeys } from "./omarchy/Apps.js";
 import { DesktopDock } from "./omarchy/DesktopDock.js";
 import { Dock } from "./omarchy/Dock.js";
 import { Emojis } from "./omarchy/Emojis.js";
 import { GroupSelection } from "./omarchy/Grouping.js";
 import { Hotkeys } from "./omarchy/Hotkeys.js";
+import { Idle } from "./omarchy/Idle.js";
+import { Input } from "./omarchy/Input.js";
 import { Keys } from "./omarchy/Keys.js";
 import { Launcher } from "./omarchy/Launcher.js";
 import { Guarded, Lock } from "./omarchy/Lock.js";
 import { Menu } from "./omarchy/Menu.js";
 import { Notifications } from "./omarchy/Notifications.js";
+import { Osd } from "./omarchy/Osd.js";
 import { PaperDesk, PaperGround, PaperTools } from "./omarchy/Paper.js";
 import { Popups } from "./omarchy/popups/Popups.js";
 import { Session } from "./omarchy/session.js";
@@ -73,11 +77,18 @@ export default function Omarchy() {
             <Notifications />
             <Capture />
             <Keys />
+            <Input />
+            <Idle />
+            <AppKeys />
             <DevShots />
           </PaperDesk>
         </Desk>
       </Guarded>
       <Lock />
+      {/* The OSD of the volume and brightness keys, which work under the lock, shows over it. */}
+      <Guarded>
+        <Osd />
+      </Guarded>
       <NightLight />
     </Session>
   );

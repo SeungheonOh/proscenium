@@ -290,7 +290,10 @@ function trackOf(media: MediaInfo | null, fallback: string): string {
   return label || fallback;
 }
 
-/** The keys of default/hypr/bindings/media.lua, and the OSD they show. They work under the lock too. */
+/**
+ * The keys of default/hypr/bindings/media.lua. They work under the lock too, as Omarchy binds them `locked`;
+ * what they show is the world's `<Osd />`, drawn over the lock.
+ */
 export function OsdKeys() {
   const volume = useVolume();
   const brightness = useBrightness();
@@ -336,35 +339,34 @@ export function OsdKeys() {
 
   return (
     <>
-      <Osd />
-      <Shortcut keys="XF86AudioRaiseVolume" repeat onPress={sound("raise")} />
-      <Shortcut keys="XF86AudioLowerVolume" repeat onPress={sound("lower")} />
-      <Shortcut keys="Alt+XF86AudioRaiseVolume" repeat onPress={sound("+1")} />
-      <Shortcut keys="Alt+XF86AudioLowerVolume" repeat onPress={sound("-1")} />
-      <Shortcut keys="XF86AudioMute" onPress={sound("mute")} />
-      <Shortcut keys="XF86AudioMicMute" onPress={microphone} />
+      <Shortcut whileLocked keys="XF86AudioRaiseVolume" repeat onPress={sound("raise")} />
+      <Shortcut whileLocked keys="XF86AudioLowerVolume" repeat onPress={sound("lower")} />
+      <Shortcut whileLocked keys="Alt+XF86AudioRaiseVolume" repeat onPress={sound("+1")} />
+      <Shortcut whileLocked keys="Alt+XF86AudioLowerVolume" repeat onPress={sound("-1")} />
+      <Shortcut whileLocked keys="XF86AudioMute" onPress={sound("mute")} />
+      <Shortcut whileLocked keys="XF86AudioMicMute" onPress={microphone} />
 
-      <Shortcut keys="XF86MonBrightnessUp" repeat onPress={light("raise")} />
-      <Shortcut keys="XF86MonBrightnessDown" repeat onPress={light("lower")} />
-      <Shortcut keys="Shift+XF86MonBrightnessUp" repeat onPress={light("max")} />
-      <Shortcut keys="Shift+XF86MonBrightnessDown" repeat onPress={light("min")} />
-      <Shortcut keys="Alt+XF86MonBrightnessUp" repeat onPress={light("+1")} />
-      <Shortcut keys="Alt+XF86MonBrightnessDown" repeat onPress={light("-1")} />
+      <Shortcut whileLocked keys="XF86MonBrightnessUp" repeat onPress={light("raise")} />
+      <Shortcut whileLocked keys="XF86MonBrightnessDown" repeat onPress={light("lower")} />
+      <Shortcut whileLocked keys="Shift+XF86MonBrightnessUp" repeat onPress={light("max")} />
+      <Shortcut whileLocked keys="Shift+XF86MonBrightnessDown" repeat onPress={light("min")} />
+      <Shortcut whileLocked keys="Alt+XF86MonBrightnessUp" repeat onPress={light("+1")} />
+      <Shortcut whileLocked keys="Alt+XF86MonBrightnessDown" repeat onPress={light("-1")} />
 
-      <Shortcut keys="XF86KbdBrightnessUp" repeat onPress={keyboard("up")} />
-      <Shortcut keys="XF86KbdBrightnessDown" repeat onPress={keyboard("down")} />
+      <Shortcut whileLocked keys="XF86KbdBrightnessUp" repeat onPress={keyboard("up")} />
+      <Shortcut whileLocked keys="XF86KbdBrightnessDown" repeat onPress={keyboard("down")} />
       {/* A MacBook has no keyboard-backlight keys: Ctrl and the display's keys drive it. */}
-      <Shortcut keys="Ctrl+XF86MonBrightnessUp" repeat onPress={keyboard("up")} />
-      <Shortcut keys="Ctrl+XF86MonBrightnessDown" repeat onPress={keyboard("down")} />
-      <Shortcut keys="XF86KbdLightOnOff" onPress={keyboard("cycle")} />
+      <Shortcut whileLocked keys="Ctrl+XF86MonBrightnessUp" repeat onPress={keyboard("up")} />
+      <Shortcut whileLocked keys="Ctrl+XF86MonBrightnessDown" repeat onPress={keyboard("down")} />
+      <Shortcut whileLocked keys="XF86KbdLightOnOff" onPress={keyboard("cycle")} />
 
-      <Shortcut keys="XF86AudioPlay" onPress={playPause} />
-      <Shortcut keys="XF86AudioPause" onPress={playPause} />
-      <Shortcut keys="XF86AudioNext" onPress={step("Next")} />
-      <Shortcut keys="Alt+XF86AudioPlay" onPress={step("Next")} />
-      <Shortcut keys="XF86AudioPrev" onPress={step("Previous")} />
-      <Shortcut keys="Alt+Shift+XF86AudioPlay" onPress={step("Previous")} />
-      <Shortcut keys="XF86AudioStop" onPress={() => mediaCommand("Stop")} />
+      <Shortcut whileLocked keys="XF86AudioPlay" onPress={playPause} />
+      <Shortcut whileLocked keys="XF86AudioPause" onPress={playPause} />
+      <Shortcut whileLocked keys="XF86AudioNext" onPress={step("Next")} />
+      <Shortcut whileLocked keys="Alt+XF86AudioPlay" onPress={step("Next")} />
+      <Shortcut whileLocked keys="XF86AudioPrev" onPress={step("Previous")} />
+      <Shortcut whileLocked keys="Alt+Shift+XF86AudioPlay" onPress={step("Previous")} />
+      <Shortcut whileLocked keys="XF86AudioStop" onPress={() => mediaCommand("Stop")} />
     </>
   );
 }

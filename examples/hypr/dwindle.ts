@@ -243,6 +243,89 @@ export function resizeTo(tree: DwindleNode | null, window: number, box: Rectangl
   return resize(tree, window, dx, dy, root, edges);
 }
 
+/** One side of a window. */
+export type Edge = "left" | "right" | "top" | "bottom";
+
+/** The split a window's edge belongs to: the line between its two children, which a drag of that edge moves. */
+export interface Divider {
+  /** The split's box in the work area, gaps not taken. */
+  box: Rectangle;
+  /** Whether its line runs across (one child above the other), so it moves up and down. */
+  stacked: boolean;
+  /** Where the line is: an x, or a y when stacked, in the work area. */
+  position: number;
+  /** How far the line may go either way, the smallest sizes of both sides and Hyprland's ratio bounds kept. */
+  min: number;
+  max: number;
+}
+
+/** The least width and height a window takes; nothing by default. */
+export type MinimumSize = (window: number) => { width: number; height: number };
+const noMinimum: MinimumSize = () => ({ width: 0, height: 0 });
+
+/** The least NODE can be along an axis (`stacked` for heights): its windows side by side add up, stacked ones not. */
+function least(node: DwindleNode, stacked: boolean, minimum: MinimumSize): number {
+  if (node.kind === "leaf") {
+    const size = minimum(node.window);
+    return stacked ? size.height : size.width;
+  }
+  const [a, b] = [least(node.a, stacked, minimum), least(node.b, stacked, minimum)];
+  return node.stacked === stacked ? a + b : Math.max(a, b);
+}
+
+/** The nearest split above WINDOW's leaf whose line is that EDGE of its box; null at the work area's border. */
+function splitOf(tree: DwindleNode, window: number, edge: Edge): (DwindleNode & { kind: "split" }) | null {
+  const path = pathTo(tree, window);
+  const stacked = edge === "top" || edge === "bottom";
+  // The window lies before the line (in A) for its right or bottom edge, after it (in B) for its left or top.
+  const before = edge === "right" || edge === "bottom";
+  for (let index = path.length - 2; index >= 0; index--) {
+    const node = path[index]!;
+    if (node.kind !== "split" || node.stacked !== stacked) continue;
+    if ((node.a === path[index + 1]) === before) return node;
+  }
+  return null;
+}
+
+/**
+ * The split that EDGE of WINDOW's tile belongs to, with where its line is and how far it can go; null if the
+ * edge lies on the work area's border (or the window is not in TREE), where a drag moves nothing. MINIMUM
+ * keeps each window at least its own smallest size, as the client asks.
+ */
+export function dividerAt(tree: DwindleNode | null, window: number, edge: Edge, root: Rectangle, minimum: MinimumSize = noMinimum): Divider | null {
+  if (!tree || !contains(tree, window)) return null;
+  const node = splitOf(tree, window, edge);
+  if (!node) return null;
+  const box = nodeBoxes(tree, root).get(node)!;
+  const [start, span] = node.stacked ? [box.y, box.height] : [box.x, box.width];
+  const position = start + (span / 2) * node.ratio;
+  const min = Math.max(start + (span / 2) * minRatio, start + least(node.a, node.stacked, minimum));
+  const max = Math.min(start + (span / 2) * maxRatio, start + span - least(node.b, node.stacked, minimum));
+  return { box, stacked: node.stacked, position, min: Math.min(min, position), max: Math.max(max, position) };
+}
+
+/**
+ * TREE with the line at EDGE of WINDOW's tile put at POSITION (an x, or a y for a top or bottom edge, in the
+ * work area ROOT), as far as `dividerAt`'s bounds let it: what a pointer dragging a tile's border calls on every
+ * move. The same tree if the edge has no split.
+ */
+export function moveEdge(
+  tree: DwindleNode | null,
+  window: number,
+  edge: Edge,
+  position: number,
+  root: Rectangle,
+  minimum: MinimumSize = noMinimum,
+): DwindleNode | null {
+  const divider = tree ? dividerAt(tree, window, edge, root, minimum) : null;
+  if (!tree || !divider) return tree;
+  const node = splitOf(tree, window, edge)!;
+  const [start, span] = divider.stacked ? [divider.box.y, divider.box.height] : [divider.box.x, divider.box.width];
+  const at = Math.min(Math.max(position, divider.min), divider.max);
+  const ratio = clampRatio(((at - start) / span) * 2);
+  return ratio === node.ratio ? tree : withRatios(tree, new Map([[node, ratio]]));
+}
+
 /** Gaps as Omarchy's Hyprland keeps them: GAP between windows (twice gaps_in) and OUTER from the work area's edges. */
 export interface Gaps {
   gap: number;

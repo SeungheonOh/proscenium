@@ -24,13 +24,14 @@ import { resolveRules, windowAlpha } from "./rules.js";
 import { notify } from "./system/notifications.js";
 import { installed } from "./launcher/actions.js";
 import { overlayEscape } from "./launcher/Overlay.js";
+import { toggleStayAwake } from "./Idle.js";
 import { lockSession, useLocked } from "./Lock.js";
 import { OsdKeys } from "./Osd.js";
 import { togglePanel, togglePanelAt } from "./popups/Popups.js";
 import { usePaperBoxes, usePaperEscape } from "./Paper.js";
 import { useSession, type Surface } from "./session.js";
 import { themeFade } from "./style.js";
-import { isTerminal, openTerminal, recolorTerminals } from "./terminal.js";
+import { directoryOf, isTerminal, openTerminal, recolorTerminals } from "./terminal.js";
 
 export interface Binding {
   keys: string;
@@ -53,6 +54,7 @@ export const bindings: readonly Binding[] = [
   { keys: "Super+Ctrl+V", label: "Clipboard history", group: "Launch", run: runs("Super+Ctrl+V") },
   { keys: "Super+Shift+Return", label: "Browser; Super+Shift+B too", group: "Launch", run: runs("Super+Shift+Return") },
   { keys: "Super+Shift+F", label: "Files", group: "Launch", run: runs("Super+Shift+F") },
+  { keys: "Super+Shift+O / P / S", label: "Obsidian, Google Photos, Maps; brought forward if open", group: "Launch" },
 
   { keys: "Super+W", label: "Close window; Super+Q too", group: "Windows", run: runs("Super+W") },
   { keys: "Ctrl+Alt+Delete", label: "Close all windows", group: "Windows", run: runs("Ctrl+Alt+Delete") },
@@ -93,6 +95,8 @@ export const bindings: readonly Binding[] = [
   { keys: "Super+Escape", label: "System menu", group: "Shell", run: runs("Super+Escape") },
   { keys: "Super+Ctrl+E", label: "Emoji picker", group: "Shell", run: runs("Super+Ctrl+E") },
   { keys: "Super+Ctrl+L", label: "Lock", group: "Shell", run: runs("Super+Ctrl+L") },
+  { keys: "Super+Ctrl+I", label: "Toggle locking on idle", group: "Shell", run: toggleStayAwake },
+  { keys: "Super+C / V / X", label: "Copy, paste, cut in any window; Super+A selects all", group: "Shell" },
   { keys: "Super+Ctrl+A / B / N / P", label: "Audio, Bluetooth, network, power panels; Super+Ctrl+1…9 by place", group: "Shell" },
   { keys: "Super+Ctrl+Alt+D", label: "Calendar", group: "Shell", run: runs("Super+Ctrl+Alt+D") },
   { keys: "Super+Shift+Space", label: "Hide or show the bar", group: "Shell", run: runs("Super+Shift+Space") },
@@ -515,6 +519,8 @@ export function Keys() {
     hypr(room, { type: "fullscreen", window: current.fullscreen === window ? null : window });
   }
 
+  /** Omarchy's Super+Return: a terminal in the focused terminal's directory (omarchy-cmd-terminal-cwd). */
+  const openTerminalHere = () => openTerminal(theme, { directory: directoryOf(focused !== null ? windows.get(focused)?.pid : undefined) });
   const open = (next: Surface) => () => toggle(next);
   // With something open over the desktop, keys for windows wait; keys for workspaces put it away and go.
   const windowKey = (action: () => void) => () => {
@@ -551,7 +557,7 @@ export function Keys() {
 
   // What the hotkeys list runs on Enter. It closes itself first, so the window keys run without waiting for it.
   const plainActions: Record<string, () => void> = {
-    "Super+Return": () => openTerminal(theme),
+    "Super+Return": () => openTerminalHere(),
     "Super+Space": open({ kind: "menu" }),
     "Super+Alt+Space": open({ kind: "apps" }),
     "Super+Ctrl+V": open({ kind: "launcher", mode: "clipboard" }),
@@ -670,7 +676,7 @@ export function Keys() {
         </>
       )}
 
-      <Shortcut keys="Super+Return" onPress={() => openTerminal(theme)} />
+      <Shortcut keys="Super+Return" onPress={openTerminalHere} />
       <Shortcut keys="Super+Shift+B" onPress={() => launch([installed(config.browser)])} />
       <Shortcut keys="Super+Shift+Return" onPress={() => launch([installed(config.browser)])} />
       <Shortcut keys="Super+Shift+F" onPress={() => launch([installed(config.files)])} />

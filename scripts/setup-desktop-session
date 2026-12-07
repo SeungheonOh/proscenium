@@ -6,6 +6,9 @@ set -eu
 : "${XDG_RUNTIME_DIR:?}" "${WAYLAND_DISPLAY:?}"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 export XDG_CURRENT_DESKTOP=proscenium XDG_SESSION_TYPE=wayland
+# What Omarchy's Hyprland sets for every client (default/hypr/envs.lua), for the activated ones too: the
+# cursor's size and the compose table. The compositor's own children take them from its environment.
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}" XCOMPOSEFILE="${XCOMPOSEFILE:-$HOME/.XCompose}"
 data=$(cd "$(dirname "$0")/../data" && pwd)
 config="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal"
 mkdir -p "$config"
@@ -19,7 +22,7 @@ done
 cp "$data/proscenium.portal" "$portals/"
 export XDG_DESKTOP_PORTAL_DIR="$portals"
 dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
-    XDG_DESKTOP_PORTAL_DIR
+    XDG_DESKTOP_PORTAL_DIR XCURSOR_SIZE XCOMPOSEFILE
 if command -v uwsm >/dev/null 2>&1 && [ -n "${NOTIFY_SOCKET:-}" ]; then
     uwsm finalize WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_DESKTOP_PORTAL_DIR || true
 fi

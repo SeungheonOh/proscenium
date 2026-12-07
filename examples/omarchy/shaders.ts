@@ -902,6 +902,13 @@ export type SwitchEffect =
 export interface SwitchKind {
   shader: Shader;
   seconds: number;
+  /** Whether it only plays out to the canvas and back: between workspaces it would show nothing, and only hold the change up. */
+  canvasOnly?: boolean;
+  /**
+   * Where in its play it hides the most of the screen at once, where a workspace that does not travel changes:
+   * its height, switchCrest, unless it crosses the screen as a front, which covers its far side later.
+   */
+  swap?: number;
 }
 
 /**
@@ -909,18 +916,18 @@ export interface SwitchKind {
  * last of it resolves over a picture that has all but landed.
  */
 const switchNamed: Record<string, SwitchKind> = {
-  glitch: { shader: switchGlitch, seconds: 0.66 },
-  pixel: { shader: switchPixel, seconds: 0.58 },
-  dither: { shader: switchDither, seconds: 0.62 },
-  warp: { shader: switchWarp, seconds: 0.54 },
-  dots: { shader: switchDots, seconds: 0.78 },
+  glitch: { shader: switchGlitch, seconds: 0.66, swap: 0.36 },
+  pixel: { shader: switchPixel, seconds: 0.58, swap: 0.35 },
+  dither: { shader: switchDither, seconds: 0.62, swap: 0.44 },
+  warp: { shader: switchWarp, seconds: 0.54, canvasOnly: true },
+  dots: { shader: switchDots, seconds: 0.78, swap: 0.375 },
   ripple: { shader: switchRipple, seconds: 0.8 },
   tape: { shader: switchTape, seconds: 0.7 },
   swirl: { shader: switchSwirl, seconds: 0.72 },
-  slats: { shader: switchSlats, seconds: 0.76 },
+  slats: { shader: switchSlats, seconds: 0.76, swap: 0.5 },
   prism: { shader: switchPrism, seconds: 0.6 },
   tube: { shader: switchTube, seconds: 0.8 },
-  facet: { shader: switchFacet, seconds: 0.76 },
+  facet: { shader: switchFacet, seconds: 0.76, swap: 0.37 },
 };
 
 /** Shaders written in the config, by their source: a save that leaves one as it was makes nothing new. */
@@ -944,6 +951,12 @@ export function switchKind(effect: SwitchEffect): SwitchKind | null {
     switchWritten.set(source, shader);
   }
   return { shader, seconds: seconds ?? 0.6 };
+}
+
+/** The effect EFFECT names for a change between workspaces: none for one that plays only to the canvas and back. */
+export function workspaceKind(effect: SwitchEffect): SwitchKind | null {
+  const kind = switchKind(effect);
+  return kind?.canvasOnly ? null : kind;
 }
 
 /**

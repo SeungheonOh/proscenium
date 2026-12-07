@@ -12,7 +12,7 @@
 
 import type { Rectangle } from "proscenium";
 import * as dwindle from "./dwindle.js";
-import type { DwindleNode, Edges } from "./dwindle.js";
+import type { DwindleNode, Edge, Edges } from "./dwindle.js";
 
 export type Layout = "dwindle" | "master";
 
@@ -98,7 +98,12 @@ export type HyprAction =
   /** Move the window's edges by DX and DY px, as Hyprland's `resizeactive`, or those in `edges` (a pointer's drag). */
   | { type: "resize"; window: number; dx: number; dy: number; edges?: Edges; area?: Rectangle }
   /** Make a tile's box BOX as far as its splits allow, from CURRENT (the same kind of box), dragging EDGES. */
-  | { type: "resizeTo"; window: number; box: Rectangle; current: Rectangle; edges: Edges; area?: Rectangle };
+  | { type: "resizeTo"; window: number; box: Rectangle; current: Rectangle; edges: Edges; area?: Rectangle }
+  /**
+   * Put the line at EDGE of a tile at POSITION (an x, or a y for top and bottom, in the work area), as a drag of
+   * its border does; MIN keeps each window at least its smallest size (dwindle.ts's `dividerAt`).
+   */
+  | { type: "moveEdge"; window: number; edge: Edge; position: number; min?: Record<number, { width: number; height: number }>; area?: Rectangle };
 
 function omit<T>(record: Record<number, T>, drop: (id: number) => boolean): Record<number, T> {
   const kept = Object.entries(record).filter(([id]) => !drop(Number(id)));
@@ -332,6 +337,14 @@ export function hyprReducer(saved: HyprState, action: HyprAction): HyprState {
       if (!found) return state;
       const root = action.area ?? state.area ?? fallbackArea;
       return withTree(state, found.workspace, dwindle.resizeTo(found.tree, action.window, action.box, action.current, action.edges, root));
+    }
+
+    case "moveEdge": {
+      const found = treeOf(state, action.window);
+      if (!found) return state;
+      const root = action.area ?? state.area ?? fallbackArea;
+      const minimum = (window: number) => action.min?.[window] ?? { width: 0, height: 0 };
+      return withTree(state, found.workspace, dwindle.moveEdge(found.tree, action.window, action.edge, action.position, root, minimum));
     }
   }
 }

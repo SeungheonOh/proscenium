@@ -106,6 +106,34 @@ export const config = {
   windowOpacity: "own" as "own" | "omarchy",
 
   /**
+   * Keys, the cursor and touchpads, as Omarchy's input.lua and looknfeel.lua
+   * set them: a held key repeats 40 times a second after 250 ms, Num Lock
+   * starts on, a key hides the cursor until the pointer moves, and a touchpad
+   * taps to click, clicks right with two fingers and middle with three, and
+   * scrolls at 0.4. Natural scrolling is on, as ~/.config/hypr/input.lua turns
+   * it on over Omarchy's off. Saved while the world runs, they apply at once.
+   * The keyboard's layout and options (Caps Lock as Control) are the
+   * session's XKB_DEFAULT_LAYOUT and XKB_DEFAULT_OPTIONS.
+   */
+  input: {
+    repeatRate: 40,
+    repeatDelay: 250,
+    numlock: true,
+    hideCursorOnKey: true,
+    naturalScroll: true,
+    scrollFactor: 0.4,
+    tapToClick: true,
+    clickfinger: true,
+  },
+  /**
+   * Seconds without input before the screen locks, as Omarchy's shell.json
+   * idle.lock; 0 never. A window that asks to stay awake (a video playing)
+   * holds it off, and so does Stay Awake (Super+Ctrl+I, or the mug by the
+   * clock). OMARCHY_IDLE_LOCK overrides it.
+   */
+  idleLock: process.env.OMARCHY_IDLE_LOCK ? Number(process.env.OMARCHY_IDLE_LOCK) : 300,
+
+  /**
    * The dock at the bottom of the screen (Omarchy's plugins/dock), as Omarchy
    * 4.0 ships it; a phone gets its own instead. What the apps button's menu
    * and the icons' menus change is remembered over these.

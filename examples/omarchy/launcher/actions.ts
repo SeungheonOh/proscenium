@@ -19,7 +19,7 @@ export function bound(keys: string): string | undefined {
 }
 
 /** Whether COMMAND is a program on PATH. */
-function onPath(command: string): boolean {
+export function onPath(command: string): boolean {
   for (const directory of (process.env.PATH ?? "").split(delimiter)) {
     if (!directory) continue;
     try {

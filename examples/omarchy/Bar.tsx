@@ -37,6 +37,7 @@ import {
   scale,
   Screen,
   Text,
+  useFeature,
   usePersistentState,
   useRemote,
   useWindows,
@@ -51,6 +52,7 @@ import { useMeta } from "../meta/MetaProvider.js";
 import { canvasButton, useLanded } from "./Canvas.js";
 import { RecordingChip, recordingChipWidth, toggleCapture, useCapture } from "./Capture.js";
 import { useWorkspaces, type WorkspaceInfo } from "./Desk.js";
+import { toggleStayAwake, useStayAwake } from "./Idle.js";
 import { LayoutMark } from "./LayoutItem.js";
 import { flashLevel } from "./Osd.js";
 import { isoWeek, monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
@@ -535,7 +537,7 @@ interface WorkspaceProps {
  */
 const Workspace = memo(function Workspace({ x, width, workspace, layout, go, cycleLayout, onWheel }: WorkspaceProps) {
   const look = useLook();
-  const shown = workspace.active && layout;
+  const shown = workspace.onScreen && layout;
   const label = workspace.number === 10 ? "0" : String(workspace.number);
   return (
     <Item
@@ -548,7 +550,7 @@ const Workspace = memo(function Workspace({ x, width, workspace, layout, go, cyc
       {shown ? (
         <LayoutMark />
       ) : (
-        <BarLabel color={workspace.windows > 0 || workspace.active ? look.color.text : faded(look, 0.5)}>{label}</BarLabel>
+        <BarLabel color={workspace.windows > 0 || workspace.onScreen ? look.color.text : faded(look, 0.5)}>{label}</BarLabel>
       )}
     </Item>
   );
@@ -977,6 +979,9 @@ export function Bar() {
   const timer = useTimer();
   const { recording } = useCapture();
   const hidden = useBarHidden();
+  // Stay Awake means something only where the compositor keeps the idle time.
+  const awake = useStayAwake();
+  const idles = useFeature("idle");
   const hasBattery = useKept("battery", useBattery()) !== null;
   const bluetooth = useBluetooth();
   // The session's choice of backdrop, made with a double click, holds until config.ts names another.
@@ -1024,6 +1029,10 @@ export function Bar() {
       tip: quiet ? "Allow Notifications" : "Silence Notifications",
       onPress: () => setQuiet(!quiet),
     },
+    // Omarchy's mug; its tip there says "Allow Idle Lock & Screensaver", and there is no screensaver here.
+    ...(idles
+      ? [{ id: "awake", icon: "stayAwake", active: awake, reveal: true, tip: awake ? "Allow Idle Lock" : "Stay Awake", onPress: toggleStayAwake } as const]
+      : []),
   ];
   const indicatorsWidth = indicators.length * size.barIndicatorSlot;
 

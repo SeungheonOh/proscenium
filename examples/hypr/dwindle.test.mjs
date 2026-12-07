@@ -1,11 +1,19 @@
 // The hypr world's dwindle tree and the reducer that keeps it, as Hyprland's dwindle behaves with Omarchy's
 // preserve_split and force_split = 2. Run: node --test examples/hypr/dwindle.test.mjs
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "../../sdk/node_modules/esbuild/lib/main.js";
 
-const sdkNames = Object.keys(await import("../../sdk/dist/index.js").catch(() => ({}))).filter((name) => name !== "default");
+// The SDK's names, read from its built declarations: it is never loaded, so no test can reach a compositor.
+const sdkDir = new URL("../../sdk/dist/", import.meta.url);
+const sdkNames = [...new Set(
+  readdirSync(sdkDir)
+    .filter((file) => file.endsWith(".d.ts"))
+    .flatMap((file) => [...readFileSync(new URL(file, sdkDir), "utf8").matchAll(/export (?:declare )?(?:function|const|let|class|enum) (\w+)/g)])
+    .map((match) => match[1]),
+)];
 
 // The sources are TypeScript importing each other as .js: bundle them for node.
 async function load(file) {
@@ -211,4 +219,29 @@ test("a minimized window leaves its room and its tree, and comes back into the r
   assert.equal(state.roomOf[3], 2);
   assert.deepEqual(tiled(state, 2), [2]);
   assert.deepEqual(state.minimized, []);
+});
+
+test("a tile's border finds its split and moves it, kept to the windows' smallest sizes", () => {
+  // 1 | (2 over 3): 2's left edge is the root's line, its bottom edge the line between 2 and 3.
+  let tree = dwindle.insert(null, 1, null, area);
+  tree = dwindle.insert(tree, 2, 1, area);
+  tree = dwindle.insert(tree, 3, 2, area);
+  assert.equal(dwindle.dividerAt(tree, 2, "top", area), null);
+  assert.equal(dwindle.dividerAt(tree, 1, "left", area), null);
+  const left = dwindle.dividerAt(tree, 2, "left", area);
+  assert.deepEqual({ stacked: left.stacked, position: left.position }, { stacked: false, position: 960 });
+  assert.equal(dwindle.dividerAt(tree, 1, "right", area).position, 960);
+  assert.deepEqual(dwindle.dividerAt(tree, 2, "bottom", area).position, 600);
+
+  tree = dwindle.moveEdge(tree, 2, "left", 1200, area);
+  assert.equal(boxes(tree)[1].width, 1200 - 10 - 5);
+  tree = dwindle.moveEdge(tree, 3, "top", 300, area);
+  assert.equal(boxes(tree)[2].height, 300 - 10 - 5);
+  // Past Hyprland's bounds, or a window's smallest size, it stops.
+  tree = dwindle.moveEdge(tree, 1, "right", 5, area);
+  assert.equal(dwindle.dividerAt(tree, 1, "right", area).position, 96);
+  const minimum = (window) => (window === 1 ? { width: 400, height: 0 } : { width: 0, height: 0 });
+  tree = dwindle.moveEdge(tree, 1, "right", 1000, area, minimum);
+  tree = dwindle.moveEdge(tree, 1, "right", 5, area, minimum);
+  assert.equal(dwindle.dividerAt(tree, 1, "right", area).position, 400);
 });

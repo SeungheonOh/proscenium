@@ -5,7 +5,7 @@
  * terminal's tty.
  */
 
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFile } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFile } from "node:fs";
 import { dirname, join } from "node:path";
 import { launch } from "proscenium";
 import aboutPath from "./about/fastfetch.jsonc?url";
@@ -48,6 +48,9 @@ function footOptions(theme: Palette): string[] {
     "-o", "main.initial-color-theme=dark",
     "-o", "csd.preferred=none",
     "-o", "cursor.style=block",
+    // As Omarchy's foot.ini: Shift+Insert pastes the clipboard, as the pickers press it to paste, and never the selection.
+    "-o", "key-bindings.primary-paste=none",
+    "-o", "key-bindings.clipboard-paste=Shift+Insert Control+Shift+v XF86Paste",
     ...set("alpha", String(config.terminalOpacity)),
     ...set("background", hex(theme.background)),
     ...set("foreground", hex(theme.foreground)),
@@ -66,10 +69,12 @@ export interface TerminalOptions {
   /** Open floating and centered instead of tiled. */
   floating?: boolean;
   title?: string;
+  /** Where it starts; the home directory by default. */
+  directory?: string;
 }
 
 /** Opens a terminal in THEME's colors. */
-export function openTerminal(theme: Palette, { run, hold, floating, title }: TerminalOptions = {}): void {
+export function openTerminal(theme: Palette, { run, hold, floating, title, directory }: TerminalOptions = {}): void {
   mkdirSync(ttys, { recursive: true });
   noteTheme(theme);
   const shell = process.env.OMARCHY_SHELL ?? process.env.SHELL ?? "bash";
@@ -83,13 +88,51 @@ export function openTerminal(theme: Palette, { run, hold, floating, title }: Ter
     // For the About screen: foot is given its font on the command line, where fastfetch cannot read it.
     `OMARCHY_TERMINAL_FONT=${config.font} (${config.terminalFontSize}pt)`,
     config.terminal,
-    "-D", process.env.HOME ?? "/",
+    "-D", directory ?? process.env.HOME ?? "/",
     ...(floating ? ["-a", floatingAppId] : []),
     ...(title ? ["-T", title] : []),
     ...footOptions(theme),
     // bash, for `read -n1` (a held command waits for any key).
     "bash", "-c", script,
   ]);
+}
+
+/**
+ * The directory a terminal opened over the window of process PID starts in, as
+ * omarchy-cmd-terminal-cwd finds it: Files' own, the folder it shows; else the
+ * newest child of PID, if it is a shell (one /etc/shells names) leading its
+ * own session on a terminal, as a terminal's shell does, where that shell is
+ * now. Anything else (a browser's helper, no window) opens in the home directory.
+ */
+export function directoryOf(pid: number | undefined): string {
+  const home = process.env.HOME ?? "/";
+  if (!pid) return home;
+  const proc = `/proc/${pid}`;
+  try {
+    if (readlinkSync(`${proc}/exe`).endsWith("/folio")) return directory(realpathSync(`${proc}/cwd`)) ?? home;
+    // The newest child, from the kernel's lists of each thread's children.
+    let shell = 0;
+    for (const task of readdirSync(`${proc}/task`)) {
+      for (const child of readFileSync(`${proc}/task/${task}/children`, "utf8").split(" ")) shell = Math.max(shell, Number(child) || 0);
+    }
+    if (shell === 0) return home;
+    const stat = readFileSync(`/proc/${shell}/stat`, "utf8");
+    const [, , , session, tty] = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+    if (Number(session) !== shell || Number(tty) === 0) return home;
+    const program = realpathSync(`/proc/${shell}/exe`);
+    if (!readFileSync("/etc/shells", "utf8").split("\n").includes(program)) return home;
+    return directory(realpathSync(`/proc/${shell}/cwd`)) ?? home;
+  } catch {
+    return home;
+  }
+}
+
+function directory(path: string): string | null {
+  try {
+    return statSync(path).isDirectory() ? path : null;
+  } catch {
+    return null;
+  }
 }
 
 function noteTheme(theme: Palette): void {

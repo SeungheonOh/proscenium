@@ -27,8 +27,11 @@
  *
  * Being locked survives a reload and a restart of the shell, and a part of the
  * shell that fails while locked takes only itself down (`LockGuard`), not the
- * lock. This is the shell's lock, as strong as the shell: a session that must
- * hold against someone at its keyboard also wants the compositor to stay up.
+ * lock. Where the compositor can (`session-lock`), it holds the session locked
+ * too: no window hears a key or the pointer, and the session stays locked if
+ * the shell fails to load or its process dies, until this lock opens it. A
+ * shell that finds the session locked takes the lock up again. Elsewhere this
+ * is the shell's lock, as strong as the shell.
  */
 
 import { Component, memo, useEffect, useRef, useState, type ReactNode } from "react";
@@ -47,6 +50,8 @@ import {
   useKeyboardGrab,
   useOutputs,
   usePersistentState,
+  useSessionLock,
+  useSessionLocked,
   type OutputInfo,
   type StageKeyEvent,
   type StagePointerEvent,
@@ -278,6 +283,16 @@ export function Lock() {
     setStage("away");
     session.notify({ icon: "lock", title: "Unlocked", body: "No password can be checked here" });
   }, [locked]);
+
+  // The compositor holds the session locked from the commit that shows the lock to the one that takes it away.
+  useSessionLock(locked);
+  // A session found locked (the shell's state lost, or another shell locked it) is this lock's to hold and open.
+  const sessionLocked = useSessionLocked();
+  useEffect(() => {
+    if (!sessionLocked || latest.current.locked) return;
+    setLocked(true);
+    setStage("held");
+  }, [sessionLocked]);
 
   // Whatever opens over the desktop while locked (a timer, a recording ending) is closed at once:
   // the lock's hold on the keyboard is the only one.

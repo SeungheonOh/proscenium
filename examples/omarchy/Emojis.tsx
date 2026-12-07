@@ -2,10 +2,11 @@
  * The emoji picker (Super+Ctrl+E), as Omarchy's (plugins/emojis/Emojis.qml):
  * a card 400 by 500, emojis in 44-pixel cells eight to a row, found by their
  * keywords. Left and Right step through them, wrapping; Up and Down go a row,
- * Page Up and Page Down a page. Omarchy's Return types the emoji into the
- * window that had the keyboard; here no program but the compositor's own
- * drive may type into a window, so Return copies it and closes, for the
- * window's own paste.
+ * Page Up and Page Down a page. Return, or a click, puts the emoji into the
+ * window that had the keyboard, as omarchy-menu-emoji-insert does: the card
+ * goes and the emoji is pasted there with Shift+Insert, and, copied only for
+ * that, it is not kept in the clipboard's history. On a compositor that cannot
+ * send keys it is copied, for the window's own paste.
  *
  * The emojis and their keywords are Omarchy's own list, read where Omarchy is
  * installed; without Omarchy the picker says it has none.
@@ -14,7 +15,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Box, Group, instant, Rect, Text, useClipboard, type StageKeyEvent, type StagePointerEvent, type StageWheelEvent } from "proscenium";
+import { Box, Group, instant, Rect, Text, useClipboard, useFocusedWindow, type StageKeyEvent, type StagePointerEvent, type StageWheelEvent } from "proscenium";
+import { pasteInto } from "./Clipboard.js";
 import { omarchyPath } from "./launcher/omarchy.js";
 import { EmptyState, Field, metrics, Overlay, OverlayLayer, overlayMotion, Presence, useFixedFrame } from "./launcher/Overlay.js";
 import { useSession } from "./session.js";
@@ -58,6 +60,9 @@ function EmojiCard() {
   const m = metrics(look);
   const { copy } = useClipboard();
   const frame = useFixedFrame(400, 500);
+  // The window the keyboard was in as the card came: what the emoji goes into.
+  const focusedNow = useFocusedWindow();
+  const target = useRef(focusedNow);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const found = useMemo(() => {
@@ -77,9 +82,8 @@ function EmojiCard() {
   const pick = (at: number) => {
     const emoji = found[at];
     if (!emoji) return;
-    copy(emoji.e);
-    session.notify({ title: "Copied", body: emoji.e });
     session.close();
+    if (!pasteInto(target.current, emoji.e, copy, false)) session.notify({ title: "Copied", body: emoji.e });
   };
 
   const key = (event: StageKeyEvent) => {

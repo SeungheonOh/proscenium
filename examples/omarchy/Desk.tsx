@@ -20,6 +20,7 @@ import {
   scale,
   Text,
   translate,
+  tween,
   Window,
   type Animation,
   type Rectangle,
@@ -46,7 +47,7 @@ import { useSession } from "./session.js";
 import { chosenEffects, effectSpeed, shaderError, windowEffects } from "./effects.js";
 import { workspaceGoing } from "./shaders.js";
 import { useLook } from "./style.js";
-import { Changes, useChange, type Going } from "./Transitions.js";
+import { canvasFades, Changes, unsettledFor, useChange, type Going } from "./Transitions.js";
 
 /** A theme's backgrounds, in the order Omarchy offers them: the user's own, then the theme's (backgrounds.ts). */
 function wallpaperOf(theme: string): readonly string[] {
@@ -74,6 +75,8 @@ export interface WorkspaceInfo {
   windows: number;
   /** Whether it fills the screen. */
   active: boolean;
+  /** Whether the screen shows it yet: a change under an effect shows the new one at the effect's height (Transitions.tsx). */
+  onScreen: boolean;
 }
 
 export interface Workspaces {
@@ -109,11 +112,13 @@ export function useWorkspaces(): Workspaces {
   const canvas = useCanvas();
   const { activeRoom, keyRoom, focused, windows, size } = meta;
   const { rooms } = canvas;
+  const change = useChange();
   const list = rooms.map((room, index) => ({
     id: room.id,
     number: index + 1,
     windows: meta.windowsOf(room.id).length,
     active: room.id === activeRoom,
+    onScreen: room.id === change.shown,
   }));
   const setLayout = useSetLayout();
   const world = keyRoom !== null && keyRoom !== canvas.room ? meta.worldOf(keyRoom) : null;
@@ -177,23 +182,25 @@ function pagesOf(world: World, present: ReadonlySet<number>): number[] {
   return (strip?.columns ?? []).map((column) => column.tiles[column.active]!.window).filter((id) => present.has(id));
 }
 
-/** Makes the first workspaces and shows the first one, once; and re-lays them when the screen's size changes. */
+/** Makes the first workspaces and shows the first one, once; and re-lays them when the screen's size or the set of them changes. */
 function Arrange() {
   const meta = useMeta();
-  const { rooms } = useCanvas();
+  const { rooms, shift } = useCanvas();
   const { state, size, dispatch, focusOutput } = meta;
   const laidOut = useRef<string | null>(null);
+  const roomsKey = rooms.map((room) => room.id).join();
 
   useEffect(() => {
     if (!focusOutput) return;
     const key = `${size.width}x${size.height}`;
+    const resized = laidOut.current?.split(":")[0] !== key;
     const fresh = state.rooms.length === 1 && state.nextRoom === 2 && state.entered[focusOutput.name] === undefined;
     if (fresh) {
       for (let index = 1; index < config.workspaces; index++) {
         dispatch({ type: "addRoom", ...gridSpot(index, size), size });
       }
       dispatch({ type: "enter", output: focusOutput.name, room: state.rooms[0]!.id });
-    } else if (laidOut.current !== key) {
+    } else if (laidOut.current !== `${key}:${roomsKey}`) {
       // Rooms are the screen's size; a new size (a phone took over) would leave them overlapping or far apart,
       // and a session saved while they lay apart, with ground between them, finds them off the grid.
       // Each room is first set aside, far out, so none is pushed off the grid by one that has yet to move.
@@ -208,10 +215,14 @@ function Arrange() {
           dispatch({ type: "placeRoom", room: room.id, x: spot.x + far, y: spot.y + far, size });
         });
         rooms.forEach((room, index) => dispatch({ type: "placeRoom", room: room.id, ...gridSpot(index, size), size }));
+        // A workspace gone from among the others moves the later ones up the grid: the one on screen stays where it is seen.
+        const shown = rooms.findIndex((room) => room.id === meta.activeRoom);
+        const spot = gridSpot(shown, size);
+        if (!resized && shown >= 0) shift(rooms[shown]!.x - spot.x, rooms[shown]!.y - spot.y);
       }
     }
-    laidOut.current = key;
-  }, [size.width, size.height, focusOutput?.name]);
+    laidOut.current = `${key}:${roomsKey}`;
+  }, [size.width, size.height, focusOutput?.name, roomsKey]);
 
   // Workspaces past the first few go once they are empty and off screen, so the numbers do not fill with empties:
   // the last ones, so that a workspace kept for its windows keeps its number, as on Hyprland.
@@ -222,11 +233,18 @@ function Arrange() {
     .slice(lastKept + 1)
     .map(({ id }) => id)
     .join();
+  // Not while a change still shows one, as the camera leaves it: it would go black under the camera.
+  const [settled, settle] = useState(0);
   useEffect(() => {
     if (!emptyKey) return;
+    const wait = unsettledFor();
+    if (wait > 0) {
+      const timer = setTimeout(() => settle((count) => count + 1), wait);
+      return () => clearTimeout(timer);
+    }
     // The last made of them first, so the numbers of the others do not change twice.
     for (const room of emptyKey.split(",").map(Number).reverse()) dispatch({ type: "removeRoom", room });
-  }, [emptyKey]);
+  }, [emptyKey, settled]);
   return null;
 }
 
@@ -247,6 +265,8 @@ export function Desk({ children }: { children: ReactNode }) {
 
 /** How long a window takes to go down into the dock, minimized. */
 const minimizeTime = 0.303;
+/** Its fade on the way, almost even, so it is seen to go down rather than vanish at the start. */
+const minimizeFade = tween(minimizeTime, [0.5, 0.5, 0.75, 1]);
 /** Windows coming back out of the dock, until they have arrived: they start there, unseen. */
 const fromDock = new Set<number>();
 
@@ -506,13 +526,13 @@ const Tile = memo(function Tile(props: TileProps) {
         // it never shows bare through them.
         // Otherwise it comes and goes out of sight at once, and at rest fades out as it closes.
         opacity: props.minimizing
-          ? look.motion.window
+          ? minimizeFade
           : fresh
           ? (fx.appear ?? look.motion.fade)
           : props.fading
             ? shown
-              ? look.motion.quick
-              : look.motion.camera
+              ? canvasFades(look).windowsIn
+              : canvasFades(look).windowsOut
             : seen !== settledSeen
               ? instant
               : fx.fadeOut,
@@ -557,6 +577,8 @@ interface RoomProps {
   live: boolean;
   /** As a workspace left without travel: how far it is drawn from its own place, over the one on screen, and its fade. */
   going: (Going & { dx: number; dy: number }) | null;
+  /** Going out of sight with the canvas while the workspaces move: how far it is drawn from its place, to stay put. */
+  held: { dx: number; dy: number } | null;
 }
 
 /** BOX drawn in by BY on every side. */
@@ -593,7 +615,7 @@ function tile(state: HyprState, area: Rectangle, present: ReadonlySet<number>, f
 }
 
 /** One workspace: its wallpaper and its windows, tiled or on a strip. */
-const Room = memo(function Room({ room, shown, fading, live, going }: RoomProps) {
+const Room = memo(function Room({ room, shown, fading, live, going, held }: RoomProps) {
   const meta = useMeta();
   const look = useLook();
   const session = useSession();
@@ -798,9 +820,9 @@ const Room = memo(function Room({ room, shown, fading, live, going }: RoomProps)
       height={rect.height}
       interactive={false}
       // Going, it is drawn over the workspace on screen, there, and fades out as one picture.
-      transform={[translate(going?.dx ?? 0, going?.dy ?? 0)]}
+      transform={[translate(going?.dx ?? held?.dx ?? 0, going?.dy ?? held?.dy ?? 0)]}
       shaders={[{ id: "going", shader: workspaceGoing, uniforms: { gone: going ? 1 : 0 } }]}
-      animate={going ? { shaders: { going: { gone: [going.from, 1] } }, duration: going.seconds * (1 - going.from), ease: "linear", key: going.count } : undefined}
+      animate={going?.animation}
       // It moves at once: where it lies only changes with the camera following, or out of sight.
       transition={{ default: instant }}
     >
@@ -812,7 +834,7 @@ const Room = memo(function Room({ room, shown, fading, live, going }: RoomProps)
         opacity={shown ? 1 : 0}
         initial={{ opacity: 0 }}
         exit={{ opacity: 0 }}
-        transition={{ opacity: fading ? (shown ? look.motion.camera : look.motion.quick) : instant }}
+        transition={{ opacity: fading ? (shown ? canvasFades(look).wallpaperIn : canvasFades(look).wallpaperOut) : instant }}
       >
         <Wallpaper name={String(room)} width={rect.width} height={rect.height} radius={0} />
       </Group>
@@ -957,6 +979,7 @@ export function DeskRooms() {
             fading={fading}
             live={!onCanvas && room.id === shown && room.id === activeRoom && !leaving}
             going={leaving && over ? { ...leaving, dx: over.x - rect.x, dy: over.y - rect.y } : null}
+            held={change.held?.room === room.id ? change.held : null}
           />
         );
       })}

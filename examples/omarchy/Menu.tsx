@@ -17,6 +17,7 @@ import { quit } from "../lib/system/session.js";
 import { captureQr, captureText, pickColor, recordWithAudio, stopRecording, useCapture } from "./Capture.js";
 import { pickBackground } from "./backgrounds.js";
 import { useConfirm, type Confirm } from "./Confirm.js";
+import { idleWorks, setStayAwake, stayingAwake } from "./Idle.js";
 import { hasAbout, showAbout, takeScreenshot } from "./launcher/actions.js";
 import { useDeskActions, type DeskActions } from "./launcher/desk.js";
 import { hasCommand, holds, omarchyPath, onAnswers, answer, openWebApp, refresh, run, runInTerminal } from "./launcher/omarchy.js";
@@ -248,6 +249,20 @@ const root: Entry = {
           icon: "\u{f050e}",
           aliases: ["toggle", "toggles"],
           children: [
+            {
+              id: "trigger.toggle.idle-lock-on",
+              label: "Stay Awake",
+              icon: "\u{ef59}",
+              when: () => idleWorks() && !stayingAwake(),
+              run: () => setStayAwake(true),
+            },
+            {
+              id: "trigger.toggle.idle-lock-off",
+              label: "Allow Sleep",
+              icon: "\u{ef59}",
+              when: () => idleWorks() && stayingAwake(),
+              run: () => setStayAwake(false),
+            },
             {
               id: "trigger.toggle.notifications-on",
               label: "Notifications On",

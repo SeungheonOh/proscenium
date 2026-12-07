@@ -267,8 +267,12 @@ const easeOutCubic: [number, number, number, number] = [0.33, 1, 0.68, 1];
 const flight: [number, number, number, number] = [0.3, 0, 0.25, 1];
 const cameraSeconds = 0.5;
 
-/** The camera's flight at SPEED of its own. The effects of a change play over it, so it keeps their time (config.ts's `effectSpeed`). */
+/**
+ * The camera's flight at SPEED of its own. The effects of a change play over it, so it keeps their time
+ * (config.ts's `effectSpeed`); with motion off it is there at once, whatever the speed.
+ */
 export function flightAt(look: Look, speed: number): Motion {
+  if (look.reduced) return instant;
   return speed === 1 ? look.motion.camera : tween(cameraSeconds / speed, flight);
 }
 
@@ -283,7 +287,7 @@ export function flightSeconds(screens: number, speed: number): number {
 }
 
 /** Where a cubic-bezier ease with its ends at (0, 0) and (1, 1) is at PROGRESS. */
-function bezierAt([x1, y1, x2, y2]: readonly [number, number, number, number], progress: number): number {
+export function bezierAt([x1, y1, x2, y2]: readonly [number, number, number, number], progress: number): number {
   const at = (a: number, b: number, t: number) => 3 * (1 - t) * (1 - t) * t * a + 3 * (1 - t) * t * t * b + t * t * t;
   let low = 0;
   let high = 1;
@@ -295,19 +299,29 @@ function bezierAt([x1, y1, x2, y2]: readonly [number, number, number, number], p
   return at(y1, y2, (low + high) / 2);
 }
 
-/**
- * The flight's ease, starting at LEAD times the speed of an even flight:
- * for a flight that takes over from one still under way, so the camera
- * carries on at the speed it had instead of stopping dead and leaving again.
- * A negative LEAD is speed the other way, which it first sheds.
- */
-export function flightEase(lead: number): (progress: number) => number {
-  return (progress) => bezierAt(flight, progress) + lead * progress * (1 - progress) ** 3;
+/** Where the camera's flight is at PROGRESS of its time, from 0 to 1. */
+export function flightEase(progress: number): number {
+  return bezierAt(flight, progress);
 }
 
-/** The flight over SECONDS, starting at LEAD (as flightEase). */
-export function flightMotion(seconds: number, lead: number): Motion {
-  return lead === 0 ? tween(seconds, flight) : tween(seconds, flightEase(lead));
+/** The flight over SECONDS, from rest. */
+export function flightMotion(seconds: number): Motion {
+  return tween(seconds, flight);
+}
+
+/**
+ * How fast a flight that takes over from one still under way closes in, for one that would take SECONDS
+ * from rest: a critically damped spring of this natural frequency, which the compositor starts at the
+ * speed the camera has on each axis, so a turn mid-flight bends the way rather than stopping it dead.
+ * From rest it is within half a percent of its way in SECONDS.
+ */
+export function turnRate(seconds: number): number {
+  return 7.4 / seconds;
+}
+
+/** The spring of turnRate's RATE, critically damped. */
+export function turnMotion(rate: number): Motion {
+  return spring({ stiffness: rate * rate, damping: 2 * rate, mass: 1 });
 }
 
 /** Seconds a theme takes to change: the desk's fade, and the crossfade of what recolors itself. */

@@ -6,8 +6,8 @@ set -eu
 : "${XDG_RUNTIME_DIR:?}" "${WAYLAND_DISPLAY:?}"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 export XDG_CURRENT_DESKTOP=proscenium XDG_SESSION_TYPE=wayland
-# What Omarchy's Hyprland sets for every client (default/hypr/envs.lua), for the activated ones too: the
-# cursor's size and the compose table. The compositor's own children take them from its environment.
+# Default cursor size and compose file for activated session clients; the compositor's
+# own children inherit them from its environment.
 export XCURSOR_SIZE="${XCURSOR_SIZE:-24}" XCOMPOSEFILE="${XCOMPOSEFILE:-$HOME/.XCompose}"
 data=$(cd "$(dirname "$0")/../data" && pwd)
 config="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal"

@@ -8,9 +8,9 @@
  * listens on a socket, not the bus) and are skipped with a message otherwise.
  */
 #define _GNU_SOURCE
-#include "screencast.h"
+#include "remote/screencast.h"
 /* Before GLib, which replaces util.h's MIN, MAX and CLAMP with its equivalent ones. */
-#include "util.h"
+#include "core/util.h"
 
 #include <dirent.h>
 #include <gio/gio.h>

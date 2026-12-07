@@ -107,40 +107,60 @@ remote_icon_512 = custom_target(
   command: [python, files('scripts/embed-file'), 'remote_icon_512_png', '@INPUT@', '@OUTPUT@'],
 )
 
-sources = files(
-  'src/camera.c',
-  'src/capture.c',
-  'src/clipboard.c',
-  'src/content.c',
-  'src/display.c',
-  'src/geometry.c',
-  'src/gl.c',
-  'src/input.c',
-  'src/instances.c',
-  'src/json.c',
-  'src/link.c',
-  'src/main.c',
-  'src/manip.c',
-  'src/media.c',
-  'src/motion.c',
-  'src/output.c',
-  'src/props.c',
-  'src/remote.c',
-  'src/render.c',
-  'src/renderthread.c',
-  'src/scene.c',
-  'src/shader.c',
-  'src/screencast.c',
-  'src/share.c',
-  'src/stage.c',
-  'src/stream.c',
-  'src/util.c',
-  'src/web.c',
-  'src/webnode.c',
-  'src/window.c',
-  'src/xdg.c',
-  'src/xwayland.c',
+core_sources = files(
+  'src/core/geometry.c',
+  'src/core/json.c',
+  'src/core/motion.c',
+  'src/core/util.c',
 )
+
+ui_sources = files(
+  'src/ui/instances.c',
+  'src/ui/media.c',
+  'src/ui/props.c',
+  'src/ui/scene.c',
+  'src/ui/shader.c',
+)
+
+render_sources = files(
+  'src/render/gl.c',
+  'src/render/render.c',
+  'src/render/renderthread.c',
+)
+
+compositor_sources = files(
+  'src/compositor/clipboard.c',
+  'src/compositor/input.c',
+  'src/compositor/main.c',
+  'src/compositor/manip.c',
+  'src/compositor/output.c',
+  'src/compositor/window.c',
+  'src/compositor/xdg.c',
+  'src/compositor/xwayland.c',
+)
+
+stage_sources = files(
+  'src/stage/camera.c',
+  'src/stage/capture.c',
+  'src/stage/content.c',
+  'src/stage/display.c',
+  'src/stage/link.c',
+  'src/stage/stage.c',
+)
+
+remote_sources = files(
+  'src/remote/remote.c',
+  'src/remote/screencast.c',
+  'src/remote/share.c',
+  'src/remote/stream.c',
+)
+
+web_sources = files(
+  'src/web/web.c',
+  'src/web/webnode.c',
+)
+
+sources = core_sources + ui_sources + render_sources + compositor_sources + stage_sources + remote_sources + web_sources
 
 # Server headers of protocols wlroots implements and leaves the header of to us.
 wayland_scanner = find_program('wayland-scanner', native: true)
@@ -157,7 +177,7 @@ endforeach
 executable(
   'proscenium',
   sources, server_protocols, remote_page, remote_client_js, remote_icon_192, remote_icon_512,
-  include_directories: include_directories('web'),
+  include_directories: include_directories('src', 'web'),
   dependencies: compositor_deps,
   install: true,
 )
@@ -188,7 +208,8 @@ gbm = dependency('gbm', required: false)
 
 test_render = executable(
   'test-render',
-  'tests/test-render.c', 'src/render.c', 'src/instances.c', 'src/gl.c', 'src/geometry.c', 'src/util.c',
+  'tests/test-render.c', 'src/render/render.c', 'src/ui/instances.c', 'src/render/gl.c',
+  'src/core/geometry.c', 'src/core/util.c',
   include_directories: test_include,
   dependencies: [wlroots, egl, glesv2, gbm, math],
   build_by_default: false,
@@ -197,7 +218,7 @@ test('render', test_render)
 
 test_media = executable(
   'test-media',
-  'tests/test-media.c', 'src/media.c', 'src/util.c',
+  'tests/test-media.c', 'src/ui/media.c', 'src/core/util.c',
   include_directories: test_include,
   dependencies: [wlroots, threads, math] + media_deps,
   build_by_default: false,
@@ -207,7 +228,7 @@ test('media', test_media)
 # The portal bridge owns a bus name, so it runs on a session bus of its own.
 test_screencast = executable(
   'test-screencast',
-  'tests/test-screencast.c', 'src/screencast.c', 'src/util.c',
+  'tests/test-screencast.c', 'src/remote/screencast.c', 'src/core/util.c',
   include_directories: test_include,
   dependencies: [wlroots, glib, gio, gio_unix, pipewire, threads],
   build_by_default: false,
@@ -219,7 +240,7 @@ endif
 
 executable(
   'test-web',
-  'tests/test-web.c', 'src/web.c', 'src/json.c', 'src/geometry.c', 'src/util.c',
+  'tests/test-web.c', 'src/web/web.c', 'src/core/json.c', 'src/core/geometry.c', 'src/core/util.c',
   include_directories: [test_include, include_directories('web')],
   dependencies: [wlroots, wayland_server, xkbcommon, egl, glesv2, gbm, threads, math],
   # Built with the helper, so the two never disagree on web/protocol.h.

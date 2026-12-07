@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Align, Display, Edge, FlexDirection, Gutter, Justify, PositionType, Wrap } from "yoga-layout";
-import { applyLayoutStyle, calculateLayout, createLayoutNode } from "../dist/layout.js";
+import { applyLayoutStyle, calculateLayout, createLayoutNode, TextMetrics } from "../dist/layout.js";
 
 /** Sets every property a style leaves unset to its default, as a new node was once given them. */
 function setDefaults(node) {
@@ -79,4 +79,12 @@ test("a style changed back to unset properties restores their defaults", () => {
   calculateLayout(root);
   assert.deepEqual(nodes.map((node) => node.getComputedLayout()), boxes);
   root.freeRecursive();
+});
+
+test("pending text metrics estimate multi-line height when constrained by maxWidth", () => {
+  const metrics = new TextMetrics();
+  const unconstrained = metrics.measure({ text: "A".repeat(80), fontSize: 12 });
+  const constrained = metrics.measure({ text: "A".repeat(80), fontSize: 12 }, 120);
+  assert.ok(constrained.width <= 120);
+  assert.ok(constrained.height > unconstrained.height);
 });

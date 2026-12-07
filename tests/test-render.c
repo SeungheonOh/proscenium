@@ -12,12 +12,12 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "geometry.h"
-#include "gl.h"
-#include "instances.h"
-#include "render.h"
-#include "shader.h"
-#include "util.h"
+#include "core/geometry.h"
+#include "render/gl.h"
+#include "ui/instances.h"
+#include "render/render.h"
+#include "ui/shader.h"
+#include "core/util.h"
 
 #define SIZE 256
 

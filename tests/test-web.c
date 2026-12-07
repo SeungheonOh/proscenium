@@ -35,8 +35,8 @@
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
-#include "util.h"
-#include "web.h"
+#include "core/util.h"
+#include "web/web.h"
 
 #define SKIP 77
 

@@ -341,11 +341,21 @@ function estimate(props: WireProps, wrapWidth?: number): Size {
   const size = typeof props.fontSize === "number" ? props.fontSize : 14;
   const text = String(props.text ?? "");
   const lines = (props.markup ? text.replace(/<[^>]*>/g, "") : text).split("\n");
-  const longest = Math.max(...lines.map((line) => line.length));
-  const width = longest * size * 0.55;
   const maxW = wrapWidth ?? (typeof props.width === "number" ? props.width : undefined);
+  const charW = size * 0.55;
+  const longest = Math.max(...lines.map((line) => line.length));
+  const width = longest * charW;
   const wrapped = maxW !== undefined ? Math.min(width, maxW) : width;
-  return { width: wrapped, height: lines.length * size * 1.3 };
+  let wrappedLines = lines.length;
+  if (maxW !== undefined && maxW > 0) {
+    wrappedLines = 0;
+    for (const line of lines) {
+      const lineW = Math.max(1, line.length) * charW;
+      wrappedLines += Math.max(1, Math.ceil(lineW / maxW));
+    }
+  }
+  const maxLines = typeof props.maxLines === "number" && props.maxLines > 0 ? props.maxLines : Infinity;
+  return { width: wrapped, height: Math.min(wrappedLines, maxLines) * size * 1.3 };
 }
 
 /**

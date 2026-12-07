@@ -39,7 +39,7 @@ export interface Screenshot {
  * app and on its own cards. A world module exports one as `remoteIdentity`.
  */
 export interface RemoteIdentity {
-  /** E.g. "Omarchy Remote". */
+  /** E.g. "Proscenium Remote". */
   name: string;
   /** Under an installed app's icon, where a long name is cut short; NAME by default. */
   shortName?: string;

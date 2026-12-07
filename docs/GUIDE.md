@@ -915,8 +915,8 @@ of the world is loaded:
 import type { RemoteIdentity } from "proscenium";
 
 export const remoteIdentity: RemoteIdentity = {
-  name: "Omarchy Remote",
-  shortName: "Omarchy",                         // under an app icon; the name by default
+  name: "Proscenium Remote",
+  shortName: "Proscenium",                         // under an app icon; the name by default
   icon: ["icons/192.png", "icons/512.png"],     // square PNGs, from the entry's directory
 };
 ```

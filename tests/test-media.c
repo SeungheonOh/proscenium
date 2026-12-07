@@ -1,6 +1,6 @@
 /* Text measuring and rasters, image decoding and the media worker. */
-#include "media.h"
-#include "util.h"
+#include "ui/media.h"
+#include "core/util.h"
 
 #include <dirent.h>
 #include <pango/pangocairo.h>

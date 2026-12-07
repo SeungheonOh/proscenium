@@ -1035,7 +1035,7 @@ export function Bar() {
 
   const { output, theme, night, setNight, quiet, setQuiet } = session;
   // What of the open surface the bar shows: drawn again only when that changes, not with every overlay that opens.
-  const opened = useSurfaceIs((surface) => (surface?.kind === "popup" ? (surface.id === "clock" ? "clock" : "popup") : surface?.kind === "menu" ? "menu" : null));
+  const opened = useSurfaceIs((surface) => (surface?.kind === "popup" ? (surface.id === "clock" ? "clock" : "popup") : null));
   const { space, size } = look;
   const height = look.barHeight;
   const screen = output.width;
@@ -1205,16 +1205,7 @@ export function Bar() {
                 ]}
                 transition={{ shaders: look.motion.theme }}
               >
-                <Item
-                  x={0}
-                  width={edge + slot}
-                  center={edge + slot / 2}
-                  open={opened === "menu"}
-                  onPress={() => session.toggle({ kind: "menu" })}
-                  onSecondaryPress={() => openTerminal(theme)}
-                >
-                  <BarIcon icon="omarchy" />
-                </Item>
+                <MenuItem width={edge + slot} center={edge + slot / 2} onSecondaryPress={() => openTerminal(theme)} />
 
                 {shownNumbers.map(({ workspace }, index) => (
                   <Workspace
@@ -1282,6 +1273,17 @@ export function Bar() {
         <TipPublisher shown={tip && !popupOpen && !away ? { tip, screen } : null} />
       </Screen>
     </>
+  );
+}
+
+/** The Omarchy mark at the bar's start, which opens the menu: drawn again only as the menu opens and closes. */
+function MenuItem({ width, center, onSecondaryPress }: { width: number; center: number; onSecondaryPress: () => void }) {
+  const { toggle } = useSession();
+  const open = useSurfaceIs((surface) => surface?.kind === "menu");
+  return (
+    <Item x={0} width={width} center={center} open={open} onPress={() => toggle({ kind: "menu" })} onSecondaryPress={onSecondaryPress}>
+      <BarIcon icon="omarchy" />
+    </Item>
   );
 }
 

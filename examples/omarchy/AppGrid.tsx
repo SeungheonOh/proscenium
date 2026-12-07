@@ -116,6 +116,16 @@ export function wrapName(name: string, letters: number): string[] {
 
 /** An app's large icon file, looked up once: the search of the icon theme takes a while, and every opening asks for all of them. */
 const icons = new Map<string, string | null>();
+/** False for the moment an overlay takes to arrive, then true: what can wait is built after its first frames. */
+export function useSettled(milliseconds = 260): boolean {
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(true), milliseconds);
+    return () => clearTimeout(timer);
+  }, []);
+  return settled;
+}
+
 const iconOf = (app: Application) => {
   const key = app.icon ?? "";
   if (!icons.has(key)) icons.set(key, largeIconFile(app.icon) ?? null);
@@ -302,9 +312,12 @@ function Grid() {
   const menuWide = Math.max(look.px(160) + (look.space.sm + 1) * 2, menuWidth(look, menuRows.map((row) => row.label)));
   const gaps = look.space.xs;
 
-  // Rows near those in view: a glide of a page has the next one drawn as it comes.
-  const first = Math.max(0, (top - rows) * columns);
-  const last = Math.min(apps.length, (top + rows * 2) * columns);
+  // Rows near those in view: a glide of a page has the next one drawn as it comes. Opening, only the rows in
+  // view (and the one under them) are built, so the card's first frame is not held up by rows nobody sees yet;
+  // the others follow once it has arrived.
+  const settled = useSettled();
+  const first = Math.max(0, (top - (settled ? rows : 0)) * columns);
+  const last = Math.min(apps.length, (top + (settled ? rows * 2 : rows + 1)) * columns);
   const shown = apps.slice(first, last);
   const ink = useInkMotion();
   const selectedApp = apps[index];

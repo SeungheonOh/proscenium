@@ -22,6 +22,7 @@ import { EmptyState, Field, metrics, Overlay, OverlayLayer, overlayMotion, Prese
 import { useSession, useSurfaceIs } from "./session.js";
 import { useLook } from "./style.js";
 import { rowFill } from "./ui.js";
+import { useSettled } from "./AppGrid.js";
 
 interface Emoji {
   /** The emoji. */
@@ -196,8 +197,10 @@ function Grid({ found, selected, onSelect, onPick, cell, columns, width, height,
     was.current = { selected, resetKey, scroll: s };
   });
 
-  const first = Math.max(0, Math.floor(s / cell) - 2);
-  const last = Math.min(rows, Math.ceil((s + height) / cell) + 2);
+  // Opening, only the rows in view are built; the two either side, for a glide, once the card has arrived.
+  const settled = useSettled();
+  const first = Math.max(0, Math.floor(s / cell) - (settled ? 2 : 0));
+  const last = Math.min(rows, Math.ceil((s + height) / cell) + (settled ? 2 : 0));
   const at = (event: StagePointerEvent) => {
     const column = Math.floor(event.localX / cell);
     const row = Math.floor((event.localY + s) / cell);

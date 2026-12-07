@@ -169,8 +169,8 @@ interface Flight {
   turn: { rate: number; velocity: Velocity } | null;
 }
 
-/** Where FLIGHT has the camera at NOW, and how fast it goes there. */
-function along(flight: Flight, now: number): { view: View; velocity: Velocity } {
+/** Where FLIGHT has the camera at NOW, and how fast it goes there (or, without SPEED, still: it costs two more samples). */
+function along(flight: Flight, now: number, speed = true): { view: View; velocity: Velocity } {
   const { from, to, turn } = flight;
   const time = Math.max(now - flight.startedAt, 0) / 1000;
   const [low, high] = [Math.log(from.zoom), Math.log(to.zoom)];
@@ -186,10 +186,13 @@ function along(flight: Flight, now: number): { view: View; velocity: Velocity } 
     return { view: { x: x.at, y: y.at, zoom: Math.exp(zoom.at) }, velocity: { x: x.speed, y: y.speed, zoom: zoom.speed } };
   }
   const progress = Math.min(time / flight.seconds, 1);
-  const at = (p: number) => ({ x: from.x + (to.x - from.x) * flightEase(p), y: from.y + (to.y - from.y) * flightEase(p), zoom: low + (high - low) * flightEase(p) });
+  const at = (p: number) => {
+    const eased = flightEase(p);
+    return { x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased, zoom: low + (high - low) * eased };
+  };
   const here = at(progress);
   const view = { x: here.x, y: here.y, zoom: Math.exp(here.zoom) };
-  if (progress >= 1) return { view, velocity: still };
+  if (progress >= 1 || !speed) return { view, velocity: still };
   const step = 1 / 240;
   const [a, b] = [at(Math.max(progress - step, 0)), at(Math.min(progress + step, 1))];
   const span = (Math.min(progress + step, 1) - Math.max(progress - step, 0)) * flight.seconds;
@@ -211,7 +214,7 @@ function turnSeconds(from: View, to: View, rate: number, velocity: Velocity): nu
 function sweepOf(flight: Flight, size: { width: number; height: number }): Rectangle {
   let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
   for (let index = 0; index <= 48; index++) {
-    const { x, y, zoom } = along(flight, flight.startedAt + (index / 48) * flight.seconds * 1000).view;
+    const { x, y, zoom } = along(flight, flight.startedAt + (index / 48) * flight.seconds * 1000, false).view;
     const [half, tall] = [size.width / 2 / zoom, size.height / 2 / zoom];
     left = Math.min(left, x - half);
     right = Math.max(right, x + half);

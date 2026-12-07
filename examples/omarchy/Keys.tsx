@@ -55,6 +55,9 @@ export const bindings: readonly Binding[] = [
   { keys: "Super+Shift+Return", label: "Browser; Super+Shift+B too", group: "Launch", run: runs("Super+Shift+Return") },
   { keys: "Super+Shift+F", label: "Files", group: "Launch", run: runs("Super+Shift+F") },
   { keys: "Super+Shift+O / P / S", label: "Obsidian, Google Photos, Maps; brought forward if open", group: "Launch" },
+  { keys: "Super+Shift+Alt+M", label: "cliamp, the music player; brought forward if open", group: "Launch" },
+  { keys: "Super+Shift+Alt+G", label: "WhatsApp; brought forward if open", group: "Launch" },
+  { keys: "Super+Shift+Ctrl+G", label: "Google Messages; brought forward if open", group: "Launch" },
 
   { keys: "Super+W", label: "Close window; Super+Q too", group: "Windows", run: runs("Super+W") },
   { keys: "Ctrl+Alt+Delete", label: "Close all windows", group: "Windows", run: runs("Ctrl+Alt+Delete") },
@@ -72,12 +75,14 @@ export const bindings: readonly Binding[] = [
   { keys: "Super+Alt+Home", label: "Save window width; Super+Home restores it", group: "Windows", run: runs("Super+Alt+Home") },
   { keys: "Super+Backspace", label: "Window transparency", group: "Windows", run: runs("Super+Backspace") },
   { keys: "Super+L", label: "Workspace layout: tiling, floating, scrolling; Alt back", group: "Windows", run: runs("Super+L") },
+  { keys: "XF86Display", label: "Workspace layout, as Super+L", group: "Windows" },
   { keys: "Super+R", label: "Scroll: next column width", group: "Windows", run: runs("Super+R") },
   { keys: "Super+[ / ]", label: "Scroll: take the next window in / push the last out", group: "Windows" },
   { keys: "Super+Drag", label: "Move; right button resizes", group: "Windows" },
 
-  { keys: "Super+1…9, 0", label: "Go to workspace", group: "Workspaces" },
-  { keys: "Super+Shift+1…0", label: "Move window to workspace; Alt: silently", group: "Workspaces" },
+  { keys: "Super+1…9, 0", label: "Go to workspace; Super+0 is the tenth, and on the canvas shows everything", group: "Workspaces" },
+  { keys: "Super+Shift+1…0", label: "Move window to workspace", group: "Workspaces" },
+  { keys: "Super+Shift+Alt+1…0", label: "Move window to workspace silently, staying where you are", group: "Workspaces" },
   { keys: "Super+Tab", label: "Next workspace; Shift for the previous", group: "Workspaces", run: runs("Super+Tab") },
   { keys: "Super+Ctrl+Tab", label: "Former workspace", group: "Workspaces", run: runs("Super+Ctrl+Tab") },
   { keys: "Super+Scroll", label: "Next or previous workspace", group: "Workspaces" },
@@ -102,7 +107,8 @@ export const bindings: readonly Binding[] = [
   { keys: "Super+Shift+Space", label: "Hide or show the bar", group: "Shell", run: runs("Super+Shift+Space") },
   { keys: "Super+N", label: "Control center", group: "Shell", run: runs("Super+N") },
   { keys: "Super+Comma", label: "Act on the newest notification, or dismiss it", group: "Shell" },
-  { keys: "Super+Alt+Comma", label: "Dismiss the newest notification; Shift for all", group: "Shell" },
+  { keys: "Super+Alt+Comma", label: "Dismiss the newest notification", group: "Shell" },
+  { keys: "Super+Shift+Comma", label: "Dismiss all notifications", group: "Shell" },
   { keys: "Super+Ctrl+Comma", label: "Notifications by keyboard", group: "Shell" },
   { keys: "Super+Shift+Alt+Comma", label: "The last notifications again", group: "Shell" },
   { keys: "Super+Ctrl+Alt+Comma", label: "Silence notifications", group: "Shell" },
@@ -110,6 +116,7 @@ export const bindings: readonly Binding[] = [
   { keys: "Alt+Print", label: "Record the screen, and stop", group: "Shell", run: runs("Alt+Print") },
   { keys: "Super+Print", label: "Color picker", group: "Shell", run: runs("Super+Print") },
   { keys: "Super+Ctrl+Print", label: "Extract text (OCR) from an area", group: "Shell", run: runs("Super+Ctrl+Print") },
+  { keys: "XF86AudioPlay / Next / Prev", label: "Play or pause, next track, previous track; Stop stops", group: "Shell" },
   { keys: "Escape", label: "Close what is open", group: "Shell" },
 ];
 
@@ -367,7 +374,6 @@ export function Keys() {
     if (tiling) hypr(tiling.room, { type: "clientFullscreen", window, value: !tiling.current.clientFullscreen.includes(window) });
   }
 
-  /** Omarchy's pop-out: floating at 1300 by 900, centered, above the rest and on every workspace; again, back in its tile. */
   /**
    * Super+M, as omarchy-hyprland-window-minimize: down into the dock, to wait there until it brings the window
    * back; the keyboard goes to the next window. Without a dock there is no way back, so nothing happens.
@@ -380,6 +386,7 @@ export function Keys() {
     focus(null);
   }
 
+  /** Omarchy's pop-out: floating at 1300 by 900, centered, above the rest and on every workspace; again, back in its tile. */
   function togglePop(window: number) {
     const tiling = tilingOf(window);
     if (!tiling) return;
@@ -699,7 +706,6 @@ export function Keys() {
       {/* Omarchy's background picker, and the next background straight away. The next theme is in the menu. */}
       <Shortcut keys="Super+Ctrl+Space" onPress={() => pickBackground(session)} />
       <Shortcut keys="Super+Ctrl+W" onPress={() => nextBackground(session)} />
-      {/* TODO(menu): open at the System section once the menu takes a starting place. */}
       <Shortcut keys="Super+Escape" onPress={() => (liftingWindow() ? putDownLift() : open({ kind: "menu", route: "system" })())} />
       <Shortcut keys="Super+K" onPress={open({ kind: "hotkeys" })} />
       <Shortcut keys="Super+Ctrl+E" onPress={open({ kind: "emoji" })} />

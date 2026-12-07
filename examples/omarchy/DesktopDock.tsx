@@ -79,8 +79,13 @@ const launchTimeout = 10000;
 const hideDelay = 150;
 /** Seconds into a window's way down into the dock that it reaches its icon, which then shows its mark. */
 const minimizeLanding = 0.22;
-/** Milliseconds before the camera lands (and the changes' slack after it) that a dock coming with a workspace starts to rise. */
+/** Milliseconds a dock takes to rise; one coming with a workspace starts so it is up just before the camera lands. */
 const slideSettle = 180;
+/**
+ * How far into a slide to a workspace where it is out the dock starts to rise: past the middle, so it comes over the
+ * workspace arriving rather than the one being left, and is up as the camera settles rather than after it.
+ */
+const riseInto = 0.6;
 
 /** The dock's sizes, after DockWindow.qml:80-92 at font size 12. */
 export interface DockMetrics {
@@ -235,14 +240,20 @@ function Dock() {
 
   // It slides in and out, a change of workspace included. Going to a workspace where it is out, it comes as the
   // camera lands there, not over the workspace being left; going where it is tucked, it goes as the camera leaves.
+  // The rise is kept, delay and all, until it is over: the next render (focus moves a moment after the change) would
+  // otherwise send it again without its delay, and the dock would rise at once over the workspace being left.
   const lastRoom = useRef(screenRoom);
   const switched = lastRoom.current !== screenRoom;
   useEffect(() => {
     lastRoom.current = screenRoom;
   });
   const tuck = tucked ? m.cell : 0;
-  const landing = switched && !tucked && workspaceMotion() === "slide" ? Math.max(0, unsettledFor() - slideSettle) / 1000 : 0;
-  const slide: Motion = look.reduced ? instant : tween(tucked ? 0.156 : 0.18, outCubic, landing > 0 ? { delay: landing } : undefined);
+  const rising = useRef<{ motion: Motion; until: number } | null>(null);
+  if (switched && !tucked && workspaceMotion() === "slide" && !look.reduced) {
+    const delay = (Math.max(0, unsettledFor() - slideSettle) * riseInto) / 1000;
+    rising.current = { motion: tween(0.18, outCubic, delay > 0 ? { delay } : undefined), until: performance.now() + delay * 1000 + slideSettle };
+  } else if (tucked || (rising.current && performance.now() > rising.current.until)) rising.current = null;
+  const slide: Motion = look.reduced ? instant : (rising.current?.motion ?? tween(tucked ? 0.156 : 0.18, outCubic));
 
   // The shelf: glassy by its mode, or for "auto" once the workspace has a window. A dock on its way out keeps
   // the look it had, so the window that sends it away does not flash a shelf onto it as it goes.

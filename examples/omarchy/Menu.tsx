@@ -646,12 +646,19 @@ export function Menu() {
 
 /** When the shell conditions are asked again: after the world starts, once startup's own motion is over, and after the menu closes. */
 const startAskMilliseconds = 2500;
-const closedAskMilliseconds = 600;
+const closedAskMilliseconds = 1500;
+/** At most this often after a close: the conditions seldom change, and a shell started as the menu opens again costs it a frame. */
+const askEveryMilliseconds = 20_000;
 let asked: ReturnType<typeof setTimeout> | undefined;
+let askedAt = -Infinity;
 /** Asks the menu's shell conditions in MILLISECONDS, in the background, so the menu opens on answers it already has. */
 function askAhead(milliseconds: number): void {
+  if (Date.now() + milliseconds - askedAt < askEveryMilliseconds) return;
   clearTimeout(asked);
-  asked = setTimeout(() => refresh(conditions), milliseconds);
+  asked = setTimeout(() => {
+    askedAt = Date.now();
+    refresh(conditions);
+  }, milliseconds);
   asked.unref?.();
 }
 askAhead(startAskMilliseconds);

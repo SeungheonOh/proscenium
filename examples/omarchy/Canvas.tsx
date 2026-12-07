@@ -623,9 +623,21 @@ function EmptyHint({ width, y }: { width: number; y: number }) {
   const patchWidth = Math.max(across(emptyTitle, look.type.title), across(emptyHint, look.type.body)) + padX * 2;
   const patchHeight = hintY + Math.ceil(look.type.body * 1.5) + padY * 2;
   const x = Math.round((width - patchWidth) / 2);
+  const feather = padY;
   return (
     <Group key="empty" x={x} y={y - padY} width={patchWidth} interactive={false} initial={{ opacity: 0 }} exit={{ opacity: 0 }} transition={{ opacity: look.motion.camera }}>
-      <Rect width={patchWidth} height={patchHeight} radius={look.radius} fill={alpha(canvasGround(look), 0.94)} transition={{ fill: look.motion.theme }} />
+      {/* Feathered into the ground rather than cut out of it: the ground pans and its dots never line up with a hard
+          edge, so the dots fade out toward the words over the patch's own margin instead. */}
+      <Rect
+        x={feather}
+        y={feather}
+        width={patchWidth - feather * 2}
+        height={patchHeight - feather * 2}
+        radius={feather}
+        fill={alpha(canvasGround(look), 0.94)}
+        shadow={{ color: alpha(canvasGround(look), 0.94), blur: feather * 2, spread: feather }}
+        transition={{ fill: look.motion.theme, shadow: look.motion.theme }}
+      />
       <Text y={padY} width={patchWidth} align="center" font={look.font} size={look.type.title} weight={700} color={look.color.bright} transition={{ color: look.motion.theme }}>
         {emptyTitle}
       </Text>

@@ -146,11 +146,12 @@ struct hit {
 };
 
 /* A frame of an output built and not yet committed, drawing into BUFFER; FINISHED once the
- * renderer is done with it. */
+ * renderer is done with it. TRIED: when its first commit was tried (now_nanoseconds), 0
+ * before; a failed commit may be tried again. */
 struct output_frame {
     struct display_frame *frame;
     struct wlr_buffer *buffer;
-    int64_t started;
+    int64_t started, tried;
     bool finished;
 };
 
@@ -185,8 +186,16 @@ struct output {
     int64_t beat;
     int beat_fd;
     struct wl_event_source *beat_source;
-    /* Commits failed in a row, which back the retries off. */
+    /* Frames dropped in a row for a failed commit, which back the retries off. */
     int failures;
+    /* The first of FRAMES failed to commit RECOMMITS times and is committed again, as it is. */
+    int recommits;
+    /* A commit waits for the commit timer (a re-commit, or one held back after a flip). */
+    bool commit_due;
+    int commit_fd;
+    struct wl_event_source *commit_source;
+    /* When the last flip was, and the last commit took (now_nanoseconds). */
+    int64_t flipped, committed;
     struct gpu_timer *gpu_timer;
     bool gpu_timer_checked;
     /* Frames built and not yet committed, oldest first: a finished one waits for the flip
@@ -208,6 +217,12 @@ struct seat_state {
     bool keyboard_grabbed;
     /* The director hears of every press, scroll and gesture start, which go on as ever. */
     bool input_watched;
+    /* The session is locked: no client hears input or holds the keyboard until a director
+     * holding the lock unlocks it. It outlasts the director that locked it. */
+    bool locked;
+    /* The connected director holds the lock, having locked or locked again since it
+     * connected. Locked without one, no client's pixels are drawn. */
+    bool lock_held;
 };
 
 struct server {
@@ -228,6 +243,8 @@ struct server {
     struct wlr_relative_pointer_manager_v1 *relative_pointer;
     struct wlr_pointer_constraints_v1 *pointer_constraints;
     struct wlr_pointer_gestures_v1 *pointer_gestures;
+    struct wlr_idle_notifier_v1 *idle_notifier;
+    struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
     struct wlr_xwayland *xwayland;
 
     struct wl_list outputs;   /* struct output */
@@ -297,7 +314,8 @@ struct window *window_by_id(struct server *server, uint64_t id);
 /* Content bounds: the xdg geometry, or the root surface; the last frame's once gone. */
 struct wlr_box window_bounds(struct window *window);
 bool window_presentable(struct window *window);
-/* The surfaces to draw now, in paint order; the snapshot for a window that left. */
+/* The surfaces to draw now, in paint order; the snapshot for a window that left. None
+ * while the session is locked and no director holds the lock. */
 void window_surfaces(struct window *window, struct vec *out);
 /* Where SURFACE, one of WINDOW's, lies in its content coordinates; false when it is not. */
 bool window_surface_offset(struct window *window, struct wlr_surface *surface, int *x, int *y);
@@ -382,6 +400,8 @@ void request_frames(struct server *server);
 void output_describe(struct output *output, struct json_writer *writer);
 const char *output_name(struct output *output);
 void outputs_update_reservations(struct server *server);
+/* SIGUSR1: log how every output's frames stand, then repaint them whole. */
+void outputs_dump(struct server *server);
 
 /* The scene. */
 void scene_changed(struct server *server);
@@ -405,6 +425,9 @@ bool link_connected(struct server *server);
 bool server_gl_current(struct server *server);
 /*
  * Run JOB(DATA) where the renderer draws, and wait for it: on the render thread, after
- * fencing what the main context did so far, or here in the main context.
+ * fencing what the main context did so far, or here in the main context. A long wait is
+ * logged as WHO's: the caller's name.
  */
-void server_render(struct server *server, void (*job)(void *data), void *data);
+void server_render_for(struct server *server, void (*job)(void *data), void *data,
+                       const char *who);
+#define server_render(server, job, data) server_render_for(server, job, data, __func__)

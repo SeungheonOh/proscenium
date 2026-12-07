@@ -46,6 +46,8 @@ void camera_describe(struct output *output, struct json_writer *writer);
 void cameras_report(struct server *server);
 /* World space to OUTPUT's logical space, as the camera shows it now. */
 struct mat3 camera_transform(struct output *output);
+/* The same where the camera is headed. */
+struct mat3 camera_heading_transform(struct output *output);
 bool camera_moving(struct output *output);
 void camera_sample(struct output *output, double time);
 void camera_apply_node(struct output *output, struct node *node, double time);

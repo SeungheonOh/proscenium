@@ -5,7 +5,8 @@ import { createElement as h } from "react";
 import { Background, Box, Group, Image, Instances, Mirror, Rect, Shortcut, Text, Window } from "../dist/components.js";
 import { Session } from "../dist/session.js";
 import { Container, createRoot, reconciler } from "../dist/host.js";
-import { encodeInstances, normalizeProps, packInstances } from "../dist/props.js";
+import { encodeInstances, normalizeProps, packInstances, parseChord } from "../dist/props.js";
+import { useSessionLock } from "../dist/hooks.js";
 import { ease, spring, tween } from "../dist/motion.js";
 import { backdropBlur, boxPaint, boxShadow, dimFilter, effectShader, filterShader, paintShader, planePaint } from "../dist/shader.js";
 import { perspective, rotate, rotateY, scale, translate } from "../dist/transform.js";
@@ -323,6 +324,38 @@ test("initial starts props a node leaves at their defaults", () => {
   assert.equal(normalizeProps("box", { initial: { x: 4 } }).wire.opacity, undefined);
 });
 
+test("an exit may leave on a transition of its own", () => {
+  const { wire } = normalizeProps("window", { window: 1, transition: { opacity: { type: "instant" } },
+                                              exit: { opacity: 0, transition: tween(0.12, "linear") } });
+  assert.deepEqual(wire.transition, { opacity: { type: "instant" } });
+  assert.equal(wire.exit.opacity, 0);
+  assert.equal(wire.exit.transition.default.type, "tween");
+  assert.equal(wire.exit.transition.default.duration, 0.12);
+  assert.equal(normalizeProps("window", { window: 1, exit: { opacity: 0 } }).wire.exit.transition, undefined);
+});
+
+test("shortcut keys name keysyms, punctuation spelled out, and code:N keycodes", () => {
+  const key = (keys) => normalizeProps("shortcut", { keys }).wire;
+  assert.deepEqual(key("Super+Shift+-"), { key: "minus", modifiers: ["logo", "shift"] });
+  assert.equal(key("Super+=").key, "equal");
+  assert.equal(key("Super+`").key, "grave");
+  assert.equal(key("Ctrl+Alt+Del").key, "Delete");
+  assert.equal(key("Super+Code:20").key, "code:20");
+  assert.equal(key("Super+Shift+Tab").key, "Tab");
+});
+
+test("a window resizes natively, on request, and from a border band", () => {
+  const native = normalizeProps("window", { window: 1, resizable: true, resizeBorder: 10 }).wire;
+  assert.equal(native.resizable, true);
+  assert.equal(native.resizeBorder, 10);
+  assert.equal(native.resizeRequest, undefined);
+  assert.deepEqual(native.handlers, ["resizeend"], "the host hears native resizes end to settle them");
+  const request = normalizeProps("window", { window: 1, resizable: "request", resizeBorder: 10 }).wire;
+  assert.equal(request.resizeRequest, true);
+  assert.equal(request.resizable, undefined);
+  assert.equal(request.handlers, undefined, "asked-for resizes move nothing to settle");
+});
+
 test("a spring may start at a velocity of its own", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(spring({ stiffness: 800, damping: 56, velocity: -1200 }))),
                    { type: "spring", stiffness: 800, damping: 56, mass: 1, velocity: -1200 });
@@ -478,4 +511,147 @@ test("multiplayer remote peers mirror cleanly into Store for usePeers() and useR
   assert.equal(r2.touchMode, "trackpad");
   assert.equal(r2.foldSplitY, 430);
   session.stop();
+});
+
+test("the store mirrors idle thresholds, idle inhibition and window processes", () => {
+  const session = new Session("/nonexistent", () => {});
+  const store = session.store;
+  store.apply({ type: "welcome", protocol: 3, instance: "1", display: "wayland-1", outputs: [], cameras: [],
+                focus: [], shares: [], modifiers: [], "idle-inhibited": true,
+                windows: [{ id: 4, title: "", app: "foot", mapped: true, width: 10, height: 10, parent: null,
+                            "min-width": 0, "min-height": 0, "max-width": 0, "max-height": 0, pid: 77 }] });
+  assert.equal(store.idleInhibited(), true);
+  assert.deepEqual([store.window(4).pid, store.window(4).xwayland], [77, false]);
+  store.apply({ type: "idle", seconds: 150, idle: true });
+  assert.deepEqual([store.idle(150), store.idle(300)], [true, false]);
+  store.apply({ type: "idle", seconds: 150, idle: false });
+  store.apply({ type: "idle-inhibited", inhibited: false });
+  assert.deepEqual([store.idle(150), store.idleInhibited()], [false, false]);
+  session.stop();
+});
+
+test("ops leave out what a compositor without the feature would reject", () => {
+  const session = new Session("/nonexistent", () => {});
+  const welcome = { type: "welcome", protocol: 3, instance: "1", display: "wayland-1", outputs: [], cameras: [],
+                    focus: [], shares: [], modifiers: [], windows: [] };
+  const ops = [
+    { op: "create", id: 1, type: "window", props: { window: 3, resizeRequest: true, resizeBorder: 8,
+                                                   exit: { opacity: 0, transition: { default: { type: "instant" } } } } },
+    { op: "set", id: 2, props: { resizable: true, resizeBorder: null } },
+    { op: "insert", parent: 0, id: 1, before: null },
+  ];
+  session.store.apply(welcome);
+  assert.equal(session.store.hasFeature("resize-border"), false);
+  const old = session["supported"](ops);
+  assert.deepEqual(session["supported"]([{ op: "create", id: 5, type: "shortcut", props: { key: "F9", whileLocked: true } }])[0].props,
+                   { key: "F9" }, "a whileLocked shortcut runs as any other where there is no lock");
+  assert.deepEqual(old[0].props, { window: 3, exit: { opacity: 0 } });
+  assert.deepEqual(old[1].props, { resizable: true });
+  assert.equal(old[2], ops[2]);
+  assert.equal(ops[0].props.resizeBorder, 8, "the ops themselves stay whole, for a later compositor");
+  session.store.apply({ ...welcome, features: ["resize-border", "exit-transition", "session-lock"] });
+  assert.equal(session["supported"](ops), ops);
+  session.stop();
+});
+
+/** A session whose connection records what it sends, welcomed with FEATURES (and LOCKED). */
+function connectedSession(features, locked) {
+  const session = new Session({ socket: "/nonexistent", onError: (error) => { throw error; } });
+  const sent = [];
+  session["connection"].stop();
+  session["connection"] = { connected: true, send: (message) => { sent.push(message); return true; }, stop() {} };
+  session.receive({ type: "welcome", protocol: 3, instance: "1", display: "wayland-1", outputs: [], cameras: [], focus: [],
+                    shares: [], modifiers: [], windows: [], features, ...(locked === undefined ? {} : { locked }) });
+  return { session, sent };
+}
+
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+test("the lock goes before the commit that draws it, outlasts its component, and only its holder opens it", async () => {
+  const { session, sent } = connectedSession(["session-lock"], false);
+  try {
+    function Lock({ locked }) {
+      useSessionLock(locked);
+      return locked ? h(Rect, { width: 10, height: 10 }) : null;
+    }
+    const render = async (element) => {
+      reconciler.updateContainerSync(element, session["root"], null, null);
+      reconciler.flushSyncWork();
+      await turn();
+    };
+    await render(h(Lock, { locked: true }));
+    const types = sent.map((message) => message.type === "commit" ? "commit" : `${message.type} ${message.locked}`);
+    assert.deepEqual(types, ["session-lock true", "commit"], "locked before the commit that shows the lock");
+    assert.equal(session.store.locked(), true);
+    sent.length = 0;
+    await render(null);
+    assert.ok(!sent.some((message) => message.type === "session-lock"), "unmounting the lock does not unlock");
+    await render(h(Lock, { locked: false }));
+    assert.deepEqual(sent.filter((message) => message.type === "session-lock"), [{ type: "session-lock", locked: false }]);
+    assert.equal(session.store.locked(), false);
+  } finally {
+    session.stop();
+  }
+});
+
+test("a director finding the session locked opens nothing it did not lock, and replays its scene when it locks", async () => {
+  const { session, sent } = connectedSession(["session-lock"], true);
+  try {
+    assert.equal(session.store.locked(), true);
+    session.setLocked(false);
+    await turn();
+    assert.deepEqual(sent, [], "a lock this director does not hold is not its to open");
+    session["container"].committed = true;
+    session.setLocked(true);
+    await turn();
+    assert.deepEqual(sent.map((message) => message.type), ["session-lock", "commit"]);
+    assert.deepEqual(sent[1].ops[0], { op: "reset" }, "what it committed before it locked was set aside: it replays all");
+    sent.length = 0;
+    // A reconnect takes the lock again before the scene is replayed.
+    session.receive({ type: "welcome", protocol: 3, instance: "2", display: "wayland-1", outputs: [], cameras: [], focus: [],
+                      shares: [], modifiers: [], windows: [], features: ["session-lock"], locked: true });
+    assert.deepEqual(sent.map((message) => message.type).slice(0, 2), ["session-lock", "commit"]);
+  } finally {
+    session.stop();
+  }
+});
+
+test("without session-lock and send-keys nothing is sent, and sendKeys answers false", async () => {
+  const { session, sent } = connectedSession(undefined);
+  try {
+    session.setLocked(true);
+    assert.equal(await session.sendKeys("Shift+Insert"), false);
+    await turn();
+    assert.deepEqual(sent, []);
+    assert.equal(session.store.locked(), false);
+  } finally {
+    session.stop();
+  }
+});
+
+test("sendKeys sends the chord's key and modifiers, after this turn's messages, and answers with keys-sent", async () => {
+  const { session, sent } = connectedSession(["send-keys"]);
+  try {
+    assert.deepEqual(parseChord("Super+ctrl+Insert"), { key: "Insert", modifiers: ["control", "logo"] });
+    const pasted = session.sendKeys("Shift+Insert");
+    session.focus(3);
+    await turn();
+    assert.deepEqual(sent.map((message) => message.type), ["focus", "send-keys"], "a focus of the same turn comes first");
+    const request = sent[1];
+    assert.deepEqual({ ...request, id: 0 }, { type: "send-keys", id: 0, key: "Insert", modifiers: ["shift"], window: undefined });
+    session.receive({ type: "keys-sent", id: request.id });
+    assert.equal(await pasted, true);
+    const missing = session.sendKeys("ctrl+NoSuchKey", 4);
+    await turn();
+    const errors = [];
+    const log = console.error;
+    console.error = (text) => errors.push(text);
+    session.receive({ type: "keys-sent", id: sent.at(-1).id, error: "Unknown key NoSuchKey." });
+    console.error = log;
+    assert.equal(await missing, false);
+    assert.equal(sent.at(-1).window, 4);
+    assert.match(errors[0], /NoSuchKey/);
+  } finally {
+    session.stop();
+  }
 });

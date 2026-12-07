@@ -36,6 +36,9 @@ struct render_thread {
     pthread_cond_t wake, ran;
     struct job *queue, *queue_tail;
     struct job *finished, *finished_tail;
+    /* Jobs queued, and whether one runs. */
+    int queued;
+    bool running;
     bool stopping;
     /* Its context became current, or the EGL error why not: set before the first job runs. */
     bool current;
@@ -80,6 +83,8 @@ static void *thread_main(void *argument) {
         while (!thread->queue && !thread->stopping) pthread_cond_wait(&thread->wake, &thread->lock);
         struct job *job = pop(&thread->queue, &thread->queue_tail);
         if (!job) break;
+        thread->queued--;
+        thread->running = true;
         pthread_mutex_unlock(&thread->lock);
         if (job->fence != EGL_NO_SYNC_KHR) {
             /* The GPU waits; the thread goes on recording. */
@@ -88,6 +93,7 @@ static void *thread_main(void *argument) {
         }
         job->run(job->data);
         pthread_mutex_lock(&thread->lock);
+        thread->running = false;
         if (job->waited) {
             job->finished = true;
             pthread_cond_broadcast(&thread->ran);
@@ -181,7 +187,7 @@ struct render_thread *render_thread_create(EGLDisplay display, EGLContext share)
     }
     pthread_setname_np(thread->thread, "render");
     /* A first job sees whether the context is current there; drawing without one cannot. */
-    render_thread_run(thread, nothing, NULL);
+    render_thread_run(thread, nothing, NULL, __func__);
     if (!thread->current) {
         wlr_log(WLR_ERROR, "render thread: cannot make its context current (0x%x)",
                 thread->current_error);
@@ -250,16 +256,48 @@ static void enqueue(struct render_thread *thread, struct job *job) {
     thread->fence = EGL_NO_SYNC_KHR;
     pthread_mutex_lock(&thread->lock);
     push(&thread->queue, &thread->queue_tail, job);
+    thread->queued++;
     pthread_cond_signal(&thread->wake);
     pthread_mutex_unlock(&thread->lock);
 }
 
-void render_thread_run(struct render_thread *thread, void (*run)(void *data), void *data) {
+int render_thread_jobs(struct render_thread *thread) {
+    pthread_mutex_lock(&thread->lock);
+    int jobs = thread->queued + thread->running;
+    pthread_mutex_unlock(&thread->lock);
+    return jobs;
+}
+
+/* Milliseconds of waiting past which the main thread, and with it input, is held up enough
+ * to log. */
+#define LONG_WAIT 8.0
+
+void render_thread_run(struct render_thread *thread, void (*run)(void *data), void *data,
+                       const char *who) {
     struct job job = {.run = run, .data = data, .waited = true};
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int ahead = render_thread_jobs(thread);
     enqueue(thread, &job);
     pthread_mutex_lock(&thread->lock);
     while (!job.finished) pthread_cond_wait(&thread->ran, &thread->lock);
     pthread_mutex_unlock(&thread->lock);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    double waited = (end.tv_sec - start.tv_sec) * 1e3 + (end.tv_nsec - start.tv_nsec) / 1e6;
+    if (waited <= LONG_WAIT) return;
+    /* A line a second at most, saying how many it stands for. */
+    static time_t logged_at;
+    static int unlogged;
+    if (end.tv_sec == logged_at) {
+        unlogged++;
+        return;
+    }
+    logged_at = end.tv_sec;
+    wlr_log(WLR_INFO,
+            "render thread: %s waited %.1f ms, behind %d job%s (%d more over %.0f ms since the "
+            "last line)",
+            who, waited, ahead, ahead == 1 ? "" : "s", unlogged, LONG_WAIT);
+    unlogged = 0;
 }
 
 void render_thread_queue(struct render_thread *thread, void (*run)(void *data),

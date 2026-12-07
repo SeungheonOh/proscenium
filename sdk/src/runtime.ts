@@ -13,8 +13,8 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { BuildOptions } from "esbuild";
 import { Component, type ComponentType, createElement, Fragment, type ReactNode } from "react";
-import { Window } from "./components.js";
-import { useWindows } from "./hooks.js";
+import { Box, Screen, Text, Window } from "./components.js";
+import { useOutputs, useSessionLock, useSessionLocked, useWindows } from "./hooks.js";
 import { setAssetBase } from "./props.js";
 import { type RemoteIdentity, Session } from "./session.js";
 import { bundle, describeFailure, stopBuilds } from "./build.js";
@@ -57,12 +57,31 @@ class Guard extends Component<GuardProps, { failed: boolean }> {
   }
 }
 
-/** Last resort when no version of the world renders: keep every window reachable. */
+/**
+ * Last resort when no version of the world renders: keep every window reachable.
+ * A locked session stays locked and shows no window, only why it is plain.
+ */
 function SafeMode() {
   const windows = useWindows();
+  const locked = useSessionLocked();
+  // Holding the lock is what lets this scene replace the picture the lock left; it never opens it.
+  useSessionLock(locked ? true : undefined);
+  if (locked) return createElement(LockedScreen);
   return createElement(Fragment, null, windows.map((window, index) =>
     createElement(Window, { key: window.id, window: window.id, x: 48 + 32 * (index % 8),
                             y: 48 + 32 * (index % 8), originX: 0, originY: 0 })));
+}
+
+/** Every output plain black, saying why. */
+function LockedScreen() {
+  const outputs = useOutputs();
+  return createElement(Fragment, null, outputs.map((output) =>
+    createElement(Screen, { key: output.name, output: output.name },
+      createElement(Box, { width: output.width, height: output.height, fill: "#000000",
+                           flexDirection: "column", alignItems: "center", justifyContent: "center" },
+        createElement(Text, { color: "#a0a0a0", size: 16, maxLines: 2, width: Math.min(640, output.width - 40),
+                              align: "center" },
+          "Locked. The desktop world failed to load; fix it and it will reload.")))));
 }
 
 function log(message: string): void {

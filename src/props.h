@@ -94,6 +94,9 @@ enum prop_key {
     PROP_LOD_FADE,
     PROP_CULL,
     PROP_PULSE,
+    PROP_RESIZE_BORDER,
+    PROP_RESIZE_REQUEST,
+    PROP_WHILE_LOCKED,
     PROP_COUNT,
 };
 

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { currentSession } from "./session.js";
 import type { Modifier, StageInputEvent, StageKeyEvent } from "./events.js";
+import type { Feature } from "./protocol.js";
 import type { CameraInfo, OutputInfo, PeerInfo, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
 
 /** Mapped windows in creation order. */
@@ -63,6 +64,55 @@ export function usePeers(): readonly PeerInfo[] {
 export function useRemote(): RemoteViewerInfo {
   const store = currentSession().store;
   return useSyncExternalStore(store.subscribe, store.remote);
+}
+
+/**
+ * True once SECONDS have passed without input from the seat's devices while no
+ * shown window inhibits idling (a video playing, say), false again at the next
+ * input. The compositor keeps the time: an idle session stays idle.
+ */
+export function useIdle(seconds: number): boolean {
+  const session = currentSession();
+  useEffect(() => session.watchIdle(seconds), [session, seconds]);
+  return useSyncExternalStore(session.store.subscribe, () => session.store.idle(seconds));
+}
+
+/** Whether a shown window inhibits idling, as a video player does while it plays. */
+export function useIdleInhibited(): boolean {
+  const store = currentSession().store;
+  return useSyncExternalStore(store.subscribe, store.idleInhibited);
+}
+
+/**
+ * Whether the compositor connected to can do FEATURE, so a world can adapt to
+ * an older one: e.g. offer a resize handle where there is no "resize-border".
+ * False until the compositor welcomes the director.
+ */
+export function useFeature(feature: Feature): boolean {
+  const store = currentSession().store;
+  return useSyncExternalStore(store.subscribe, () => store.hasFeature(feature));
+}
+
+/**
+ * Lock the session while LOCKED is true, and unlock it when it turns false; see
+ * `Session.setLocked`. Undefined, and unmounting, change nothing: a lock outlasts
+ * the component that drew it, a world that fails, and a reload.
+ */
+export function useSessionLock(locked: boolean | undefined): void {
+  // Before the commit is sent, so the commit that draws the lock comes after it.
+  useLayoutEffect(() => {
+    if (locked !== undefined) currentSession().setLocked(locked);
+  }, [locked]);
+}
+
+/**
+ * Whether the session is locked: as the compositor said when this director
+ * connected, and as this director locked and unlocked it since. A world that
+ * finds it locked shows its lock again. False without "session-lock".
+ */
+export function useSessionLocked(): boolean {
+  const store = currentSession().store;
+  return useSyncExternalStore(store.subscribe, store.locked);
 }
 
 /** Window with keyboard focus on SEAT, or on the first seat. */

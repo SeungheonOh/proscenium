@@ -160,14 +160,18 @@ and the runtime then shuts down.
 | `close` | `window`: id | Asks the client to close. |
 | `camera` | `output`: name or `null` (every output); optional `x`, `y`, `zoom` (> 0), `rotation` (radians); optional `transition` ([motion](#motions)) | Moves cameras even to where they already are; reports come back as `camera`. |
 | `set-clipboard` | `text`, or `mime` and `path` | Takes ownership of the first seat's clipboard with the text, or with the data of the file at `path` (in `$XDG_RUNTIME_DIR`, at most 64 MiB) offered as `mime`, e.g. `image/png`. The compositor reads the file and deletes it. |
-| `warp-pointer` | `output`, `x`, `y` | Moves the pointer to (`x`, `y`) in the output's logical pixels, as if it had moved there: what it is over now hears it. |
+| `warp-pointer` | `output`, `x`, `y`, or `window` | Moves the pointer to (`x`, `y`) in the output's logical pixels, or to the middle of the box the window's node is headed for (on the pointer's output first; nothing when the pointer is inside that box already, or the middle lies on no output). What it is over now is entered, left and hovered as after motion, `pointerenter`/`pointerleave` carrying `"warped": true`, but hears no `pointermove`; a capture or native manipulation under way follows it as motion. |
+| `set-input` | any of `repeat-rate` (0–1000 a second), `repeat-delay` (0–10000 ms), `hide-cursor-on-key`, `natural-scroll`, `scroll-factor` (0.01–100), `tap-to-click`, `clickfinger`, `numlock` | Input settings, for devices there are and to come; fields left out keep their values. Defaults: 33, 500, `false`, `true`, 1, `true`, `false`, `false`. `numlock` turns Num Lock on as it becomes `true`. The settings return to the defaults (but `numlock`) when the director disconnects. |
+| `idle-watch` | `seconds`: up to 8 positive numbers | Thresholds of seconds without input to send `idle` for; replaces the list before, keeping the state of thresholds in both. Cleared when the director disconnects. |
 | `inject` | `window`, `events` | Up to 512 pointer events straight to the window, as an agent sends them: `{"motion": [x, y]}` in the window's logical pixels from its top left, `{"button": code, "pressed": bool}`, `{"wheel": notches}`. The seat's pointer enters the window's surface under each point for them, wherever the window shows or not, and goes back to what the pointer is over after; a press focuses the window, and buttons left down are let go. The window then keeps getting frame callbacks for a moment, shown or not; empty `events` just does that. Refused while the pointer holds a button, a grab or a drag. |
 | `grab-keyboard` | `grab`: boolean | While `true`, keys no shortcut takes come to the director as `key` messages instead of reaching windows and pages, which lose keyboard focus meanwhile. A key goes where its press went until it is released. |
+| `session-lock` | `locked`: boolean | Locks the session (`session-lock` feature): no client hears input or keeps focus, bindings and all but `whileLocked` shortcuts stand down, and keys neither takes go to the keyboard grab or nowhere. It stays locked when the director goes. A director holds the lock once it sent `true`; only one holding it may send `false`, which unlocks. While the session is locked and the connected director does not hold the lock, its commits are set aside (it replays its scene when it locks) and no client's pixels are drawn. |
+| `send-keys` | `id`, `key` (keysym name), `modifiers` (list), optional `window` | Presses and releases the key for `window`, else the focused window (`send-keys` feature), wherever the keyboard is: the client sees exactly `modifiers` (plus Shift where the keysym needs it), nothing latched or locked, then the true state again; a window without the keyboard, or that holds the key already, gets it for that key alone. Answered by `keys-sent`. Refused while locked. |
 | `watch-input` | `watch`: boolean | While `true`, every key and button press, wheel motion and gesture start is also told to the director as an `input` message; each still reaches its target. |
 | `remote-identity` | `name`: string or `null`; optional `short-name`; optional `icons`: one or two paths | Names the [remote access](GUIDE.md#remote-access) viewer page: `name` (1 to 63 bytes on one line) is its title, its web manifest's name and the badge on its own cards, `short-name` (the same limits; `name` by default) goes under an installed app's icon, and `icons` are its favicon and app icons: square PNG files, 32 to 1024 pixels a side and at most 1 MiB each, the smaller served as `icon-192.png` and the larger as `icon-512.png`, one as both. The compositor reads the files once. A `null` name is "Proscenium Remote" with Proscenium's icons again, as is the director going away; a message that is refused changes nothing. Accepted and ignored without `--remote`. |
 | `share-accept` | `id`, then `window`, or `output` (default: the first) with optional `region {x, y, width, height}` in output-logical pixels | Starts a screen share. The client must have asked for that kind of source, and the region must lie within the output and be at least 8×8. |
 | `share-cancel` | `id` | Declines a pending share or stops a running one. |
-| `capture` | `id` (non-negative integer), then a source as in `share-accept` | Takes a screenshot; answered by `captured`. |
+| `capture` | `id` (non-negative integer), then a source as in `share-accept` | Takes a screenshot; answered by `captured`. A region may be as small as 1×1. |
 | `measure` | `requests: [{key, props}]`, at most 1000 per message | Asks for text sizes; answered by `measured`. |
 
 ```json
@@ -205,7 +209,7 @@ Besides the [properties](#properties), `props` may carry these keys, which
 | --- | --- |
 | `transition` | `{default?: motion, <wire property>?: motion, …}`. Replaces every motion of the node; a property without its own motion uses `default`, and with neither it changes instantly. Motions for properties the node type lacks are ignored. Because transitions apply before values, a commit that changes both animates the value with the new transition. |
 | `initial` | `{<animated property>: value, shaders?: {<use id>: {<uniform>: value}}}`. Where animated values start on `create`; ignored by `set`. |
-| `exit` | `{<animated property>: value, shaders?: {…}}` or `null`. What a removed node animates to before it disappears. |
+| `exit` | `{<animated property>: value, shaders?: {…}, transition?: {…}}` or `null`. What a removed node animates to before it disappears; a `transition`, in the form of the prop, replaces the node's motions as it leaves. |
 | `shaders` | On `group`, `text`, `image`, `web`, `window` and `background` nodes: an array of up to 8 [shader uses](#uses), or `null`. Replaces the node's uses, keeping the displayed values of each one whose id remains. |
 | `animate` | Array of up to 32 [animation tracks](#animation-tracks), or `null`. Replaces the node's animations. |
 | `layoutId` | String or `null`. The node's identity for motion hand-over. Window nodes have `window:<id>` implicitly. |
@@ -273,13 +277,13 @@ other. The SDK's `<Rect>` and `<Box>` are sent as `group`.
 | `text` | transform, `width`, `text`, `markup`, `font`, `fontSize`, `fontWeight`, `italic`, `color`, `align`, `lineHeight`, `maxLines`, `draggable`, `interactive`, `cursor` |
 | `image` | transform, box, `src`, `fit`, `draggable`, `interactive`, `cursor` |
 | `web` | transform, box, `src`, `data`, `revision`, `focusable`, `interactive`, `autoFocus`, `frameTag`, `cursor` |
-| `window` | transform, box, `window`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`, `movable`, `resizable` |
+| `window` | transform, box, `window`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`, `movable`, `resizable`, `resizeRequest`, `resizeBorder` |
 | `mirror` | transform, box, `window` |
 | `background` | `x`, `y`, `transform`, `opacity`, `visible`, `backface`, `pan`, `cursor` |
 | `camera` | `output`, `x`, `y`, `zoom`, `rotation`, `minZoom`, `maxZoom` |
 | `screen` | `output`, `x`, `y`, `transform`, `opacity`, `visible`, `backface` |
 | `reserve` | `output`, `top`, `right`, `bottom`, `left` |
-| `shortcut` | `key`, `modifiers`, `repeat` |
+| `shortcut` | `key`, `modifiers`, `repeat`, `whileLocked` |
 | `pointer-binding` | `button`, `modifiers`, `action` |
 | `wheel-binding` | `modifiers`, `action` |
 | `gesture-binding` | `gesture`, `fingers`, `modifiers`, `action` |
@@ -424,6 +428,8 @@ declare targets for cameras the compositor owns.
 | `cursor` | choice: `none`, `default`, `pointer`, `text`, `crosshair`, `move`, `grab`, `grabbing`, `not-allowed`, `help`, `wait`, `progress`, `zoom-in`, `zoom-out`, `ew-resize`, `ns-resize`, `nwse-resize`, `nesw-resize` | inherited | |
 | `window` | id | — | |
 | `fullscreen`, `maximized`, `tiled`, `movable`, `resizable` | boolean | false | |
+| `resizeRequest` (window) | boolean: native resizes of the window become `resize*` events only, and move nothing | false | |
+| `resizeBorder` (window) | number: the width, in the window's units, of the band around its box that resizes it on a left press | 0 | |
 | `focusable`, `interactive` | boolean | true | |
 | `text`, `font` | string | — | |
 | `markup`, `italic` | boolean | false | |
@@ -445,6 +451,7 @@ declare targets for cameras the compositor owns.
 | `key` | string (an xkb keysym name) | — | |
 | `modifiers` | modifiers | none | |
 | `repeat` | boolean | false | |
+| `whileLocked` (shortcut) | boolean: the shortcut runs while the session is locked, as no other does | false | |
 | `button` | id (a Linux input code) | 272 | |
 | `gesture` | choice: `swipe`, `pinch`, `hold` | `swipe` | |
 | `fingers` | id | 3 | |
@@ -567,7 +574,7 @@ uniforms they name, `transition.grid` the plane's.
 | --- | --- |
 | `Image` `src` | The path, resolved against the world file |
 | `Web` `props` | `data` (JSON text) |
-| `Shortcut` `keys="Super+Shift+Enter"` | `key: "Return"`, `modifiers: ["logo", "shift"]` (sorted; `super`/`meta` mean `logo`, `ctrl` means `control`) |
+| `Shortcut` `keys="Super+Shift+Enter"` | `key: "Return"`, `modifiers: ["logo", "shift"]` (sorted; `super`/`meta` mean `logo`, `ctrl` means `control`). Punctuation is spelled as its keysym (`-` → `minus`, `=` → `equal`, `` ` `` → `grave`, ...); `code:N` passes as is. The compositor matches `key` against the keysyms the key produces with the modifiers held and at its first shift level, so `Super+Shift+Tab` and `Super+Shift+minus` match; `code:N` matches xkb keycode N (evdev N − 8). |
 | `PointerBinding` `button` | `left`/`right`/`middle` → 272/273/274 |
 
 **Layout and visibility**
@@ -593,8 +600,8 @@ A removed prop is sent as `null`, which restores its default.
 
 | Message | Fields |
 | --- | --- |
-| `welcome` | `protocol`, `instance` (names this compositor process: window ids start over in the next), `display` (the Wayland socket name), `outputs`, `windows` (by id), `cameras` (one per output), `focus` and `modifiers` (one per seat), `shares` |
-| `window` | `window: {id, title, app, mapped, width, height, parent, "min-width", "min-height", "max-width", "max-height"}`. Sent when anything in it changes. `width`/`height` are the client's own size, rounded. `parent` is the window this one belongs to, as a dialog does (xdg_toplevel `set_parent`, X11 `WM_TRANSIENT_FOR`), or `null`. The limits are the sizes the client accepts; 0 leaves a bound free. |
+| `welcome` | `protocol`, `instance` (names this compositor process: window ids start over in the next), `display` (the Wayland socket name), `outputs`, `windows` (by id), `cameras` (one per output), `focus` and `modifiers` (one per seat), `shares`, `idle-inhibited`, `locked` (whether the session is locked), `features` (see below) |
+| `window` | `window: {id, title, app, mapped, width, height, parent, "min-width", "min-height", "max-width", "max-height", pid, xwayland}`. Sent when anything in it changes. `width`/`height` are the client's own size, rounded. `parent` is the window this one belongs to, as a dialog does (xdg_toplevel `set_parent`, X11 `WM_TRANSIENT_FOR`), or `null`. The limits are the sizes the client accepts; 0 leaves a bound free. `pid` is the client's process (an X11 window's `_NET_WM_PID`), 0 when unknown; `xwayland` marks X11 windows. |
 | `window-removed` | `id` |
 | `output` | `output: {name, x, width, height, scale, "work-area": {x, y, width, height}}`. Outputs form one row, and `x` is the offset in it. `work-area` is the output-local area left after reservations such as a bar. |
 | `output-removed` | `name` |
@@ -605,8 +612,11 @@ A removed prop is sent as `null`, which restores its default.
 | `shares` | `shares: [{id, app, types, source, window, output}]`. `types` lists `"screen"` and/or `"window"`; `source` is `null` while the share waits for an answer. |
 | `captured` | `id`, `path`, `width`, `height`, or `id` and `error` |
 | `measured` | `results: [{key, width, height}]` |
-| `key` | `key` (keysym name), `text` (what it types, or empty), `code` (evdev), `pressed`, `repeat`, `modifiers`: a key the director's keyboard grab took. Held keys repeat after 500 ms, about 33 times a second. |
+| `key` | `key` (keysym name), `text` (what it types, or empty), `code` (evdev), `pressed`, `repeat`, `modifiers`: a key the director's keyboard grab took. Held keys repeat as `set-input` says, by default after 500 ms, about 33 times a second. |
 | `input` | `kind` (`key`, `button`, `wheel` or `gesture`); `key` adds `key`, `button` adds `button`: input the director watches. |
+| `idle` | `seconds`, `idle`: a threshold of `idle-watch` was reached (`true`), or input came after it was (`false`). Time is counted from the last input from the seat's devices, and not while idling is inhibited. |
+| `keys-sent` | `id`, and `error` when the keys were not sent (unknown key, none in the keymap, no window, locked) |
+| `idle-inhibited` | `inhibited`: whether a mapped surface holds an idle inhibitor (a window's counting while an output shows it). Sent when it changes. |
 | `event` | `node`, `name`, plus fields; see [Events](#events) |
 | `error` | `message`, `fatal` |
 
@@ -619,6 +629,31 @@ A removed prop is sent as `null`, which restores its default.
  "cameras":[{"output":"eDP-1","x":640.000000,"y":400.000000,"zoom":1.000000,"rotation":0.000000}],
  "focus":[{"seat":"seat0","window":3}],"modifiers":[{"seat":"seat0","modifiers":[]}]}
 ```
+
+**Features.** `protocol` must match exactly, or the compositor turns the
+director away, so additions to protocol 3 do not change it: the welcome's
+`features` names them instead, and a director uses one only when it is listed.
+A compositor without the list has none of them. So far:
+
+| Feature | What it adds |
+| --- | --- |
+| `resize-border` | Window props `resizeBorder` and `resizeRequest`; `edges` in resize events |
+| `exit-transition` | `transition` inside `exit` |
+| `set-input` | The `set-input` message |
+| `idle` | `idle-watch`, `idle`, `idle-inhibited` (also in the welcome) |
+| `warp-window` | `warp-pointer` with `window` |
+| `window-pid` | `pid` and `xwayland` in windows |
+| `key-codes` | Shortcut keys `code:N`, and matching a key's keysyms at its first shift level |
+| `session-lock` | The `session-lock` message, `locked` in the welcome, shortcuts' `whileLocked` |
+| `send-keys` | The `send-keys` message and its answer, `keys-sent` |
+
+The SDK leaves out what the compositor connected to lacks, deciding as it
+writes each commit and replay, so a reconnect to another compositor is judged
+by its own welcome: props it would reject the op for are dropped (a
+`resizeRequest` window is then not resizable, a `whileLocked` shortcut runs as
+any other), `set-input`, `idle-watch`, window warps and `session-lock` are not
+sent, and `sendKeys` answers `false` at once. Unknown shortcut keys are no error, they only never
+match.
 
 The director mirrors these messages in its `Store`, which the hooks read
 (`useWindows`, `useOutputs`, `useFocusedWindow`, `useCamera`, `useShares`, …).
@@ -668,13 +703,13 @@ do, it also carries:
 | --- | --- | --- |
 | `pointerdown`, `pointerup` | The node under the pointer; `pointerup` goes to the capturing node | `button` (Linux code), pointer fields |
 | `pointermove` | The node under the pointer, or the capturing node | Pointer fields (coalesced) |
-| `pointerenter`, `pointerleave` | The topmost hit node, as it changes | `from` / `to` (node id or `null`), pointer fields without the hit fields |
+| `pointerenter`, `pointerleave` | The topmost hit node, as it changes | `from` / `to` (node id or `null`), pointer fields without the hit fields; `warped: true` when a `warp-pointer` moved it |
 | `wheel` | The node under the pointer, or a `wheel-binding` | `orientation` (`vertical`/`horizontal`), `delta`, `discrete`, `source` (`wheel`, `finger`, `continuous`, `wheel-tilt`), pointer fields; a binding also gets `window` |
 | `down`, `move`, `up` | `pointer-binding` | Pointer fields; `down` and `up` add `button`, and the first `down` adds `window` (the window under the pointer, or `null`) |
 | `begin`, `update`, `end` | `gesture-binding` | `fingers`, `dx`, `dy`, `scale`, `rotation`, `cancelled`; `begin` adds pointer fields |
 | `press`, `release` | `shortcut` | — |
 | `dragstart`, `drag`, `dragend` | A `draggable` or `movable` node | `x`, `y` (`drag` is coalesced) |
-| `resizestart`, `resize`, `resizeend` | A `resizable` window | `x`, `y`, `width`, `height` (`resize` is coalesced) |
+| `resizestart`, `resize`, `resizeend` | A `resizable` or `resizeRequest` window | `edges` (top 1, bottom 2, left 4, right 8), `x`, `y`, `width`, `height` (`resize` is coalesced). For `resizeRequest` the box is the one asked for, in the parent's space, and the node does not move. |
 | `moverequest`, `resizerequest` | A window whose client asked to move or resize | Pointer fields; `resizerequest` adds `edges` (xdg_toplevel edges). The pointer stays captured by the node until release. |
 | `fullscreenrequest`, `maximizerequest`, `minimizerequest` | A window | `value` (boolean) |
 | `activaterequest` | A window whose client asked to be shown and focused; unhandled, the window is focused | — |

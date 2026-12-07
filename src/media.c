@@ -258,6 +258,37 @@ static void configure_layout(PangoLayout *layout, const struct media_text_style 
     pango_layout_set_spacing(layout, (int)nearbyint(spacing * PANGO_SCALE));
 }
 
+/* The letter spacing at byte INDEX of LAYOUT's text, in Pango units. */
+static int letter_spacing_at(PangoLayout *layout, int index) {
+    PangoAttrList *attributes = pango_layout_get_attributes(layout);
+    if (!attributes) return 0;
+    PangoAttrIterator *iter = pango_attr_list_get_iterator(attributes);
+    int spacing = 0;
+    do {
+        int start, end;
+        pango_attr_iterator_range(iter, &start, &end);
+        if (index < start || index >= end) continue;
+        PangoAttribute *attribute = pango_attr_iterator_get(iter, PANGO_ATTR_LETTER_SPACING);
+        if (attribute) spacing = ((PangoAttrInt *)attribute)->value;
+        break;
+    } while (pango_attr_iterator_next(iter));
+    pango_attr_iterator_destroy(iter);
+    return spacing;
+}
+
+/* How much wider than its logical box LINE must be given to fit, in Pango units. Pango
+ * (1.58) trims half the letter spacing of a line's first and last characters from its
+ * extents but not when it breaks lines, so text measured with letter spacing and then
+ * given that width would wrap or end in an ellipsis. */
+static int line_break_slack(PangoLayout *layout, PangoLayoutLine *line) {
+    if (line->length <= 0) return 0;
+    const char *text = pango_layout_get_text(layout);
+    const char *last = g_utf8_find_prev_char(text, text + line->start_index + line->length);
+    if (!last) return 0;
+    int first = letter_spacing_at(layout, line->start_index);
+    return (first + letter_spacing_at(layout, (int)(last - text))) / 2;
+}
+
 /*
  * METRICS of LAYOUT, laid out without spacing, with SPACING Pango units between its
  * lines: what Pango gives the layout given that spacing, as line breaks do not depend
@@ -271,11 +302,16 @@ static void spaced_metrics(PangoLayout *layout, int spacing, double spacing_pixe
     int lines = pango_layout_get_line_count(layout);
     logical.height += MAX(0, lines - 1) * spacing;
     PangoLayoutIter *iter = pango_layout_get_iter(layout);
-    int index = 0;
+    int index = 0, right = logical.x + logical.width;
     do {
         /* As Pango unites them: every line's ink box, empty ones too. */
-        PangoRectangle line;
-        pango_layout_iter_get_line_extents(iter, &line, NULL);
+        PangoRectangle line, line_logical;
+        pango_layout_iter_get_line_extents(iter, &line, &line_logical);
+        /* Only a natural width is given back; a set one already fits every line. */
+        int slack = pango_layout_get_width(layout) < 0
+                        ? line_break_slack(layout, pango_layout_iter_get_line_readonly(iter))
+                        : 0;
+        if (slack > 0) right = MAX(right, line_logical.x + line_logical.width + slack);
         line.y += index * spacing;
         if (!index++) {
             ink = line;
@@ -288,6 +324,8 @@ static void spaced_metrics(PangoLayout *layout, int spacing, double spacing_pixe
         }
     } while (pango_layout_iter_next_line(iter));
     pango_layout_iter_free(iter);
+    /* The width it is given back must let every line lie as it does now. */
+    logical.width = right - logical.x;
     double unit = PANGO_SCALE;
     double ink_x = ink.x / unit, ink_y = ink.y / unit;
     double ink_right = ink_x + ink.width / unit, ink_bottom = ink_y + ink.height / unit;

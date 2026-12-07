@@ -106,14 +106,17 @@ void shader_report_error(struct server *server, struct node *node, const struct 
 }
 
 /* The fallback: unplaced windows cascade on the first output while no director
- * scene presents them, so a missing or crashed director never hides them. */
+ * scene presents them, so a missing or crashed director never hides them. A locked
+ * session shows none: they would lie over the lock. */
 void windows_sync_fallback(struct server *server) {
     double time = server_time(server);
     int index = 0;
     bool changed = false;
+    bool locked = server->seat_state.locked;
     struct window *window;
     wl_list_for_each(window, &server->windows, link) {
-        bool wanted = !link_scene_active(server->link) && !window->nodes.length && window->mapped;
+        bool wanted =
+            !locked && !link_scene_active(server->link) && !window->nodes.length && window->mapped;
         if (wanted && !window->fallback) {
             int64_t id = (int64_t)window->id;
             int offset = 48 + 32 * (index % 8);

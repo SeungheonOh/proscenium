@@ -184,6 +184,9 @@ bool share_accept(struct server *server, uint32_t id, const struct capture_sourc
                              source->window ? "window" : "screen");
     int x, y, source_width, source_height;
     if (!capture_source_size(source, &x, &y, &source_width, &source_height, error)) return false;
+    /* A stream of a few pixels is no picture anyone shares, and encoders want blocks of 8. */
+    if (source->has_region && (source->region.width < 8 || source->region.height < 8))
+        return protocol_fail(error, "A shared region is at least 8 by 8.");
     fit_size(source_width, source_height, SHARE_WIDTH, SHARE_HEIGHT, &share->width, &share->height);
     share->running = true;
     share->source = *source;

@@ -38,6 +38,10 @@ struct director {
     bool writing, ready, closed;
     /* The director's scene replaces the fallback only after its first commit. */
     bool committed;
+    /* It holds the session's lock: it locked, or locked again after connecting to a locked
+     * session. Until it does, its commits to a locked session are set aside. */
+    bool holds_lock;
+    bool told_set_aside;
     struct vec pending; /* struct coalesced, in first-arrival order */
     struct wl_event_source *flush_idle, *flush_timer;
     bool flush_armed;
@@ -217,6 +221,13 @@ static void free_director(void *data) {
     free(data);
 }
 
+/* Whether the connected director holds the lock, on which drawing clients depends. */
+static void set_lock_held(struct server *server, bool held) {
+    if (server->seat_state.lock_held == held) return;
+    server->seat_state.lock_held = held;
+    invalidate_displays(server);
+}
+
 /* Close DIRECTOR now; the struct stays readable, marked closed, until the loop is idle. */
 static void close_director(struct director *director) {
     if (director->closed) return;
@@ -232,6 +243,7 @@ static void close_director(struct director *director) {
     strbuf_finish(&director->input);
     strbuf_finish(&director->output);
     director->free_idle = wl_event_loop_add_idle(link->server->loop, free_director, director);
+    if (director->holds_lock) set_lock_held(link->server, false);
     if (link->director == director) {
         link->director = NULL;
         director_detached(link->server, was_active);
@@ -286,6 +298,21 @@ static void send_welcome(struct director *director) {
     modifiers_write(server->seat_state.modifiers, w);
     json_object_end(w);
     json_array_end(w);
+    input_describe_idle(server, w);
+    json_key(w, "locked");
+    json_bool(w, server->seat_state.locked);
+    /* What this compositor can do beyond protocol 3 as first released: a director checks
+     * here before using it, so it runs on compositors without it. Later additions add a
+     * name rather than change PROTOCOL_VERSION, which must match exactly. */
+    static const char *const features[] = {
+        "resize-border", "exit-transition", "set-input",    "idle",
+        "warp-window",   "window-pid",      "key-codes",    "session-lock",
+        "send-keys",
+    };
+    json_key(w, "features");
+    json_array_begin(w);
+    for (size_t i = 0; i < sizeof features / sizeof *features; i++) json_string(w, features[i]);
+    json_array_end(w);
     queue_message(director, &message);
 }
 
@@ -333,6 +360,14 @@ static bool apply_commit(struct director *director, const struct json_value *mes
     const struct json_value *ops = json_get(message, "ops");
     if (!ops || ops->type != JSON_ARRAY)
         return protocol_fail(error, "commit requires an ops array.");
+    /* A locked session keeps the picture the lock left until a director holds the lock: one
+     * that does not know of it would draw the desktop over it. */
+    if (server->seat_state.locked && !director->holds_lock) {
+        if (!director->told_set_aside)
+            wlr_log(WLR_INFO, "the session is locked: commits wait for the director to lock");
+        director->told_set_aside = true;
+        return true;
+    }
     /* From its first commit the director's scene replaces the fallback layout. */
     director->committed = true;
     double time = server_time(server);
@@ -639,6 +674,37 @@ static bool inject(struct server *server, const struct json_value *message,
     return ok;
 }
 
+/* {"type": "send-keys", "id": n, "key": keysym, "modifiers": [...], "window": id}: a key
+ * pressed and released for the focused window or WINDOW. Answered with `keys-sent`, which
+ * carries the error if the keys could not be sent. */
+static bool send_keys(struct director *director, const struct json_value *message,
+                      struct protocol_error *error) {
+    struct server *server = director->link->server;
+    int64_t id;
+    if (!message_id(message, "send-keys", &id, error)) return false;
+    struct window *window = NULL;
+    struct prop_value modifiers = {0};
+    const struct json_value *key = json_get(message, "key"),
+                            *held = json_given(message, "modifiers");
+    struct protocol_error failure = {0};
+    bool sent = false;
+    if (!key || key->type != JSON_STRING) protocol_fail(&failure, "send-keys requires a key.");
+    else if (window_field(server, message, &window, true, &failure) &&
+             (!held || prop_decode(PROP_MODIFIERS, held, &modifiers, &failure)))
+        sent = input_send_keys(server, window, key->string.chars, modifiers.modifiers, &failure);
+    struct message reply;
+    message_begin(&reply, "keys-sent");
+    json_key(&reply.writer, "id");
+    json_int(&reply.writer, id);
+    if (!sent) {
+        json_key(&reply.writer, "error");
+        json_string(&reply.writer, failure.message);
+    }
+    queue_message(director, &reply);
+    flush_director(director);
+    return true;
+}
+
 static bool dispatch(struct director *director, const struct json_value *message,
                      struct protocol_error *error) {
     struct server *server = director->link->server;
@@ -691,6 +757,12 @@ static bool dispatch(struct director *director, const struct json_value *message
         else server->seat_state.input_watched = value->type == JSON_TRUE;
         return true;
     }
+    if (json_is_string(type, "warp-pointer") && json_given(message, "window")) {
+        struct window *window;
+        if (!window_field(server, message, &window, false, error)) return false;
+        input_warp_to_window(server, window);
+        return true;
+    }
     if (json_is_string(type, "warp-pointer")) {
         const struct json_value *name = json_get(message, "output");
         struct output *output =
@@ -708,6 +780,24 @@ static bool dispatch(struct director *director, const struct json_value *message
         return true;
     }
     if (json_is_string(type, "inject")) return inject(server, message, error);
+    if (json_is_string(type, "session-lock")) {
+        const struct json_value *value = json_get(message, "locked");
+        if (!value || (value->type != JSON_TRUE && value->type != JSON_FALSE))
+            return protocol_fail(error, "session-lock requires a boolean locked.");
+        bool locked = value->type == JSON_TRUE;
+        /* Only the director holding the lock opens it, so a director that never locked
+         * cannot open what one before it locked. */
+        if (!locked && server->seat_state.locked && !director->holds_lock)
+            return protocol_fail(error, "This director does not hold the lock.");
+        director->holds_lock = locked;
+        input_set_locked(server, locked);
+        set_lock_held(server, locked);
+        return true;
+    }
+    if (json_is_string(type, "send-keys")) return send_keys(director, message, error);
+    if (json_is_string(type, "set-input")) return input_configure(server, message, error);
+    if (json_is_string(type, "idle-watch"))
+        return input_watch_idle(server, json_get(message, "seconds"), error);
     if (json_is_string(type, "remote-identity")) return remote_identity(server, message, error);
     if (json_is_string(type, "capture")) {
         int64_t id;

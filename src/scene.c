@@ -33,7 +33,11 @@ static bool channels_resize(struct prop_channels *channels, int count) {
 
 static void targets_free(struct targets *targets) {
     if (!targets) return;
-    for (int key = 0; key < PROP_COUNT; key++) prop_value_finish(key, &targets->values[key]);
+    for (int key = 0; key < PROP_COUNT; key++) {
+        prop_value_finish(key, &targets->values[key]);
+        motion_unref(targets->motions[key]);
+    }
+    motion_unref(targets->default_motion);
     vec_finish(&targets->shadings);
     free(targets);
 }
@@ -186,13 +190,13 @@ static void node_transform_list(const struct node *node, struct tlist *out) {
     }
 }
 
-struct mat4 node_local_matrix(const struct node *node, double width, double height, double x,
-                              double y) {
+static struct mat4 local_matrix(const struct node *node, double width, double height, double x,
+                                double y, bool heading) {
     /* Drawn every frame: only a transform with layers builds a list; channels and
      * declarations are read in place. */
     bool layered = false;
     VEC_FOR(&node->layers, struct layer, layer) {
-        layered = layered || (layer->has_current && layer->key == PROP_TRANSFORM);
+        layered = layered || (layer->has_current && layer->key == PROP_TRANSFORM && !heading);
     }
     const struct prop_channels *channels = &node->channels[PROP_TRANSFORM];
     double parameters[TLIST_MAX * 16];
@@ -200,7 +204,8 @@ struct mat4 node_local_matrix(const struct node *node, double width, double heig
     if (layered) {
         node_transform_list(node, &list);
     } else if (channels->count || node->transform_kind_count) {
-        for (int i = 0; i < channels->count; i++) parameters[i] = channels->items[i].value;
+        for (int i = 0; i < channels->count; i++)
+            parameters[i] = heading ? channels->items[i].target : channels->items[i].value;
         list = (struct tlist){.count = node->transform_kind_count, .parameters = parameters};
         memcpy(list.kinds, node->transform_kinds, list.count);
     } else {
@@ -222,9 +227,19 @@ struct mat4 node_local_matrix(const struct node *node, double width, double heig
     return matrix;
 }
 
+struct mat4 node_local_matrix(const struct node *node, double width, double height, double x,
+                              double y) {
+    return local_matrix(node, width, height, x, y, false);
+}
+
 struct mat4 node_matrix(const struct node *node, double width, double height) {
     return node_local_matrix(node, width, height, node_number(node, PROP_X, 0),
                              node_number(node, PROP_Y, 0));
+}
+
+struct mat4 node_heading_matrix(const struct node *node, double width, double height) {
+    return local_matrix(node, width, height, node_target(node, PROP_X, 0),
+                        node_target(node, PROP_Y, 0), true);
 }
 
 bool node_moving(const struct node *node, enum prop_key key) {
@@ -702,6 +717,34 @@ static const struct uniform_value *shading_target(const struct targets *targets,
     return NULL;
 }
 
+/* A `transition` object into MOTIONS by property and DEFAULT_MOTION. */
+static bool decode_motion_table(const struct node *node, const struct json_value *object,
+                                struct motion **motions, struct motion **default_motion,
+                                struct protocol_error *error) {
+    if (object->type != JSON_OBJECT) return protocol_fail(error, "transition must be an object.");
+    for (size_t i = 0; i < object->object.count; i++) {
+        const struct json_member *member = &object->object.members[i];
+        struct motion **slot;
+        if (json_is_string(&member->key, "default")) {
+            slot = default_motion;
+        } else {
+            enum prop_key key = prop_from_name(member->key.string.chars, member->key.string.length);
+            if (key == PROP_COUNT)
+                return protocol_fail(error, "Unknown property \"%s\".", member->key.string.chars);
+            slot = kind_has_prop(node->kind, key) ? &motions[key] : NULL;
+        }
+        struct motion *motion = decode_motion(&member->value, error);
+        if (!motion) return false;
+        if (slot) {
+            motion_unref(*slot);
+            *slot = motion;
+        } else {
+            motion_unref(motion);
+        }
+    }
+    return true;
+}
+
 static bool decode_targets(const struct node *node, const struct json_value *object,
                            struct targets **out, struct protocol_error *error) {
     if (object->type != JSON_OBJECT)
@@ -712,6 +755,13 @@ static bool decode_targets(const struct node *node, const struct json_value *obj
         const struct json_member *member = &object->object.members[i];
         if (json_is_string(&member->key, "shaders")) {
             if (!decode_shading_targets(node, &member->value, &targets->shadings, error)) goto fail;
+            continue;
+        }
+        if (json_is_string(&member->key, "transition")) {
+            targets->has_motions = true;
+            if (!decode_motion_table(node, &member->value, targets->motions,
+                                     &targets->default_motion, error))
+                goto fail;
             continue;
         }
         enum prop_key key;
@@ -738,28 +788,7 @@ static bool decode_motions(const struct node *node, const struct json_value *obj
                            struct pending *pending, struct protocol_error *error) {
     pending->has_motions = true;
     if (object->type == JSON_NULL) return true;
-    if (object->type != JSON_OBJECT) return protocol_fail(error, "transition must be an object.");
-    for (size_t i = 0; i < object->object.count; i++) {
-        const struct json_member *member = &object->object.members[i];
-        struct motion **slot;
-        if (json_is_string(&member->key, "default")) {
-            slot = &pending->default_motion;
-        } else {
-            enum prop_key key = prop_from_name(member->key.string.chars, member->key.string.length);
-            if (key == PROP_COUNT)
-                return protocol_fail(error, "Unknown property \"%s\".", member->key.string.chars);
-            slot = kind_has_prop(node->kind, key) ? &pending->motions[key] : NULL;
-        }
-        struct motion *motion = decode_motion(&member->value, error);
-        if (!motion) return false;
-        if (slot) {
-            motion_unref(*slot);
-            *slot = motion;
-        } else {
-            motion_unref(motion);
-        }
-    }
-    return true;
+    return decode_motion_table(node, object, pending->motions, &pending->default_motion, error);
 }
 
 /* Decode FRAMES, values of KEY, into LAYER's track: its keyframes and, for a
@@ -1555,6 +1584,17 @@ static void begin_exit(struct scene *scene, struct node *node, double time) {
         }
     }
     struct targets *exit = node->exit;
+    /* Leaving on a transition of its own, the node keeps none of the ones it had. */
+    if (exit->has_motions) {
+        for (int key = 0; key < PROP_COUNT; key++) {
+            motion_unref(node->motions[key]);
+            node->motions[key] = exit->motions[key];
+            if (exit->motions[key]) motion_ref(exit->motions[key]);
+        }
+        motion_unref(node->default_motion);
+        node->default_motion = exit->default_motion;
+        if (exit->default_motion) motion_ref(exit->default_motion);
+    }
     for (int key = 0; key < PROP_COUNT; key++) {
         if (!exit->values[key].given) continue;
         struct prop_value displayed;

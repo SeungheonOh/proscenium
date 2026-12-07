@@ -9,7 +9,7 @@
 import { isAbsolute, resolve } from "node:path";
 import type { ReactNode, Ref } from "react";
 import { type Color, toWireColor } from "./color.js";
-import type { StageDragEvent, StageElement, StageErrorEvent, StageEvent,
+import type { Modifier, StageDragEvent, StageElement, StageErrorEvent, StageEvent,
   StageGestureEvent, StageLoadEvent, StageMeasureEvent, StagePointerEvent,
   StageRequestEvent, StageResizeEvent, StageWheelEvent } from "./events.js";
 import type { Dimension, FlexContainerProps, FlexItemProps, LayoutBox } from "./layout.js";
@@ -156,8 +156,12 @@ export interface MotionProps {
   transition?: Transition;
   /** Values the node starts from when it first appears. */
   initial?: AnimatedValues;
-  /** Values the node animates to after it is removed, before disappearing. */
-  exit?: AnimatedValues;
+  /**
+   * Values the node animates to after it is removed, before disappearing; with
+   * a `transition` of its own, it leaves on that instead of the node's, e.g.
+   * `{ opacity: 0, transition: tween(0.12) }`.
+   */
+  exit?: AnimatedValues & { transition?: Transition };
   /** Nodes sharing a layoutId hand over their on-screen state when one replaces the other. */
   layoutId?: string;
   /**
@@ -285,8 +289,20 @@ export interface WindowProps extends ShapeProps, MotionProps, ShaderProps, Eleme
   window: number;
   /** Move natively with a "move" binding or the client's own title bar. */
   movable?: boolean;
-  /** Resize natively with a "resize" binding or the client's own edges. */
-  resizable?: boolean;
+  /**
+   * Resize natively with a "resize" binding, the client's own edges or the
+   * `resizeBorder`. With "request" the same resizes only ask: the window stays
+   * where it is declared, and onResizeStart, onResize and onResizeEnd carry the
+   * box the pointer asks for, for the world to lay out, e.g. as split ratios.
+   */
+  resizable?: boolean | "request";
+  /**
+   * Width of a band around the outside of the box, in the window's own units,
+   * where the pointer shows a resize cursor instead of reaching the client and
+   * a left press resizes the window by the edges under it, as Hyprland's
+   * `resize_on_border`. Only for a `resizable` window.
+   */
+  resizeBorder?: number;
   onDragStart?: (event: StageDragEvent) => void;
   onDrag?: (event: StageDragEvent) => void;
   onDragEnd?: (event: StageDragEvent) => void;
@@ -395,9 +411,18 @@ export interface ReserveProps {
 }
 
 export interface ShortcutProps {
-  /** For example "Super+Shift+Return". */
+  /**
+   * For example "Super+Shift+Return": modifiers, then the key's keysym name, matched
+   * with or without Shift applied, so "Super+Shift+minus" and "Super+Shift+Tab" bind as
+   * printed. Digits and "code:N" (xkb keycode N, as in Hyprland) bind by position.
+   */
   keys: string;
   repeat?: boolean;
+  /**
+   * It runs while the session is locked (`useSessionLock`), as no other shortcut does:
+   * e.g. the volume keys. Compositors without "session-lock" run it as any other.
+   */
+  whileLocked?: boolean;
   onPress?: () => void;
   onRelease?: () => void;
 }
@@ -559,15 +584,26 @@ function modifierList(value: string | string[]): string[] {
 const keyAliases: Record<string, string> = {
   enter: "Return", esc: "Escape", space: "space", pageup: "Prior", pagedown: "Next",
   plus: "plus", minus: "minus", comma: "comma", period: "period", slash: "slash",
+  del: "Delete", "-": "minus", "=": "equal", "`": "grave", ",": "comma", ".": "period", "/": "slash",
+  "\\": "backslash", "[": "bracketleft", "]": "bracketright", ";": "semicolon", "'": "apostrophe",
 };
 
 const shortcutKeys: Writer = (value: string, out) => {
   const parts = value.split("+").map((part) => part.trim()).filter(Boolean);
   const key = parts.pop();
   if (!key) throw new TypeError(`Shortcut ${JSON.stringify(value)} has no key`);
-  out.key = keyAliases[key.toLowerCase()] ?? key;
+  // "code:N" binds xkb keycode N wherever the layout puts it, as Hyprland's binds do.
+  out.key = /^code:\d+$/i.test(key) ? key.toLowerCase() : keyAliases[key.toLowerCase()] ?? key;
   out.modifiers = modifierList(parts);
 };
+
+/** A chord such as "Ctrl+Shift+Insert": its key, named as a `Shortcut`'s, and its modifiers. */
+export function parseChord(chord: string): { key: string; modifiers: Modifier[] } {
+  const parts = chord.split("+").map((part) => part.trim()).filter(Boolean);
+  const key = parts.pop();
+  if (!key) throw new TypeError(`Chord ${JSON.stringify(chord)} has no key`);
+  return { key: keyAliases[key.toLowerCase()] ?? key, modifiers: modifierList(parts) as Modifier[] };
+}
 
 const buttons: Record<string, number> = { left: 272, right: 273, middle: 274 };
 
@@ -690,7 +726,11 @@ const fields: Record<HostType, Record<string, Writer>> = {
     ...box, window: number("window"),
     fullscreen: flag("fullscreen"), maximized: flag("maximized"),
     tiled: flag("tiled"), focusable: flag("focusable"), interactive: flag("interactive"),
-    movable: flag("movable"), resizable: flag("resizable"), scrollAxis,
+    movable: flag("movable"), scrollAxis, resizeBorder: number("resizeBorder"),
+    resizable: (value: boolean | "request", out) => {
+      if (value === "request") out.resizeRequest = true;
+      else out.resizable = Boolean(value);
+    },
   },
   mirror: { ...box, window: number("window") },
   instances: {
@@ -714,7 +754,7 @@ const fields: Record<HostType, Record<string, Writer>> = {
   screen: { ...placement, output: text("output") },
   reserve: { output: text("output"), top: number("top"), right: number("right"),
              bottom: number("bottom"), left: number("left") },
-  shortcut: { keys: shortcutKeys, repeat: flag("repeat") },
+  shortcut: { keys: shortcutKeys, repeat: flag("repeat"), whileLocked: flag("whileLocked") },
   "pointer-binding": {
     button: (value: string | number, out) => {
       out.button = typeof value === "number" ? value : buttons[value] ?? 272;
@@ -1049,6 +1089,8 @@ export function normalizeProps(type: HostType, given: Props): Normalized {
       writeFields(type, { ...props[key] as Props }, values, animatedNames);
       const targets = wireShaderTargets(type, props[key] as Props);
       if (targets) values.shaders = targets;
+      const own = key === "exit" && (props.exit as { transition?: Transition }).transition;
+      if (own) values.transition = wireTransition(own);
       wire[key] = values;
     }
   }

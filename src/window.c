@@ -263,6 +263,10 @@ static void add_surface(struct wlr_surface *surface, int x, int y, void *data) {
 
 void window_surfaces(struct window *window, struct vec *out) {
     vec_clear(out);
+    /* Locked, with no director holding the lock to draw it, no client shows a pixel:
+     * whatever the last picture was, nothing a client draws comes through it. */
+    struct seat_state *seat = &window->server->seat_state;
+    if (seat->locked && !seat->lock_held) return;
     if (!window_presentable(window)) {
         VEC_FOR(&window->snapshot, struct surface_draw, draw)
             *(struct surface_draw *)vec_push(out) = *draw;
@@ -431,12 +435,15 @@ struct wlr_surface *window_surface_at(struct window *window, double x, double y,
 
 void window_set_outputs(struct window *window, uint32_t outputs) {
     if (!window->alive || window->outputs == outputs) return;
+    bool shown = window->outputs, showing = outputs;
     window->outputs = outputs;
     struct vec surfaces;
     vec_init(&surfaces, sizeof(struct surface_draw));
     if (window_presentable(window)) window_surfaces(window, &surfaces);
     sync_membership(window, &surfaces);
     vec_finish(&surfaces);
+    /* An idle inhibitor holds while its window shows. */
+    if (shown != showing) input_check_idle_inhibitors(window->server, NULL);
 }
 
 void windows_forget_output(struct server *server, struct output *output) {
@@ -448,6 +455,15 @@ void windows_forget_output(struct server *server, struct output *output) {
 }
 
 /* Metadata. */
+
+/* The process of WINDOW's client: an X11 window's own, as it says, for XWayland's. */
+static pid_t window_pid(const struct window *window) {
+    if (window->type == WINDOW_XWAYLAND) return window->xsurface ? window->xsurface->pid : 0;
+    pid_t pid = 0;
+    if (window->toplevel)
+        wl_client_get_credentials(window->toplevel->base->client->client, &pid, NULL, NULL);
+    return pid;
+}
 
 static void window_describe(struct window *window, struct json_writer *w) {
     double width, height;
@@ -477,6 +493,10 @@ static void window_describe(struct window *window, struct json_writer *w) {
     json_int(w, window->max_width);
     json_key(w, "max-height");
     json_int(w, window->max_height);
+    json_key(w, "pid");
+    json_int(w, window_pid(window));
+    json_key(w, "xwayland");
+    json_bool(w, window->type == WINDOW_XWAYLAND);
     json_object_end(w);
 }
 
@@ -654,8 +674,9 @@ void window_mapped(struct window *window) {
     window->mapped = true;
     windows_sync_fallback(server);
     window_configure(window);
-    /* A new window takes the keyboard, unless the director placed it unfocusable. */
-    if (window_focusable(window)) focus_window(server, window);
+    /* A new window takes the keyboard, unless the director placed it unfocusable, or the
+     * session is locked: what had it before the lock gets it back after. */
+    if (window_focusable(window) && !server->seat_state.locked) focus_window(server, window);
     scene_changed(server);
     window_report(window);
 }
@@ -741,7 +762,7 @@ void window_request(struct window *window, enum event_name event, bool value, ui
         /* The window's node may decide how to show it, e.g. on its workspace. */
         if (handled && event_begin(server, &message, node, EVENT_ACTIVATEREQUEST)) {
             event_end(server, &message);
-        } else if (window_focusable(window)) {
+        } else if (window_focusable(window) && !server->seat_state.locked) {
             focus_window(server, window);
         }
         return;

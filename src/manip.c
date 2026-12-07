@@ -8,6 +8,7 @@
  * should store so its next render declares them.
  */
 #include <math.h>
+#include <string.h>
 #include <wlr/types/wlr_cursor.h>
 
 #include "input.h"
@@ -29,12 +30,13 @@ static struct node *root_of(const struct node *node) {
     return (struct node *)node;
 }
 
-/* NODE's parent space to OUTPUT's logical pixels. */
+/* NODE's parent space to OUTPUT's logical pixels; with HEADING, with each ancestor where
+ * it is headed rather than where it shows. */
 static struct mat4 node_parent_matrix(struct server *server, struct output *output,
-                                      const struct node *node) {
-    struct mat4 matrix = root_of(node) == &server->scene.root
-                             ? mat4_from_mat3(camera_transform(output))
-                             : MAT4_IDENTITY;
+                                      const struct node *node, bool heading) {
+    struct mat4 matrix = root_of(node) != &server->scene.root ? MAT4_IDENTITY
+                         : heading ? mat4_from_mat3(camera_heading_transform(output))
+                                   : mat4_from_mat3(camera_transform(output));
     /* Ancestors below the root, outermost first. */
     const struct node *ancestors[256];
     int count = 0;
@@ -45,7 +47,12 @@ static struct mat4 node_parent_matrix(struct server *server, struct output *outp
         const struct node *ancestor = ancestors[count];
         double width, height;
         node_size(server, ancestor, &width, &height);
-        struct mat4 local = node_matrix(ancestor, width, height);
+        if (heading) {
+            width = node_target(ancestor, PROP_WIDTH, width);
+            height = node_target(ancestor, PROP_HEIGHT, height);
+        }
+        struct mat4 local = heading ? node_heading_matrix(ancestor, width, height)
+                                    : node_matrix(ancestor, width, height);
         /* A screen node restarts from output pixels, ignoring the camera. */
         matrix = ancestor->kind == KIND_SCREEN ? local : mat4_multiply(&matrix, &local);
     }
@@ -62,7 +69,7 @@ static void manipulation_point(struct server *server, const struct manipulation 
 /* Output-logical point (X, Y) on NODE's parent plane. */
 static void parent_point(struct server *server, struct output *output, const struct node *node,
                          double x, double y, double *px, double *py) {
-    struct mat4 parent = node_parent_matrix(server, output, node);
+    struct mat4 parent = node_parent_matrix(server, output, node, false);
     struct mat3 inverse;
     if (mat3_invert(mat4_plane(&parent), &inverse)) {
         mat3_apply(inverse, x, y, px, py);
@@ -106,20 +113,21 @@ static void release_velocity(const struct manipulation *manipulation, double *vx
 
 /* Events. */
 
-static void emit_box(struct server *server, struct node *node, enum event_name name, double x,
-                     double y, bool sized, double width, double height) {
+/* A resize of NODE by EDGES to (X, Y, WIDTH, HEIGHT), done or asked for. */
+static void emit_box(struct server *server, struct node *node, enum event_name name,
+                     uint32_t edges, double x, double y, double width, double height) {
     struct event event;
     if (!event_begin(server, &event, node, name)) return;
+    json_key(&event.writer, "edges");
+    json_int(&event.writer, edges);
     json_key(&event.writer, "x");
     json_number(&event.writer, x);
     json_key(&event.writer, "y");
     json_number(&event.writer, y);
-    if (sized) {
-        json_key(&event.writer, "width");
-        json_number(&event.writer, width);
-        json_key(&event.writer, "height");
-        json_number(&event.writer, height);
-    }
+    json_key(&event.writer, "width");
+    json_number(&event.writer, width);
+    json_key(&event.writer, "height");
+    json_number(&event.writer, height);
     event_end(server, &event);
 }
 
@@ -155,6 +163,23 @@ struct node *move_target(const struct node *node) {
         if (movable) return (struct node *)current;
     }
     return NULL;
+}
+
+bool node_heading_frame(struct server *server, struct output *output, const struct node *node,
+                        struct mat3 *to_output, double *width, double *height) {
+    for (const struct node *ancestor = node->parent; ancestor; ancestor = ancestor->parent) {
+        const char *name =
+            ancestor->kind == KIND_SCREEN ? node_string(ancestor, PROP_OUTPUT) : NULL;
+        if (name && strcmp(name, output_name(output))) return false;
+    }
+    node_size(server, node, width, height);
+    *width = node_target(node, PROP_WIDTH, *width);
+    *height = node_target(node, PROP_HEIGHT, *height);
+    struct mat4 parent = node_parent_matrix(server, output, node, true);
+    struct mat4 local = node_heading_matrix(node, *width, *height);
+    struct mat4 whole = mat4_multiply(&parent, &local);
+    *to_output = mat4_plane(&whole);
+    return true;
 }
 
 uint32_t resize_edges(double local_x, double local_y, double width, double height) {
@@ -198,10 +223,10 @@ struct manipulation *manipulation_begin_pan(struct server *server, struct output
     return manipulation;
 }
 
-/* Start a KIND manipulation of NODE anchored at the pointer; the director's values
- * for the keys it drives wait until it ends. */
+/* Start a KIND manipulation of NODE anchored at the pointer; with HOLD the director's
+ * values for the keys it drives wait until it ends. */
 static struct manipulation *begin_node(struct server *server, struct node *node,
-                                       enum manipulation_kind kind) {
+                                       enum manipulation_kind kind, bool hold) {
     struct output *output = pointer_output(server);
     if (!output) return NULL;
     struct manipulation *manipulation = create(kind, output);
@@ -212,14 +237,16 @@ static struct manipulation *begin_node(struct server *server, struct node *node,
     double x, y;
     manipulation_point(server, manipulation, &x, &y);
     parent_point(server, output, node, x, y, &manipulation->anchor_x, &manipulation->anchor_y);
-    node_hold(node, PROP_X);
-    node_hold(node, PROP_Y);
+    if (hold) {
+        node_hold(node, PROP_X);
+        node_hold(node, PROP_Y);
+    }
     install(server, manipulation, false);
     return manipulation;
 }
 
 struct manipulation *manipulation_begin_move(struct server *server, struct node *node) {
-    struct manipulation *manipulation = begin_node(server, node, MANIPULATION_MOVE);
+    struct manipulation *manipulation = begin_node(server, node, MANIPULATION_MOVE, true);
     if (manipulation)
         emit_move(server, node, EVENT_DRAGSTART, manipulation->origin_x, manipulation->origin_y,
                   manipulation);
@@ -227,32 +254,40 @@ struct manipulation *manipulation_begin_move(struct server *server, struct node 
 }
 
 struct manipulation *manipulation_begin_resize(struct server *server, struct node *node,
-                                               struct window *window, uint32_t edges) {
+                                               struct window *window, uint32_t edges,
+                                               bool request) {
     if (!window) return NULL;
-    struct manipulation *manipulation = begin_node(server, node, MANIPULATION_RESIZE);
+    struct manipulation *manipulation = begin_node(server, node, MANIPULATION_RESIZE, !request);
     if (!manipulation) return NULL;
     double width, height;
     node_size(server, node, &width, &height);
-    node_hold(node, PROP_WIDTH);
-    node_hold(node, PROP_HEIGHT);
+    if (!request) {
+        node_hold(node, PROP_WIDTH);
+        node_hold(node, PROP_HEIGHT);
+    }
     window_ref(window);
     manipulation->window = window;
     manipulation->edges = edges;
+    manipulation->request = request;
     manipulation->origin_width = width;
     manipulation->origin_height = height;
     /* Edges follow the pointer along the node's own axes, however it is turned: points
      * are taken onto its plane as it was at the start. */
     manipulation->frame = node_matrix(node, width, height);
-    struct mat4 parent = node_parent_matrix(server, manipulation->output, node);
+    struct mat4 parent = node_parent_matrix(server, manipulation->output, node, false);
     struct mat4 whole = mat4_multiply(&parent, &manipulation->frame);
     if (!mat3_invert(mat4_plane(&whole), &manipulation->to_local))
         manipulation->to_local = MAT3_IDENTITY;
     double x, y;
     manipulation_point(server, manipulation, &x, &y);
     mat3_apply(manipulation->to_local, x, y, &manipulation->anchor_x, &manipulation->anchor_y);
+    manipulation->box[0] = manipulation->origin_x;
+    manipulation->box[1] = manipulation->origin_y;
+    manipulation->box[2] = width;
+    manipulation->box[3] = height;
     window_set_resizing(window, true);
-    emit_box(server, node, EVENT_RESIZESTART, manipulation->origin_x, manipulation->origin_y, true,
-             width, height);
+    emit_box(server, node, EVENT_RESIZESTART, edges, manipulation->origin_x,
+             manipulation->origin_y, width, height);
     return manipulation;
 }
 
@@ -311,14 +346,20 @@ static void update_node(struct server *server, struct manipulation *manipulation
         node_jump(scene, node, PROP_Y, y);
         emit_move(server, node, EVENT_DRAG, x, y, manipulation);
     } else {
-        double box[4];
+        double *box = manipulation->box;
         resized_box(manipulation, node, screen_x, screen_y, box);
+        /* Asked for, the box is the director's to lay out: it only hears of it. */
+        if (manipulation->request) {
+            emit_box(server, node, EVENT_RESIZE, manipulation->edges, box[0], box[1], box[2],
+                     box[3]);
+            return;
+        }
         node_jump(scene, node, PROP_X, box[0]);
         node_jump(scene, node, PROP_Y, box[1]);
         node_jump(scene, node, PROP_WIDTH, box[2]);
         node_jump(scene, node, PROP_HEIGHT, box[3]);
         window_configure(manipulation->window);
-        emit_box(server, node, EVENT_RESIZE, box[0], box[1], true, box[2], box[3]);
+        emit_box(server, node, EVENT_RESIZE, manipulation->edges, box[0], box[1], box[2], box[3]);
     }
 }
 
@@ -329,6 +370,7 @@ void manipulation_update(struct server *server) {
         update_pan(server, manipulation);
     } else {
         update_node(server, manipulation);
+        if (manipulation->request) return;
     }
     scene_changed(server);
 }
@@ -344,6 +386,12 @@ void manipulation_end(struct server *server) {
         release_velocity(manipulation, &vx, &vy);
         if (vx || vy) camera_fling(manipulation->output, vx, vy, server_time(server));
         cameras_report(server);
+    } else if (manipulation->request) {
+        window_set_resizing(manipulation->window, false);
+        const double *box = manipulation->box;
+        if (node->state == NODE_LIVE)
+            emit_box(server, node, EVENT_RESIZEEND, manipulation->edges, box[0], box[1], box[2],
+                     box[3]);
     } else {
         node_release(node, PROP_X);
         node_release(node, PROP_Y);
@@ -358,7 +406,7 @@ void manipulation_end(struct server *server) {
             } else {
                 double width, height;
                 node_size(server, node, &width, &height);
-                emit_box(server, node, EVENT_RESIZEEND, x, y, true, width, height);
+                emit_box(server, node, EVENT_RESIZEEND, manipulation->edges, x, y, width, height);
             }
         }
     }

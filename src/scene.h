@@ -125,6 +125,8 @@ struct node {
     uint64_t revision;
     /* Something of it animates; SETTLING, something that ends rather than loops. */
     bool active, settling;
+    /* In its scene's FRESH: changed since the last frame sampled the scene. */
+    bool fresh;
 
     /* Derived per kind by the compositor: a text layout, an image. */
     void *cache;
@@ -140,6 +142,13 @@ struct scene {
     struct vec active;  /* struct node *: nodes with a moving channel or layer */
     struct vec exiting; /* struct node * */
     struct vec created, removed;
+    /* The moment of motion it last showed (scene_advance's TIME), which changes made since
+     * start from: a start still there when a frame next samples it is that frame's to set. */
+    double shown_at;
+    /* struct node *: nodes moving or keeping a clock that changed since then. */
+    struct vec fresh;
+    /* struct begun: nodes whose starts frames set, while the frame may yet show late. */
+    struct vec begun;
     /*
      * The value KEY shows before it is first declared, e.g. a window's natural
      * width before it is constrained; false when there is none.
@@ -171,8 +180,18 @@ bool scene_remove(struct scene *scene, int64_t parent, int64_t id, struct protoc
 void scene_clear(struct scene *scene);
 /* Hand motion over between same-identity nodes, then retire removed nodes. */
 void scene_finish_commit(struct scene *scene, double time);
-/* Sample every moving channel at TIME. */
-void scene_advance(struct scene *scene, double time);
+/*
+ * Sample every moving channel at TIME, the moment the frame sampling it shows. Motion
+ * started since the last sample (at shown_at, as commits start it) starts at BEGIN instead,
+ * the moment of the frame shown before this one: its first frame shows it a frame along.
+ * Returns BEGIN when such motion began, else 0.
+ */
+double scene_advance(struct scene *scene, double time, double begin);
+/* Motion that began at AT (scene_advance's BEGIN) starts BY seconds later: the frame that
+ * first showed it was shown late, or not at all. */
+void scene_delay_starts(struct scene *scene, double at, double by);
+/* Motion that began at AT starts with the next frame instead: the frame was not shown. */
+void scene_restart_starts(struct scene *scene, double at);
 /* True while a motion that will finish runs, as opposed to an endless loop. */
 bool scene_settling(const struct scene *scene);
 

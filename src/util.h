@@ -33,6 +33,14 @@ static inline int64_t now_nanoseconds(void) {
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+/* PROSCENIUM_TRACE_ANIM=1, for measuring: logs when input, commits and frames happen, and
+ * what each frame samples of the tweens it shows. */
+static inline bool trace_motion(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("PROSCENIUM_TRACE_ANIM") && *getenv("PROSCENIUM_TRACE_ANIM") == '1';
+    return on;
+}
+
 /* Allocation that cannot fail: a compositor out of memory has no way forward. */
 void *xmalloc(size_t size);
 void *xcalloc(size_t count, size_t size);

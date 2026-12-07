@@ -279,6 +279,16 @@ export interface ImageProps extends ShapeProps, MotionProps, PointerHandlers, Dr
   src: string;
   /** How the image fills the box; "fill" stretches it. */
   fit?: "fill" | "contain" | "cover";
+  /**
+   * Keep the picture decoded and on the GPU while this node is mounted, drawn or not
+   * (hidden, at opacity 0, culled), so showing it later costs nothing and never flashes:
+   * a picture otherwise goes 30 s after it was last drawn. It is loaded as soon as the
+   * node mounts, a vector one at its box's size (width or height) on the densest output.
+   * Each costs width × height × 4 bytes of GPU memory (a 48 px icon at scale 2: 64 KiB;
+   * a 1024 px photo: 4 MiB), 256 MiB in all at most. Compositors without "image-preload"
+   * ignore it. `<Preload>` keeps pictures not shown anywhere.
+   */
+  preload?: boolean;
   onLoad?: (event: StageLoadEvent) => void;
   /** The image did not load, or a shader of the node failed to build. */
   onError?: (event: StageErrorEvent) => void;
@@ -303,6 +313,14 @@ export interface WindowProps extends ShapeProps, MotionProps, ShaderProps, Eleme
    * `resize_on_border`. Only for a `resizable` window.
    */
   resizeBorder?: number;
+  /**
+   * Scroll factors of this window, replacing InputSettings' for its touchpad scrolling and
+   * for its mouse wheel's, as Hyprland's `scroll_touchpad` and `scroll_mouse` window rules
+   * (Omarchy: 1.5 for terminals, 0.2 for Ghostty). Compositors without "scroll-settings"
+   * ignore them.
+   */
+  scrollTouchpad?: number;
+  scrollMouse?: number;
   onDragStart?: (event: StageDragEvent) => void;
   onDrag?: (event: StageDragEvent) => void;
   onDragEnd?: (event: StageDragEvent) => void;
@@ -602,7 +620,9 @@ export function parseChord(chord: string): { key: string; modifiers: Modifier[] 
   const parts = chord.split("+").map((part) => part.trim()).filter(Boolean);
   const key = parts.pop();
   if (!key) throw new TypeError(`Chord ${JSON.stringify(chord)} has no key`);
-  return { key: keyAliases[key.toLowerCase()] ?? key, modifiers: modifierList(parts) as Modifier[] };
+  // A letter names its key, as in "Ctrl+V": Shift comes with it only when named.
+  const named = /^[a-z]$/i.test(key) ? key.toLowerCase() : keyAliases[key.toLowerCase()] ?? key;
+  return { key: named, modifiers: modifierList(parts) as Modifier[] };
 }
 
 const buttons: Record<string, number> = { left: 272, right: 273, middle: 274 };
@@ -714,7 +734,7 @@ const fields: Record<HostType, Record<string, Writer>> = {
   },
   image: {
     ...box, fit: text("fit"), draggable: flag("draggable"), interactive: flag("interactive"),
-    cursor,
+    cursor, preload: flag("preload"),
     src: (value: string, out) => { out.src = resolveAsset(value); },
   },
   web: {
@@ -727,6 +747,7 @@ const fields: Record<HostType, Record<string, Writer>> = {
     fullscreen: flag("fullscreen"), maximized: flag("maximized"),
     tiled: flag("tiled"), focusable: flag("focusable"), interactive: flag("interactive"),
     movable: flag("movable"), scrollAxis, resizeBorder: number("resizeBorder"),
+    scrollTouchpad: number("scrollTouchpad"), scrollMouse: number("scrollMouse"),
     resizable: (value: boolean | "request", out) => {
       if (value === "request") out.resizeRequest = true;
       else out.resizable = Boolean(value);

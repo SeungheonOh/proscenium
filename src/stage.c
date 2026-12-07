@@ -109,7 +109,7 @@ void shader_report_error(struct server *server, struct node *node, const struct 
  * scene presents them, so a missing or crashed director never hides them. A locked
  * session shows none: they would lie over the lock. */
 void windows_sync_fallback(struct server *server) {
-    double time = server_time(server);
+    double time = server->fallback.shown_at;
     int index = 0;
     bool changed = false;
     bool locked = server->seat_state.locked;
@@ -178,8 +178,12 @@ static void index_node(struct node *node, void *data) {
     case KIND_POINTER_BINDING:
     case KIND_WHEEL_BINDING:
     case KIND_GESTURE_BINDING: list = &server->bindings; break;
-    case KIND_TEXT:
-    case KIND_IMAGE: content_refresh_node(server, node); return;
+    case KIND_TEXT: content_refresh_node(server, node); return;
+    case KIND_IMAGE:
+        content_refresh_node(server, node);
+        if (!node_bool(node, PROP_PRELOAD)) return;
+        list = &server->preloads;
+        break;
     case KIND_WEB: list = &walk->webs; break;
     default: return;
     }
@@ -214,6 +218,7 @@ void stage_reindex(struct server *server) {
     }
     clear_list(&server->cameras);
     clear_list(&server->reserves);
+    clear_list(&server->preloads);
     clear_list(&server->shortcuts);
     clear_list(&server->bindings);
     struct index_walk walk = {.server = server};
@@ -242,8 +247,9 @@ void stage_reindex(struct server *server) {
 
 void director_detached(struct server *server, bool was_active) {
     input_release_director(server);
-    /* Outputs a director powered off and that it would have woken come on at any input. */
-    server->wake_on_input = true;
+    /* Outputs it powered off for itself to wake come on at any input, with no one to wake them. */
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) output->wake_on_input = true;
     remote_identity(server, NULL, NULL);
     if (was_active) {
         windows_sync_fallback(server);
@@ -303,11 +309,26 @@ double server_time(struct server *server) {
     return fmax(now_seconds(), server->advanced_at);
 }
 
+double server_commit_time(struct server *server) {
+    return server->scene.shown_at;
+}
+
+void server_delay_starts(struct server *server, double at, double by) {
+    scene_delay_starts(&server->scene, at, by);
+    scene_delay_starts(&server->fallback, at, by);
+}
+
+void server_restart_starts(struct server *server, double at) {
+    scene_restart_starts(&server->scene, at);
+    scene_restart_starts(&server->fallback, at);
+}
+
 /* Sample motion at TIME and keep frames coming while anything moves. Finite motion
  * may bring anything into view, so it keeps every output up; a moving camera wakes
  * only its output, and endless loops and shader clocks only the outputs showing them. */
-void server_advance(struct server *server, double time) {
+double server_advance(struct server *server, double time, double refresh) {
     struct output *output;
+    double began = 0;
     if (time > server->advanced_at) {
         bool moved = settling(server);
         wl_list_for_each(output, &server->outputs, link) {
@@ -316,15 +337,16 @@ void server_advance(struct server *server, double time) {
         /* Whatever moved until now has new values, including the step that ends it. */
         if (moved) invalidate_displays(server);
         server->advanced_at = time;
-        scene_advance(&server->scene, time);
-        scene_advance(&server->fallback, time);
+        began = fmax(scene_advance(&server->scene, time, time - refresh),
+                     scene_advance(&server->fallback, time, time - refresh));
         wl_list_for_each(output, &server->outputs, link) camera_sample(output, time);
     }
     if (settling(server)) {
         request_frames(server);
-        return;
+        return began;
     }
     wl_list_for_each(output, &server->outputs, link) {
         if (camera_moving(output) || display_animating(output)) output_request_frame(output);
     }
+    return began;
 }

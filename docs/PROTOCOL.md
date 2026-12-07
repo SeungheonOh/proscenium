@@ -161,14 +161,14 @@ and the runtime then shuts down.
 | `camera` | `output`: name or `null` (every output); optional `x`, `y`, `zoom` (> 0), `rotation` (radians); optional `transition` ([motion](#motions)) | Moves cameras even to where they already are; reports come back as `camera`. |
 | `set-clipboard` | `text`, or `mime` and `path` | Takes ownership of the first seat's clipboard with the text, or with the data of the file at `path` (in `$XDG_RUNTIME_DIR`, at most 64 MiB) offered as `mime`, e.g. `image/png`. The compositor reads the file and deletes it. |
 | `warp-pointer` | `output`, `x`, `y`, or `window` | Moves the pointer to (`x`, `y`) in the output's logical pixels, or to the middle of the box the window's node is headed for (on the pointer's output first; nothing when the pointer is inside that box already, or the middle lies on no output). What it is over now is entered, left and hovered as after motion, `pointerenter`/`pointerleave` carrying `"warped": true`, but hears no `pointermove`; a capture or native manipulation under way follows it as motion. |
-| `set-input` | any of `repeat-rate` (0–1000 a second), `repeat-delay` (0–10000 ms), `hide-cursor-on-key`, `natural-scroll`, `scroll-factor` (0.01–100), `tap-to-click`, `clickfinger`, `numlock` | Input settings, for devices there are and to come; fields left out keep their values. Defaults: 33, 500, `false`, `true`, 1, `true`, `false`, `false`. `numlock` turns Num Lock on as it becomes `true`. The settings return to the defaults (but `numlock`) when the director disconnects. |
+| `set-input` | any of `repeat-rate` (0–1000 a second), `repeat-delay` (0–10000 ms), `hide-cursor-on-key`, `natural-scroll`, `scroll-factor` (0.01–100), `tap-to-click`, `clickfinger`, `numlock`, `touchpad`, `mouse` | Input settings, for devices there are and to come; fields left out keep their values. Defaults: 33, 500, `false`, `true`, 1, `true`, `false`, `false`. `natural-scroll` and `scroll-factor` are the touchpad's; `touchpad` and `mouse` (`scroll-settings`), objects of `natural-scroll` and `scroll-factor`, set touchpads' and every other pointer's apart (mice default to `false` and 1). As in Hyprland, scrolling by fingers is a touchpad's and the rest a mouse's; a factor scales the distance and the notches in 120ths (`axis_value120`), and a window's `scrollTouchpad` or `scrollMouse` replaces it for scrolling that window gets. `numlock` turns Num Lock on as it becomes `true`. The settings return to the defaults (but `numlock`) when the director disconnects. |
 | `idle-watch` | `seconds`: up to 8 positive numbers | Thresholds of seconds without input to send `idle` for; replaces the list before, keeping the state of thresholds in both. Cleared when the director disconnects. |
 | `inject` | `window`, `events` | Up to 512 pointer events straight to the window, as an agent sends them: `{"motion": [x, y]}` in the window's logical pixels from its top left, `{"button": code, "pressed": bool}`, `{"wheel": notches}`. The seat's pointer enters the window's surface under each point for them, wherever the window shows or not, and goes back to what the pointer is over after; a press focuses the window, and buttons left down are let go. The window then keeps getting frame callbacks for a moment, shown or not; empty `events` just does that. Refused while the pointer holds a button, a grab or a drag. |
 | `grab-keyboard` | `grab`: boolean | While `true`, keys no shortcut takes come to the director as `key` messages instead of reaching windows and pages, which lose keyboard focus meanwhile. A key goes where its press went until it is released. |
-| `session-lock` | `locked`: boolean | Locks the session (`session-lock` feature): no client hears input or keeps focus, bindings and all but `whileLocked` shortcuts stand down, and keys neither takes go to the keyboard grab or nowhere. It stays locked when the director goes. A director holds the lock once it sent `true`; only one holding it may send `false`, which unlocks. While the session is locked and the connected director does not hold the lock, its commits are set aside (it replays its scene when it locks) and no client's pixels are drawn. |
+| `session-lock` | `locked`: boolean | Locks the session (`session-lock` feature): no client hears input or keeps focus, bindings and all but `whileLocked` shortcuts stand down, and keys neither takes go to the keyboard grab or nowhere. It stays locked when the director goes. A director holds the lock once it sent `true`; only one holding it may send `false`, which unlocks. While the session is locked and the connected director does not hold the lock, its commits are set aside (it replays its scene when it locks) and no client's pixels are drawn; so are its `focus`, `close`, `crossfade`, `camera`, `warp-pointer` and `inject`, a `share-accept` cancels the share, a `capture` answers with an error, and its keyboard grab and input watch hear nothing until it locks. While held, an output that appears or changes place, size or scale draws no client until unlock, and a paint or effect whose shader fails is drawn opaque black. |
 | `send-keys` | `id`, `key` (keysym name), `modifiers` (list), optional `window` | Presses and releases the key for `window`, else the focused window (`send-keys` feature), wherever the keyboard is: the client sees exactly `modifiers` (plus Shift where the keysym needs it), nothing latched or locked, then the true state again; a window with the keyboard keeps it (a key it was told is held, the one sent, is released first, and its own release goes to no one), and one without gets it for that key alone, told of nothing held. Answered by `keys-sent`. Refused while locked. |
 | `idle-inhibit` | `inhibit`: boolean | While `true`, idling is inhibited as by a shown window's idle inhibitor (`idle-inhibit` feature): `idle` thresholds are not reached, and once the last inhibitor lets go, the director's or a window's, idle counts from then. Not reported in `idle-inhibited`, which tells of windows. A director that goes away lets go. |
-| `output-power` | `on`: boolean, optional `output` (a name; `null` or missing for all), optional `wake-on-input` (boolean, default `true`) | Powers outputs off or on as DPMS does (`output-power` feature): disabled, with mode, place and size kept, drawing nothing; on, repainted whole. A commit that fails is tried again until it takes. With `wake-on-input`, a key press, pointer motion, button press, wheel, touch or gesture powers every output that is off on, and still goes where it would have; releases do not. A director that goes away leaves `wake-on-input` on. An output not known is ignored. |
+| `output-power` | `on`: boolean, optional `output` (a name; `null` or missing for all), optional `wake-on-input` (boolean, default `true`) | Powers outputs off or on as DPMS does (`output-power` feature): disabled, with mode, place and size kept, drawing nothing; on, repainted whole. A commit that fails is tried again until it takes. `wake-on-input` belongs to each output powered off: with it, a key press, pointer motion, button press, wheel, touch or gesture powers that output on, and still goes where it would have; releases do not. An output powered off by a client (wlr-output-power-management) wakes so too. A director that goes away leaves every output to wake at input. An output not known is ignored. |
 | `watch-input` | `watch`: boolean | While `true`, every key and button press, wheel motion and gesture start is also told to the director as an `input` message; each still reaches its target. |
 | `remote-identity` | `name`: string or `null`; optional `short-name`; optional `icons`: one or two paths | Names the [remote access](GUIDE.md#remote-access) viewer page: `name` (1 to 63 bytes on one line) is its title, its web manifest's name and the badge on its own cards, `short-name` (the same limits; `name` by default) goes under an installed app's icon, and `icons` are its favicon and app icons: square PNG files, 32 to 1024 pixels a side and at most 1 MiB each, the smaller served as `icon-192.png` and the larger as `icon-512.png`, one as both. The compositor reads the files once. A `null` name is "Proscenium Remote" with Proscenium's icons again, as is the director going away; a message that is refused changes nothing. Accepted and ignored without `--remote`. |
 | `share-accept` | `id`, then `window`, or `output` (default: the first) with optional `region {x, y, width, height}` in output-logical pixels | Starts a screen share. The client must have asked for that kind of source, and the region must lie within the output and be at least 8×8. |
@@ -277,9 +277,9 @@ other. The SDK's `<Rect>` and `<Box>` are sent as `group`.
 | --- | --- |
 | `group` | transform, box, `clip`, `draggable`, `interactive`, `cursor` |
 | `text` | transform, `width`, `text`, `markup`, `font`, `fontSize`, `fontWeight`, `italic`, `color`, `align`, `lineHeight`, `maxLines`, `draggable`, `interactive`, `cursor` |
-| `image` | transform, box, `src`, `fit`, `draggable`, `interactive`, `cursor` |
+| `image` | transform, box, `src`, `fit`, `draggable`, `interactive`, `cursor`, `preload` |
 | `web` | transform, box, `src`, `data`, `revision`, `focusable`, `interactive`, `autoFocus`, `frameTag`, `cursor` |
-| `window` | transform, box, `window`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`, `movable`, `resizable`, `resizeRequest`, `resizeBorder` |
+| `window` | transform, box, `window`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`, `movable`, `resizable`, `resizeRequest`, `resizeBorder`, `scrollTouchpad`, `scrollMouse` |
 | `mirror` | transform, box, `window` |
 | `background` | `x`, `y`, `transform`, `opacity`, `visible`, `backface`, `pan`, `cursor` |
 | `camera` | `output`, `x`, `y`, `zoom`, `rotation`, `minZoom`, `maxZoom` |
@@ -432,6 +432,7 @@ declare targets for cameras the compositor owns.
 | `fullscreen`, `maximized`, `tiled`, `movable`, `resizable` | boolean | false | |
 | `resizeRequest` (window) | boolean: native resizes of the window become `resize*` events only, and move nothing | false | |
 | `resizeBorder` (window) | number: the width, in the window's units, of the band around its box that resizes it on a left press | 0 | |
+| `scrollTouchpad`, `scrollMouse` (window) | positive number: the factor scrolling by fingers, or by anything else, that the window gets is scaled by, in place of `set-input`'s (`scroll-settings`), as Hyprland's `scroll_touchpad` and `scroll_mouse` window rules | — | |
 | `focusable`, `interactive` | boolean | true | |
 | `text`, `font` | string | — | |
 | `markup`, `italic` | boolean | false | |
@@ -441,6 +442,7 @@ declare targets for cameras the compositor owns.
 | `maxLines` | id | unlimited | |
 | `src` | string (absolute path, page bundle or URL) | — | |
 | `fit` | choice: `fill`, `contain`, `cover` | `fill` | |
+| `preload` (image) | boolean: keep the picture decoded and uploaded while the node lives, drawn or not (`image-preload`). It loads as the node is created, a vector picture at the node's `width` or `height` times the densest output's scale; kept textures count against 256 MiB, past which they go once unused 30 s as other pictures do | `false` | |
 | `data` | string (JSON text given to a page as its props) | — | |
 | `revision` | number (a change reloads a page) | — | |
 | `autoFocus` | boolean | false | |
@@ -501,6 +503,19 @@ A motion is one of:
 | `curve` | Like `tween`, but its progress follows `points` (2 to 1024 numbers), sampled evenly over `duration` and joined linearly; progress may leave 0..1 in between. |
 | any | `delay` is at least 0. |
 
+**When motion starts.** Motion a commit starts (transitions, tracks, shader
+uniforms and clocks) is timed by the frames that show it, not by when the
+commit arrived or how long it took to apply: it starts at the moment the frame
+before its first frame showed, from the value and velocity that frame showed,
+so its first frame shows it one refresh along and an interrupted motion carries
+on unbroken. Frames sample motion at the moment they are presented (the vblank
+they make, on a display that reports vblanks). A first frame that goes out late
+(new text, a shader built, a texture uploaded) or not at all moves the start as
+much later, so the motion is never shown already partly done and takes its full
+duration on screen. All outputs share one clock: the first frame on any output
+starts the motion. `PROSCENIUM_TRACE_ANIM=1` logs, per frame, what it sampled,
+how long it took and when it was presented.
+
 Omitted fields take the defaults shown above. The SDK's
 `spring({duration, bounce})` converts to stiffness and damping before sending.
 `tween(…, {repeat: Infinity})` becomes `"forever"`, and a `tween` with an
@@ -516,7 +531,7 @@ most 512).
 
 | Field | Rules |
 | --- | --- |
-| `id` | String or integer. A track whose id the node already had keeps its start time, so it runs on, or stays finished; others start at the commit. |
+| `id` | String or integer. A track whose id the node already had keeps its start time, so it runs on, or stays finished; others start with the frames showing the commit (see [Motions](#motions)). |
 | `property` | An animated property of the node's type, or `shaders.<use id>.<uniform>`. |
 | `keyframes` | 2 to 1024 values of that property, all of one size; for a uniform, a number or 1, 2 or 4 numbers each. A track whose size is not its uniform's, or naming no use of the node, changes nothing. |
 | `offsets` | Optional: as many numbers, rising from 0 to 1; even spacing by default. |
@@ -650,12 +665,15 @@ A compositor without the list has none of them. So far:
 | `send-keys` | The `send-keys` message and its answer, `keys-sent` |
 | `idle-inhibit` | The `idle-inhibit` message |
 | `output-power` | The `output-power` message, and `power` in outputs |
+| `image-preload` | Image prop `preload` |
+| `scroll-settings` | `touchpad` and `mouse` in `set-input`; window props `scrollTouchpad` and `scrollMouse` |
 
 The SDK leaves out what the compositor connected to lacks, deciding as it
 writes each commit and replay, so a reconnect to another compositor is judged
 by its own welcome: props it would reject the op for are dropped (a
 `resizeRequest` window is then not resizable, a `whileLocked` shortcut runs as
-any other), `set-input`, `idle-watch`, window warps, `session-lock`,
+any other, `preload` keeps nothing, windows scroll by the world's factors), `set-input`'s
+`touchpad` and `mouse` are left out, `set-input`, `idle-watch`, window warps, `session-lock`,
 `idle-inhibit` and `output-power` are not sent, `sendKeys` answers `false` at
 once, `setOutputPower` returns `false`, and outputs report `power` true. Unknown shortcut keys are no error, they only never
 match.

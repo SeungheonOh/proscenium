@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <wlr/util/log.h>
 
 static const struct prop_value NO_VALUE;
 
@@ -404,6 +405,12 @@ void node_release(struct node *node, enum prop_key key) {
 
 /* Scene bookkeeping. */
 
+/* A node a frame started motion of at AT. */
+struct begun {
+    struct node *node;
+    double at;
+};
+
 void scene_init(struct scene *scene) {
     *scene = (struct scene){0};
     idmap_init(&scene->nodes);
@@ -414,10 +421,19 @@ void scene_init(struct scene *scene) {
     vec_init(&scene->exiting, sizeof(struct node *));
     vec_init(&scene->created, sizeof(struct node *));
     vec_init(&scene->removed, sizeof(struct node *));
+    vec_init(&scene->fresh, sizeof(struct node *));
+    vec_init(&scene->begun, sizeof(struct begun));
 }
 
 struct node *scene_node(struct scene *scene, int64_t id) {
     return id == 0 ? &scene->root : idmap_get(&scene->nodes, id);
+}
+
+/* Whether a shading of NODE has its clock running. */
+static bool node_clocked(const struct node *node) {
+    for (int p = 0; p < node->shading_count; p++)
+        if (node->shadings[p].running) return true;
+    return false;
 }
 
 static void track_activity(struct scene *scene, struct node *node) {
@@ -428,6 +444,12 @@ static void track_activity(struct scene *scene, struct node *node) {
     }
     node->active = moving;
     node->settling = moving && node_running(node, true);
+    /* What it started now the next frame starts (scene_advance). */
+    if ((moving || node_clocked(node)) && !node->fresh && node->state != NODE_DEAD) {
+        node->fresh = true;
+        node_ref(node);
+        *(struct node **)vec_push(&scene->fresh) = node;
+    }
 }
 
 static void detach(struct node *node) {
@@ -483,11 +505,14 @@ static void destroy_node(struct scene *scene, struct node *node) {
 
 void scene_finish(struct scene *scene) {
     while (scene->root.first_child) destroy_node(scene, scene->root.first_child);
-    struct vec *lists[] = {&scene->active, &scene->exiting, &scene->created, &scene->removed};
+    struct vec *lists[] = {&scene->active, &scene->exiting, &scene->created, &scene->removed,
+                           &scene->fresh};
     for (size_t i = 0; i < ARRAY_LENGTH(lists); i++) {
         VEC_FOR(lists[i], struct node *, node) node_unref(*node);
         vec_finish(lists[i]);
     }
+    VEC_FOR(&scene->begun, struct begun, begun) node_unref(begun->node);
+    vec_finish(&scene->begun);
     idmap_finish(&scene->nodes);
     layers_free(&scene->root.layers);
 }
@@ -1675,7 +1700,131 @@ static void sample_channel(struct channel *channel, double time, bool *moving, b
     if (!motion_loops(channel->motion)) *finite = true;
 }
 
-void scene_advance(struct scene *scene, double time) {
+/* PROSCENIUM_TRACE_ANIM: how far along what moves of NODE is at TIME, after sampling. */
+static void trace_motion_of(const struct node *node, double time) {
+    for (int key = 0; key < PROP_COUNT; key++) {
+        const struct channel *channel = node->channels[key].items;
+        if (!node->channels[key].count || !channel->motion) continue;
+        const struct motion *motion = channel->motion;
+        double elapsed = time - channel->start_time - motion->delay;
+        wlr_log(WLR_INFO,
+                "trace: sample node=%lld %s at=%.4f elapsed=%.1fms progress=%.3f value=%.2f "
+                "velocity=%.1f%s",
+                (long long)node->id, PROP_SPECS[key].name, time, elapsed * 1e3,
+                motion->kind == MOTION_TWEEN ? elapsed / motion->duration : -1, channel->value,
+                channel->velocity, motion->kind == MOTION_SPRING ? " spring" : "");
+    }
+    for (int p = 0; p < node->shading_count; p++) {
+        const struct channel *channel = node->shadings[p].channels;
+        if (!channel->motion) continue;
+        wlr_log(WLR_INFO, "trace: sample node=%lld uniform at=%.4f elapsed=%.1fms value=%.3f",
+                (long long)node->id, time, (time - channel->start_time) * 1e3, channel->value);
+    }
+}
+
+/* Move what of NODE starts at FROM, motion, keyframes and shader clocks, to start at TO;
+ * true when anything did. */
+static bool move_starts(struct node *node, double from, double to) {
+    bool moved = false;
+    for (int key = 0; key < PROP_COUNT; key++) {
+        struct prop_channels *channels = &node->channels[key];
+        for (int c = 0; c < channels->count; c++) {
+            struct channel *channel = &channels->items[c];
+            if (channel->motion && channel->start_time == from) {
+                channel->start_time = to;
+                moved = true;
+            }
+        }
+    }
+    for (int p = 0; p < node->shading_count; p++) {
+        struct shading *shading = &node->shadings[p];
+        for (int c = 0; c < shading->shader->component_count; c++) {
+            struct channel *channel = &shading->channels[c];
+            if (channel->motion && channel->start_time == from) {
+                channel->start_time = to;
+                moved = true;
+            }
+        }
+        if (shading->running && shading->since == from) {
+            shading->since = to;
+            moved = true;
+        }
+    }
+    VEC_FOR(&node->layers, struct layer, layer) {
+        if (!layer->done && layer->start == from) {
+            layer->start = to;
+            moved = true;
+        }
+    }
+    return moved;
+}
+
+void scene_delay_starts(struct scene *scene, double at, double by) {
+    for (size_t i = 0; i < scene->begun.length;) {
+        struct begun *begun = vec_at(&scene->begun, i);
+        if (begun->at != at) {
+            i++;
+            continue;
+        }
+        if (begun->node->state != NODE_DEAD) move_starts(begun->node, at, at + by);
+        node_unref(begun->node);
+        vec_remove(&scene->begun, i);
+    }
+}
+
+void scene_restart_starts(struct scene *scene, double at) {
+    for (size_t i = 0; i < scene->begun.length;) {
+        struct begun *begun = vec_at(&scene->begun, i);
+        if (begun->at != at) {
+            i++;
+            continue;
+        }
+        struct node *node = begun->node;
+        vec_remove(&scene->begun, i);
+        /* A node already fresh starts with the rest of it. */
+        if (node->state != NODE_DEAD && move_starts(node, at, scene->shown_at) &&
+            !node->fresh) {
+            node->fresh = true;
+            *(struct node **)vec_push(&scene->fresh) = node;
+        } else {
+            node_unref(node);
+        }
+    }
+}
+
+/* Start what changed since the last frame at BEGIN, a refresh before TIME: the moment the
+ * frame before showed, whose state it starts from. While frames follow each other that is
+ * the moment the scene last showed, exactly, so motion interrupted carries on as shown. */
+static double begin_fresh(struct scene *scene, double time, double begin) {
+    double began = 0;
+    if (begin - scene->shown_at < (time - begin) / 2) begin = scene->shown_at;
+    VEC_FOR(&scene->fresh, struct node *, slot) {
+        struct node *node = *slot;
+        node->fresh = false;
+        if (node->state != NODE_DEAD && move_starts(node, scene->shown_at, begin)) {
+            *(struct begun *)vec_push(&scene->begun) = (struct begun){node, begin};
+            began = begin;
+        } else {
+            node_unref(node);
+        }
+    }
+    vec_clear(&scene->fresh);
+    /* A frame is shown, or given up on, well within a second. */
+    for (size_t i = 0; i < scene->begun.length;) {
+        struct begun *begun = vec_at(&scene->begun, i);
+        if (begun->at >= time - 1) {
+            i++;
+            continue;
+        }
+        node_unref(begun->node);
+        vec_remove(&scene->begun, i);
+    }
+    scene->shown_at = time;
+    return began;
+}
+
+double scene_advance(struct scene *scene, double time, double begin) {
+    double began = begin_fresh(scene, time, begin);
     size_t kept = 0;
     for (size_t i = 0; i < scene->active.length; i++) {
         struct node *node = *(struct node **)vec_at(&scene->active, i);
@@ -1691,6 +1840,7 @@ void scene_advance(struct scene *scene, double time) {
                 for (int c = 0; c < shading->shader->component_count; c++)
                     sample_channel(&shading->channels[c], time, &moving, &finite);
             }
+            if (trace_motion()) trace_motion_of(node, time);
             prune_shadings(node);
             node->active = sample_layers(node, time, &finite) || moving;
             node->settling = finite;
@@ -1711,6 +1861,7 @@ void scene_advance(struct scene *scene, double time) {
         }
         i++;
     }
+    return began;
 }
 
 bool scene_settling(const struct scene *scene) {

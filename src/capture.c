@@ -115,6 +115,12 @@ static bool write_file(const char *path, const void *bytes, size_t length) {
 /* Write the source at full resolution to a private file and tell the director where;
  * the director owns the file from then on. */
 void capture_for_director(struct server *server, int64_t id, const struct capture_source *source) {
+    /* Locked, only the director holding the lock captures: one that has not locked yet would
+     * be shown the picture left behind. */
+    if (server->seat_state.locked && !server->seat_state.lock_held) {
+        send_captured(server, id, NULL, 0, 0, "The session is locked.");
+        return;
+    }
     struct protocol_error error = {0};
     int x, y, source_width, source_height;
     if (!capture_source_size(source, &x, &y, &source_width, &source_height, &error)) {

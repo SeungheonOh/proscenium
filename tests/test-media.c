@@ -365,8 +365,10 @@ static void test_text(struct media *media) {
     style.width = 0;
     media_text_layout_update(media, &layout, &style, 5);
     media_text_layout_size(&layout, &width, &height);
-    CHECK(width > 1000 && width == layout.metrics.width && height == line, "unwrapped size %g",
-          width);
+    /* One line, and far wider than the width it wrapped at into four or more: how much
+     * wider depends on the font. */
+    CHECK(width > 3 * 120 && width == layout.metrics.width && height == line,
+          "unwrapped size %g x %g, line %g", width, height, line);
     media_text_layout_finish(&layout);
 
     double start = now_seconds();

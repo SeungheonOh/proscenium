@@ -429,6 +429,7 @@ static bool server_start(struct server *server, const struct options *options) {
     vec_init(&server->bindings, sizeof(struct node *));
     vec_init(&server->shortcuts, sizeof(struct node *));
     vec_init(&server->reserves, sizeof(struct node *));
+    vec_init(&server->preloads, sizeof(struct node *));
     vec_init(&server->seat_state.history, sizeof(struct window *));
     scene_init(&server->scene);
     scene_init(&server->fallback);

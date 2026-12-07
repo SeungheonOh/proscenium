@@ -720,7 +720,7 @@ void window_destroyed(struct window *window) {
     if (window->fallback) {
         struct protocol_error ignored;
         scene_remove(&server->fallback, 0, window->fallback->id, &ignored);
-        scene_finish_commit(&server->fallback, server_time(server));
+        scene_finish_commit(&server->fallback, server->fallback.shown_at);
         window->fallback = NULL;
     }
     struct window *other;

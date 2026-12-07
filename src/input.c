@@ -88,6 +88,9 @@ struct input_settings {
     /* Touchpads. */
     bool natural_scroll, tap_to_click, clickfinger;
     double scroll_factor;
+    /* Mice, and every other pointer scrolling but by fingers. */
+    bool mouse_natural_scroll;
+    double mouse_scroll_factor;
     /* Keyboards start with Num Lock on. */
     bool numlock;
 };
@@ -98,6 +101,7 @@ static const struct input_settings DEFAULT_SETTINGS = {
     .natural_scroll = true,
     .tap_to_click = true,
     .scroll_factor = 1,
+    .mouse_scroll_factor = 1,
 };
 
 /* A threshold of time without input the director watches. */
@@ -143,6 +147,8 @@ struct key_names {
 
 struct input {
     struct server *server;
+    /* While a device's scroll is dispatched: the event as the device sent it. */
+    const struct wlr_pointer_axis_event *axis_raw;
     struct hit hovered;
     bool has_hovered;
     /* The pointer is on the resize border of the window it entered, at these edges. */
@@ -160,6 +166,8 @@ struct input {
     struct output *drag_output;
     /* The gesture under way went to the director, not to clients. */
     bool gesture_taken;
+    /* A gesture that went to a client, begun and not yet ended: 1 + its GESTURE_ kind. */
+    int client_gesture;
     double gesture_scale;
     struct manipulation *manipulation, *gesture_manipulation;
     /* The surface a client button was pressed on, which motion and releases go to
@@ -1076,12 +1084,15 @@ static void press_scene(struct server *server, uint32_t code) {
     }
     struct node *node = hit->node;
     struct manipulation *manipulation = NULL;
+    /* Locked, the camera stays where the lock's picture has it; and nothing of a picture no
+     * director holds the lock over moves. */
+    struct seat_state *state = &server->seat_state;
     if (node->kind == KIND_BACKGROUND) {
         double x, y;
         struct output *output = input_pointer_output(server, &x, &y);
-        if (node_bool(node, PROP_PAN) && output)
+        if (node_bool(node, PROP_PAN) && output && !state->locked)
             manipulation = manipulation_begin_pan(server, output);
-    } else {
+    } else if (!state->locked || state->lock_held) {
         struct node *target = move_target(node);
         if (target) manipulation = manipulation_begin_move(server, target);
     }
@@ -1164,6 +1175,16 @@ static void release(struct server *server, uint32_t code) {
     } else if (drag_active(server) || server->seat->pointer_state.focused_surface) {
         wlr_seat_pointer_notify_button(server->seat, time_msec(), code,
                                        WL_POINTER_BUTTON_STATE_RELEASED);
+    }
+    /* The seat counts a button down until it hears it let go, and passes a press of a button
+     * it counts down to no one: whatever became of the press (its window hidden, the session
+     * locked), the seat hears of the release. Locked, no client does. */
+    struct wlr_seat_pointer_state *seat = &server->seat->pointer_state;
+    for (size_t i = 0; i < seat->button_count; i++) {
+        if (seat->buttons[i].button != code) continue;
+        wlr_seat_pointer_notify_button(server->seat, time_msec(), code,
+                                       WL_POINTER_BUTTON_STATE_RELEASED);
+        break;
     }
     if (!in->button_count) revalidate_pointer(server);
 }
@@ -1271,6 +1292,13 @@ static void start_repeat(struct server *server, uint32_t keycode) {
     wl_event_source_timer_update(in->repeat_timer, MAX(1, in->settings.repeat_delay));
 }
 
+/* Whether the director hears what is typed: locked, only once it holds the lock, so a world
+ * come back to a locked session that grabs or watches before it locks hears no password
+ * typed at the picture left behind. Its grab stands, and serves from its lock on. */
+static bool lock_heard(struct server *server) {
+    return !server->seat_state.locked || server->seat_state.lock_held;
+}
+
 /* True when a shortcut, or the director holding the keyboard, took the key, or the lock
  * held it back. A key keeps going where its press went until it is released. */
 static bool take_key(struct server *server, uint32_t keycode, const xkb_keysym_t *syms, int count,
@@ -1319,7 +1347,7 @@ static bool take_key(struct server *server, uint32_t keycode, const xkb_keysym_t
     struct pressed_key *key = vec_push(&in->pressed);
     *key = (struct pressed_key){.keycode = keycode};
     if (!shortcut) {
-        if (!connected || !server->seat_state.keyboard_grabbed) {
+        if (!connected || !server->seat_state.keyboard_grabbed || !lock_heard(server)) {
             /* Locked, what neither a shortcut nor the lock's own grab takes goes nowhere. */
             key->held_back = locked;
             return locked;
@@ -1350,7 +1378,8 @@ static bool take_key(struct server *server, uint32_t keycode, const xkb_keysym_t
  * which go on to their targets as ever, e.g. to close an overlay at any input. */
 static void notify_watcher(struct server *server, const char *kind, const char *key,
                            int64_t button) {
-    if (!server->seat_state.input_watched || !link_connected(server)) return;
+    if (!server->seat_state.input_watched || !link_connected(server) || !lock_heard(server))
+        return;
     struct message message;
     message_begin(&message, "input");
     json_key(&message.writer, "kind");
@@ -1376,7 +1405,9 @@ void input_grab_keyboard(struct server *server, bool grab) {
 }
 
 void input_inject_text(struct server *server, const char *utf8, size_t length) {
-    if (!utf8 || !length || !server->seat_state.keyboard_grabbed || !link_connected(server)) return;
+    if (!utf8 || !length || !server->seat_state.keyboard_grabbed || !link_connected(server) ||
+        !lock_heard(server))
+        return;
     struct key_names names = {0};
     snprintf(names.name, sizeof names.name, "Unicode");
     size_t copy = MIN(length, sizeof names.text - 1);
@@ -1534,14 +1565,34 @@ void input_set_locked(struct server *server, bool locked) {
                 (slot->is_client || slot->hit.window || slot->hit.page))
                 cancel_slot_for_pinch(server, slot, time_msec());
         }
+        /* A drag is cancelled, not dropped where the pointer happens to be. */
+        if (drag_active(server)) wlr_seat_pointer_end_grab(server->seat);
+        /* A button held on a client is let go for it now, while it still has the pointer:
+         * its release later reaches no one, and the seat must not count it down. */
         for (int i = 0; i < in->button_count;) {
-            if (in->buttons[i].kind == BUTTON_CLIENT) {
-                clear_hit(&in->buttons[i].hit);
-                in->buttons[i] = in->buttons[--in->button_count];
-            } else {
+            struct button *button = &in->buttons[i];
+            if (button->kind != BUTTON_CLIENT) {
                 i++;
+                continue;
             }
+            bool live = button->hit.page ||
+                        (button->hit.window && window_presentable(button->hit.window));
+            if (live)
+                deliver_button(server, current_grab(server, &button->hit), button->code, false,
+                               true);
+            clear_hit(&button->hit);
+            *button = in->buttons[--in->button_count];
         }
+        /* A gesture a client follows ends for it, cancelled. */
+        uint32_t now = time_msec();
+        struct wlr_pointer_gestures_v1 *gestures = server->pointer_gestures;
+        if (in->client_gesture == 1 + GESTURE_SWIPE)
+            wlr_pointer_gestures_v1_send_swipe_end(gestures, server->seat, now, true);
+        else if (in->client_gesture == 1 + GESTURE_PINCH)
+            wlr_pointer_gestures_v1_send_pinch_end(gestures, server->seat, now, true);
+        else if (in->client_gesture == 1 + GESTURE_HOLD)
+            wlr_pointer_gestures_v1_send_hold_end(gestures, server->seat, now, true);
+        in->client_gesture = 0;
         in->grab_surface = NULL;
         state->locked = true;
         set_hovered(server, NULL);
@@ -1554,6 +1605,7 @@ void input_set_locked(struct server *server, bool locked) {
         if (seat->touch_state.grab == &in->lock_touch) wlr_seat_touch_end_grab(seat);
     }
     wlr_log(WLR_INFO, "session %s", locked ? "locked" : "unlocked");
+    input_check_idle_inhibitors(server, NULL);
     /* The keyboard leaves clients and pages, or goes back to them; so does the pointer. */
     keyboard_sync_focus(server);
     double x, y;
@@ -1611,6 +1663,8 @@ bool input_send_keys(struct server *server, struct window *window, const char *k
     if (keysym == XKB_KEY_NoSymbol)
         keysym = xkb_keysym_from_name(key, XKB_KEYSYM_CASE_INSENSITIVE);
     if (keysym == XKB_KEY_NoSymbol) return protocol_fail(error, "Unknown key %s.", key);
+    /* A letter names its key, as in "Ctrl+V": Shift comes with it only when named. */
+    if (key[0] && !key[1]) keysym = xkb_keysym_to_lower(keysym);
     /* The keymap the client has is the seat keyboard's: the key is found in its active layout,
      * else its first. */
     xkb_layout_index_t layout = keyboard->modifiers.group;
@@ -1788,10 +1842,14 @@ void input_check_idle_inhibitors(struct server *server, struct wlr_idle_inhibito
     bool inhibited = false;
     struct wlr_idle_inhibitor_v1 *inhibitor;
     wl_list_for_each(inhibitor, &server->idle_inhibit->inhibitors, link) {
-        if (inhibitor == leaving || !inhibitor->surface->mapped) continue;
-        /* A window's surface inhibits while an output shows the window. */
+        /* Locked, no window shows, and none keeps the session from idling (the screen off,
+         * say), as in Sway. */
+        if (inhibitor == leaving || !inhibitor->surface->mapped || server->seat_state.locked)
+            continue;
+        /* A window's surface inhibits while an output shows the window; any other (a
+         * cursor's, a drag icon's) never does. */
         struct wlr_surface *root = wlr_surface_get_root_surface(inhibitor->surface);
-        bool shown = true;
+        bool shown = false;
         struct window *window;
         wl_list_for_each(window, &server->windows, link) {
             if (window->surface == root) shown = window_presentable(window) && window->outputs;
@@ -1879,6 +1937,16 @@ static bool setting_number(const struct json_value *message, const char *name, d
     return true;
 }
 
+/* NAME, an object of `natural-scroll` and `scroll-factor` for a class of pointers. */
+static bool scroll_settings(const struct json_value *message, const char *name, bool *natural,
+                            double *factor, struct protocol_error *error) {
+    const struct json_value *object = json_given(message, name);
+    if (!object) return true;
+    if (object->type != JSON_OBJECT) return protocol_fail(error, "%s requires an object.", name);
+    return setting_bool(object, "natural-scroll", natural, error) &&
+           setting_number(object, "scroll-factor", 0.01, 100, factor, error);
+}
+
 static void lock_numlock(struct wlr_keyboard *keyboard);
 static void configure_pointer(const struct input_settings *settings,
                               struct wlr_input_device *device);
@@ -1896,7 +1964,11 @@ bool input_configure(struct server *server, const struct json_value *message,
         !setting_bool(message, "natural-scroll", &settings.natural_scroll, error) ||
         !setting_bool(message, "tap-to-click", &settings.tap_to_click, error) ||
         !setting_bool(message, "clickfinger", &settings.clickfinger, error) ||
-        !setting_bool(message, "numlock", &settings.numlock, error))
+        !setting_bool(message, "numlock", &settings.numlock, error) ||
+        !scroll_settings(message, "touchpad", &settings.natural_scroll, &settings.scroll_factor,
+                         error) ||
+        !scroll_settings(message, "mouse", &settings.mouse_natural_scroll,
+                         &settings.mouse_scroll_factor, error))
         return false;
     settings.repeat_rate = (int)lround(rate);
     settings.repeat_delay = (int)lround(delay);
@@ -2009,6 +2081,9 @@ static void handle_key(struct wl_listener *listener, void *data) {
                                                                 layout, 0, &base);
         for (int i = 0; i < base_count && match_count < 16; i++) match[match_count++] = base[i];
     }
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: key %s %s at=%.4f (event %u ms)", names.name,
+                pressed ? "pressed" : "released", now_seconds(), event->time_msec);
     if (pressed) input_activity(server);
     else input_release_activity(server);
     if (pressed && switch_terminal(server, syms, count)) {
@@ -2183,10 +2258,15 @@ static void add_keyboard(struct server *server, struct wlr_input_device *device)
 }
 
 /* Touchpads start as GNOME sets them up, unless the world says otherwise: tap to click,
- * natural scrolling, and a pause while typing. */
+ * natural scrolling, and a pause while typing. Mice scroll as the world says, by default
+ * not naturally. */
 static void configure_pointer(const struct input_settings *settings,
                               struct wlr_input_device *device) {
     struct libinput_device *handle = wlr_libinput_get_device_handle(device);
+    if (libinput_device_config_tap_get_finger_count(handle) == 0 &&
+        libinput_device_config_scroll_has_natural_scroll(handle))
+        libinput_device_config_scroll_set_natural_scroll_enabled(handle,
+                                                                 settings->mouse_natural_scroll);
     if (libinput_device_config_tap_get_finger_count(handle) > 0) {
         libinput_device_config_tap_set_enabled(handle, settings->tap_to_click
                                                            ? LIBINPUT_CONFIG_TAP_ENABLED
@@ -2639,7 +2719,8 @@ static void axis_fields(struct json_writer *w, struct wlr_pointer_axis_event *ev
 }
 
 static void axis_action(struct server *server, int action, struct wlr_pointer_axis_event *event) {
-    if (event->delta == 0) return;
+    /* Locked, the camera stays where the lock's picture has it. */
+    if (event->delta == 0 || server->seat_state.locked) return;
     bool vertical = event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL;
     if (action == ACTION_ZOOM && vertical)
         wheel_zoom(server, event->delta, event->source == WL_POINTER_AXIS_SOURCE_WHEEL);
@@ -2678,6 +2759,23 @@ static bool is_remote_axis(const struct wlr_pointer_axis_event *event) {
     if (!event->pointer) return true;
     return event->pointer->impl && event->pointer->impl->name &&
            !strcmp(event->pointer->impl->name, "proscenium-remote-pointer");
+}
+
+/* Scroll EVENT FACTOR times as far, as Hyprland's factors do: its distance, and its notches
+ * in 120ths, which clients add up to whole notches. */
+static void scale_axis(struct wlr_pointer_axis_event *event, double factor) {
+    event->delta *= factor;
+    event->delta_discrete = (int32_t)lround(event->delta_discrete * factor);
+}
+
+/* The factor a window node replaces the world's with for EVENT's kind of scrolling, as
+ * Hyprland's scroll_touchpad and scroll_mouse window rules do; 0 for none. */
+static double window_scroll_factor(const struct node *node,
+                                   const struct wlr_pointer_axis_event *event) {
+    if (!node || node->kind != KIND_WINDOW) return 0;
+    enum prop_key key =
+        event->source == WL_POINTER_AXIS_SOURCE_FINGER ? PROP_SCROLL_TOUCHPAD : PROP_SCROLL_MOUSE;
+    return node->props[key].given ? node->props[key].number : 0;
 }
 
 static void dispatch_axis(struct server *server, struct wlr_pointer_axis_event *event) {
@@ -2723,6 +2821,13 @@ static void dispatch_axis(struct server *server, struct wlr_pointer_axis_event *
                 event->relative_direction == WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED);
         } else {
             ensure_pointer_enter(server, &copy, grab != NULL);
+            /* The window's own factor replaces the world's for a device's scrolling. */
+            double own = in->axis_raw ? window_scroll_factor(copy.node, event) : 0;
+            if (own > 0) {
+                event->delta = in->axis_raw->delta;
+                event->delta_discrete = in->axis_raw->delta_discrete;
+                scale_axis(event, own);
+            }
             double delta = event->delta;
             /* Remote continuous deltas are in logical px; X11 scrolls ~120px/notch while Wayland GTK/browsers scroll ~84px/15 units. */
             if (delta != 0 && event->delta_discrete == 0 &&
@@ -2752,11 +2857,18 @@ static void handle_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_axis);
     stop_touch_fling(input_of(server));
     input_activity(server);
-    struct wlr_pointer_axis_event event = *(struct wlr_pointer_axis_event *)data;
-    /* Touchpads scroll by the world's factor; wheels keep their notches. */
-    if (event.source == WL_POINTER_AXIS_SOURCE_FINGER && !is_remote_axis(&event))
-        event.delta *= input_of(server)->settings.scroll_factor;
+    const struct wlr_pointer_axis_event *raw = data;
+    struct wlr_pointer_axis_event event = *raw;
+    /* Touchpads and mice scroll by the world's factors; a remote viewer's come scaled. */
+    struct input *in = input_of(server);
+    if (!is_remote_axis(&event)) {
+        bool fingers = event.source == WL_POINTER_AXIS_SOURCE_FINGER;
+        in->axis_raw = raw;
+        scale_axis(&event, fingers ? in->settings.scroll_factor
+                                   : in->settings.mouse_scroll_factor);
+    }
     dispatch_axis(server, &event);
+    in->axis_raw = NULL;
 }
 
 static void handle_frame(struct wl_listener *listener, void *data) {
@@ -3569,9 +3681,10 @@ static void handle_swipe_begin(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, swipe_begin);
     input_activity(server);
     struct wlr_pointer_swipe_begin_event *event = data;
-    if (!gesture_begin(server, GESTURE_SWIPE, event->fingers))
-        wlr_pointer_gestures_v1_send_swipe_begin(server->pointer_gestures, server->seat,
-                                                 event->time_msec, event->fingers);
+    if (gesture_begin(server, GESTURE_SWIPE, event->fingers)) return;
+    input_of(server)->client_gesture = 1 + GESTURE_SWIPE;
+    wlr_pointer_gestures_v1_send_swipe_begin(server->pointer_gestures, server->seat,
+                                             event->time_msec, event->fingers);
 }
 
 static void handle_swipe_update(struct wl_listener *listener, void *data) {
@@ -3588,19 +3701,23 @@ static void handle_swipe_update(struct wl_listener *listener, void *data) {
 static void handle_swipe_end(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, swipe_end);
     struct wlr_pointer_swipe_end_event *event = data;
-    if (input_of(server)->gesture_taken) gesture_end(server, 0, event->cancelled);
-    else
-        wlr_pointer_gestures_v1_send_swipe_end(server->pointer_gestures, server->seat,
-                                               event->time_msec, event->cancelled);
+    if (input_of(server)->gesture_taken) {
+        gesture_end(server, 0, event->cancelled);
+        return;
+    }
+    input_of(server)->client_gesture = 0;
+    wlr_pointer_gestures_v1_send_swipe_end(server->pointer_gestures, server->seat,
+                                           event->time_msec, event->cancelled);
 }
 
 static void handle_pinch_begin(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, pinch_begin);
     input_activity(server);
     struct wlr_pointer_pinch_begin_event *event = data;
-    if (!gesture_begin(server, GESTURE_PINCH, event->fingers))
-        wlr_pointer_gestures_v1_send_pinch_begin(server->pointer_gestures, server->seat,
-                                                 event->time_msec, event->fingers);
+    if (gesture_begin(server, GESTURE_PINCH, event->fingers)) return;
+    input_of(server)->client_gesture = 1 + GESTURE_PINCH;
+    wlr_pointer_gestures_v1_send_pinch_begin(server->pointer_gestures, server->seat,
+                                             event->time_msec, event->fingers);
 }
 
 static void handle_pinch_update(struct wl_listener *listener, void *data) {
@@ -3618,28 +3735,35 @@ static void handle_pinch_update(struct wl_listener *listener, void *data) {
 static void handle_pinch_end(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, pinch_end);
     struct wlr_pointer_pinch_end_event *event = data;
-    if (input_of(server)->gesture_taken) gesture_end(server, 0, event->cancelled);
-    else
-        wlr_pointer_gestures_v1_send_pinch_end(server->pointer_gestures, server->seat,
-                                               event->time_msec, event->cancelled);
+    if (input_of(server)->gesture_taken) {
+        gesture_end(server, 0, event->cancelled);
+        return;
+    }
+    input_of(server)->client_gesture = 0;
+    wlr_pointer_gestures_v1_send_pinch_end(server->pointer_gestures, server->seat,
+                                           event->time_msec, event->cancelled);
 }
 
 static void handle_hold_begin(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, hold_begin);
     input_activity(server);
     struct wlr_pointer_hold_begin_event *event = data;
-    if (!gesture_begin(server, GESTURE_HOLD, event->fingers))
-        wlr_pointer_gestures_v1_send_hold_begin(server->pointer_gestures, server->seat,
-                                                event->time_msec, event->fingers);
+    if (gesture_begin(server, GESTURE_HOLD, event->fingers)) return;
+    input_of(server)->client_gesture = 1 + GESTURE_HOLD;
+    wlr_pointer_gestures_v1_send_hold_begin(server->pointer_gestures, server->seat,
+                                            event->time_msec, event->fingers);
 }
 
 static void handle_hold_end(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, hold_end);
     struct wlr_pointer_hold_end_event *event = data;
-    if (input_of(server)->gesture_taken) gesture_end(server, 0, event->cancelled);
-    else
-        wlr_pointer_gestures_v1_send_hold_end(server->pointer_gestures, server->seat,
-                                              event->time_msec, event->cancelled);
+    if (input_of(server)->gesture_taken) {
+        gesture_end(server, 0, event->cancelled);
+        return;
+    }
+    input_of(server)->client_gesture = 0;
+    wlr_pointer_gestures_v1_send_hold_end(server->pointer_gestures, server->seat,
+                                          event->time_msec, event->cancelled);
 }
 
 /* Client requests. */

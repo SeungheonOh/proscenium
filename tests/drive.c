@@ -10,6 +10,7 @@
  *   up BUTTON
  *   click BUTTON
  *   wheel STEPS        scroll by notches; negative scrolls up
+ *   swipe DY           scroll DY by fingers, as a touchpad does, in four steps and a stop
  *   key NAME...        tap keys by keysym name, e.g. "key Return"
  *   chord MOD+...+NAME hold modifiers (super, ctrl, alt, shift) around a key
  *   hold KEY           press a modifier or key until "release KEY", e.g. around a drag
@@ -254,6 +255,20 @@ static bool run(char *line) {
             wl_display_roundtrip(display);
             sleep_ms(16);
         }
+    } else if (!strcmp(command, "swipe") && a) {
+        double dy = atof(a);
+        for (int i = 0; i < 4; i++) {
+            zwlr_virtual_pointer_v1_axis_source(pointer, WL_POINTER_AXIS_SOURCE_FINGER);
+            zwlr_virtual_pointer_v1_axis(pointer, now_ms(), WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                         wl_fixed_from_double(dy / 4));
+            zwlr_virtual_pointer_v1_frame(pointer);
+            wl_display_roundtrip(display);
+            sleep_ms(16);
+        }
+        zwlr_virtual_pointer_v1_axis_source(pointer, WL_POINTER_AXIS_SOURCE_FINGER);
+        zwlr_virtual_pointer_v1_axis_stop(pointer, now_ms(), WL_POINTER_AXIS_VERTICAL_SCROLL);
+        zwlr_virtual_pointer_v1_frame(pointer);
+        wl_display_roundtrip(display);
     } else if (!strcmp(command, "key")) {
         for (char *name = a; name; name = name == a   ? b
                                           : name == b ? c

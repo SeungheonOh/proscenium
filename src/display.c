@@ -274,9 +274,11 @@ struct display_frame {
      * is a capture. CHECK: compared with a full redraw (PROSCENIUM_CHECK). SHOWN: it changes
      * pixels or a client waits for it. */
     bool sync, check, shown;
+    /* Built while the session was locked: what cannot draw covers what it would have. */
+    bool locked;
     double built_at;
-    /* The moment of motion it shows. */
-    double time;
+    /* The moment of motion it shows, and when motion it shows first started, or 0. */
+    double time, began;
     /* Where it draws: the buffer, imported by the render thread from its dma-buf, or
      * wlroots' framebuffer for it when the main thread draws. */
     struct wlr_buffer *buffer;
@@ -822,6 +824,7 @@ static void emit_window(struct emit *e, struct node *node, struct mat3 t, double
     /* An exiting node shows the last frame of a window its client closed, and so does a
      * live one for the moment until the director removes it, so the frame never drops. */
     if (!live && node->state == NODE_LIVE && !window->bridging) return;
+    if (!output_shows_clients(e->output)) return;
     window_surfaces(window, e->surfaces);
     if (!e->surfaces->length || !(width > 0 && height > 0)) return;
     double fade = live ? window_fade_progress(window) : 1;
@@ -974,6 +977,8 @@ static void emit_image(struct emit *e, struct node *node, struct mat3 t, double 
         struct box quad;
         double uv[8];
         content_image_fit(node_choice(node, PROP_FIT), image, width, height, &quad, uv);
+        content_image_drawn(image, quad, uv,
+                            mat3_scale_factor(t, quad.x + quad.width / 2, quad.y + quad.height / 2));
         struct item *item = emit_item(e, node->id, 8, 0, mat3_box_bounds(t, quad, 1), ITEM_IMAGE);
         if (item) {
             item->image.transform = t;
@@ -983,6 +988,9 @@ static void emit_image(struct emit *e, struct node *node, struct mat3 t, double 
             item->image.opacity = opacity;
             item->signature = signature_of(e, &item->image, sizeof item->image);
             item->signature = hash_bytes(item->signature, &image->serial, sizeof image->serial);
+            /* A vector image rasterized again, larger, draws anew. */
+            item->signature =
+                hash_bytes(item->signature, &image->generation, sizeof image->generation);
             set_node(item, node);
             filter_item(e, item, node, filter);
         }
@@ -2338,6 +2346,18 @@ static void shader_trouble(struct server *server, struct display *display, const
     }
 }
 
+/* Locked, a paint or effect whose program cannot run is drawn opaque black over all it would
+ * have drawn on, as what it was there to hide (the desktop under a lock) would show through
+ * where it is missing. Told once. */
+static void cover_failed(struct display_frame *frame, struct mat3 t, struct box box, bool plane) {
+    static atomic_bool told;
+    if (!atomic_exchange(&told, true))
+        wlr_log(WLR_ERROR, "the session is locked: what cannot draw is drawn black instead");
+    if (plane) t = MAT3_IDENTITY, box = (struct box){0, 0, frame->width, frame->height};
+    static const float black[4] = {0, 0, 0, 1};
+    render_draw_glyph_solid(frame->output->server->renderer, t, box, black);
+}
+
 static void draw_item(struct display_frame *frame, int set, int index) {
     struct server *server = frame->output->server;
     struct renderer *renderer = server->renderer;
@@ -2349,10 +2369,14 @@ static void draw_item(struct display_frame *frame, int set, int index) {
     switch (item->kind) {
     case ITEM_PAINT:
         if (!shading || fail_draw(item)) {
+            if (shading && frame->locked)
+                cover_failed(frame, item->paint.transform, item->paint.quad, item->paint.plane);
             skip(frame, set, index, SKIP_PROGRAM);
             return;
         }
-        render_draw_paint(renderer, shading, &item->paint, &found);
+        if (!render_draw_paint(renderer, shading, &item->paint, &found) && found.error &&
+            frame->locked)
+            cover_failed(frame, item->paint.transform, item->paint.quad, item->paint.plane);
         break;
     case ITEM_SURFACE: {
         if (!draw->surface.texture.name) {
@@ -2475,8 +2499,15 @@ static void draw_effect(struct display_frame *frame, int set, int index, struct 
     /* While the shader cannot run, the content shows plain. */
     struct render_shading shading;
     struct render_report found = {0};
-    render_draw_effect(renderer, shading_of(frame, set, &item->shading, &shading),
-                       &item->effect.draw, content, backdrop, area, bounds.x, bounds.y, &found);
+    const struct render_shading *effect = shading_of(frame, set, &item->shading, &shading);
+    render_draw_effect(renderer, effect, &item->effect.draw, content, backdrop, area, bounds.x,
+                       bounds.y, &found);
+    /* Locked, over black, as the backdrop it was to hide would show plain. */
+    if (found.error && frame->locked) {
+        cover_failed(frame, item->effect.draw.transform, item->effect.draw.quad, false);
+        render_draw_effect(renderer, effect, &item->effect.draw, content, backdrop, area,
+                           bounds.x, bounds.y, &found);
+    }
     report(frame, set, index, &found);
 }
 
@@ -2691,6 +2722,7 @@ static struct display_frame *frame_new(struct output *output) {
     struct display *display = output->display;
     struct display_frame *frame = xcalloc(1, sizeof *frame);
     frame->output = output;
+    frame->locked = output->server->seat_state.locked;
     frame->sets[SCENE_SET] = display->scene;
     frame->sets[SEAT_SET] = display->seat;
     for (int set = 0; set < SET_COUNT; set++) {
@@ -2954,7 +2986,7 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
         display->valid = false;
         wlr_damage_ring_add_whole(&display->ring);
     }
-    server_advance(server, time);
+    double began = server_advance(server, time, output_refresh_seconds(output));
     web_prepare(server, output);
     windows_sweep_departed(server);
     refresh(output);
@@ -2990,6 +3022,7 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
     frame->tap = display->tap;
     frame->tap_data = display->tap_data;
     frame->time = time;
+    frame->began = began;
     frame_passes(&repair, &display->scene->items, frame->width, frame->height, &frame->passes);
     pixman_region32_fini(&repair);
     VEC_FOR(&frame->passes, struct rect, r)
@@ -3018,6 +3051,67 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
     content_release_stale(server);
     frame->build_ms = (now_seconds() - started) * 1e3;
     return frame;
+}
+
+/* Uploads put in place apart from any frame. */
+struct upload_job {
+    struct server *server;
+    struct vec uploads;
+};
+
+static void run_uploads(void *data) {
+    struct upload_job *job = data;
+    struct renderer *renderer = job->server->renderer;
+    content_apply_uploads(renderer, &job->uploads);
+    /* Drivers finish a texture (its layout, its sampler) when it is first drawn from: drawn
+     * once here, a pixel's worth, the frame that first shows it does not wait for that. Only
+     * ever on one context, as framebuffers are not shared. */
+    static struct render_target *scratch;
+    if (!scratch) scratch = render_target_create(1, 1, false);
+    if (!scratch) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, scratch->framebuffer);
+    render_begin_frame(renderer, 1, 1);
+    VEC_FOR(&job->uploads, struct content_upload, upload) {
+        struct render_raster *raster =
+            upload->kind == CONTENT_RASTER ? render_slot_raster(renderer, upload->slot) : NULL;
+        if (!raster) continue;
+        struct box box = {0, 0, 1, 1};
+        struct render_report report = {0};
+        render_draw_raster(renderer, raster,
+                           &(struct render_texture_draw){MAT3_IDENTITY, box, RENDER_FULL_UV, box,
+                                                         0, 1},
+                           NULL, &report);
+    }
+    render_finish_frame(renderer);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static void uploads_done(void *data) {
+    struct upload_job *job = data;
+    content_free_uploads(&job->uploads);
+    vec_finish(&job->uploads);
+    free(job);
+}
+
+void display_upload(struct server *server, struct vec *uploads) {
+    if (!uploads->length) return;
+    struct upload_job *job = xcalloc(1, sizeof *job);
+    job->server = server;
+    job->uploads = *uploads;
+    vec_init(uploads, sizeof(struct content_upload));
+    if (server->render_thread) {
+        render_thread_queue(server->render_thread, run_uploads, uploads_done, job);
+        return;
+    }
+    if (server_gl_current(server)) {
+        run_uploads(job);
+    } else {
+        /* No context now: the next frame puts them in place first. */
+        VEC_FOR(&job->uploads, struct content_upload, upload)
+            *(struct content_upload *)vec_push(&server->pending_uploads) = *upload;
+        vec_clear(&job->uploads);
+    }
+    uploads_done(job);
 }
 
 void display_draw(struct display_frame *frame,
@@ -3049,6 +3143,10 @@ bool display_frame_drew(const struct display_frame *frame) {
 
 const pixman_region32_t *display_frame_damage(const struct display_frame *frame) {
     return &frame->damage;
+}
+
+double display_frame_began(const struct display_frame *frame) {
+    return frame->began;
 }
 
 void display_frame_times(const struct display_frame *frame, double *build_ms, double *draw_ms) {

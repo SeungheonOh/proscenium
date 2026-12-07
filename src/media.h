@@ -298,6 +298,12 @@ struct media_image {
     int width, height;
     /* Premultiplied RGBA, at most MEDIA_MAX_RASTER_PIXELS a side, while DECODED. */
     struct media_pixels pixels;
+    /* A vector image, rasterized at the size it is drawn at (media_image_want). */
+    bool scalable;
+    /* Pixels along the longest side of the last decode, and of the one wanted next. */
+    int raster_size, size;
+    /* Counts decodes delivered: a new one is new pixels to show. */
+    uint64_t generation;
     char *error;
     /* Private. */
     struct media *media;
@@ -315,11 +321,27 @@ struct media_image {
  */
 bool media_decode_image(const char *path, struct media_pixels *pixels, int *width, int *height,
                         char **error);
+/* The same, a vector image SIZE pixels along its longest side (0: as above); SCALABLE, when
+ * not NULL, says whether it is one. */
+bool media_decode_image_at(const char *path, int size, struct media_pixels *pixels, int *width,
+                           int *height, bool *scalable, char **error);
+/* Pixels to rasterize a vector image at to draw it NEED pixels along its longest side: a
+ * quarter more, in half-octave steps, so a hover scaling it up a little draws it sharp. */
+int media_vector_size(double need);
 /*
  * A reference to the shared image for PATH, decoding it on the worker when new
  * or when the file changed since it was last acquired. A relative path fails.
  */
 struct media_image *media_image_acquire(struct media *media, const char *path);
+/* The same, a vector image first rasterized to be drawn NEED pixels along its longest side,
+ * or as media_decode_image has it for 0. */
+struct media_image *media_image_acquire_at(struct media *media, const char *path, double need);
+/*
+ * IMAGE is drawn NEED pixels along its longest side. A vector image rasterized smaller is
+ * decoded again, larger (media_vector_size); its texture shows meanwhile. Never smaller:
+ * shown at once at several sizes, or now and then, it keeps the largest.
+ */
+void media_image_want(struct media_image *image, double need);
 /* Drop a reference; the last one forgets the image, cancelling its decode. */
 void media_image_release(struct media_image *image);
 /* Whether IMAGE is still the shared one for its path; a changed file replaces it. */
@@ -327,12 +349,13 @@ bool media_image_current(const struct media_image *image);
 /* Whether IMAGE's natural size is known, even while its pixels are released. */
 bool media_image_loaded(const struct media_image *image);
 /*
- * Whether IMAGE has pixels to draw now, its texture (HAS_TEXTURE) or decoded
- * pixels, marking it presented if so. Released pixels and texture start a
+ * Whether IMAGE has pixels to draw now, its texture (HAS_TEXTURE, also while a larger
+ * raster decodes) or decoded pixels, marking it presented if so. Released pixels and texture start a
  * decode, and IMAGE_DONE says when it finished.
  */
 bool media_image_show(struct media_image *image, bool has_texture);
-/* Release the pixels of a DECODED image once uploaded; it becomes READY. */
+/* Release the pixels of a DECODED image once uploaded; it becomes READY, or decodes again
+ * when wanted larger meanwhile. */
 void media_image_uploaded(struct media_image *image);
 /* Release pixels decoded MEDIA_IMAGE_LIFETIME before NOW and never drawn since. */
 void media_release_stale(struct media *media, double now);

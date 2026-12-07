@@ -153,6 +153,8 @@ struct output_frame {
     struct wlr_buffer *buffer;
     int64_t started, tried;
     bool finished;
+    /* The moment of motion it shows. */
+    double time;
 };
 
 struct output {
@@ -207,8 +209,14 @@ struct output {
     /* Powered off (DPMS): disabled, its mode, place and size kept, so nothing lays out anew.
      * A commit that fails to make it so is tried again by POWER_TIMER, backing off. */
     bool power_off;
+    /* Input powers it on again; when false, only the director does. */
+    bool wake_on_input;
     int power_failures;
     struct wl_event_source *power_timer;
+    /* Where it lay when the director took the lock, whose picture covers it as it was: while
+     * the session is locked, it draws clients only if it was there and has not changed. */
+    bool lock_covered;
+    double lock_place[4];
     struct wl_listener frame, request_state, destroy, present, needs_frame, damage, commit;
 };
 
@@ -251,8 +259,6 @@ struct server {
     struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
     struct wlr_output_power_manager_v1 *output_power;
-    /* Input powers on the outputs powered off. */
-    bool wake_on_input;
     struct wlr_xwayland *xwayland;
 
     struct wl_list outputs;   /* struct output */
@@ -272,6 +278,7 @@ struct server {
     /* Shaders the director defined, for either scene. */
     struct shaders shaders;
     struct vec cameras, bindings, shortcuts, reserves; /* struct node * of the scene */
+    struct vec preloads; /* struct node *: images whose pictures stay loaded */
     double advanced_at;
     char instance[32];
 
@@ -401,6 +408,8 @@ struct output *output_by_name(struct server *server, const char *name);
 struct output *output_first(struct server *server);
 struct output *output_at(struct server *server, double layout_x, double layout_y);
 void output_request_frame(struct output *output);
+/* Seconds of one refresh of OUTPUT. */
+double output_refresh_seconds(struct output *output);
 /* Around drawing a frame of OUTPUT, where the renderer draws: its GPU timer. */
 void output_draw_begin(struct output *output);
 void output_draw_end(struct output *output);
@@ -408,21 +417,40 @@ void request_frames(struct server *server);
 void output_describe(struct output *output, struct json_writer *writer);
 const char *output_name(struct output *output);
 void outputs_update_reservations(struct server *server);
-/* Power OUTPUT, or every output when NULL, on or off (DPMS). */
-void outputs_set_power(struct server *server, struct output *output, bool on);
-/* Input came: with wake_on_input, the outputs powered off power on. */
+/* Power OUTPUT, or every output when NULL, on or off (DPMS); off, WAKE_ON_INPUT says
+ * whether input powers it on again. */
+void outputs_set_power(struct server *server, struct output *output, bool on,
+                       bool wake_on_input);
+/* Input came: the outputs powered off with wake_on_input power on. */
 void outputs_wake(struct server *server);
+/* The director has taken the lock: each output as it lies now is covered by its picture. */
+void outputs_cover_lock(struct server *server);
+/* Whether OUTPUT may draw clients' pixels: locked, only one the lock's picture covers. */
+bool output_shows_clients(struct output *output);
 /* SIGUSR1: log how every output's frames stand, then repaint them whole. */
 void outputs_dump(struct server *server);
 
 /* The scene. */
 void scene_changed(struct server *server);
 void invalidate_displays(struct server *server);
-/* Sample motion at TIME and keep frames coming while anything moves. */
-void server_advance(struct server *server, double time);
+/*
+ * Sample motion at TIME, the moment the frame sampling it shows, and keep frames coming
+ * while anything moves. Motion that commits started since the frame before starts a
+ * REFRESH before TIME, so its first frame shows it a frame along. Returns when that motion
+ * started, or 0 when none did (server_delay_starts).
+ */
+double server_advance(struct server *server, double time, double refresh);
+/* The moment commits change motion at: the one the newest frame shows, which motion
+ * started now starts from. The first frame that shows the change sets its start. */
+double server_commit_time(struct server *server);
+/* Motion that started at AT (server_advance's) starts BY seconds later: the frame that
+ * first showed it went out late, or not at all. */
+void server_delay_starts(struct server *server, double at, double by);
+/* Motion that started at AT starts with the next frame instead: that frame was not shown. */
+void server_restart_starts(struct server *server, double at);
 /* The scene's clock: now, or, while a frame on its way shows a later moment, that moment.
- * Motion starts on it, so a change made between two frames starts from what the second
- * shows, never from a moment before it. */
+ * Motion outside commits (cameras, fades) starts on it, so a change made between two
+ * frames starts from what the second shows, never from a moment before it. */
 double server_time(struct server *server);
 /* stage.c: rebuild everything indexed from the scene after it or the windows changed. */
 void stage_reindex(struct server *server);

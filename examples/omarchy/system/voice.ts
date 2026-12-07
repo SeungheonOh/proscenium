@@ -509,18 +509,8 @@ function connectGeminiLive(): void {
                 : full
               : `Error: ${snap.error || snap.output || "Task failed."}`;
           sendJson({
-            clientContent: {
-              turns: [
-                {
-                  role: "user",
-                  parts: [
-                    {
-                      text: `[Background agent task #${snap.id} finished]\nGoal: ${snap.goal}\nStatus: ${snap.status}\nResult: ${summary}\n\nBriefly report this result to the user out loud in 1-2 natural spoken sentences.`,
-                    },
-                  ],
-                },
-              ],
-              turnComplete: true,
+            realtimeInput: {
+              text: `[Background agent task #${snap.id} finished]\nGoal: ${snap.goal}\nStatus: ${snap.status}\nResult: ${summary}\n\nBriefly report this result to the user out loud in 1-2 natural spoken sentences.`,
             },
           });
         },
@@ -531,6 +521,7 @@ function connectGeminiLive(): void {
 
   ws.addEventListener("open", () => {
     if (gen !== runtime.sessionGen) return;
+    console.log("[voice] setup model:", state.model);
     sendJson({
       setup: {
         model: state.model,
@@ -576,7 +567,7 @@ function connectGeminiLive(): void {
           }
           sendJson({
             realtimeInput: {
-              mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: pcmBase64 }],
+              audio: { mimeType: "audio/pcm;rate=16000", data: pcmBase64 },
             },
           });
         },
@@ -672,7 +663,7 @@ function connectGeminiLive(): void {
             sendVisualFrame: (frame) => {
               sendJson({
                 realtimeInput: {
-                  mediaChunks: [{ mimeType: frame.mimeType, data: frame.base64 }],
+                  video: { mimeType: frame.mimeType, data: frame.base64 },
                 },
               });
             },
@@ -732,7 +723,7 @@ function startVisionLoop(): void {
         if (!voiceStore.get().open || runtime.ws?.readyState !== WebSocket.OPEN) return;
         sendJson({
           realtimeInput: {
-            mediaChunks: [{ mimeType: frame.mimeType, data: frame.base64 }],
+            video: { mimeType: frame.mimeType, data: frame.base64 },
           },
         });
       })
@@ -823,7 +814,7 @@ export async function sendVoiceSnapshot(): Promise<void> {
     if (runtime.ws?.readyState === WebSocket.OPEN) {
       sendJson({
         realtimeInput: {
-          mediaChunks: [{ mimeType: frame.mimeType, data: frame.base64 }],
+          video: { mimeType: frame.mimeType, data: frame.base64 },
         },
       });
     }

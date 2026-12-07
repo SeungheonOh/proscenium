@@ -5,7 +5,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { chmodSync, readlinkSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, readlinkSync, unlinkSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,11 +13,14 @@ import { dirname, join } from "node:path";
 import { close, copyData, encodePng, focus, launch, screenshot } from "proscenium";
 import type { MetaContextValue } from "../../meta/MetaProvider.js";
 import type { Canvas } from "../Canvas.js";
+import { config } from "../config.js";
 import type { Workspaces } from "../Desk.js";
+import { installed, onPath } from "../launcher/actions.js";
 import { lockSession } from "../Lock.js";
 import { flashLevel } from "../Osd.js";
 import type { SessionValue } from "../session.js";
 import { setDisplayBrightness, setOutputMuted, setOutputVolume, useOutputVolume } from "./levels.js";
+import { openTerminal } from "../terminal.js";
 import { themes } from "../themes.js";
 
 export interface VoiceDeskBridge {
@@ -198,23 +201,50 @@ export async function captureScreenPngFile(destPath?: string): Promise<{ path: s
   return { path, logicalWidth: session.output.width, logicalHeight: session.output.height };
 }
 
+function commandAvailable(cmd: string): boolean {
+  return cmd.includes("/") ? existsSync(cmd) : onPath(cmd);
+}
+
+function resolveBrowser(hint?: unknown): string {
+  const h = typeof hint === "string" ? hint.trim().toLowerCase() : "";
+  const candidates = /chrome|google/.test(h)
+    ? ["google-chrome-stable", "google-chrome", "chromium", "brave", ...config.browser]
+    : /firefox|zen/.test(h)
+      ? ["firefox", "zen-browser", ...config.browser]
+      : [...config.browser, "google-chrome-stable", "google-chrome", "chromium", "firefox", "xdg-open"];
+  return candidates.find(commandAvailable) ?? "xdg-open";
+}
+
 function listWindowsSnapshot() {
   const { meta, workspaces } = desk();
-  const list = [...meta.windows.entries()].map(([id, info]) => {
-    const box = meta.boxes.get(id);
-    return {
-      id,
-      title: info.title,
-      appId: info.appId,
-      focused: id === meta.focused,
-      x: box ? Math.round(box.x) : undefined,
-      y: box ? Math.round(box.y) : undefined,
-      width: Math.round(box?.width ?? info.width),
-      height: Math.round(box?.height ?? info.height),
-    };
-  });
+  const roomToWs = new Map<number, number>();
+  for (const ws of workspaces.list) roomToWs.set(ws.id, ws.number);
+
+  const list = [...meta.windows.entries()]
+    .filter(([id]) => meta.present.has(id))
+    .map(([id, info]) => {
+      const box = meta.boxes.get(id);
+      const roomId = meta.state.roomOf[id];
+      return {
+        id,
+        title: info.title,
+        appId: info.appId,
+        workspace: roomId !== undefined ? (roomToWs.get(roomId) ?? null) : null,
+        focused: id === meta.focused,
+        x: box ? Math.round(box.x) : undefined,
+        y: box ? Math.round(box.y) : undefined,
+        width: Math.round(box?.width ?? info.width),
+        height: Math.round(box?.height ?? info.height),
+      };
+    });
   const activeWs = workspaces.list.find((w) => w.active)?.number ?? null;
-  return { windows: list, activeWorkspace: activeWs, canvasMode: workspaces.canvas, focusedWindowId: meta.focused };
+  return {
+    windows: list,
+    activeWorkspace: activeWs,
+    canvasMode: workspaces.canvas,
+    focusedWindowId: meta.focused,
+    browser: resolveBrowser(),
+  };
 }
 
 /** Tool declarations sent in Gemini Live setup frame. */
@@ -309,13 +339,26 @@ export const voiceToolDeclarations = [
   },
   {
     name: "launch_app",
-    description: "Launch a desktop application or GUI command directly (for example: 'foot', 'chromium', 'firefox', 'nautilus').",
+    description:
+      "Launch a desktop application or friendly alias directly (examples: 'chrome', 'terminal', 'files', 'foot', 'google-chrome-stable', 'firefox').",
     parameters: {
       type: "OBJECT",
       properties: {
-        command: { type: "STRING", description: "Application binary or shell command to launch" },
+        command: { type: "STRING", description: "Application name, alias, or shell command to launch" },
       },
       required: ["command"],
+    },
+  },
+  {
+    name: "open_url",
+    description: "Open a URL directly in Google Chrome or the default web browser and focus it.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        url: { type: "STRING", description: "URL to open (e.g. 'https://www.youtube.com/watch?v=...')" },
+        browser: { type: "STRING", description: "Optional browser hint (e.g. 'chrome', 'firefox')" },
+      },
+      required: ["url"],
     },
   },
   {
@@ -577,14 +620,62 @@ export async function executeVoiceTool(
     case "launch_app": {
       const command = typeof args.command === "string" ? args.command.trim() : "";
       if (!command) return { ok: false, error: "Command is empty" };
-      d.onAction(`Launching ${command.split(/\s+/)[0]}`);
-      if (/[|&;<>()$`"'\\]/.test(command)) {
-        launch(["/bin/sh", "-lc", command]);
-      } else {
-        const parts = command.split(/\s+/);
-        launch(parts);
+      const low = command.toLowerCase();
+      if (low === "terminal" || low === "omarchy-terminal") {
+        d.onAction("Launching terminal");
+        openTerminal(d.session.theme);
+        return { ok: true, command: "terminal" };
       }
-      return { ok: true, command };
+      if (low === "files" || low === "file manager" || low === "file-manager") {
+        const fm = installed(config.files);
+        d.onAction(`Launching ${fm}`);
+        launch([fm]);
+        return { ok: true, command: fm };
+      }
+      if (low === "chrome" || low === "google chrome" || low === "google-chrome" || low === "browser") {
+        const bin = resolveBrowser("chrome");
+        d.onAction(`Launching ${bin}`);
+        launch([bin]);
+        return { ok: true, command: bin };
+      }
+      if (/[|&;<>()$`"'\\]/.test(command)) {
+        d.onAction(`Launching ${command.split(/\s+/)[0]}`);
+        launch(["/bin/sh", "-lc", command]);
+        return { ok: true, command };
+      }
+      const parts = command.split(/\s+/);
+      if (parts[0] === "google-chrome" && !commandAvailable("google-chrome")) {
+        parts[0] = resolveBrowser("chrome");
+      }
+      if (!commandAvailable(parts[0]!)) {
+        return { ok: false, error: `Executable '${parts[0]}' not found on PATH.` };
+      }
+      d.onAction(`Launching ${parts[0]}`);
+      launch(parts);
+      return { ok: true, command: parts.join(" ") };
+    }
+
+    case "open_url": {
+      let url = typeof args.url === "string" ? args.url.trim() : "";
+      if (!url) return { ok: false, error: "URL is empty" };
+      if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) url = `https://${url}`;
+      const bin = resolveBrowser(args.browser);
+      let label = url;
+      try {
+        label = new URL(url).hostname.replace(/^www\./, "");
+      } catch {
+        label = url.slice(0, 28);
+      }
+      d.onAction(`Opening ${label}`);
+      launch([bin, url]);
+      for (const [winId, info] of d.meta.windows) {
+        if (d.meta.present.has(winId) && /chrome|chromium|firefox|zen|brave/i.test(info.appId)) {
+          d.meta.reveal(winId);
+          focus(winId);
+          break;
+        }
+      }
+      return { ok: true, url, browser: bin };
     }
 
     case "manage_window": {

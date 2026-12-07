@@ -17,6 +17,11 @@ const [, , sub, ...rest] = process.argv;
 
 function toRequest(cmd, args) {
   switch (cmd) {
+    case "open-url":
+      return {
+        name: "open_url",
+        args: { url: args[0] ?? "", ...(args[1] ? { browser: args[1] } : {}) },
+      };
     case "screenshot":
       return { name: "take_screenshot_file", args: args[0] ? { path: args[0] } : {} };
     case "click":
@@ -82,7 +87,7 @@ function toRequest(cmd, args) {
       };
     default:
       throw new Error(
-        `Unknown subcommand "${cmd ?? ""}". Use: screenshot | click | move | drag | scroll | type | keys | launch | window | workspace | system | clipboard`,
+        `Unknown subcommand "${cmd ?? ""}". Use: open-url | screenshot | click | move | drag | scroll | type | keys | launch | window | workspace | system | clipboard`,
       );
   }
 }

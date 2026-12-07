@@ -6,12 +6,9 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { startVoiceDesktopServer } from "./voiceTools.js";
-
-const moduleDir = dirname(fileURLToPath(import.meta.url));
-const voiceDesktopPath = join(moduleDir, "voiceDesktop.mjs");
+import voiceDesktopPath from "./voiceDesktop.mjs?url";
 
 const defaultWorkerModel = process.env.OMARCHY_VOICE_WORKER_MODEL ?? "gemini-4-carbon-medium";
 
@@ -90,9 +87,15 @@ function buildWorkerPrompt(goal: string, context: string | undefined, continuing
   if (continuing) {
     return `${goalBlock}\n\nKeep your final response concise (max 4 sentences) so the voice assistant can summarize it cleanly to the user.`;
   }
-  return `You are Omarchy's autonomous desktop worker running behind the live voice assistant. Complete the task reliably and concisely.
+  return `You are Omarchy's autonomous desktop worker running behind the live voice assistant on Proscenium Wayland. Complete the task reliably and concisely.
 
-You can use all your built-in tools (run_command, browser tools, file editing, web search) AND drive the local Wayland desktop via \`node ${voiceDesktopPath}\`:
+Important environment note:
+- This desktop runs the Proscenium Wayland compositor (NOT Hyprland — NEVER call \`hyprctl\`).
+
+Use your built-in tools (run_command, browser tools, file editing, search_web) AND control the live desktop via \`node ${voiceDesktopPath}\`:
+- \`node ${voiceDesktopPath} open-url <url> [browser]\` -> opens a URL directly in Google Chrome / browser (or focuses existing browser window)
+- \`node ${voiceDesktopPath} window <list|focus|close> [id_or_query]\` -> lists all live mapped windows with workspace/bounds, or focuses/closes a window
+- \`node ${voiceDesktopPath} launch <chrome|terminal|files|command>\` -> launches apps smoothly (resolves chrome -> google-chrome-stable, terminal, etc.)
 - \`node ${voiceDesktopPath} screenshot\` -> saves a live screen PNG and prints screen dimensions & windows JSON (inspect it via \`view_file\`)
 - \`node ${voiceDesktopPath} click <x> <y> [left|right|middle] [double]\`
 - \`node ${voiceDesktopPath} move <x> <y>\`
@@ -100,8 +103,6 @@ You can use all your built-in tools (run_command, browser tools, file editing, w
 - \`node ${voiceDesktopPath} scroll <x> <y> <steps>\`
 - \`node ${voiceDesktopPath} type [--enter] <text>\`
 - \`node ${voiceDesktopPath} keys <chord>\` (e.g. ctrl+l, Return, super+Return)
-- \`node ${voiceDesktopPath} launch <command>\`
-- \`node ${voiceDesktopPath} window <list|focus|close> [id_or_query]\`
 - \`node ${voiceDesktopPath} workspace <1..10|canvas>\`
 - \`node ${voiceDesktopPath} system '{"volume":50,"brightness":70,"night_light":true,"theme":"tokyo-night"}'\`
 - \`node ${voiceDesktopPath} clipboard <read|write> [text]\`

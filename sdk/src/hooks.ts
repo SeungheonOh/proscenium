@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { currentSession } from "./session.js";
 import type { Modifier, StageInputEvent, StageKeyEvent } from "./events.js";
 import type { Feature } from "./protocol.js";
@@ -91,6 +91,28 @@ export function useIdleInhibited(): boolean {
 export function useFeature(feature: Feature): boolean {
   const store = currentSession().store;
   return useSyncExternalStore(store.subscribe, () => store.hasFeature(feature));
+}
+
+/**
+ * Lock the session while LOCKED is true, and unlock it when it turns false; see
+ * `Session.setLocked`. Undefined, and unmounting, change nothing: a lock outlasts
+ * the component that drew it, a world that fails, and a reload.
+ */
+export function useSessionLock(locked: boolean | undefined): void {
+  // Before the commit is sent, so the commit that draws the lock comes after it.
+  useLayoutEffect(() => {
+    if (locked !== undefined) currentSession().setLocked(locked);
+  }, [locked]);
+}
+
+/**
+ * Whether the session is locked: as the compositor said when this director
+ * connected, and as this director locked and unlocked it since. A world that
+ * finds it locked shows its lock again. False without "session-lock".
+ */
+export function useSessionLocked(): boolean {
+  const store = currentSession().store;
+  return useSyncExternalStore(store.subscribe, store.locked);
 }
 
 /** Window with keyboard focus on SEAT, or on the first seat. */

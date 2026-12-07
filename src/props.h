@@ -96,6 +96,7 @@ enum prop_key {
     PROP_PULSE,
     PROP_RESIZE_BORDER,
     PROP_RESIZE_REQUEST,
+    PROP_WHILE_LOCKED,
     PROP_COUNT,
 };
 

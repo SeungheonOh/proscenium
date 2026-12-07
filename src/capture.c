@@ -51,14 +51,15 @@ bool capture_source_size(const struct capture_source *source, int *x, int *y, in
     }
     struct output *output = source->output;
     struct box r = source_region(source);
-    if (!(r.x >= 0 && r.y >= 0 && r.width >= 8 && r.height >= 8 &&
+    if (!(r.x >= 0 && r.y >= 0 && r.width >= 1 && r.height >= 1 &&
           box_right(r) <= output->width + 1e-6 && box_bottom(r) <= output->height + 1e-6))
-        return protocol_fail(error, "The region lies outside output %s.", output_name(output));
+        return protocol_fail(error, "The region must lie on output %s and be 1 by 1 or more.",
+                             output_name(output));
     double scale = output->wlr_output->scale;
     *x = (int)lround(output->offset + r.x);
     *y = (int)lround(r.y);
-    *width = (int)lround(r.width * scale);
-    *height = (int)lround(r.height * scale);
+    *width = MAX(1, (int)lround(r.width * scale));
+    *height = MAX(1, (int)lround(r.height * scale));
     return true;
 }
 

@@ -207,6 +207,7 @@ export class Store {
   private peerList: readonly PeerInfo[] = [];
   private remoteState: RemoteViewerInfo = DEFAULT_REMOTE;
   private idleInhibitedState = false;
+  private lockedState = false;
   private featureSet: ReadonlySet<string> = new Set();
   /** Idle thresholds reached, in seconds. */
   private idleSet: ReadonlySet<number> = new Set();
@@ -242,8 +243,17 @@ export class Store {
   idle = (seconds: number): boolean => this.idleSet.has(seconds);
   /** Whether a shown surface holds an idle inhibitor. */
   idleInhibited = (): boolean => this.idleInhibitedState;
+  /** Whether the session is locked, as the compositor said in its welcome and this director since. */
+  locked = (): boolean => this.lockedState;
   /** Whether the compositor connected to announced FEATURE; nothing is known before it welcomes. */
   hasFeature = (feature: Feature): boolean => this.featureSet.has(feature);
+
+  /** The session was locked or unlocked by this director. */
+  setLocked(locked: boolean): void {
+    if (this.lockedState === locked) return;
+    this.lockedState = locked;
+    for (const listener of this.listeners) listener();
+  }
 
   rememberClipboard(text: string): void {
     this.clipboardList = Object.freeze([text, ...this.clipboardList.filter((entry) => entry !== text)]
@@ -275,6 +285,7 @@ export class Store {
         this.peerList = Object.freeze((message.peers ?? []).map(toPeer));
         this.remoteState = deriveRemote(this.peerList, this.remoteState);
         this.idleInhibitedState = message["idle-inhibited"] ?? false;
+        this.lockedState = message.locked ?? false;
         this.featureSet = new Set(message.features ?? []);
         this.idleSet = new Set();
         windows = outputs = true;

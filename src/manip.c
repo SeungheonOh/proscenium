@@ -34,9 +34,9 @@ static struct node *root_of(const struct node *node) {
  * it is headed rather than where it shows. */
 static struct mat4 node_parent_matrix(struct server *server, struct output *output,
                                       const struct node *node, bool heading) {
-    struct mat4 matrix = root_of(node) == &server->scene.root
-                             ? mat4_from_mat3(camera_transform(output))
-                             : MAT4_IDENTITY;
+    struct mat4 matrix = root_of(node) != &server->scene.root ? MAT4_IDENTITY
+                         : heading ? mat4_from_mat3(camera_heading_transform(output))
+                                   : mat4_from_mat3(camera_transform(output));
     /* Ancestors below the root, outermost first. */
     const struct node *ancestors[256];
     int count = 0;
@@ -47,10 +47,12 @@ static struct mat4 node_parent_matrix(struct server *server, struct output *outp
         const struct node *ancestor = ancestors[count];
         double width, height;
         node_size(server, ancestor, &width, &height);
-        struct mat4 local =
-            heading ? node_local_matrix(ancestor, width, height, node_target(ancestor, PROP_X, 0),
-                                        node_target(ancestor, PROP_Y, 0))
-                    : node_matrix(ancestor, width, height);
+        if (heading) {
+            width = node_target(ancestor, PROP_WIDTH, width);
+            height = node_target(ancestor, PROP_HEIGHT, height);
+        }
+        struct mat4 local = heading ? node_heading_matrix(ancestor, width, height)
+                                    : node_matrix(ancestor, width, height);
         /* A screen node restarts from output pixels, ignoring the camera. */
         matrix = ancestor->kind == KIND_SCREEN ? local : mat4_multiply(&matrix, &local);
     }
@@ -174,8 +176,7 @@ bool node_heading_frame(struct server *server, struct output *output, const stru
     *width = node_target(node, PROP_WIDTH, *width);
     *height = node_target(node, PROP_HEIGHT, *height);
     struct mat4 parent = node_parent_matrix(server, output, node, true);
-    struct mat4 local = node_local_matrix(node, *width, *height, node_target(node, PROP_X, 0),
-                                          node_target(node, PROP_Y, 0));
+    struct mat4 local = node_heading_matrix(node, *width, *height);
     struct mat4 whole = mat4_multiply(&parent, &local);
     *to_output = mat4_plane(&whole);
     return true;

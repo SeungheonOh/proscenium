@@ -51,13 +51,19 @@
 #define BEAT_IDLE 4
 /* Nanoseconds past which a frame is logged: a visible hitch. */
 #define SLOW_FRAME 50000000
-/* Nanoseconds after a frame event before a commit: msm sends the flip's event before the
- * commit behind it is all done, and refuses (EBUSY) a commit made in between. */
+/* Nanoseconds after a flip before a commit, unless PROSCENIUM_FLIP_SETTLE gives other
+ * microseconds: msm sends the flip's event before the commit behind it is all done, and
+ * refuses (EBUSY) a commit made in between. */
 #define FLIP_SETTLE 1000000
 /* A failed commit of a drawn frame is tried again this many times, the first this many
- * nanoseconds later and each after twice the wait before, within a refresh of the first. */
+ * nanoseconds later and each after twice the wait before, within a refresh of the first;
+ * while fewer than RECOMMITTING frames were dropped in a row: past that, waiting longer
+ * between frames helps where a moment does not. */
 #define RECOMMITS 3
 #define RECOMMIT_DELAY 1000000
+#define RECOMMITTING 3
+/* Milliseconds at most between a dropped frame and the next. */
+#define RETRY_LIMIT 250
 
 /* GPU timing: timestamp queries around a frame measure what the GPU spent on it
  * without waiting; results arrive a frame or two later. */
@@ -360,14 +366,15 @@ void outputs_update_reservations(struct server *server) {
  * started: once the loop is idle, at a flip, by the pace timer, or on an output's own beat.
  * It is built on the main thread (BUILDING), queued in FRAMES and drawn where the renderer
  * draws (FINISHED once drawn), then committed, oldest first, each once the flip before it is
- * done and a moment after any frame event (FLIP_SETTLE).
+ * done and a moment after the flip (flip_settle).
  *
  * A commit that fails leaves its frame first in FRAMES, drawn as it is: the commit timer
  * commits it again after 1, 2, then 4 ms (RECOMMITS), as a commit refused while the kernel
- * finishes the last flip (EBUSY) goes through a moment later. Past that, or a refresh after
+ * finishes the last flip (EBUSY) goes through a moment later; not once RECOMMITTING frames
+ * in a row were dropped, which a moment did not help. Past that, or a refresh after
  * the first try, the frame is dropped, its damage repainted whole by a new frame, which the
- * pace timer starts after a refresh, or a second once 4 were dropped in a row (RETRYING,
- * FAILURES).
+ * pace timer starts a refresh later, twice that after a second drop in a row, and so on up
+ * to RETRY_LIMIT (RETRYING, FAILURES); the first commit that takes ends it.
  *
  * Nothing starts while a finished frame waits for its commit (can_start), so each way out
  * of a wait starts what is wanted: the flip after a commit, the commit timer, the pace timer
@@ -573,10 +580,22 @@ static void retry_frame(struct output *output) {
     output->frame_requested = true;
     output->retrying = true;
     output->failures++;
-    if (output->failures >= 4)
-        wlr_log(WLR_ERROR, "output %s: %d frames failed in a row, backing off 1 s",
-                output_name(output), output->failures);
-    arm_pace_timer(output, output->failures < 4 ? refresh_milliseconds(output) : 1000);
+    int delay = MIN(refresh_milliseconds(output) << MIN(output->failures - 1, 8), RETRY_LIMIT);
+    /* A line a second at most, counting those left out. */
+    static int64_t logged_at;
+    static int unlogged;
+    int64_t now = now_nanoseconds();
+    if (output->failures >= RECOMMITTING && now - logged_at >= 1000000000) {
+        wlr_log(WLR_ERROR,
+                "output %s: %d frames failed in a row, the next in %d ms (%d more lines left "
+                "out)",
+                output_name(output), output->failures, delay, unlogged);
+        logged_at = now;
+        unlogged = 0;
+    } else if (output->failures >= RECOMMITTING) {
+        unlogged++;
+    }
+    arm_pace_timer(output, delay);
 }
 
 /* Room for another frame: a wanted one starts once the loop is idle. */
@@ -596,6 +615,23 @@ static int commit_timer_fired(int fd, uint32_t mask, void *data) {
     commit_ready(output);
     start_wanted(output);
     return 0;
+}
+
+/* The settle as set, in nanoseconds: read once, at the start. */
+static int64_t settle_setting(void) {
+    static int64_t settle = -1;
+    if (settle < 0) {
+        const char *setting = getenv("PROSCENIUM_FLIP_SETTLE");
+        settle = setting && *setting ? MAX(atoll(setting), 0LL) * 1000 : FLIP_SETTLE;
+        if (setting && *setting)
+            wlr_log(WLR_INFO, "commits wait %.3f ms after a flip", settle / 1e6);
+    }
+    return settle;
+}
+
+/* Nanoseconds after a flip before OUTPUT commits: the setting, a quarter refresh at most. */
+static int64_t flip_settle(struct output *output) {
+    return MIN(settle_setting(), refresh_nanoseconds(output) / 4);
 }
 
 /* Commit what is ready at AT (now_nanoseconds' clock), to the nanosecond as the beat wakes;
@@ -664,7 +700,7 @@ static void log_failed_commit(struct output *output, int error, bool injected) {
     struct wlr_output *wlr_output = output->wlr_output;
     wlr_log(WLR_INFO,
             "output %s: commit failed (%s%s), try %d of the frame, %d frames dropped in a row, "
-            "flip %s, %.1f ms after the last frame event, cursor plane %s (%d more failed since "
+            "flip %s, %.2f ms after the last flip, cursor plane %s (%d more failed since "
             "the last line)",
             output_name(output), error ? strerror(error) : "no error given",
             injected ? ", injected" : "", output->recommits + 1, output->failures,
@@ -743,8 +779,8 @@ static bool commit_frame(struct output *output) {
         log_failed_commit(output, error, injected);
         pixman_region32_fini(&damage);
         int64_t at = now + ((int64_t)RECOMMIT_DELAY << output->recommits);
-        if (output->recommits < RECOMMITS && at - pending->tried < refresh_nanoseconds(output) &&
-            arm_commit(output, at)) {
+        if (output->recommits < RECOMMITS && output->failures < RECOMMITTING &&
+            at - pending->tried < refresh_nanoseconds(output) && arm_commit(output, at)) {
             output->recommits++;
             return false;
         }
@@ -787,12 +823,12 @@ static bool commit_frame(struct output *output) {
 }
 
 /* Commit the drawn frames whose turn it is: in order, each once the flip before it is done,
- * none just after a frame event, and none while the commit timer is to commit. */
+ * none just after a flip, and none while the commit timer is to commit. */
 static void commit_ready(struct output *output) {
     if (output->commit_due) return;
     while (output->frame_count && output->frames[0].finished && !flip_pending(output) &&
            !output->closing) {
-        int64_t settled = output->flipped + FLIP_SETTLE;
+        int64_t settled = output->flipped + flip_settle(output);
         if (!output->timed && now_nanoseconds() < settled && arm_commit(output, settled)) return;
         if (commit_frame(output)) continue;
         /* One dropped leaves the next, if drawn, to the commit timer: no flip is coming. */
@@ -811,7 +847,12 @@ static void frame_finished(struct display_frame *frame, void *data) {
 
 static void handle_frame(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, frame);
-    output->flipped = now_nanoseconds();
+    /* The settle runs from the flip itself: its vblank, which a DRM output reports on the
+     * same clock just before this event, unless that is not this flip's. */
+    int64_t now = now_nanoseconds();
+    bool flip = output->vblank && output->vblank <= now &&
+                now - output->vblank < refresh_nanoseconds(output);
+    output->flipped = flip ? output->vblank : now;
     commit_ready(output);
     if (output->frame_requested && can_start(output)) start_frame(output);
 }
@@ -963,6 +1004,8 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
         wlr_buffer_unlock(output->frames[i].buffer);
     }
     output->frame_count = 0;
+    /* Whether or not the display can go with its GL objects, nothing of it wakes any more. */
+    display_stop(output->display);
     if (server_gl_current(server)) {
         server_render(server, destroy_gpu_timer, output->gpu_timer);
         display_destroy(output->display);
@@ -1069,14 +1112,15 @@ void outputs_dump(struct server *server) {
         wlr_log(WLR_INFO,
                 "output %s: %s, %dx%d at %.3f Hz%s; requested %d, building %d, next %d, "
                 "retrying %d, awaiting %d, %d dropped in a row, %d re-commits, commit timer %s; "
-                "flip %s; last commit %.1f ms ago, last frame event %.1f ms ago; %d of %d "
-                "buffers held; cursor plane %s%s",
+                "flip %s, commits %.3f ms after it; last commit %.1f ms ago, last flip %.1f ms "
+                "ago; %d of %d buffers held; cursor plane %s%s",
                 output_name(output), wlr_output->enabled ? "on" : "off", wlr_output->width,
                 wlr_output->height, wlr_output->refresh / 1000.0, output->timed ? ", timed" : "",
                 output->frame_requested, output->building, output->next_frame, output->retrying,
                 output->awaiting_frame, output->failures, output->recommits,
                 output->commit_due ? "due" : "idle", wlr_output->frame_pending ? "pending" : "done",
-                since(output->committed), since(output->flipped), acquired, buffers,
+                output->timed ? 0 : flip_settle(output) / 1e6, since(output->committed),
+                since(output->flipped), acquired, buffers,
                 cursor_plane(wlr_output),
                 wlr_output->software_cursor_locks > 0 ? ", software cursors" : "");
         for (int i = 0; i < output->frame_count; i++)
@@ -1092,6 +1136,7 @@ void outputs_dump(struct server *server) {
 }
 
 void outputs_init(struct server *server) {
+    settle_setting();
     server->new_output.notify = handle_new_output;
     wl_signal_add(&server->backend->events.new_output, &server->new_output);
 }

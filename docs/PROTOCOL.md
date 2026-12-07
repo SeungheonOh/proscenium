@@ -165,11 +165,13 @@ and the runtime then shuts down.
 | `idle-watch` | `seconds`: up to 8 positive numbers | Thresholds of seconds without input to send `idle` for; replaces the list before, keeping the state of thresholds in both. Cleared when the director disconnects. |
 | `inject` | `window`, `events` | Up to 512 pointer events straight to the window, as an agent sends them: `{"motion": [x, y]}` in the window's logical pixels from its top left, `{"button": code, "pressed": bool}`, `{"wheel": notches}`. The seat's pointer enters the window's surface under each point for them, wherever the window shows or not, and goes back to what the pointer is over after; a press focuses the window, and buttons left down are let go. The window then keeps getting frame callbacks for a moment, shown or not; empty `events` just does that. Refused while the pointer holds a button, a grab or a drag. |
 | `grab-keyboard` | `grab`: boolean | While `true`, keys no shortcut takes come to the director as `key` messages instead of reaching windows and pages, which lose keyboard focus meanwhile. A key goes where its press went until it is released. |
+| `session-lock` | `locked`: boolean | Locks the session (`session-lock` feature): no client hears input or keeps focus, bindings and all but `whileLocked` shortcuts stand down, and keys neither takes go to the keyboard grab or nowhere. It stays locked when the director goes. A director holds the lock once it sent `true`; only one holding it may send `false`, which unlocks. While the session is locked and the connected director does not hold the lock, its commits are set aside (it replays its scene when it locks) and no client's pixels are drawn. |
+| `send-keys` | `id`, `key` (keysym name), `modifiers` (list), optional `window` | Presses and releases the key for `window`, else the focused window (`send-keys` feature), wherever the keyboard is: the client sees exactly `modifiers` (plus Shift where the keysym needs it), nothing latched or locked, then the true state again; a window without the keyboard, or that holds the key already, gets it for that key alone. Answered by `keys-sent`. Refused while locked. |
 | `watch-input` | `watch`: boolean | While `true`, every key and button press, wheel motion and gesture start is also told to the director as an `input` message; each still reaches its target. |
 | `remote-identity` | `name`: string or `null`; optional `short-name`; optional `icons`: one or two paths | Names the [remote access](GUIDE.md#remote-access) viewer page: `name` (1 to 63 bytes on one line) is its title, its web manifest's name and the badge on its own cards, `short-name` (the same limits; `name` by default) goes under an installed app's icon, and `icons` are its favicon and app icons: square PNG files, 32 to 1024 pixels a side and at most 1 MiB each, the smaller served as `icon-192.png` and the larger as `icon-512.png`, one as both. The compositor reads the files once. A `null` name is "Proscenium Remote" with Proscenium's icons again, as is the director going away; a message that is refused changes nothing. Accepted and ignored without `--remote`. |
 | `share-accept` | `id`, then `window`, or `output` (default: the first) with optional `region {x, y, width, height}` in output-logical pixels | Starts a screen share. The client must have asked for that kind of source, and the region must lie within the output and be at least 8×8. |
 | `share-cancel` | `id` | Declines a pending share or stops a running one. |
-| `capture` | `id` (non-negative integer), then a source as in `share-accept` | Takes a screenshot; answered by `captured`. |
+| `capture` | `id` (non-negative integer), then a source as in `share-accept` | Takes a screenshot; answered by `captured`. A region may be as small as 1×1. |
 | `measure` | `requests: [{key, props}]`, at most 1000 per message | Asks for text sizes; answered by `measured`. |
 
 ```json
@@ -281,7 +283,7 @@ other. The SDK's `<Rect>` and `<Box>` are sent as `group`.
 | `camera` | `output`, `x`, `y`, `zoom`, `rotation`, `minZoom`, `maxZoom` |
 | `screen` | `output`, `x`, `y`, `transform`, `opacity`, `visible`, `backface` |
 | `reserve` | `output`, `top`, `right`, `bottom`, `left` |
-| `shortcut` | `key`, `modifiers`, `repeat` |
+| `shortcut` | `key`, `modifiers`, `repeat`, `whileLocked` |
 | `pointer-binding` | `button`, `modifiers`, `action` |
 | `wheel-binding` | `modifiers`, `action` |
 | `gesture-binding` | `gesture`, `fingers`, `modifiers`, `action` |
@@ -449,6 +451,7 @@ declare targets for cameras the compositor owns.
 | `key` | string (an xkb keysym name) | — | |
 | `modifiers` | modifiers | none | |
 | `repeat` | boolean | false | |
+| `whileLocked` (shortcut) | boolean: the shortcut runs while the session is locked, as no other does | false | |
 | `button` | id (a Linux input code) | 272 | |
 | `gesture` | choice: `swipe`, `pinch`, `hold` | `swipe` | |
 | `fingers` | id | 3 | |
@@ -597,7 +600,7 @@ A removed prop is sent as `null`, which restores its default.
 
 | Message | Fields |
 | --- | --- |
-| `welcome` | `protocol`, `instance` (names this compositor process: window ids start over in the next), `display` (the Wayland socket name), `outputs`, `windows` (by id), `cameras` (one per output), `focus` and `modifiers` (one per seat), `shares`, `idle-inhibited`, `features` (see below) |
+| `welcome` | `protocol`, `instance` (names this compositor process: window ids start over in the next), `display` (the Wayland socket name), `outputs`, `windows` (by id), `cameras` (one per output), `focus` and `modifiers` (one per seat), `shares`, `idle-inhibited`, `locked` (whether the session is locked), `features` (see below) |
 | `window` | `window: {id, title, app, mapped, width, height, parent, "min-width", "min-height", "max-width", "max-height", pid, xwayland}`. Sent when anything in it changes. `width`/`height` are the client's own size, rounded. `parent` is the window this one belongs to, as a dialog does (xdg_toplevel `set_parent`, X11 `WM_TRANSIENT_FOR`), or `null`. The limits are the sizes the client accepts; 0 leaves a bound free. `pid` is the client's process (an X11 window's `_NET_WM_PID`), 0 when unknown; `xwayland` marks X11 windows. |
 | `window-removed` | `id` |
 | `output` | `output: {name, x, width, height, scale, "work-area": {x, y, width, height}}`. Outputs form one row, and `x` is the offset in it. `work-area` is the output-local area left after reservations such as a bar. |
@@ -612,6 +615,7 @@ A removed prop is sent as `null`, which restores its default.
 | `key` | `key` (keysym name), `text` (what it types, or empty), `code` (evdev), `pressed`, `repeat`, `modifiers`: a key the director's keyboard grab took. Held keys repeat as `set-input` says, by default after 500 ms, about 33 times a second. |
 | `input` | `kind` (`key`, `button`, `wheel` or `gesture`); `key` adds `key`, `button` adds `button`: input the director watches. |
 | `idle` | `seconds`, `idle`: a threshold of `idle-watch` was reached (`true`), or input came after it was (`false`). Time is counted from the last input from the seat's devices, and not while idling is inhibited. |
+| `keys-sent` | `id`, and `error` when the keys were not sent (unknown key, none in the keymap, no window, locked) |
 | `idle-inhibited` | `inhibited`: whether a mapped surface holds an idle inhibitor (a window's counting while an output shows it). Sent when it changes. |
 | `event` | `node`, `name`, plus fields; see [Events](#events) |
 | `error` | `message`, `fatal` |
@@ -640,12 +644,15 @@ A compositor without the list has none of them. So far:
 | `warp-window` | `warp-pointer` with `window` |
 | `window-pid` | `pid` and `xwayland` in windows |
 | `key-codes` | Shortcut keys `code:N`, and matching a key's keysyms at its first shift level |
+| `session-lock` | The `session-lock` message, `locked` in the welcome, shortcuts' `whileLocked` |
+| `send-keys` | The `send-keys` message and its answer, `keys-sent` |
 
 The SDK leaves out what the compositor connected to lacks, deciding as it
 writes each commit and replay, so a reconnect to another compositor is judged
 by its own welcome: props it would reject the op for are dropped (a
-`resizeRequest` window is then not resizable), `set-input`, `idle-watch` and
-window warps are not sent. Unknown shortcut keys are no error, they only never
+`resizeRequest` window is then not resizable, a `whileLocked` shortcut runs as
+any other), `set-input`, `idle-watch`, window warps and `session-lock` are not
+sent, and `sendKeys` answers `false` at once. Unknown shortcut keys are no error, they only never
 match.
 
 The director mirrors these messages in its `Store`, which the hooks read

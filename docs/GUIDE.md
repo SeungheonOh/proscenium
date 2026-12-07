@@ -376,14 +376,16 @@ Hooks and actions:
 | `usePersistentState(key, initial)`, `usePersistentReducer(key, reducer, initial)` | `useState` and `useReducer` that survive hot reloads, remounts and restarts (saved as JSON in `$XDG_STATE_HOME/proscenium/<world name>.json`). |
 | `useCompositorInstance()` | Names the compositor process, or `null` before it says hello. Window ids start over when the compositor restarts, so persistent state keyed by window id should be forgotten when this changes; the examples' `sync` actions do so. |
 | `useShares()`, `acceptShare(id, source)`, `cancelShare(id)` | Screen-sharing requests and running shares; see [Screen sharing](#screen-sharing). |
-| `screenshot(source?)`, `encodePng(shot)` | Pixels of a window, an output or a region of one, at full resolution; PNG encoding runs on a worker thread. |
+| `screenshot(source?)`, `encodePng(shot)` | Pixels of a window, an output or a region of one (as small as 1 × 1, e.g. for a colour picker), at full resolution; PNG encoding runs on a worker thread. |
 | `focus(id \| null)`, `close(id)`, `launch(command)` | Keyboard focus, polite close, start a client on this display. |
 | `warpPointer(output, x, y)`, `warpPointer(window)` | Moves the pointer to a point of an output, or to the middle of where a window is headed (nothing, when the pointer is in its box already): e.g. after focusing by keyboard, as Hyprland does. What the pointer is over now is entered and left as after motion, with `event.warped`, and hovered, so focus-follows-mouse agrees; nothing hears `onPointerMove`, as the user did not move the mouse. A capture or native drag under way follows it as motion. |
 | `setInput(settings)` | How input behaves: `repeatRate` (keys a second, 0 for none) and `repeatDelay` (ms) of held keys, for clients and `repeat` shortcuts alike; `hideCursorOnKey` (a key hides the cursor until the pointer moves); touchpads' `naturalScroll`, `scrollFactor`, `tapToClick` and `clickfinger` (two fingers click right, three middle); `numlock` (keyboards start with Num Lock on). Each setting given replaces what was set; the rest keep theirs, by default 33 a second after 500 ms, natural scrolling and tap to click, and the cursor shown. A director that goes away takes its settings with it. |
-| `useFeature(name)`, `hasFeature(name)` | Whether the compositor connected to can do something added after protocol 3 first shipped (`"resize-border"`, `"exit-transition"`, `"set-input"`, `"idle"`, `"warp-window"`, `"window-pid"`, `"key-codes"`), so a world runs on an older one too: there the SDK leaves out what it lacks, and the world may offer something else. False until the compositor welcomes the director. |
+| `useFeature(name)`, `hasFeature(name)` | Whether the compositor connected to can do something added after protocol 3 first shipped (`"resize-border"`, `"exit-transition"`, `"set-input"`, `"idle"`, `"warp-window"`, `"window-pid"`, `"key-codes"`, `"session-lock"`, `"send-keys"`), so a world runs on an older one too: there the SDK leaves out what it lacks, and the world may offer something else. False until the compositor welcomes the director. |
 | `useIdle(seconds)`, `useIdleInhibited()` | True once that long has passed without input from the seat's devices while no shown window inhibits idling, false at the next input, e.g. to lock the screen; and whether a shown window inhibits it now, as a video player does while it plays. The compositor keeps the time: an idle session sends nothing. |
 | `injectPointer(window, events)` | Pointer events straight to a window, shown or not, the pointer itself untouched: `{ motion: [x, y] }` in the window's logical pixels, `{ button, pressed }` (evdev codes), `{ wheel: notches }`. A press focuses the window; the window keeps drawing a while after, so no events at all wakes it, e.g. after keys. For agents at the computer. |
 | `useKeyboardGrab(handler \| null)` | Holds the keyboard while a handler is given: keys no `Shortcut` takes come to it (`key`, `text`, `code`, `pressed`, `repeat`, `modifiers`) instead of windows and pages, which lose keyboard focus meanwhile. The latest grab holds it until it lets go. For dialogs, overviews and world-drawn text fields. |
+| `useSessionLock(locked)`, `useSessionLocked()`, `setSessionLocked(locked)` | Lock the session in the compositor, which keeps it locked if the world fails or the director goes away; see [Locking the session](#locking-the-session). |
+| `sendKeys(chord, window?)` | Presses and releases a chord's key in the focused window, or the given one, as Hyprland's `sendshortcut`: e.g. `sendKeys("Shift+Insert")` to paste where the keyboard was after a picker closes. The window sees exactly the chord's modifiers, whatever the user holds, and then what is held again; a keysym that needs Shift gets it. Resolves `false` where it could not be sent (no "send-keys", locked, a key the keymap lacks), with the reason in the log. |
 | `useInput(handler \| null)` | Hears every key and button press, wheel turn and gesture start (`kind`, and `key` or `button`) while a handler is given; each still reaches its target. E.g. to close an overlay at any input. |
 | `dwindle`, `masterStack`, `columns`, `grid`, `inset` | Pure tiling layouts from window ids and an area to boxes. |
 
@@ -637,7 +639,15 @@ presented, so clients never wait for the director:
    in React DOM; updates from moves, wheels and drags are batched.
 
 Shortcuts and bindings are inactive while no director is connected, and a
-director that goes away gives the keyboard back. `useInput` only listens: what
+director that goes away gives the keyboard back. Ctrl+Alt+F1 to F12 switch
+virtual terminals on a real seat before anything else hears of them, locked or
+not, grabbed or not.
+
+`sendKeys` goes to its window whatever holds the keyboard: the window gets the
+keyboard for that one key if it does not have it (or already thinks the key
+held), and gives it back. So a picker may let go of its grab and paste in one
+handler. It is sent after the messages of the handlers and effects of the same
+turn, so a `focus()` made there first decides the window. `useInput` only listens: what
 it hears still reaches its target, and nothing waits for the director.
 
 Over a client the pointer shows the cursor that client set. Elsewhere it shows
@@ -647,6 +657,56 @@ hand and resizes the edge's arrow. Shapes come from `XCURSOR_THEME` at
 `XCURSOR_SIZE`, rendered at each output's scale. A hidden cursor (`"none"`,
 `hideCursorOnKey`, a client hiding it) shows an image of nothing rather than no
 image, as a cursor plane switched off makes some drivers (msm) fail commits.
+
+### Locking the session
+
+A world's lock screen is a picture and a keyboard grab, which last only as
+long as the world does. `useSessionLock(true)` asks the compositor to hold the
+session locked itself, as long as it runs and whatever happens to the world:
+
+- No client hears keys, the pointer, touch or gestures, and none keeps keyboard
+  or pointer focus (it comes back on unlock). A window that maps meanwhile does
+  not take focus. Drags and client popup grabs end; no drag icon or
+  client-set cursor shows; unplaced windows do not cascade.
+- `PointerBinding`s and other bindings stand down, and so do all `Shortcut`s
+  but those marked `whileLocked` (e.g. the volume keys). Keys neither takes go
+  to the world's keyboard grab if it holds one, else nowhere: the lock's own
+  field takes them with `useKeyboardGrab`.
+- The lock is sent before the commit that draws it, and unlocking before the
+  commit that takes it away. Unmounting the component, the world failing, a
+  reload, the director crashing or a new director connecting change nothing:
+  only `useSessionLock(false)` (or `setSessionLocked(false)`) from a director
+  that holds the lock opens it.
+- A director that connects to a locked session (a restart, or a world
+  connecting anew) finds `useSessionLocked()` true. Until it locks too, its
+  commits are set aside and the last picture stays; locking replays its whole
+  scene. While no director holds the lock no client's pixels are drawn at all,
+  so nothing a window shows comes through the frozen picture. The SDK's safe
+  mode, which takes over when no version of the world renders, does lock and
+  shows plain black saying the world failed to load; it never unlocks.
+
+```tsx
+const found = useSessionLocked();
+const [locked, setLocked] = usePersistentState("locked", false);
+useEffect(() => { if (found && !locked) setLocked(true); }, [found]);
+useSessionLock(hasFeature("session-lock") ? locked : undefined);
+```
+
+A stuck lock (a world that does not come back, a lock UI that cannot check a
+password) is left by switching to a text console with Ctrl+Alt+F2 or so,
+logging in and fixing the world, which reloads and shows its lock again; or by
+ending the session (`loginctl terminate-session`, or restarting the
+compositor's unit), which ends every client with it. Restarting only the
+director does not unlock: the session stays locked until a director that
+locked unlocks it.
+
+What it is not: this is not `ext-session-lock-v1`. The lock screen is the
+world's, in the same process as the rest of it, so a world that locks and then
+unlocks by mistake is unlocked. Screen-sharing clients that already stream go
+on streaming what they share (a window share shows the window), and a client
+can still read the clipboard it was offered. It holds against someone at the
+keyboard and mouse, not against programs already running as the user, which
+can talk to the compositor's director socket.
 
 ### Web pages
 
@@ -968,13 +1028,20 @@ committed.
   visible clients receive frame callbacks even when their pixels were not
   repainted, and pages nobody sees stop painting.
 - A frame drawn ahead waits for the flip before it, and is committed a
-  millisecond after the flip's event: msm sends the event before the commit
+  millisecond after the flip: msm sends the flip's event before the commit
   behind it is all done, and refuses (`EBUSY`) a commit made in between. A
   commit that fails anyway is made again with the same frame after 1, 2 and
-  4 ms; only then is the frame dropped and the output repainted whole.
+  4 ms; only then is the frame dropped and the output repainted whole, by a
+  frame a refresh later. Frames dropped in a row wait twice as long each time,
+  up to a quarter of a second, so an output that keeps failing costs a few
+  tries a second while input goes on as ever.
+  `PROSCENIUM_FLIP_SETTLE` sets that wait in microseconds (1000 by default,
+  0 for none, a quarter refresh at most); raise it when the journal still shows
+  `commit failed … try 1 … N ms after the last flip` with N just above it.
 - An item a pass reached that drew nothing (a surface without a texture, a
   raster gone, an effect without its target) is repainted in the next frames,
-  then every half second while it stays as it is, and logged.
+  then every half second while it stays as it is, and logged; however many
+  items do this, they cost a few frames a second at most.
 
 When the screen looks wrong (rows gone black, a flicker, input that seems
 stuck), run `pkill -USR1 -x proscenium` while it does, then look at the
@@ -1062,7 +1129,9 @@ the same display, which damage tracking must reproduce pixel for pixel, and logs
 the frames that differ; such frames are drawn while the main thread waits, and
 `PROSCENIUM_CHECK=async` checks them on the render thread as they are drawn
 instead. `PROSCENIUM_FAIL_COMMITS=N,K` takes K commits in a row of every N as
-refused, to exercise the paths after a failed commit. [`tests/headless.sh`](../tests/headless.sh) puts these
+refused, to exercise the paths after a failed commit, and
+`PROSCENIUM_FAIL_DRAWS=N` skips the paints whose key N divides, as if they had
+no program. [`tests/headless.sh`](../tests/headless.sh) puts these
 together on a private session bus and scratch directories:
 `tests/headless.sh examples/hypr.tsx tests/hypr.drive` types into terminals,
 moves and resizes a window, switches workspaces and opens the launcher, then

@@ -12,7 +12,7 @@ import { Container, createRoot, reconciler } from "./host.js";
 import type { StageInputEvent, StageKeyEvent } from "./events.js";
 import type { InjectedPointer, Op, ServerMessage, TextQuery, TextQueryResult, WireProps, WireValue } from "./protocol.js";
 import { type Motion, wireMotion } from "./motion.js";
-import { resolveAsset } from "./props.js";
+import { parseChord, resolveAsset } from "./props.js";
 import { Store, type Rectangle } from "./store.js";
 
 export interface CameraMove {
@@ -115,6 +115,13 @@ export class Session {
   private inputSettings: InputSettings = {};
   /** Idle thresholds watched, by how many watch each. */
   private readonly idleWatches = new Map<number, number>();
+  /** What the world last asked of the lock, null before it asks; kept when the world fails or reloads. */
+  private lockWanted: boolean | null = null;
+  /** This connection holds the compositor's lock. */
+  private lockHeld = false;
+  private lockQueued = false;
+  private readonly keySends = new Map<number, (sent: boolean) => void>();
+  private nextKeys = 1;
 
   constructor(options: SessionOptions) {
     if (current) throw new Error("A Stage session is already running.");
@@ -122,7 +129,11 @@ export class Session {
     this.onError = options.onError ?? ((error) => console.error("[stage]", error));
     this.onRejected = options.onRejected ?? (() => undefined);
     this.container = new Container({
-      send: (ops) => this.connection.send({ type: "commit", ops: this.supported(ops) }),
+      send: (ops) => {
+        // The lock goes first: a commit that shows the lock comes after the session is locked.
+        this.sendLock();
+        return this.connection.send({ type: "commit", ops: this.supported(ops) });
+      },
       measure: (requests) => this.connection.send({ type: "measure", requests }),
       onError: this.onError,
     });
@@ -136,6 +147,8 @@ export class Session {
         this.screenshots.clear();
         for (const { reject } of this.textQueries.values()) reject(new Error("The compositor went away."));
         this.textQueries.clear();
+        for (const resolve of this.keySends.values()) resolve(false);
+        this.keySends.clear();
       },
       orphaned: () => this.onRejected("The compositor exited."),
       drained: () => this.container.resume(),
@@ -249,6 +262,63 @@ export class Session {
     };
   }
 
+  /**
+   * Lock the session, or unlock it. The compositor holds the lock itself: until
+   * this director unlocks it, no client hears input or has the keyboard, and it
+   * stays locked if the director fails, restarts or disconnects. Only a director
+   * that locked, or locked again after connecting, unlocks. Sent before the next
+   * commit, so the commit that draws the lock comes after it. Without the
+   * compositor's "session-lock" nothing is sent.
+   */
+  setLocked(locked: boolean): void {
+    if (this.lockWanted === locked) return;
+    this.lockWanted = locked;
+    // The compositor set aside what this connection committed to a session someone else locked:
+    // taking the lock, it replays the whole scene.
+    if (locked && !this.lockHeld && this.store.locked() && this.connection.connected) {
+      this.container.requestResync();
+      queueMicrotask(() => this.container.flush());
+    }
+    if (this.lockQueued) return;
+    this.lockQueued = true;
+    queueMicrotask(() => {
+      this.lockQueued = false;
+      this.sendLock();
+    });
+  }
+
+  private sendLock(): void {
+    if (!this.connection.connected || !this.store.hasFeature("session-lock")) return;
+    // A lock this connection does not hold is not its to open: it only ever opens its own.
+    const wanted = this.lockWanted === true;
+    if (wanted === this.lockHeld) return;
+    this.lockHeld = wanted;
+    this.connection.send({ type: "session-lock", locked: wanted });
+    this.store.setLocked(wanted);
+  }
+
+  /**
+   * Press and release the key of CHORD, e.g. "Ctrl+Shift+Insert", in the focused
+   * window or WINDOW, which sees exactly the chord's modifiers whatever is held
+   * and then what is held again. It goes to that window whatever holds the
+   * keyboard, so a picker may let go of its grab and paste in one handler. Sent
+   * after the messages of this turn's handlers and effects, so a `focus` they
+   * send first decides the window. Resolves whether it was sent: not without
+   * "send-keys", while locked, or for a key the keymap lacks.
+   */
+  sendKeys(chord: string, window?: number): Promise<boolean> {
+    const { key, modifiers } = parseChord(chord);
+    return new Promise((resolve) => {
+      // Twice: after the microtask that sends the commit this turn's render queued.
+      queueMicrotask(() => queueMicrotask(() => {
+        if (!this.connection.connected || !this.store.hasFeature("send-keys")) return resolve(false);
+        const id = this.nextKeys++;
+        this.keySends.set(id, resolve);
+        this.connection.send({ type: "send-keys", id, key, modifiers, window });
+      }));
+    });
+  }
+
   /** Hear of every key and button press, scroll and gesture start, which still reach their targets. */
   watchInput(handler: (event: StageInputEvent) => void): () => void {
     this.watchers.add(handler);
@@ -301,19 +371,22 @@ export class Session {
   private supported(ops: Op[]): Op[] {
     const border = this.store.hasFeature("resize-border");
     const exitTransition = this.store.hasFeature("exit-transition");
-    if (border && exitTransition) return ops;
+    const lock = this.store.hasFeature("session-lock");
+    if (border && exitTransition && lock) return ops;
     return ops.map((op) => {
       if (op.op !== "create" && op.op !== "set") return op;
       const props = op.props;
       const exit = props.exit as Record<string, unknown> | null | undefined;
       const stripBorder = !border && ("resizeBorder" in props || "resizeRequest" in props);
       const stripExit = !exitTransition && exit != null && typeof exit === "object" && "transition" in exit;
-      if (!stripBorder && !stripExit) return op;
+      const stripLock = !lock && "whileLocked" in props;
+      if (!stripBorder && !stripExit && !stripLock) return op;
       const next: WireProps = { ...props };
       if (stripBorder) {
         delete next.resizeBorder;
         delete next.resizeRequest;
       }
+      if (stripLock) delete next.whileLocked;
       if (stripExit) {
         const { transition: _, ...rest } = exit!;
         next.exit = rest as WireValue;
@@ -396,6 +469,13 @@ export class Session {
         case "captured":
           void this.receiveScreenshot(message);
           break;
+        case "keys-sent": {
+          const resolve = this.keySends.get(message.id);
+          this.keySends.delete(message.id);
+          if (message.error) console.error(`[stage] keys not sent: ${message.error}`);
+          resolve?.(!message.error);
+          break;
+        }
         case "measured":
           this.container.receiveMeasurements(message.results);
           break;
@@ -428,6 +508,9 @@ export class Session {
           if (this.remoteIdentity) this.sendRemoteIdentity();
           this.sendInput();
           if (this.idleWatches.size) this.sendIdleWatch();
+          // A world that holds the lock takes it again before its scene is replayed.
+          this.lockHeld = false;
+          this.sendLock();
           this.container.requestResync();
           // Before React's first commit there is nothing to show yet; replaying
           // an empty tree would briefly hide every window.

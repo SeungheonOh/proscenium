@@ -190,13 +190,13 @@ static void node_transform_list(const struct node *node, struct tlist *out) {
     }
 }
 
-struct mat4 node_local_matrix(const struct node *node, double width, double height, double x,
-                              double y) {
+static struct mat4 local_matrix(const struct node *node, double width, double height, double x,
+                                double y, bool heading) {
     /* Drawn every frame: only a transform with layers builds a list; channels and
      * declarations are read in place. */
     bool layered = false;
     VEC_FOR(&node->layers, struct layer, layer) {
-        layered = layered || (layer->has_current && layer->key == PROP_TRANSFORM);
+        layered = layered || (layer->has_current && layer->key == PROP_TRANSFORM && !heading);
     }
     const struct prop_channels *channels = &node->channels[PROP_TRANSFORM];
     double parameters[TLIST_MAX * 16];
@@ -204,7 +204,8 @@ struct mat4 node_local_matrix(const struct node *node, double width, double heig
     if (layered) {
         node_transform_list(node, &list);
     } else if (channels->count || node->transform_kind_count) {
-        for (int i = 0; i < channels->count; i++) parameters[i] = channels->items[i].value;
+        for (int i = 0; i < channels->count; i++)
+            parameters[i] = heading ? channels->items[i].target : channels->items[i].value;
         list = (struct tlist){.count = node->transform_kind_count, .parameters = parameters};
         memcpy(list.kinds, node->transform_kinds, list.count);
     } else {
@@ -226,9 +227,19 @@ struct mat4 node_local_matrix(const struct node *node, double width, double heig
     return matrix;
 }
 
+struct mat4 node_local_matrix(const struct node *node, double width, double height, double x,
+                              double y) {
+    return local_matrix(node, width, height, x, y, false);
+}
+
 struct mat4 node_matrix(const struct node *node, double width, double height) {
     return node_local_matrix(node, width, height, node_number(node, PROP_X, 0),
                              node_number(node, PROP_Y, 0));
+}
+
+struct mat4 node_heading_matrix(const struct node *node, double width, double height) {
+    return local_matrix(node, width, height, node_target(node, PROP_X, 0),
+                        node_target(node, PROP_Y, 0), true);
 }
 
 bool node_moving(const struct node *node, enum prop_key key) {

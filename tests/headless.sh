@@ -25,7 +25,9 @@ if [ -z "${PROSCENIUM_TEST_SCRATCH:-}" ]; then
     chmod +x "$scratch/web-helper"
     export PROSCENIUM_WEB_HELPER="$scratch/web-helper"
     export OMARCHY_SHOTS="$scratch/shots"
-    unset DISPLAY DBUS_SESSION_BUS_ADDRESS
+    # A desktop this runs inside leaves its own director socket in the environment, and a
+    # world started by a drive file's `spawn` would connect to that desktop and replace its world.
+    unset DISPLAY DBUS_SESSION_BUS_ADDRESS PROSCENIUM_SOCKET PROSCENIUM_PARENT PROSCENIUM_WORLD
     exec dbus-run-session -- "$0" "$@"
 fi
 scratch=$PROSCENIUM_TEST_SCRATCH
@@ -35,6 +37,8 @@ xwayland=--no-xwayland
 PROSCENIUM_CHECK="${CHECK:-1}" "$root/build/meson/proscenium" --headless ${SIZE:+--size "$SIZE"} --outputs "${OUTPUTS:-1}" $xwayland \
     --run-for "$seconds" --script "$world" > "$scratch/log" 2>&1 &
 compositor=$!
+# What the drive file spawns talks to this session only.
+export PROSCENIUM_SOCKET="$scratch/run/proscenium-$compositor.sock"
 for _ in $(seq 50); do [ -S "$scratch/run/wayland-0" ] && break; sleep 0.1; done
 sleep 1.5
 display=$(sed -n 's/.* DISPLAY=\(:[0-9]*\).*/\1/p' "$scratch/log" | head -1)

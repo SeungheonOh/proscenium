@@ -194,7 +194,7 @@ struct output {
     bool commit_due;
     int commit_fd;
     struct wl_event_source *commit_source;
-    /* When the last frame event came, and the last commit took (now_nanoseconds). */
+    /* When the last flip was, and the last commit took (now_nanoseconds). */
     int64_t flipped, committed;
     struct gpu_timer *gpu_timer;
     bool gpu_timer_checked;
@@ -217,6 +217,12 @@ struct seat_state {
     bool keyboard_grabbed;
     /* The director hears of every press, scroll and gesture start, which go on as ever. */
     bool input_watched;
+    /* The session is locked: no client hears input or holds the keyboard until a director
+     * holding the lock unlocks it. It outlasts the director that locked it. */
+    bool locked;
+    /* The connected director holds the lock, having locked or locked again since it
+     * connected. Locked without one, no client's pixels are drawn. */
+    bool lock_held;
 };
 
 struct server {
@@ -308,7 +314,8 @@ struct window *window_by_id(struct server *server, uint64_t id);
 /* Content bounds: the xdg geometry, or the root surface; the last frame's once gone. */
 struct wlr_box window_bounds(struct window *window);
 bool window_presentable(struct window *window);
-/* The surfaces to draw now, in paint order; the snapshot for a window that left. */
+/* The surfaces to draw now, in paint order; the snapshot for a window that left. None
+ * while the session is locked and no director holds the lock. */
 void window_surfaces(struct window *window, struct vec *out);
 /* Where SURFACE, one of WINDOW's, lies in its content coordinates; false when it is not. */
 bool window_surface_offset(struct window *window, struct wlr_surface *surface, int *x, int *y);

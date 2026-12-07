@@ -217,6 +217,9 @@ struct mat4 node_local_matrix(const struct node *node, double width, double heig
                               double y);
 /* The same at the node's displayed position. */
 struct mat4 node_matrix(const struct node *node, double width, double height);
+/* The same where the node is headed: position and transform at their targets, keyframe
+ * layers left out. */
+struct mat4 node_heading_matrix(const struct node *node, double width, double height);
 /* Destination of KEY: its channel target while one runs, else the declared value. */
 double node_target(const struct node *node, enum prop_key key, double fallback);
 /* Show VALUE for numeric KEY at once, as direct manipulation does. */

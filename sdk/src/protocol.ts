@@ -23,7 +23,9 @@ export type Feature =
   | "idle" // `idle-watch`, `idle`, `idle-inhibited`
   | "warp-window" // `warp-pointer` to a window
   | "window-pid" // windows' `pid` and `xwayland`
-  | "key-codes"; // shortcut keys `code:N`, and Shift chords matching the key's own keysym
+  | "key-codes" // shortcut keys `code:N`, and Shift chords matching the key's own keysym
+  | "session-lock" // `session-lock`, the welcome's `locked`, shortcuts' `whileLocked`
+  | "send-keys"; // `send-keys` and `keys-sent`
 
 
 /** FNV-1a: a short, stable id for some wire content. */
@@ -186,6 +188,8 @@ export type ServerMessage =
       peers?: WirePeer[];
       modifiers: WireModifiers[];
       "idle-inhibited"?: boolean;
+      /** Whether the session is locked; absent from compositors without "session-lock". */
+      locked?: boolean;
       /** What the compositor can do beyond protocol 3 as first released; absent from older ones. */
       features?: Feature[];
     }
@@ -204,6 +208,8 @@ export type ServerMessage =
   | { type: "captured"; id: number; path?: string; width?: number; height?: number; error?: string }
   /** Text sizes for a `measure` request, by its keys. */
   | { type: "measured"; results: { key: number; width: number; height: number }[] }
+  /** Whether a `send-keys` request was sent, by its id. */
+  | { type: "keys-sent"; id: number; error?: string }
   /** Geometry result for a `text-query` request. */
   | ({ type: "text-queried"; id: number } & TextQueryResult)
   /** A key the director's keyboard grab took. */
@@ -260,6 +266,10 @@ export type ClientMessage =
   | { type: "inject"; window: number; events: readonly InjectedPointer[] }
   /** While GRAB, keys no shortcut takes come as `key` messages instead of reaching clients. */
   | { type: "grab-keyboard"; grab: boolean }
+  /** Lock the session, or unlock it: only the director holding the lock opens it. */
+  | { type: "session-lock"; locked: boolean }
+  /** Press and release KEY (a keysym name) with exactly MODIFIERS held, for WINDOW or the focused one. */
+  | { type: "send-keys"; id: number; key: string; modifiers: Modifier[]; window?: number }
   /** While WATCH, every press, scroll and gesture start is also told as an `input` message. */
   | { type: "watch-input"; watch: boolean }
   /** What the remote viewer page calls itself, with its icons as PNG files; a null NAME is Proscenium's own. */

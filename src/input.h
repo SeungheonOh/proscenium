@@ -75,6 +75,15 @@ void input_install_shortcuts(struct server *server);
 void input_release_director(struct server *server);
 /* While GRAB, keys no shortcut takes go to the director instead of clients and pages. */
 void input_grab_keyboard(struct server *server, bool grab);
+/* Lock or unlock the session: locked, no client hears input from any device or holds the
+ * keyboard or pointer, bindings and all but `whileLocked` shortcuts stand down, and keys
+ * neither take go nowhere. Ctrl+Alt+Fn still switches terminals. */
+void input_set_locked(struct server *server, bool locked);
+/* Press and release KEY, a keysym name, with exactly MODIFIERS (enum modifier bits) held,
+ * for WINDOW or else the focused window, wherever the keyboard is; then what is really held
+ * goes back to whoever has the keyboard. Refused while locked. */
+bool input_send_keys(struct server *server, struct window *window, const char *key,
+                     uint32_t modifiers, struct protocol_error *error);
 /* Forward UTF-8 text (e.g. mobile keyboard/IME) directly to a keyboard-grabbed director. */
 void input_inject_text(struct server *server, const char *utf8, size_t length);
 void input_forget_window(struct server *server, struct window *window);

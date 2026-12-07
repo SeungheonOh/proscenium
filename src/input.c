@@ -22,6 +22,7 @@
 #include <drm_fourcc.h>
 #include <libinput.h>
 #include <wlr/backend/libinput.h>
+#include <wlr/backend/session.h>
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
@@ -119,6 +120,8 @@ struct shortcut {
     uint32_t physical;
     uint32_t modifiers;
     bool repeat;
+    /* It runs while the session is locked, as no other does. */
+    bool while_locked;
 };
 
 struct pressed_key {
@@ -127,6 +130,8 @@ struct pressed_key {
     bool repeat;
     /* The director held the keyboard when it was pressed: its release goes there too. */
     bool grabbed;
+    /* Pressed while locked, or switching terminals: no one hears of it, its release neither. */
+    bool held_back;
 };
 
 /* A key as the director hears of it: its keysym's name and the text it types. */
@@ -175,6 +180,8 @@ struct input {
     struct wlr_buffer *clear_cursor;
     /* A key hid the cursor until the pointer next moves. */
     bool key_hidden;
+    /* The client's cursor surface shows as hidden until it commits a buffer. */
+    bool cursor_unbuffered;
     /* A warp moves the pointer: what it is over hears no pointermove. */
     bool warping;
     /* A finger presses as the pointer: resize borders are for the mouse. */
@@ -206,6 +213,12 @@ struct input {
     struct wlr_pointer_constraint_v1 *constraint;
     struct wl_listener constraint_destroy;
     struct web_page *keyboard_page;
+    /* What the seat holds while the session is locked; see hold_seat. */
+    struct wlr_seat_pointer_grab lock_pointer;
+    struct wlr_seat_keyboard_grab lock_keyboard;
+    struct wlr_seat_touch_grab lock_touch;
+    struct wl_listener pointer_grab_begin, keyboard_grab_begin, touch_grab_begin;
+    struct wl_event_source *relock;
     bool virtual_devices;
     struct wl_listener virtual_keyboard, virtual_pointer;
     struct wl_global *virtual_keyboard_global, *virtual_pointer_global;
@@ -447,6 +460,8 @@ static struct hit *pick_edges_at(struct server *server, double lx, double ly,
         if (!(hit->window || hit->page) && !wants(hit->node)) continue;
         /* Hits may be a frame old: their node may be gone. */
         if (hit->node && hit->node->state != NODE_LIVE) continue;
+        /* Locked, a client takes nothing, and passes nothing to what lies under it. */
+        if (server->seat_state.locked && (hit->window || hit->page)) return NULL;
         /* The border lies over what a client draws outside its box, such as its shadow or
          * its own edges, but not over its popups. */
         if (edges && (*edges = border_edges(hit, x, y)) && !on_popup(hit, x, y)) return hit;
@@ -575,8 +590,11 @@ static void emit_capture(struct server *server, enum event_name name, int button
                      capture_hit(server));
 }
 
+/* The window under the pointer, or whose resize border is: for bindings, the band is its
+ * window's. */
 static struct window *window_under(struct server *server) {
-    struct hit *hit = pick(server, no_node);
+    uint32_t edges;
+    struct hit *hit = pick_edges(server, no_node, &edges);
     return hit ? hit->window : NULL;
 }
 
@@ -906,7 +924,7 @@ static bool modifiers_match(const struct node *node, uint32_t held) {
 static struct node *find_binding(struct server *server, enum node_kind kind,
                                  bool (*predicate)(const struct node *node, const void *data),
                                  const void *data) {
-    if (!link_connected(server)) return NULL;
+    if (!link_connected(server) || server->seat_state.locked) return NULL;
     VEC_FOR(&server->bindings, struct node *, slot) {
         struct node *node = *slot;
         if (node->kind == kind && modifiers_match(node, server->seat_state.modifiers) &&
@@ -973,7 +991,9 @@ static void start_pointer_target(struct server *server, uint32_t code, struct no
 }
 
 static void press_binding(struct server *server, struct node *binding, uint32_t code) {
-    struct hit *hit = pick(server, node_input_target);
+    /* A binding pressed on a resize border acts on the border's window. */
+    uint32_t edges;
+    struct hit *hit = pick_edges(server, node_input_target, &edges);
     struct window *window = hit ? hit->window : NULL;
     uint64_t window_id = window ? window->id : 0;
     struct hit copy;
@@ -1168,20 +1188,21 @@ void input_install_shortcuts(struct server *server) {
             shortcut->physical = code - 8;
         shortcut->modifiers = node_prop(node, PROP_MODIFIERS)->modifiers;
         shortcut->repeat = node_bool(node, PROP_REPEAT);
+        shortcut->while_locked = node_bool(node, PROP_WHILE_LOCKED);
     }
 }
 
 /* The shortcut a key press matches; later declarations win, so duplicates never tie. SYMS
  * are the key's keysyms with the modifiers held and without them, so Shift+Tab matches
- * "Shift+Tab" as well as "ISO_Left_Tab". */
+ * "Shift+Tab" as well as "ISO_Left_Tab". LOCKED, only those that run while locked match. */
 static struct shortcut *match_shortcut(struct input *in, uint32_t keycode, const xkb_keysym_t *syms,
-                                       int count, uint32_t modifiers) {
+                                       int count, uint32_t modifiers, bool locked) {
     char names[16][64];
     count = MIN(count, 16);
     for (int s = 0; s < count; s++) xkb_keysym_get_name(syms[s], names[s], sizeof names[s]);
     for (size_t i = in->shortcuts.length; i-- > 0;) {
         struct shortcut *shortcut = vec_at(&in->shortcuts, i);
-        if (shortcut->modifiers != modifiers) continue;
+        if (shortcut->modifiers != modifiers || (locked && !shortcut->while_locked)) continue;
         if (shortcut->physical) {
             if (shortcut->physical == keycode) return shortcut;
             continue;
@@ -1246,8 +1267,8 @@ static void start_repeat(struct server *server, uint32_t keycode) {
     wl_event_source_timer_update(in->repeat_timer, MAX(1, in->settings.repeat_delay));
 }
 
-/* True when a shortcut, or the director holding the keyboard, took the key. A key
- * keeps going where its press went until it is released. */
+/* True when a shortcut, or the director holding the keyboard, took the key, or the lock
+ * held it back. A key keeps going where its press went until it is released. */
 static bool take_key(struct server *server, uint32_t keycode, const xkb_keysym_t *syms, int count,
                      const struct key_names *names, bool pressed) {
     struct input *in = input_of(server);
@@ -1263,13 +1284,14 @@ static bool take_key(struct server *server, uint32_t keycode, const xkb_keysym_t
     if (!pressed) {
         if (!held) return false;
         struct node *node = held->shortcut;
-        bool grabbed = held->grabbed;
+        bool grabbed = held->grabbed, held_back = held->held_back;
         vec_remove(&in->pressed, held_index);
         if (in->repeat_keycode == keycode) stop_repeat(in);
         if (grabbed) {
             if (link_connected(server)) send_key(server, keycode, names, false, false);
             return true;
         }
+        if (held_back) return true;
         if (!node) return false;
         emit_simple(server, node, EVENT_RELEASE);
         node_unref(node);
@@ -1281,17 +1303,23 @@ static bool take_key(struct server *server, uint32_t keycode, const xkb_keysym_t
             if (link_connected(server)) send_key(server, keycode, names, true, true);
             return true;
         }
+        if (held->held_back) return true;
         if (!held->shortcut) return false;
         if (held->repeat) emit_simple(server, held->shortcut, EVENT_PRESS);
         return true;
     }
-    bool connected = link_connected(server);
+    bool connected = link_connected(server), locked = server->seat_state.locked;
     struct shortcut *shortcut =
-        connected ? match_shortcut(in, keycode, syms, count, server->seat_state.modifiers) : NULL;
+        connected ? match_shortcut(in, keycode, syms, count, server->seat_state.modifiers, locked)
+                  : NULL;
     struct pressed_key *key = vec_push(&in->pressed);
-    key->keycode = keycode;
+    *key = (struct pressed_key){.keycode = keycode};
     if (!shortcut) {
-        if (!connected || !server->seat_state.keyboard_grabbed) return false;
+        if (!connected || !server->seat_state.keyboard_grabbed) {
+            /* Locked, what neither a shortcut nor the lock's own grab takes goes nowhere. */
+            key->held_back = locked;
+            return locked;
+        }
         key->grabbed = true;
         send_key(server, keycode, names, true, false);
         if (names->repeats) {
@@ -1354,6 +1382,279 @@ void input_inject_text(struct server *server, const char *utf8, size_t length) {
     send_key(server, 0, &names, false, false);
 }
 
+/* The lock. */
+
+/* While the session is locked the seat holds these grabs, which pass nothing on: input
+ * that would reach a client by any path reaches none, and no client gains focus. */
+static void lock_pointer_enter(struct wlr_seat_pointer_grab *grab, struct wlr_surface *surface,
+                               double sx, double sy) {}
+static void lock_pointer_clear_focus(struct wlr_seat_pointer_grab *grab) {}
+static void lock_pointer_motion(struct wlr_seat_pointer_grab *grab, uint32_t time, double sx,
+                                double sy) {}
+static uint32_t lock_pointer_button(struct wlr_seat_pointer_grab *grab, uint32_t time,
+                                    uint32_t button, enum wl_pointer_button_state state) {
+    return 0;
+}
+static void lock_pointer_axis(struct wlr_seat_pointer_grab *grab, uint32_t time,
+                              enum wl_pointer_axis orientation, double value, int32_t discrete,
+                              enum wl_pointer_axis_source source,
+                              enum wl_pointer_axis_relative_direction direction) {}
+static void lock_pointer_frame(struct wlr_seat_pointer_grab *grab) {}
+static void lock_pointer_cancel(struct wlr_seat_pointer_grab *grab) {}
+
+static const struct wlr_pointer_grab_interface LOCK_POINTER = {
+    .enter = lock_pointer_enter,
+    .clear_focus = lock_pointer_clear_focus,
+    .motion = lock_pointer_motion,
+    .button = lock_pointer_button,
+    .axis = lock_pointer_axis,
+    .frame = lock_pointer_frame,
+    .cancel = lock_pointer_cancel,
+};
+
+static void lock_keyboard_enter(struct wlr_seat_keyboard_grab *grab, struct wlr_surface *surface,
+                                const uint32_t keycodes[], size_t count,
+                                const struct wlr_keyboard_modifiers *modifiers) {}
+static void lock_keyboard_clear_focus(struct wlr_seat_keyboard_grab *grab) {}
+static void lock_keyboard_key(struct wlr_seat_keyboard_grab *grab, uint32_t time, uint32_t key,
+                              uint32_t state) {}
+static void lock_keyboard_modifiers(struct wlr_seat_keyboard_grab *grab,
+                                    const struct wlr_keyboard_modifiers *modifiers) {}
+static void lock_keyboard_cancel(struct wlr_seat_keyboard_grab *grab) {}
+
+static const struct wlr_keyboard_grab_interface LOCK_KEYBOARD = {
+    .enter = lock_keyboard_enter,
+    .clear_focus = lock_keyboard_clear_focus,
+    .key = lock_keyboard_key,
+    .modifiers = lock_keyboard_modifiers,
+    .cancel = lock_keyboard_cancel,
+};
+
+static uint32_t lock_touch_down(struct wlr_seat_touch_grab *grab, uint32_t time,
+                                struct wlr_touch_point *point) {
+    return 0;
+}
+static uint32_t lock_touch_up(struct wlr_seat_touch_grab *grab, uint32_t time,
+                              struct wlr_touch_point *point) {
+    return 0;
+}
+static void lock_touch_point(struct wlr_seat_touch_grab *grab, uint32_t time,
+                             struct wlr_touch_point *point) {}
+static void lock_touch_frame(struct wlr_seat_touch_grab *grab) {}
+static void lock_touch_cancel(struct wlr_seat_touch_grab *grab) {}
+static void lock_touch_wl_cancel(struct wlr_seat_touch_grab *grab,
+                                 struct wlr_seat_client *client) {}
+
+static const struct wlr_touch_grab_interface LOCK_TOUCH = {
+    .down = lock_touch_down,
+    .up = lock_touch_up,
+    .motion = lock_touch_point,
+    .enter = lock_touch_point,
+    .frame = lock_touch_frame,
+    .cancel = lock_touch_cancel,
+    .wl_cancel = lock_touch_wl_cancel,
+    .clear_focus = lock_touch_point,
+};
+
+/* End whatever grab a client holds (a drag, a popup's), take the clients' focus, and hold
+ * the seat with the lock's grabs. */
+static void hold_seat(struct server *server) {
+    struct input *in = input_of(server);
+    struct wlr_seat *seat = server->seat;
+    if (seat->pointer_state.grab != &in->lock_pointer) wlr_seat_pointer_end_grab(seat);
+    if (seat->keyboard_state.grab != &in->lock_keyboard) wlr_seat_keyboard_end_grab(seat);
+    if (seat->touch_state.grab != &in->lock_touch) wlr_seat_touch_end_grab(seat);
+    /* Fingers down on clients are cancelled, each client once. */
+    struct wlr_seat_client *clients[TOUCH_SLOT_COUNT];
+    int count = 0;
+    struct wlr_touch_point *point;
+    wl_list_for_each(point, &seat->touch_state.touch_points, link) {
+        bool known = !point->client;
+        for (int i = 0; i < count && !known; i++) known = clients[i] == point->client;
+        if (!known && count < TOUCH_SLOT_COUNT) clients[count++] = point->client;
+    }
+    for (int i = 0; i < count; i++) wlr_seat_touch_notify_cancel(seat, clients[i]);
+    wlr_seat_pointer_clear_focus(seat);
+    wlr_seat_keyboard_clear_focus(seat);
+    if (seat->pointer_state.grab != &in->lock_pointer)
+        wlr_seat_pointer_start_grab(seat, &in->lock_pointer);
+    if (seat->keyboard_state.grab != &in->lock_keyboard)
+        wlr_seat_keyboard_start_grab(seat, &in->lock_keyboard);
+    if (seat->touch_state.grab != &in->lock_touch) wlr_seat_touch_start_grab(seat, &in->lock_touch);
+}
+
+static void relock(void *data) {
+    struct server *server = data;
+    input_of(server)->relock = NULL;
+    if (server->seat_state.locked) hold_seat(server);
+}
+
+/* A client's grab began while locked, e.g. a popup's on a serial from before: the lock's
+ * grabs take the seat back before the loop reads more input. */
+static void grab_began(struct input *in, const void *grab) {
+    if (!in->server->seat_state.locked || in->relock || grab == &in->lock_pointer ||
+        grab == &in->lock_keyboard || grab == &in->lock_touch)
+        return;
+    in->relock = wl_event_loop_add_idle(in->server->loop, relock, in->server);
+}
+
+static void handle_pointer_grab_begin(struct wl_listener *listener, void *data) {
+    struct input *in = wl_container_of(listener, in, pointer_grab_begin);
+    grab_began(in, data);
+}
+
+static void handle_keyboard_grab_begin(struct wl_listener *listener, void *data) {
+    struct input *in = wl_container_of(listener, in, keyboard_grab_begin);
+    grab_began(in, data);
+}
+
+static void handle_touch_grab_begin(struct wl_listener *listener, void *data) {
+    struct input *in = wl_container_of(listener, in, touch_grab_begin);
+    grab_began(in, data);
+}
+
+static void end_touch_pinch(struct server *server, bool cancelled);
+static void cancel_slot_for_pinch(struct server *server, struct touch_slot *slot, uint32_t ts);
+
+void input_set_locked(struct server *server, bool locked) {
+    struct input *in = input_of(server);
+    struct seat_state *state = &server->seat_state;
+    if (state->locked == locked) return;
+    if (locked) {
+        /* What clients hold ends: fingers on them, buttons pressed on them, hovering them. */
+        stop_touch_fling(in);
+        if (in->touch_pinch.active) end_touch_pinch(server, true);
+        for (int i = 0; i < TOUCH_SLOT_COUNT; i++) {
+            struct touch_slot *slot = &in->touch_slots[i];
+            if (slot->active && !slot->consumed &&
+                (slot->is_client || slot->hit.window || slot->hit.page))
+                cancel_slot_for_pinch(server, slot, time_msec());
+        }
+        for (int i = 0; i < in->button_count;) {
+            if (in->buttons[i].kind == BUTTON_CLIENT) {
+                clear_hit(&in->buttons[i].hit);
+                in->buttons[i] = in->buttons[--in->button_count];
+            } else {
+                i++;
+            }
+        }
+        in->grab_surface = NULL;
+        state->locked = true;
+        set_hovered(server, NULL);
+        hold_seat(server);
+    } else {
+        state->locked = false;
+        struct wlr_seat *seat = server->seat;
+        if (seat->pointer_state.grab == &in->lock_pointer) wlr_seat_pointer_end_grab(seat);
+        if (seat->keyboard_state.grab == &in->lock_keyboard) wlr_seat_keyboard_end_grab(seat);
+        if (seat->touch_state.grab == &in->lock_touch) wlr_seat_touch_end_grab(seat);
+    }
+    wlr_log(WLR_INFO, "session %s", locked ? "locked" : "unlocked");
+    /* The keyboard leaves clients and pages, or goes back to them; so does the pointer. */
+    keyboard_sync_focus(server);
+    double x, y;
+    struct output *output = input_pointer_output(server, &x, &y);
+    if (output && !locked) input_repick(server, output);
+    input_update_cursor(server);
+    sync_constraint(server);
+    windows_sync_fallback(server);
+    invalidate_displays(server);
+}
+
+/* Keys sent to clients. */
+
+static void wake_window(struct server *server, struct window *window);
+
+/* The keycode that types KEYSYM in LAYOUT of KEYMAP, at the lowest level that has it, and
+ * the modifiers that level needs. */
+static bool find_keycode(struct xkb_keymap *keymap, xkb_layout_index_t layout, xkb_keysym_t keysym,
+                         xkb_keycode_t *out, xkb_mod_mask_t *needs) {
+    xkb_keycode_t min = xkb_keymap_min_keycode(keymap), max = xkb_keymap_max_keycode(keymap);
+    for (xkb_level_index_t level = 0; level < 8; level++) {
+        for (xkb_keycode_t code = MAX(min, 9); code <= max; code++) {
+            if (layout >= xkb_keymap_num_layouts_for_key(keymap, code) ||
+                level >= xkb_keymap_num_levels_for_key(keymap, code, layout))
+                continue;
+            const xkb_keysym_t *syms;
+            int count = xkb_keymap_key_get_syms_by_level(keymap, code, layout, level, &syms);
+            bool found = false;
+            for (int i = 0; i < count; i++) found = found || syms[i] == keysym;
+            if (!found) continue;
+            xkb_mod_mask_t masks[4];
+            size_t mask_count =
+                xkb_keymap_key_get_mods_for_level(keymap, code, layout, level, masks, 4);
+            /* A level no modifiers reach, e.g. one only a lock gets to, is no use. */
+            if (level > 0 && !mask_count) continue;
+            *out = code;
+            *needs = mask_count ? masks[0] : 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool input_send_keys(struct server *server, struct window *window, const char *key,
+                     uint32_t modifiers, struct protocol_error *error) {
+    struct seat_state *state = &server->seat_state;
+    struct wlr_seat *seat = server->seat;
+    if (state->locked) return protocol_fail(error, "The session is locked.");
+    if (!window) window = state->focused;
+    if (!window || !window_presentable(window))
+        return protocol_fail(error, "No window to send keys to.");
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
+    if (!keyboard || !keyboard->keymap) return protocol_fail(error, "There is no keyboard.");
+    xkb_keysym_t keysym = xkb_keysym_from_name(key, XKB_KEYSYM_NO_FLAGS);
+    if (keysym == XKB_KEY_NoSymbol)
+        keysym = xkb_keysym_from_name(key, XKB_KEYSYM_CASE_INSENSITIVE);
+    if (keysym == XKB_KEY_NoSymbol) return protocol_fail(error, "Unknown key %s.", key);
+    /* The keymap the client has is the seat keyboard's: the key is found in its active layout,
+     * else its first. */
+    xkb_layout_index_t layout = keyboard->modifiers.group;
+    xkb_keycode_t code;
+    xkb_mod_mask_t mask;
+    if (!find_keycode(keyboard->keymap, layout, keysym, &code, &mask)) {
+        layout = 0;
+        if (!find_keycode(keyboard->keymap, layout, keysym, &code, &mask))
+            return protocol_fail(error, "No key types %s in the keymap.", key);
+    }
+    static const char *const NAMES[MODIFIER_COUNT] = {XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_CTRL,
+                                                      XKB_MOD_NAME_ALT, XKB_MOD_NAME_LOGO};
+    for (int i = 0; i < MODIFIER_COUNT; i++) {
+        if (!(modifiers & 1u << i)) continue;
+        xkb_mod_index_t index = xkb_keymap_mod_get_index(keyboard->keymap, NAMES[i]);
+        if (index != XKB_MOD_INVALID) mask |= 1u << index;
+    }
+    /* The client sees exactly these modifiers for the key, whatever is held: none latched or
+     * locked, so Caps Lock changes nothing. */
+    struct wlr_keyboard_modifiers sent = {.depressed = mask, .group = layout};
+    uint32_t keycode = code - 8;
+    /* A client that has the keyboard hears the key between two changes of modifiers. One that
+     * has not, or that holds the key already and would hear it pressed twice, gets the
+     * keyboard for it alone, with nothing held, and gives it back. */
+    bool held = false;
+    for (size_t i = 0; i < keyboard->num_keycodes; i++)
+        held = held || keyboard->keycodes[i] == keycode;
+    bool visit = seat->keyboard_state.focused_surface != window->surface || held;
+    if (visit) {
+        wlr_seat_keyboard_clear_focus(seat);
+        wlr_seat_keyboard_enter(seat, window->surface, NULL, 0, &sent);
+    } else {
+        wlr_seat_keyboard_send_modifiers(seat, &sent);
+    }
+    uint32_t time = time_msec();
+    wlr_seat_keyboard_send_key(seat, time, keycode, WL_KEYBOARD_KEY_STATE_PRESSED);
+    wlr_seat_keyboard_send_key(seat, time, keycode, WL_KEYBOARD_KEY_STATE_RELEASED);
+    if (visit) {
+        /* Whoever has the keyboard gets it back, told what is held now. */
+        wlr_seat_keyboard_clear_focus(seat);
+        keyboard_sync_focus(server);
+    } else {
+        wlr_seat_keyboard_send_modifiers(seat, &keyboard->modifiers);
+    }
+    wake_window(server, window);
+    return true;
+}
+
 /* Idle. */
 
 static void send_idle(struct server *server, const struct idle_watch *watch) {
@@ -1382,7 +1683,10 @@ static void arm_idle(struct server *server) {
         return;
     }
     in->idle_armed = true;
-    int ms = MAX(1, (int)ceil((due - now_seconds()) * 1000));
+    /* At most a day at a time, as thresholds reach past what an int of milliseconds holds:
+     * a timer that fires early arms itself again. */
+    double wait = CLAMP(ceil((due - now_seconds()) * 1000), 1, 86400000);
+    int ms = (int)wait;
     wl_event_source_timer_update(in->idle_timer, ms);
 }
 
@@ -1626,6 +1930,19 @@ static void set_modifiers(struct server *server, uint32_t modifiers) {
     message_send(server, &message, NULL);
 }
 
+/* Ctrl+Alt+F1..F12 switch virtual terminals on a real seat, before anything else hears
+ * of them: the way out of a session that is stuck, locked or not. */
+static bool switch_terminal(struct server *server, const xkb_keysym_t *syms, int count) {
+    if (!server->session) return false;
+    for (int i = 0; i < count; i++) {
+        if (syms[i] >= XKB_KEY_XF86Switch_VT_1 && syms[i] <= XKB_KEY_XF86Switch_VT_12) {
+            wlr_session_change_vt(server->session, syms[i] - XKB_KEY_XF86Switch_VT_1 + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void handle_key(struct wl_listener *listener, void *data) {
     struct keyboard *keyboard = wl_container_of(listener, keyboard, key);
     struct server *server = keyboard->server;
@@ -1644,28 +1961,42 @@ static void handle_key(struct wl_listener *listener, void *data) {
         names.repeats = xkb_keymap_key_repeats(xkb_state_get_keymap(xkb), event->keycode + 8);
     }
     /* Shortcuts also match the key's keysyms at the first shift level, so Shift chords
-     * name the key as printed on it: Super+Shift+minus, not Super+underscore. */
+     * name the key as printed on it: Super+Shift+minus, not Super+underscore. Only Shift
+     * and Caps Lock fall back so: AltGr+q on a German layout is @, not q, and with Num Lock
+     * on the keypad's 1 is KP_1, not KP_End. */
     xkb_keysym_t match[16];
     int match_count = 0;
     for (int i = 0; i < count && match_count < 8; i++) match[match_count++] = syms[i];
     if (xkb) {
-        const xkb_keysym_t *base;
+        struct xkb_keymap *keymap = xkb_state_get_keymap(xkb);
+        xkb_mod_mask_t shift = 1u << xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_SHIFT) |
+                               1u << xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_CAPS);
+        /* The modifiers held that chose the key's level. */
+        xkb_mod_mask_t consumed =
+            xkb_state_key_get_consumed_mods2(xkb, event->keycode + 8, XKB_CONSUMED_MODE_XKB) &
+            xkb_state_serialize_mods(xkb, XKB_STATE_MODS_EFFECTIVE);
         xkb_layout_index_t layout = xkb_state_key_get_layout(xkb, event->keycode + 8);
-        int base_count = layout == XKB_LAYOUT_INVALID
+        const xkb_keysym_t *base;
+        int base_count = layout == XKB_LAYOUT_INVALID || !consumed || (consumed & ~shift)
                              ? 0
-                             : xkb_keymap_key_get_syms_by_level(xkb_state_get_keymap(xkb),
-                                                                event->keycode + 8, layout, 0,
-                                                                &base);
+                             : xkb_keymap_key_get_syms_by_level(keymap, event->keycode + 8,
+                                                                layout, 0, &base);
         for (int i = 0; i < base_count && match_count < 16; i++) match[match_count++] = base[i];
     }
     input_activity(server);
+    if (pressed && switch_terminal(server, syms, count)) {
+        struct pressed_key *key = vec_push(&input_of(server)->pressed);
+        *key = (struct pressed_key){.keycode = event->keycode, .held_back = true};
+        return;
+    }
     if (pressed) {
         notify_watcher(server, "key", names.name, -1);
         hide_for_key(server);
     }
     if (take_key(server, event->keycode, match, match_count, &names, pressed)) return;
-    /* While the director holds the keyboard, keys pressed before reach no one. */
-    if (server->seat_state.keyboard_grabbed) return;
+    /* While the director holds the keyboard, keys pressed before reach no one; nor do they
+     * while the session is locked. */
+    if (server->seat_state.keyboard_grabbed || server->seat_state.locked) return;
     struct web_page *page = server->seat_state.focused_page;
     if (page) {
         web_page_key(page, event->keycode, syms, count, pressed,
@@ -1681,7 +2012,8 @@ static void handle_modifiers(struct wl_listener *listener, void *data) {
     struct server *server = keyboard->server;
     uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
     set_modifiers(server, stage_modifiers(modifiers));
-    if (server->seat_state.focused_page && !server->seat_state.keyboard_grabbed)
+    if (server->seat_state.focused_page && !server->seat_state.keyboard_grabbed &&
+        !server->seat_state.locked)
         web_page_modifiers(server->seat_state.focused_page, modifiers);
     wlr_seat_set_keyboard(server->seat, keyboard->wlr_keyboard);
     wlr_seat_keyboard_notify_modifiers(server->seat, &keyboard->wlr_keyboard->modifiers);
@@ -1726,7 +2058,7 @@ static bool is_terminal_app_id(const char *app_id) {
 static const char *focused_input_kind(struct server *server) {
     struct seat_state *state = &server->seat_state;
     if (state->keyboard_grabbed) return "text";
-    if (state->focused_page) return "none";
+    if (state->focused_page || state->locked) return "none";
     struct window *window = state->focused;
     if (window && window_presentable(window) && is_terminal_app_id(window->app_id)) {
         return "terminal";
@@ -1734,12 +2066,13 @@ static const char *focused_input_kind(struct server *server) {
     return "none";
 }
 
-/* Give the keyboard to the focused page, else the focused window. */
+/* Give the keyboard to the focused page, else the focused window; locked, to neither. */
 void keyboard_sync_focus(struct server *server) {
     struct input *in = input_of(server);
     struct seat_state *state = &server->seat_state;
     remote_input_kind(server, focused_input_kind(server));
-    struct web_page *page = state->keyboard_grabbed ? NULL : state->focused_page;
+    bool held = state->keyboard_grabbed || state->locked;
+    struct web_page *page = held ? NULL : state->focused_page;
     if (page != in->keyboard_page) {
         if (in->keyboard_page) web_page_focus(in->keyboard_page, false);
         in->keyboard_page = page;
@@ -1747,8 +2080,7 @@ void keyboard_sync_focus(struct server *server) {
     }
     struct window *window = state->focused;
     struct wlr_surface *surface =
-        !page && !state->keyboard_grabbed && window && window_presentable(window) ? window->surface
-                                                                                  : NULL;
+        !page && !held && window && window_presentable(window) ? window->surface : NULL;
     if (surface == server->seat->keyboard_state.focused_surface) return;
     if (!surface) {
         wlr_seat_keyboard_notify_clear_focus(server->seat);
@@ -1759,14 +2091,15 @@ void keyboard_sync_focus(struct server *server) {
         wlr_seat_keyboard_notify_enter(server->seat, surface, NULL, 0, NULL);
         return;
     }
-    /* Keys a shortcut or the director took are never released to clients, so the client is
-     * not told of them. */
+    /* Keys a shortcut or the director took, or the lock held back, are never released to
+     * clients, so the client is not told of them. */
     uint32_t keycodes[WLR_KEYBOARD_KEYS_CAP];
     size_t count = 0;
     for (size_t i = 0; i < keyboard->num_keycodes; i++) {
         bool taken = false;
         VEC_FOR(&in->pressed, struct pressed_key, key) {
-            if (key->keycode == keyboard->keycodes[i] && (key->shortcut || key->grabbed))
+            if (key->keycode == keyboard->keycodes[i] &&
+                (key->shortcut || key->grabbed || key->held_back))
                 taken = true;
         }
         if (!taken) keycodes[count++] = keyboard->keycodes[i];
@@ -2038,8 +2371,26 @@ static bool warp_to_node(struct server *server, struct output *output, const str
         mat3_apply(to_local, x, y, &lx, &ly);
         if (lx >= 0 && lx <= width && ly >= 0 && ly <= height) return true;
     }
+    /* To its middle, or the middle of what of it the output shows; nowhere, when the
+     * output shows none of its box. */
+    double left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
+    for (int corner = 0; corner < 4; corner++) {
+        mat3_apply(to_output, corner & 1 ? width : 0, corner & 2 ? height : 0, &x, &y);
+        left = MIN(left, x);
+        right = MAX(right, x);
+        top = MIN(top, y);
+        bottom = MAX(bottom, y);
+    }
     mat3_apply(to_output, width / 2, height / 2, &x, &y);
-    if (!(x >= 0 && x < output->width && y >= 0 && y < output->height)) return false;
+    if (!(x >= 0 && x < output->width && y >= 0 && y < output->height)) {
+        left = MAX(left, 0);
+        top = MAX(top, 0);
+        right = MIN(right, output->width);
+        bottom = MIN(bottom, output->height);
+        if (!(left < right && top < bottom)) return false;
+        x = (left + right) / 2;
+        y = (top + bottom) / 2;
+    }
     input_warp_pointer(server, output, x, y);
     return true;
 }
@@ -2106,6 +2457,7 @@ static void wake_window(struct server *server, struct window *window) {
 bool input_inject(struct server *server, struct window *window, const struct injected *events,
                   int count, struct protocol_error *error) {
     struct input *in = input_of(server);
+    if (server->seat_state.locked) return protocol_fail(error, "The session is locked.");
     if (!window_presentable(window))
         return protocol_fail(error, "Window %llu shows nothing.", (unsigned long long)window->id);
     if (in->button_count || in->manipulation || in->capture || drag_active(server))
@@ -2325,9 +2677,14 @@ static void dispatch_axis(struct server *server, struct wlr_pointer_axis_event *
     if (hit->window || hit->page) {
         struct hit copy;
         copy_hit(&copy, hit);
-        /* The wheel may pass through compositor nodes to a client: it is hovered now. */
+        /* The wheel may pass through compositor nodes, or a resize border, to a client: it
+         * is hovered now, and shows its cursor until the pointer next moves. */
         if (!grab && !(in->has_hovered && same_client(&in->hovered, &copy)))
             set_hovered(server, &copy);
+        if (!grab && in->border_edges) {
+            in->border_edges = 0;
+            input_update_cursor(server);
+        }
         if (copy.page) {
             deliver_motion(server, &copy, grab != NULL);
             double cx, cy;
@@ -3434,7 +3791,19 @@ static void show_shape(struct server *server, int shape) {
             if (wlr_xcursor_manager_get_xcursor(server->xcursor_manager, names[i], 1))
                 name = names[i];
         }
+        /* Without even a default the cursor shows nothing, but an image of it. */
+        if (!name && !wlr_xcursor_manager_get_xcursor(server->xcursor_manager, "default", 1)) {
+            wlr_log(WLR_ERROR, "the cursor theme has no %s cursor, nor a default", names[0]);
+            name = "";
+        }
         in->shape_names[shape] = name = name ? name : "default";
+    }
+    if (!*name) {
+        if (!in->shown_hidden) hide_cursor(server);
+        in->shown_hidden = true;
+        in->shown_name = NULL;
+        in->shown_surface = NULL;
+        return;
     }
     if (in->shown_name == name && !in->shown_hidden && !in->shown_surface) return;
     wlr_cursor_set_xcursor(server->cursor, server->xcursor_manager, name);
@@ -3460,20 +3829,27 @@ static void input_update_cursor(struct server *server) {
         show_shape(server, node_cursor(in->capture));
     } else if (in->border_edges && !client_grab(in)) {
         show_shape(server, edge_cursor(in->border_edges));
-    } else if (client && client->window && in->client_cursor_set) {
+    } else if (client && client->window && in->client_cursor_set &&
+               !server->seat_state.locked) {
         /* Over a client the pointer shows the cursor that client set. */
         /* Remote viewers draw named shapes themselves; a client's own image shows as the default. */
         remote_cursor(server, in->client_cursor_shape ? in->client_cursor_shape
                               : in->client_cursor  ? "default"
                                                    : "none");
-        if (in->client_cursor_shape) {
+        if (in->client_cursor_shape &&
+            !wlr_xcursor_manager_get_xcursor(server->xcursor_manager, in->client_cursor_shape, 1)) {
+            /* A shape the theme lacks shows as wlroots would show it, in the default's place. */
+            show_shape(server, CURSOR_DEFAULT);
+        } else if (in->client_cursor_shape) {
             if (in->shown_name != in->client_cursor_shape || in->shown_surface || in->shown_hidden)
                 wlr_cursor_set_xcursor(server->cursor, server->xcursor_manager,
                                        in->client_cursor_shape);
             in->shown_name = in->client_cursor_shape;
             in->shown_surface = NULL;
             in->shown_hidden = false;
-        } else if (in->client_cursor) {
+        } else if (in->client_cursor && wlr_surface_has_buffer(in->client_cursor)) {
+            /* A cursor surface without a buffer would switch the cursor plane off: it shows
+             * as hidden until the client commits one. */
             if (in->shown_surface != in->client_cursor)
                 wlr_cursor_set_surface(server->cursor, in->client_cursor, in->hotspot_x,
                                        in->hotspot_y);
@@ -3481,6 +3857,7 @@ static void input_update_cursor(struct server *server) {
             in->shown_name = NULL;
             in->shown_hidden = false;
         } else {
+            in->cursor_unbuffered = in->client_cursor != NULL;
             show_shape(server, CURSOR_NONE);
         }
     } else if (client) {
@@ -3518,14 +3895,24 @@ static void handle_cursor_shape(struct wl_listener *listener, void *data) {
 void input_surface_committed(struct server *server, struct wlr_surface *surface) {
     struct input *in = input_of(server);
     if (in->drag && in->drag->icon && in->drag->icon->surface == surface) drag_frames(server);
+    /* A cursor surface that lost or gained its buffer: hidden or shown again. */
+    if (surface != in->client_cursor) return;
+    bool buffered = wlr_surface_has_buffer(surface);
+    if ((in->shown_surface == surface && !buffered) || (in->cursor_unbuffered && buffered)) {
+        in->cursor_unbuffered = false;
+        input_update_cursor(server);
+    }
 }
 
 void input_surface_destroyed(struct server *server, struct wlr_surface *surface) {
     struct input *in = input_of(server);
     if (in->grab_surface == surface) in->grab_surface = NULL;
-    if (in->client_cursor == surface) {
-        in->client_cursor = NULL;
+    if (in->client_cursor == surface) in->client_cursor = NULL;
+    if (in->shown_surface == surface) {
+        /* wlroots unsets the cursor's image with its surface, leaving no image on the plane:
+         * something else is shown first. */
         in->shown_surface = NULL;
+        input_update_cursor(server);
     }
     displays_forget_surface(server, surface);
 }
@@ -3563,7 +3950,9 @@ static void handle_start_drag(struct wl_listener *listener, void *data) {
 bool input_drag_icon(struct server *server, struct output *output, struct wlr_surface **icon,
                      double *x, double *y) {
     struct input *in = input_of(server);
-    if (!in->drag || !in->drag->icon || !in->drag->icon->surface->mapped) return false;
+    if (server->seat_state.locked || !in->drag || !in->drag->icon ||
+        !in->drag->icon->surface->mapped)
+        return false;
     double px, py;
     if (input_pointer_output(server, &px, &py) != output) return false;
     *icon = in->drag->icon->surface;
@@ -3686,6 +4075,15 @@ void input_init(struct server *server) {
     wl_signal_add(&server->pointer_constraints->events.new_constraint, &server->new_constraint);
     in->new_inhibitor.notify = handle_new_inhibitor;
     wl_signal_add(&server->idle_inhibit->events.new_inhibitor, &in->new_inhibitor);
+    in->lock_pointer.interface = &LOCK_POINTER;
+    in->lock_keyboard.interface = &LOCK_KEYBOARD;
+    in->lock_touch.interface = &LOCK_TOUCH;
+    in->pointer_grab_begin.notify = handle_pointer_grab_begin;
+    wl_signal_add(&server->seat->events.pointer_grab_begin, &in->pointer_grab_begin);
+    in->keyboard_grab_begin.notify = handle_keyboard_grab_begin;
+    wl_signal_add(&server->seat->events.keyboard_grab_begin, &in->keyboard_grab_begin);
+    in->touch_grab_begin.notify = handle_touch_grab_begin;
+    wl_signal_add(&server->seat->events.touch_grab_begin, &in->touch_grab_begin);
     update_capabilities(server);
 }
 
@@ -3732,6 +4130,10 @@ void input_finish(struct server *server) {
     if (in->drag) wl_list_remove(&in->drag_destroy.link);
     if (in->constraint) wl_list_remove(&in->constraint_destroy.link);
     wl_list_remove(&in->new_inhibitor.link);
+    wl_list_remove(&in->pointer_grab_begin.link);
+    wl_list_remove(&in->keyboard_grab_begin.link);
+    wl_list_remove(&in->touch_grab_begin.link);
+    if (in->relock) wl_event_source_remove(in->relock);
     if (in->idle_timer) wl_event_source_remove(in->idle_timer);
     struct pointer_device *pd, *tmp_pd;
     wl_list_for_each_safe(pd, tmp_pd, &in->pointer_devices, link) {

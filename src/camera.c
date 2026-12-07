@@ -76,6 +76,12 @@ struct mat3 camera_transform(struct output *output) {
                           output->width, output->height);
 }
 
+struct mat3 camera_heading_transform(struct output *output) {
+    struct camera *camera = output->camera;
+    return view_transform(camera->x.target, camera->y.target, exp(camera->zoom.target),
+                          camera->rotation.target, output->width, output->height);
+}
+
 void camera_world_point(struct output *output, double x, double y, double *world_x,
                         double *world_y) {
     struct mat3 inverse;

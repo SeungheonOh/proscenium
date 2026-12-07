@@ -263,6 +263,10 @@ static void add_surface(struct wlr_surface *surface, int x, int y, void *data) {
 
 void window_surfaces(struct window *window, struct vec *out) {
     vec_clear(out);
+    /* Locked, with no director holding the lock to draw it, no client shows a pixel:
+     * whatever the last picture was, nothing a client draws comes through it. */
+    struct seat_state *seat = &window->server->seat_state;
+    if (seat->locked && !seat->lock_held) return;
     if (!window_presentable(window)) {
         VEC_FOR(&window->snapshot, struct surface_draw, draw)
             *(struct surface_draw *)vec_push(out) = *draw;
@@ -670,8 +674,9 @@ void window_mapped(struct window *window) {
     window->mapped = true;
     windows_sync_fallback(server);
     window_configure(window);
-    /* A new window takes the keyboard, unless the director placed it unfocusable. */
-    if (window_focusable(window)) focus_window(server, window);
+    /* A new window takes the keyboard, unless the director placed it unfocusable, or the
+     * session is locked: what had it before the lock gets it back after. */
+    if (window_focusable(window) && !server->seat_state.locked) focus_window(server, window);
     scene_changed(server);
     window_report(window);
 }
@@ -757,7 +762,7 @@ void window_request(struct window *window, enum event_name event, bool value, ui
         /* The window's node may decide how to show it, e.g. on its workspace. */
         if (handled && event_begin(server, &message, node, EVENT_ACTIVATEREQUEST)) {
             event_end(server, &message);
-        } else if (window_focusable(window)) {
+        } else if (window_focusable(window) && !server->seat_state.locked) {
             focus_window(server, window);
         }
         return;

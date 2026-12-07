@@ -9,7 +9,7 @@
 import { isAbsolute, resolve } from "node:path";
 import type { ReactNode, Ref } from "react";
 import { type Color, toWireColor } from "./color.js";
-import type { StageDragEvent, StageElement, StageErrorEvent, StageEvent,
+import type { Modifier, StageDragEvent, StageElement, StageErrorEvent, StageEvent,
   StageGestureEvent, StageLoadEvent, StageMeasureEvent, StagePointerEvent,
   StageRequestEvent, StageResizeEvent, StageWheelEvent } from "./events.js";
 import type { Dimension, FlexContainerProps, FlexItemProps, LayoutBox } from "./layout.js";
@@ -418,6 +418,11 @@ export interface ShortcutProps {
    */
   keys: string;
   repeat?: boolean;
+  /**
+   * It runs while the session is locked (`useSessionLock`), as no other shortcut does:
+   * e.g. the volume keys. Compositors without "session-lock" run it as any other.
+   */
+  whileLocked?: boolean;
   onPress?: () => void;
   onRelease?: () => void;
 }
@@ -592,6 +597,14 @@ const shortcutKeys: Writer = (value: string, out) => {
   out.modifiers = modifierList(parts);
 };
 
+/** A chord such as "Ctrl+Shift+Insert": its key, named as a `Shortcut`'s, and its modifiers. */
+export function parseChord(chord: string): { key: string; modifiers: Modifier[] } {
+  const parts = chord.split("+").map((part) => part.trim()).filter(Boolean);
+  const key = parts.pop();
+  if (!key) throw new TypeError(`Chord ${JSON.stringify(chord)} has no key`);
+  return { key: keyAliases[key.toLowerCase()] ?? key, modifiers: modifierList(parts) as Modifier[] };
+}
+
 const buttons: Record<string, number> = { left: 272, right: 273, middle: 274 };
 
 // Background and screen nodes have no size, so they take no transform origin.
@@ -741,7 +754,7 @@ const fields: Record<HostType, Record<string, Writer>> = {
   screen: { ...placement, output: text("output") },
   reserve: { output: text("output"), top: number("top"), right: number("right"),
              bottom: number("bottom"), left: number("left") },
-  shortcut: { keys: shortcutKeys, repeat: flag("repeat") },
+  shortcut: { keys: shortcutKeys, repeat: flag("repeat"), whileLocked: flag("whileLocked") },
   "pointer-binding": {
     button: (value: string | number, out) => {
       out.button = typeof value === "number" ? value : buttons[value] ?? 272;

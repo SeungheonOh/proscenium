@@ -1,7 +1,7 @@
 export { Background, Box, Camera, GestureBinding, Group, Image, Instances, Mirror, PointerBinding, Rect,
   Reserve, Screen, Shortcut, Spacer, Text, WheelBinding, Window } from "./components.js";
 export { useCamera, useClipboard, useCompositorInstance, useFeature, useFocusedWindow, useIdle, useIdleInhibited, useInput,
-  useKeyboardGrab, useModifiers, useOutputs, usePeers, useRemote,
+  useKeyboardGrab, useModifiers, useOutputs, usePeers, useRemote, useSessionLock, useSessionLocked,
   usePersistentReducer, usePersistentState, useShares, useWindow, useWindowIds, useWindows } from "./hooks.js";
 export { decay, ease, instant, spring, tween } from "./motion.js";
 export { matrix3d, perspective, rotate, rotate3d, rotateX, rotateY, rotateZ, scale, skew, translate,
@@ -111,6 +111,20 @@ export function warpPointer(output: string, x: number, y: number): void;
 export function warpPointer(target: string | number, x?: number, y?: number): void {
   if (typeof target === "number") currentSession().warpToWindow(target);
   else currentSession().warpPointer(target, x ?? 0, y ?? 0);
+}
+
+/** Lock or unlock the session, outside React; see `useSessionLock`. */
+export function setSessionLocked(locked: boolean): void {
+  currentSession().setLocked(locked);
+}
+
+/**
+ * Press and release the key of CHORD ("Ctrl+V", "Shift+Insert") in the focused
+ * window, or WINDOW, as Hyprland's sendshortcut does: e.g. to paste where the
+ * keyboard was after a picker closes. Resolves false where it could not be sent.
+ */
+export function sendKeys(chord: string, window?: number): Promise<boolean> {
+  return currentSession().sendKeys(chord, window);
 }
 
 /** Whether the compositor connected to can do FEATURE; false before it welcomes the director. */

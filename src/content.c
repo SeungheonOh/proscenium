@@ -166,7 +166,12 @@ struct raster_entry {
     double scale, used, lifetime;
     /* Its texture is still going up a slice at a time, with none of KEY's to draw meanwhile. */
     bool filling;
+    /* Names the texture that last took the slot whole, unique in the process: what a frame
+     * drawing it hashes. */
+    uint64_t version;
 };
+
+static uint64_t raster_versions;
 
 /* Put PIXELS in SLOT for KEY, by an upload the next frame takes; PIXELS go with it. */
 static void install_raster(struct server *server, struct vec *uploads, uint64_t slot, uint64_t key,
@@ -177,7 +182,8 @@ static void install_raster(struct server *server, struct vec *uploads, uint64_t 
         entry = xcalloc(1, sizeof *entry);
         idmap_put(&server->rasters, (int64_t)slot, entry);
     }
-    *entry = (struct raster_entry){key, family, scale, now_seconds(), lifetime};
+    *entry = (struct raster_entry){key, family, scale, now_seconds(), lifetime, false,
+                                   ++raster_versions};
     struct content_upload *upload = vec_push(uploads);
     *upload = (struct content_upload){
         .kind = CONTENT_RASTER, .slot = slot, .pixels = *pixels, .format = format};
@@ -549,6 +555,12 @@ static void report_to_node(struct node *node, void *data) {
 
 static uint64_t image_slot(const struct media_image *image);
 
+/* Whether IMAGE's first texture is still going up a slice at a time. */
+static bool image_filling(struct server *server, const struct media_image *image) {
+    struct raster_entry *entry = raster_entry(server, image_slot(image));
+    return entry && entry->key == image->serial && entry->filling;
+}
+
 struct serial_report {
     struct server *server;
     uint64_t serial;
@@ -558,7 +570,9 @@ struct serial_report {
 static void report_serial_to_node(struct node *node, void *data) {
     struct serial_report *report = data;
     struct image_cache *cache = node->kind == KIND_IMAGE ? node->cache : NULL;
-    if (!cache || !cache->image || cache->image->serial != report->serial) return;
+    if (!cache || !cache->image || cache->image->serial != report->serial ||
+        cache->reported == cache->image)
+        return;
     cache->reported = cache->image;
     report_image(report->server, node, cache->image);
 }
@@ -581,12 +595,49 @@ struct slicing {
     uint64_t slot, serial;
     struct media_pixels pixels;
     int next_row, rows;
-    bool report;
+    bool report, wanted;
 };
 
+/* Drop SLICING, whose image is gone: pixels slices already sent read are freed after them. */
+static void abandon_slicing(struct server *server, struct slicing *slicing) {
+    struct raster_entry *entry = raster_entry(server, slicing->slot);
+    if (entry && entry->key == slicing->serial && entry->filling) {
+        idmap_remove(&server->rasters, (int64_t)slicing->slot);
+        free(entry);
+        struct vec uploads;
+        vec_init(&uploads, sizeof(struct content_upload));
+        *(struct content_upload *)vec_push(&uploads) = (struct content_upload){
+            .kind = CONTENT_DROP_RASTER, .slot = slicing->slot, .pixels = slicing->pixels};
+        slicing->pixels = (struct media_pixels){0};
+        display_upload(server, &uploads);
+        vec_finish(&uploads);
+    }
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: raster %" PRIu64 " abandoned at=%.4f", slicing->serial,
+                now_seconds());
+    /* Pixels no slice read yet go now. */
+    media_pixels_finish(&slicing->pixels);
+    wl_list_remove(&slicing->link);
+    free(slicing);
+}
+
 static void slice_next(struct server *server) {
-    if (wl_list_empty(&server->slicing)) return;
-    struct slicing *slicing = wl_container_of(server->slicing.next, slicing, link);
+    /* Gone images' go; the rest in order, but those a frame wanted on screen first. */
+    struct slicing *slicing, *next, *chosen = NULL;
+    double wanted = now_seconds() - 0.1;
+    wl_list_for_each_safe(slicing, next, &server->slicing, link) {
+        if (!media_image_live(server->media, slicing->serial)) {
+            abandon_slicing(server, slicing);
+            continue;
+        }
+        struct raster_entry *entry = raster_entry(server, slicing->slot);
+        if (!chosen || (entry && entry->used > wanted && !chosen->wanted)) {
+            chosen = slicing;
+            chosen->wanted = entry && entry->used > wanted;
+        }
+    }
+    if (!chosen) return;
+    slicing = chosen;
     int height = slicing->pixels.height;
     int rows = MIN(slicing->rows, height - slicing->next_row);
     bool last = slicing->next_row + rows >= height;
@@ -604,7 +655,10 @@ static void slice_next(struct server *server) {
     vec_finish(&uploads);
     if (last) {
         struct raster_entry *entry = raster_entry(server, slicing->slot);
-        if (entry && entry->key == slicing->serial) entry->filling = false;
+        if (entry && entry->key == slicing->serial) {
+            entry->filling = false;
+            entry->version = ++raster_versions;
+        }
         if (trace_motion())
             wlr_log(WLR_INFO, "trace: raster %" PRIu64 " whole at=%.4f", slicing->serial,
                     now_seconds());
@@ -637,7 +691,7 @@ static void upload_sliced(struct server *server, struct media_image *image, bool
         idmap_put(&server->rasters, (int64_t)slot, entry);
     }
     *entry = (struct raster_entry){image->serial, 0, 1, now_seconds(), MEDIA_IMAGE_LIFETIME,
-                                   !shown};
+                                   !shown, entry->version};
     struct slicing *slicing = xcalloc(1, sizeof *slicing);
     int stride = image->pixels.width * 4;
     *slicing = (struct slicing){.slot = slot, .serial = image->serial, .pixels = image->pixels,
@@ -734,11 +788,20 @@ static uint64_t image_slot(const struct media_image *image) {
     return hash_bytes(HASH_SEED, values, sizeof values);
 }
 
+uint64_t content_image_version(struct server *server, const struct media_image *image) {
+    struct raster_entry *entry = raster_entry(server, image_slot(image));
+    return entry && entry->key == image->serial ? entry->version : 0;
+}
+
 bool content_image_shown(struct server *server, struct media_image *image) {
     if (!media_image_loaded(image)) return false;
     struct raster_entry *entry = raster_entry(server, image_slot(image));
-    /* Still going up, with nothing of it to draw meanwhile: as good as not decoded yet. */
-    if (entry && entry->key == image->serial && entry->filling) return false;
+    /* Still going up, with nothing of it to draw meanwhile: as good as not decoded yet, but
+     * wanted, so its slices go first. */
+    if (entry && entry->key == image->serial && entry->filling) {
+        entry->used = now_seconds();
+        return false;
+    }
     bool has_texture = entry && entry->key == image->serial;
     if (has_texture) entry->used = now_seconds();
     return media_image_show(image, has_texture);
@@ -870,7 +933,8 @@ void content_refresh_node(struct server *server, struct node *node) {
         struct media_image *image = content_image(server, node);
         struct image_cache *cache = node->cache;
         if (image && image != cache->reported &&
-            (media_image_loaded(image) || image->state == MEDIA_IMAGE_FAILED)) {
+            ((media_image_loaded(image) && !image_filling(server, image)) ||
+             image->state == MEDIA_IMAGE_FAILED)) {
             cache->reported = image;
             report_image(server, node, image);
         }
@@ -1020,7 +1084,13 @@ void content_init(struct server *server) {
                                                     WL_EVENT_READABLE, media_ready, server);
 }
 
+static void nothing(void *data) {
+}
+
 void content_finish(struct server *server) {
+    /* Slices still queued read pixels freed below: they go first. */
+    if (!wl_list_empty(&server->slicing) && server->render_thread)
+        server_render(server, nothing, NULL);
     struct slicing *slicing, *next;
     wl_list_for_each_safe(slicing, next, &server->slicing, link) {
         media_pixels_finish(&slicing->pixels);

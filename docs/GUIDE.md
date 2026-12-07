@@ -1068,22 +1068,27 @@ committed.
 - wlroots copies a client's shared-memory buffer into a texture as the commit
   is applied, on the main thread: only the damage when the texture can be
   updated in place, but all of it for a new size or while a frame still holds
-  the texture, 5 to 25 ms for a large window. Such a commit is held back
-  (`wlr_surface_lock_pending`) and applied just after the next frame starts
-  drawing, one a frame, where the loop has most of a refresh before it is
-  needed again, or a refresh later when no frame comes; windows shown first.
-  So when every tile resizes at once, as one opens or leaves, the copies are
-  spread over frames instead of stopping them for tens of milliseconds.
+  the texture, 5 to 25 ms for a large window. While something moves on an
+  output, such a commit is held back (`wlr_surface_lock_pending`), a frame is
+  asked for where the window shows, and it is applied just after that frame
+  starts drawing, one a frame, windows shown first. The hold is bounded: none
+  waits past 50 ms, one waiting 34 ms goes first, shown or not, and the
+  window's next commit lets it go at once rather than queue behind it. Nothing
+  moving, it is applied at once. So when every tile resizes at once, as one
+  opens or leaves, the copies are spread over frames instead of stopping them.
 - A picture is copied into a texture as soon as it is decoded, before a frame
   shows it; one of more than 2 MiB a slice of rows at a time, one slice just
   after each frame starts drawing, so no frame waits behind a copy of tens of
   milliseconds. A picture with nothing of it on screen yet is shown, and its
   load reported, once its texture is whole; one decoded again larger keeps
-  showing the smaller meanwhile.
+  showing the smaller meanwhile. Slices of a picture no node holds any more
+  are dropped, and pictures a frame wants on screen go first.
 - A shader's programs start building as the director defines it, on the
   driver's threads (`KHR_parallel_shader_compile`), so by its first use, which
   waits for them to be ready rather than draw a node without its shader, they
-  mostly are.
+  mostly are. A driver without that builds them on the render thread, so they
+  are built one at a time while nothing moves; the log says which at startup,
+  and `PROSCENIUM_PARALLEL_COMPILE=0` takes the second way on any driver.
 - An item a pass reached that drew nothing (a surface without a texture, a
   raster gone, an effect without its target) is repainted in the next frames,
   then every half second while it stays as it is, and logged; however many

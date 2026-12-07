@@ -354,6 +354,8 @@ void media_image_want(struct media_image *image, double need);
 void media_image_release(struct media_image *image);
 /* Whether IMAGE is still the shared one for its path; a changed file replaces it. */
 bool media_image_current(const struct media_image *image);
+/* Whether the image of SERIAL is still about: some node holds it. */
+bool media_image_live(struct media *media, uint64_t serial);
 /* Whether IMAGE's natural size is known, even while its pixels are released. */
 bool media_image_loaded(const struct media_image *image);
 /*

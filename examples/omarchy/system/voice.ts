@@ -568,7 +568,9 @@ function connectGeminiLive(): void {
       runtime.mic = new MicStream({
         onAudio: (pcmBase64, spectral) => {
           if (gen !== runtime.sessionGen) return;
-          if (!speaker.isActive() && voiceStore.get().phase !== "acting") {
+          const gated = !runtime.turnDone || speaker.isEchoGated() || voiceStore.get().phase === "speaking";
+          if (gated) return;
+          if (voiceStore.get().phase !== "acting") {
             publishSpectral(spectral);
           }
           sendJson({
@@ -579,7 +581,7 @@ function connectGeminiLive(): void {
         },
         onLevel: (spectral) => {
           if (gen !== runtime.sessionGen) return;
-          if (!speaker.isActive()) publishSpectral(spectral);
+          if (!speaker.isEchoGated() && runtime.turnDone) publishSpectral(spectral);
         },
         onError: (err) => {
           if (gen !== runtime.sessionGen) return;
@@ -644,6 +646,7 @@ function connectGeminiLive(): void {
 
       if (sc.turnComplete) {
         runtime.turnDone = true;
+        speaker.markTurnComplete();
         runtime.awaitingNewUserTurn = true;
         runtime.awaitingNewAssistantTurn = true;
         if (!speaker.isActive() && voiceStore.get().phase === "speaking") {
@@ -771,6 +774,18 @@ export function closeVoice(): void {
 export function toggleVoice(): void {
   if (voiceStore.get().open) closeVoice();
   else openVoice();
+}
+
+export function interruptVoiceSpeech(): void {
+  const cur = voiceStore.get();
+  if (!cur.open) return;
+  runtime.speaker?.interrupt();
+  runtime.turnDone = true;
+  runtime.awaitingNewUserTurn = true;
+  runtime.awaitingNewAssistantTurn = true;
+  if (cur.phase === "speaking") {
+    voiceStore.update({ phase: "listening", level: 0, bands: [0, 0, 0, 0] });
+  }
 }
 
 export function toggleVoiceMute(): void {

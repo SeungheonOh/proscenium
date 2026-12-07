@@ -109,8 +109,8 @@ const micBackends: readonly { cmd: string; args: readonly string[] }[] = [
 ];
 
 const speakerBackends: readonly { cmd: string; args: readonly string[] }[] = [
-  { cmd: "pw-play", args: ["--raw", "--rate", "24000", "--channels", "1", "--format", "s16", "-"] },
-  { cmd: "paplay", args: ["--raw", "--rate=24000", "--channels=1", "--format=s16le"] },
+  { cmd: "pw-play", args: ["--raw", "--rate", "24000", "--channels", "1", "--format", "s16", "--latency", "80ms", "--media-role", "Assistant", "-"] },
+  { cmd: "paplay", args: ["--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=80"] },
 ];
 
 function terminate(child: ChildProcess | null): void {
@@ -245,17 +245,36 @@ export interface SpeakerCallbacks {
   onError?: (reason: string) => void;
 }
 
+const frameMs = 40;
+const frameBytes = 1920; // 40ms @ 24 kHz mono s16le (48,000 B/s)
+const prebufferBytes = 5760; // 120ms jitter buffer before playback starts
+const prebufferMaxWaitMs = 140;
+const idleSilenceStopMs = 600;
+const turnTailSilenceStopMs = 240;
+const echoTailMs = 450;
+const zeroPcmFrame = Buffer.alloc(frameBytes);
+
 /**
- * Plays 24 kHz mono s16le PCM returned by Gemini Live and paces spectral frames
- * into 50 ms ticks so visuals stay lip-synced to real playback, with instant
- * process-kill flush on user barge-in.
+ * Plays 24 kHz mono s16le PCM returned by Gemini Live through a drift-free
+ * jitter-buffered 40 ms pump so network burstiness never underruns PipeWire and
+ * visuals stay tightly lip-synced to actual speaker output.
  */
 export class SpeakerStream {
   private child: ChildProcess | null = null;
+  private wroteAudioToChild = false;
   private backendIndex = 0;
   private closed = false;
-  private readonly visualQueue: SpectralFrame[] = [];
-  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private playing = false;
+  private turnComplete = true;
+  private firstQueuedAt = 0;
+  private lastEnqueueAt = 0;
+  private lastRealAudioAt = 0;
+  private nextFrameAt = 0;
+  private echoTailUntil = 0;
+  private readonly pcmQueue: Buffer[] = [];
+  private headOffset = 0;
+  private queuedBytes = 0;
+  private pumpTimer: ReturnType<typeof setInterval> | null = null;
   private readonly smoother = new SpectralSmoother(0.62, 0.2);
 
   private readonly callbacks: SpeakerCallbacks;
@@ -270,10 +289,16 @@ export class SpeakerStream {
     if (this.backendIndex >= speakerBackends.length) return null;
 
     const spec = speakerBackends[this.backendIndex]!;
-    const child = spawn(spec.cmd, [...spec.args], { stdio: ["pipe", "ignore", "ignore"] });
+    let stderr = "";
+    const child = spawn(spec.cmd, [...spec.args], { stdio: ["pipe", "ignore", "pipe"] });
     this.child = child;
+    this.wroteAudioToChild = false;
     child.stdin?.on("error", () => {
       // Ignore EPIPE when interrupted mid-write.
+    });
+    child.stderr?.on("error", () => {});
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 1024) stderr += chunk.toString("utf8");
     });
     child.on("error", () => {
       if (this.child === child) this.child = null;
@@ -283,74 +308,173 @@ export class SpeakerStream {
         this.callbacks.onError?.("Speaker playback unavailable (pw-play / paplay failed)");
       }
     });
-    child.on("exit", () => {
+    child.on("exit", (code) => {
       if (this.child === child) this.child = null;
+      if (!this.closed && code !== null && code !== 0 && !this.wroteAudioToChild) {
+        if (this.backendIndex + 1 < speakerBackends.length) {
+          this.backendIndex++;
+        } else {
+          const msg = stderr.trim().split("\n")[0] || `${spec.cmd} exited with code ${code}`;
+          this.callbacks.onError?.(msg);
+        }
+      }
     });
     return child;
   }
 
-  private ensureTick(): void {
-    if (this.tickTimer !== null || this.closed) return;
-    this.tickTimer = setInterval(() => {
-      if (this.closed) {
-        this.stopTick();
-        return;
-      }
-      const next = this.visualQueue.shift();
-      if (next) {
-        const smoothed = this.smoother.step(next);
-        this.callbacks.onLevel?.(smoothed, true);
-      } else {
-        const decayed = this.smoother.step(zeroFrame);
-        const stillGlowing = decayed.level > 0.01;
-        this.callbacks.onLevel?.(decayed, stillGlowing);
-        if (!stillGlowing) this.stopTick();
-      }
-    }, 45);
-  }
-
-  private stopTick(): void {
-    if (this.tickTimer !== null) {
-      clearInterval(this.tickTimer);
-      this.tickTimer = null;
-    }
-  }
-
-  /** Enqueues a 24 kHz mono s16le PCM chunk for immediate audio output and paced visual reactivity. */
-  write(pcm24k: Buffer): void {
-    if (this.closed || pcm24k.byteLength === 0) return;
+  private writePcmToChild(buf: Buffer): void {
     const proc = this.ensureProcess();
     if (proc?.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
       try {
-        proc.stdin.write(pcm24k);
+        proc.stdin.write(buf);
+        this.wroteAudioToChild = true;
       } catch {
         // ignore closed pipe
       }
     }
-
-    // Slice into 50 ms frames (1200 samples = 2400 bytes at 24 kHz) for smooth visual pacing.
-    const stepBytes = 2400;
-    for (let offset = 0; offset < pcm24k.byteLength; offset += stepBytes) {
-      const slice = pcm24k.subarray(offset, Math.min(offset + stepBytes, pcm24k.byteLength));
-      if (slice.byteLength >= 32) {
-        this.visualQueue.push(analyzePcm16(alignedPcmCopy(slice), 24000));
-      }
-    }
-    this.ensureTick();
   }
 
-  /** Immediately stops queued speaker audio & clears paced visual queue on barge-in. */
+  private pullFrame(padPartial: boolean): Buffer | null {
+    if (this.queuedBytes === 0) return null;
+    if (this.queuedBytes < frameBytes && !padPartial) return null;
+
+    const out = Buffer.alloc(frameBytes);
+    let written = 0;
+    while (written < frameBytes && this.pcmQueue.length > 0) {
+      const head = this.pcmQueue[0]!;
+      const avail = head.byteLength - this.headOffset;
+      const take = Math.min(avail, frameBytes - written);
+      head.copy(out, written, this.headOffset, this.headOffset + take);
+      written += take;
+      this.headOffset += take;
+      this.queuedBytes -= take;
+      if (this.headOffset >= head.byteLength) {
+        this.pcmQueue.shift();
+        this.headOffset = 0;
+      }
+    }
+    return out;
+  }
+
+  private stopPump(): void {
+    if (this.pumpTimer !== null) {
+      clearInterval(this.pumpTimer);
+      this.pumpTimer = null;
+    }
+  }
+
+  private pumpTick(): void {
+    if (this.closed) {
+      this.stopPump();
+      return;
+    }
+    const now = Date.now();
+    if (!this.playing) {
+      if (this.queuedBytes === 0) {
+        this.stopPump();
+        return;
+      }
+      const waited = now - this.firstQueuedAt;
+      if (this.queuedBytes < prebufferBytes && !this.turnComplete && waited < prebufferMaxWaitMs) {
+        return;
+      }
+      this.playing = true;
+      this.nextFrameAt = now;
+      this.lastRealAudioAt = now;
+    }
+
+    let steps = 0;
+    while (now >= this.nextFrameAt && steps < 3) {
+      this.nextFrameAt += frameMs;
+      steps++;
+
+      const padPartial = this.turnComplete || now - this.lastEnqueueAt >= frameMs;
+      const frame = this.pullFrame(padPartial);
+      if (frame) {
+        this.writePcmToChild(frame);
+        this.lastRealAudioAt = now;
+        this.echoTailUntil = now + echoTailMs;
+        const spectral = analyzePcm16(frame, 24000);
+        this.callbacks.onLevel?.(this.smoother.step(spectral), true);
+        continue;
+      }
+
+      const idleLimit = this.turnComplete ? turnTailSilenceStopMs : idleSilenceStopMs;
+      if (now - this.lastRealAudioAt < idleLimit) {
+        this.writePcmToChild(zeroPcmFrame);
+        this.callbacks.onLevel?.(this.smoother.step(zeroFrame), true);
+        continue;
+      }
+
+      this.stopPump();
+      this.playing = false;
+      this.firstQueuedAt = 0;
+      const c = this.child;
+      this.child = null;
+      terminate(c);
+      this.callbacks.onLevel?.(this.smoother.reset(), false);
+      return;
+    }
+
+    // Prevent large wall-clock jumps from leaving nextFrameAt permanently behind.
+    if (now - this.nextFrameAt > frameMs * 3) {
+      this.nextFrameAt = now;
+    }
+  }
+
+  private ensurePump(): void {
+    if (this.pumpTimer !== null || this.closed) return;
+    this.pumpTimer = setInterval(() => this.pumpTick(), 20);
+  }
+
+  /** Enqueues a 24 kHz mono s16le PCM chunk for jitter-buffered playback & synced visual telemetry. */
+  write(pcm24k: Buffer): void {
+    if (this.closed || pcm24k.byteLength === 0) return;
+    const now = Date.now();
+    this.pcmQueue.push(pcm24k);
+    this.queuedBytes += pcm24k.byteLength;
+    this.turnComplete = false;
+    this.lastEnqueueAt = now;
+    this.echoTailUntil = Math.max(this.echoTailUntil, now + echoTailMs);
+    if (!this.playing && this.firstQueuedAt === 0) {
+      this.firstQueuedAt = now;
+    }
+    this.ensurePump();
+    this.pumpTick();
+  }
+
+  /** Marks the current Gemini response turn complete so trailing <120ms PCM drains immediately. */
+  markTurnComplete(): void {
+    this.turnComplete = true;
+    if (this.queuedBytes > 0 && !this.closed) {
+      this.ensurePump();
+      this.pumpTick();
+    }
+  }
+
+  /** Immediately stops queued speaker audio & clears buffered PCM on user barge-in. */
   interrupt(): void {
-    this.visualQueue.length = 0;
+    this.pcmQueue.length = 0;
+    this.headOffset = 0;
+    this.queuedBytes = 0;
+    this.playing = false;
+    this.turnComplete = true;
+    this.firstQueuedAt = 0;
+    this.echoTailUntil = 0;
+    this.stopPump();
     const c = this.child;
     this.child = null;
     terminate(c);
-    this.stopTick();
     this.callbacks.onLevel?.(this.smoother.reset(), false);
   }
 
   isActive(): boolean {
-    return this.visualQueue.length > 0 || this.tickTimer !== null;
+    return this.queuedBytes > 0 || this.playing || this.pumpTimer !== null;
+  }
+
+  /** True while speaking or within the PipeWire + room acoustic echo tail after speech stops. */
+  isEchoGated(): boolean {
+    return this.isActive() || Date.now() < this.echoTailUntil;
   }
 
   stop(): void {

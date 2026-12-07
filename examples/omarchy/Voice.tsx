@@ -37,6 +37,7 @@ import {
   closeVoice,
   cycleVoiceName,
   dismissVoiceWorker,
+  interruptVoiceSpeech,
   loadGeminiApiKey,
   openVoiceKeyEditor,
   pushVoiceUi,
@@ -998,6 +999,7 @@ export function Voice() {
     if (btn === mouseButton.right) toggleVisionLive();
     else if (btn === mouseButton.middle) closeVoice();
     else if (voice.phase === "needs_key") startVoiceDemo();
+    else if (voice.phase === "speaking") interruptVoiceSpeech();
     else toggleVoiceMute();
   };
 

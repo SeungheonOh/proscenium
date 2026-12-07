@@ -14,6 +14,8 @@ import { floatingAppId } from "./terminal.js";
 interface Match {
   class?: string;
   title?: string;
+  /** Hyprland's `initial_title`: the title the window first showed. */
+  initialTitle?: string;
   /** A tag the window must carry. */
   tag?: string;
 }
@@ -36,6 +38,8 @@ interface Effects {
   rounding?: number;
   /** Omarchy's see-through windows: 0.985 focused, 0.96 not (helpers.lua `o.transparent_window`). */
   transparent?: boolean;
+  /** Hyprland's `scroll_touchpad`: its touchpad scrolling, times this. */
+  scrollTouchpad?: number;
 }
 
 interface Screen {
@@ -139,7 +143,33 @@ const table: Entry[] = [
   { tag: "terminal", transparent: true },
   { class: "(omawrite|1[pP]assword|com\\.onepassword\\.OnePassword|org\\.gnome\\.Nautilus|folio)", transparent: true },
   { tag: "transparent", transparent: true },
+
+  // input.lua: terminals scroll nicely with a touchpad; TUIs under their own app id still carry the terminal's
+  // name as their first title, and scroll as it does. foot's own multiplier takes only wheel clicks.
+  ...terminalScroll("(Alacritty|kitty)", "(Alacritty|kitty)", 1.5),
+  ...terminalScroll("foot", "foot", 1.5),
+  ...terminalScroll("com.mitchellh.ghostty", "Ghostty", 0.2),
 ];
+
+/** input.lua's `terminal_scroll`: the terminal by its class, and TUIs launched from it by their first title. */
+function terminalScroll(terminal: string, title: string, factor: number): Entry[] {
+  return [
+    { class: terminal, scrollTouchpad: factor },
+    { class: "(org\\.omarchy\\..*|TUI\\..*)", initialTitle: title, scrollTouchpad: factor },
+  ];
+}
+
+/** Each window's first title, which Hyprland's `initial_title` matches: kept from the first time its rules are asked. */
+const initialTitles = new Map<number, string>();
+function initialTitleOf(info: Pick<WindowInfo, "appId" | "title"> & { id?: number }): string {
+  if (info.id === undefined) return info.title;
+  let title = initialTitles.get(info.id);
+  if (title === undefined) {
+    title = info.title;
+    initialTitles.set(info.id, title);
+  }
+  return title;
+}
 
 const patterns = new Map<string, RegExp>();
 /** Whether PATTERN matches the whole of TEXT, as Hyprland's rules match. */
@@ -158,11 +188,12 @@ export interface Resolved extends Omit<Effects, "tag"> {
 }
 
 /** The rules for INFO, with TAGS it carries besides (from the transparency hotkey, the pop-out). */
-export function resolveRules(info: Pick<WindowInfo, "appId" | "title">, tags: readonly string[] = []): Resolved {
+export function resolveRules(info: Pick<WindowInfo, "appId" | "title"> & { id?: number }, tags: readonly string[] = []): Resolved {
   const has = new Set(tags);
   const applies = (entry: Entry) =>
     (entry.class === undefined || matches(entry.class, info.appId)) &&
     (entry.title === undefined || matches(entry.title, info.title)) &&
+    (entry.initialTitle === undefined || matches(entry.initialTitle, initialTitleOf(info))) &&
     (entry.tag === undefined || entry.tag.startsWith("+") || entry.tag.startsWith("-") || has.has(entry.tag));
   // Tags first, in order, so that a rule on a tag sees every rule that gives or takes it.
   for (const entry of table) {
@@ -173,7 +204,7 @@ export function resolveRules(info: Pick<WindowInfo, "appId" | "title">, tags: re
   const resolved: Resolved = { tags: [...has] };
   for (const entry of table) {
     if (!applies(entry)) continue;
-    const { tag: _tag, class: _class, title: _title, ...effects } = entry;
+    const { tag: _tag, class: _class, title: _title, initialTitle: _initial, ...effects } = entry;
     Object.assign(resolved, effects);
   }
   return resolved;

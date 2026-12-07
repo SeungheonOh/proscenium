@@ -23,12 +23,14 @@ import {
   Image,
   instant,
   launch,
+  Preload,
   Rect,
   scale,
   Screen,
   Shortcut,
   Text,
   tween,
+  useFeature,
   type Motion,
   type StagePointerEvent,
 } from "proscenium";
@@ -169,6 +171,9 @@ function Dock() {
   const sessionOrder = orderKeepsPins(order, pinned) ? order : [];
   const items = orderItems(buildItems(pinned, windows), sessionOrder);
   const shownKeys = items.map((item) => item.key);
+  // Every icon the shelf draws, kept while it is up: a dozen at 36 pixels cost about 60 kilobytes (4 bytes x side^2 each).
+  const preloads = useFeature("image-preload");
+  const held = items.flatMap((item) => iconOf(byId.get(item.key)) ?? []);
 
   // ---------------------------------------------------------------- when it is out
 
@@ -340,9 +345,10 @@ function Dock() {
         />
       )}
       {/* A tucked dock is off the screen, and an icon not drawn for a while gives up its texture: the first
-          frame of the next reveal would upload them all and stall the slide. A pixel of each, all but
-          transparent, keeps them drawn. */}
-      {shown && tucked && (
+          frame of the next reveal would upload them all and stall the slide. The compositor keeps them
+          when asked to preload; failing that, a pixel of each, all but transparent, keeps them drawn. */}
+      {shown && preloads && <Preload sources={held} size={m.icon} />}
+      {shown && !preloads && tucked && (
         <Group x={bodyX} y={output.height - 1} opacity={0.004} interactive={false}>
           {items.map((item) => {
             const image = iconOf(byId.get(item.key));
@@ -787,6 +793,7 @@ function AppMenu({ center, bottom, item, hasEntry, onNewWindow, onPin, onQuit }:
 const layoutChoices: readonly [Layout, string][] = [
   ["dwindle", "Tiling"],
   ["master", "Master"],
+  ["floating", "Floating"],
   ["scroll", "Scrolling"],
 ];
 const visibilityChoices: readonly [DockVisibility, string][] = [

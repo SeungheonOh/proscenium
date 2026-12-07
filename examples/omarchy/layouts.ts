@@ -11,28 +11,34 @@ import { focus, type Rectangle } from "proscenium";
 import { workspaceWindows } from "../hypr/tiling.js";
 import { useMeta } from "../meta/MetaProvider.js";
 import { hyprWorkspace, roomOutput, type World } from "../meta/worlds.js";
-import { floaterBox, type Env, type Workspace } from "../niri/model.js";
+import { floaterBox, type Env, type Height, type Workspace } from "../niri/model.js";
 import { config } from "./config.js";
 import type { GlyphName } from "./ui.js";
 
-export const layouts = ["dwindle", "master", "scroll"] as const;
+export const layouts = ["dwindle", "master", "floating", "scroll"] as const;
 export type Layout = (typeof layouts)[number];
 
-export const layoutNames: Record<Layout, string> = { dwindle: "Dwindle", master: "Master", scroll: "Scroll" };
+export const layoutNames: Record<Layout, string> = { dwindle: "Dwindle", master: "Master", floating: "Floating", scroll: "Scroll" };
 export const layoutGlyphs: Record<Layout, GlyphName> = {
   dwindle: "layoutDwindle",
   master: "layoutMaster",
+  floating: "layoutFloating",
   scroll: "layoutScroll",
 };
 
 export function layoutOf(world: World): Layout {
   if (world.kind === "niri") return "scroll";
-  return world.kind === "hypr" && world.state.layouts[hyprWorkspace] === "master" ? "master" : "dwindle";
+  const layout = world.kind === "hypr" ? world.state.layouts[hyprWorkspace] : undefined;
+  return layout === "master" || layout === "floating" ? layout : "dwindle";
 }
 
-/** The layout STEP along from LAYOUT, round again past the ends: Super+L forward, Super+Alt+L back. */
+/**
+ * The layout after LAYOUT as Omarchy's Super+L cycles (omarchy-hyprland-workspace-layout-toggle): dwindle, floating,
+ * scrolling and round; back (Super+Alt+L) the other way. Master is not in the cycle, and either way leads to dwindle.
+ */
 export function nextLayout(layout: Layout, step = 1): Layout {
-  return layouts[(((layouts.indexOf(layout) + step) % layouts.length) + layouts.length) % layouts.length]!;
+  if (step >= 0) return layout === "dwindle" ? "floating" : layout === "floating" ? "scroll" : "dwindle";
+  return layout === "dwindle" ? "scroll" : layout === "scroll" ? "floating" : "dwindle";
 }
 
 /** The niri workspace a scroll room shows. */
@@ -65,6 +71,8 @@ export interface ScrollLayout {
   span: number;
   /** The active column, or -1. */
   active: number;
+  /** The view it is laid out at: the strip's position at the area's inner left edge. */
+  view: number;
 }
 
 /**
@@ -95,16 +103,33 @@ export function scrollLayout(strip: Workspace | null, area: Rectangle, env: Env,
   const total = Math.max(0, x - gap);
   const height = area.height - 2 * outer;
   columns.forEach((column, index) => {
-    const count = column.tiles.length;
-    const each = (height - (count - 1) * gap) / count;
+    const heights = tileShares(column.tiles.map((tile) => tile.height), height - (column.tiles.length - 1) * gap);
+    let y = area.y + outer;
     column.tiles.forEach((tile, row) => {
-      const top = Math.round(area.y + outer + row * (each + gap));
-      const bottom = Math.round(area.y + outer + row * (each + gap) + each);
+      const top = Math.round(y);
+      const bottom = Math.round(y + heights[row]!);
       boxes.set(tile.window, { x: area.x + outer + xs[index]! - view, y: top, width: widths[index]!, height: bottom - top });
+      y += heights[row]! + gap;
     });
   });
   for (const floater of strip?.floating ?? []) boxes.set(floater.window, floaterBox(floater, env));
-  return { boxes, xs, widths, total, span, active: columns.length ? (strip?.active ?? -1) : -1 };
+  return { boxes, xs, widths, total, span, active: columns.length ? (strip?.active ?? -1) : -1, view };
+}
+
+/**
+ * How a column's windows share FREE, its height less the gaps between them: a fixed height as asked, so far as
+ * there is room, and the rest by each one's share (niri's auto weights, which a drag of the line between two sets).
+ */
+export function tileShares(heights: readonly Height[], free: number): number[] {
+  const fixed = heights.map((height) => ("fixed" in height ? Math.max(1, height.fixed) : null));
+  const weights = heights.map((height) => ("auto" in height ? Math.max(1e-3, height.auto) : "preset" in height ? 1 : 0));
+  const weight = weights.reduce((sum, each) => sum + each, 0);
+  const taken = fixed.reduce<number>((sum, each) => sum + (each ?? 0), 0);
+  // With no share to take up the rest, the fixed heights stretch or shrink to fill the column.
+  if (weight === 0) return fixed.map((each) => ((each ?? 0) * free) / Math.max(1, taken));
+  const rest = Math.max(0, free - taken);
+  const scale = taken > free ? free / taken : 1;
+  return heights.map((_, row) => (fixed[row] !== null ? fixed[row]! * scale : (rest * weights[row]!) / weight));
 }
 
 /** The view after LAST that shows the active column whole, moving the least, never past the strip's ends. */
@@ -129,7 +154,7 @@ export function useSetLayout(): (room: number, to: Layout) => void {
       const from = layoutOf(world);
       if (from === to) return;
       if (world.kind === "hypr" && to !== "scroll") {
-        act(room, { kind: "hypr", action: { type: "toggleLayout", workspace: hyprWorkspace } });
+        act(room, { kind: "hypr", action: { type: "setLayout", workspace: hyprWorkspace, layout: to } });
         return;
       }
       const windows = windowsOf(room);
@@ -147,6 +172,12 @@ export function useSetLayout(): (room: number, to: Layout) => void {
         for (const id of windows) {
           const box = world.state.floating[id];
           if (box) floats.set(id, box);
+        }
+        // Out of the floating mode everything tiles, in its order, but what is pinned.
+        if (from === "floating") {
+          const pinned = world.state.pinned;
+          tiled = world.state.order.filter((id) => windows.includes(id) && !pinned.includes(id) && !world.state.scratchpad.includes(id));
+          for (const id of tiled) floats.delete(id);
         }
       } else {
         const strip = stripOf(world);
@@ -176,6 +207,8 @@ export function useSetLayout(): (room: number, to: Layout) => void {
             act(room, { kind: "hypr", action: { type: "swap", first: kept!, second: others[index]! } });
           }
         }
+        // Into the floating mode from a strip: tiled first, so each floats where its tile would be.
+        if (to === "floating") act(room, { kind: "hypr", action: { type: "setLayout", workspace: hyprWorkspace, layout: to } });
       }
       if (kept !== null) focus(kept);
     },

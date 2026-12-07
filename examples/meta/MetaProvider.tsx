@@ -157,7 +157,10 @@ export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps
   const ids = list.map((window) => window.id);
   const idsKey = ids.join();
   const present = useMemo(() => new Set(ids), [idsKey]);
-  const windows = useMemo(() => new Map(list.map((window) => [window.id, window])), [list]);
+  // A window's size changes with every frame of a resize, and nothing drawn from this map lays out by it: the map is
+  // new only when anything else of a window changes, so a resize does not render the whole world on each frame.
+  const shapeKey = JSON.stringify(list, (key, value) => (key === "width" || key === "height" ? undefined : value));
+  const windows = useMemo(() => new Map(list.map((window) => [window.id, window])), [shapeKey]);
 
   // Rooms are laid out only by size limits; anything else changing must not lay them out again.
   const limitsKey = list

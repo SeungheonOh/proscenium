@@ -6,7 +6,7 @@
  */
 
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { Box, Image, type StageKeyEvent } from "proscenium";
+import { Box, Image, Preload, useFeature, type StageKeyEvent } from "proscenium";
 import { useSession } from "../session.js";
 import { useLook } from "../style.js";
 import {
@@ -54,15 +54,21 @@ export interface PickerProps<T> {
 }
 
 /**
- * Keeps image files loaded. An image is read when the first thing that draws it
- * appears and dropped with the last, and reading takes a frame or two: a row
- * that comes back after its list was empty, or that the list leaps to, would
- * show its text first and its icon after. The list's rows keep theirs here
- * while the card is open, so only a row never listed before has to read.
+ * Keeps image files loaded, drawn at SIZE (logical pixels, as the rows draw them).
+ * An image is read when the first thing that draws it appears and dropped with the
+ * last, and reading takes a frame or two: a row that comes back after its list was
+ * empty, or that the list leaps to, would show its text first and its icon after.
+ * The compositor keeps preloaded pictures decoded and uploaded while this is
+ * mounted, at the size they are drawn, so a row's icon is there in its first frame
+ * (4 bytes x side^2 each, side being SIZE times the output's scale). One without
+ * "image-preload" keeps a pixel of each drawn, all but transparent: a node at
+ * opacity 0 is never drawn, and so keeps nothing.
  */
-export function Held({ sources }: { sources: readonly string[] }) {
+export function Held({ sources, size }: { sources: readonly string[]; size: number }) {
+  const preloads = useFeature("image-preload");
+  if (preloads) return <Preload sources={sources} size={size} />;
   return (
-    <Box position="absolute" x={0} y={0} width={1} height={1} opacity={0} clip>
+    <Box position="absolute" x={0} y={0} width={1} height={1} opacity={0.004} interactive={false}>
       {sources.map((source) => (
         <Image key={source} src={source} width={1} height={1} />
       ))}
@@ -174,7 +180,7 @@ export function Picker<T>({
       ) : (
         <EmptyState text={empty(query)} width={inner} height={list} />
       )}
-      {imageOf && held.current && <Held sources={[...held.current]} />}
+      {imageOf && held.current && <Held sources={[...held.current]} size={look.type.iconLarge} />}
     </Overlay>
   );
 }

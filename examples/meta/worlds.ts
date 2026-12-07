@@ -204,7 +204,7 @@ export function syncWorld(world: World, windows: readonly number[], instance: st
 export function reduceWorld(world: World, action: WorldAction, env: RoomEnv): World {
   if (world.kind === "hypr" && action.kind === "hypr") {
     // A window tiled again splits the focused one, measured in the room's work area, unless the action says otherwise.
-    const placed = { recent: env.recent, area: env.room.workArea, ...action.action } as HyprAction;
+    const placed = { recent: env.recent, area: env.room.workArea, gaps: env.gaps, ...action.action } as HyprAction;
     return { kind: "hypr", state: hyprReducer(world.state, placed) };
   }
   if (world.kind === "niri" && action.kind === "niri")

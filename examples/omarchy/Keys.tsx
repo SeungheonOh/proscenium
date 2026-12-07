@@ -71,7 +71,7 @@ export const bindings: readonly Binding[] = [
   { keys: "Super+Minus / Equal", label: "Resize: Shift up and down, Alt a little, Ctrl a lot", group: "Windows" },
   { keys: "Super+Alt+Home", label: "Save window width; Super+Home restores it", group: "Windows", run: runs("Super+Alt+Home") },
   { keys: "Super+Backspace", label: "Window transparency", group: "Windows", run: runs("Super+Backspace") },
-  { keys: "Super+L", label: "Workspace layout: tiling, master, scrolling; Alt back", group: "Windows", run: runs("Super+L") },
+  { keys: "Super+L", label: "Workspace layout: tiling, floating, scrolling; Alt back", group: "Windows", run: runs("Super+L") },
   { keys: "Super+R", label: "Scroll: next column width", group: "Windows", run: runs("Super+R") },
   { keys: "Super+[ / ]", label: "Scroll: take the next window in / push the last out", group: "Windows" },
   { keys: "Super+Drag", label: "Move; right button resizes", group: "Windows" },
@@ -129,7 +129,7 @@ const resizeSteps = [
 const popSize = { width: 1300, height: 900 };
 /** Where Omarchy keeps saved window widths (omarchy-hyprland-window-width). */
 const widthsDirectory = join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local/state"), "omarchy/windows");
-const layoutMessages: Record<Layout, string> = { dwindle: "tiling", master: "master", scroll: "scrolling" };
+const layoutMessages: Record<Layout, string> = { dwindle: "tiling", master: "master", floating: "floating", scroll: "scrolling" };
 /** The layout notification on screen, which the next press replaces. */
 let layoutNotice: number | null = null;
 /** Omarchy moves by the arrow keys; H, J, K and L are bound to other things. */

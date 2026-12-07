@@ -39,20 +39,18 @@ export function DevShots() {
         const burst = /^burst-(.+)-(\d+)-(\d+)$/.exec(request);
         if (burst) {
           const [, name, count, apart] = burst;
-          const writes: Promise<void>[] = [];
+          const shots: { shot: ReturnType<typeof screenshot>; file: string }[] = [];
           const started = performance.now();
           for (let frame = 0; frame < Number(count); frame++) {
             const due = started + frame * Number(apart);
             const wait = due - performance.now();
             if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-            // The pixels are read now; encoding them is not waited for, so the next frame is on time.
-            const shot = screenshot({ output });
+            // The pixels are read now and encoded once the burst is over, so encoding takes no time from the world
+            // while the motion it pictures plays.
             const stamp = Math.round(performance.now() - started);
-            writes.push(
-              shot.then(encodePng).then((png) => writeFile(join(directory!, `${name}-${String(frame).padStart(2, "0")}-${stamp}ms.png`), png)),
-            );
+            shots.push({ shot: screenshot({ output }), file: `${name}-${String(frame).padStart(2, "0")}-${stamp}ms.png` });
           }
-          await Promise.all(writes);
+          for (const { shot, file } of shots) await writeFile(join(directory!, file), await encodePng(await shot));
         } else {
           await shoot(request.slice("shoot-".length));
         }

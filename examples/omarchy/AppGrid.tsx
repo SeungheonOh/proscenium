@@ -13,7 +13,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Group, Image, instant, Rect, Text, type StageKeyEvent, type StagePointerEvent, type StageWheelEvent } from "proscenium";
+import { Box, Group, Image, instant, Preload, Rect, Text, type StageKeyEvent, type StagePointerEvent, type StageWheelEvent } from "proscenium";
 import { largeIconFile } from "../lib/system/applications.js";
 import { launchApp, MenuCard, menuHeight, menuWidth } from "./DesktopDock.js";
 import { refreshVersions, searchApps, useVersions } from "./dockModel.js";
@@ -134,7 +134,7 @@ function FirstPage() {
         .flatMap((app) => iconOf(app) ?? []),
     [installed, m.columns, m.rows],
   );
-  return <Held sources={sources} />;
+  return <Preload sources={sources} size={m.icon} />;
 }
 
 function Grid() {
@@ -384,7 +384,7 @@ function Grid() {
           )}
         </Group>
       </Box>
-      {!leaving && <Held sources={held} />}
+      {!leaving && <Held sources={held} size={m.icon} />}
     </Overlay>
   );
 }

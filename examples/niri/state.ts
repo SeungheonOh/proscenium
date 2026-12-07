@@ -78,6 +78,8 @@ export type NiriAction =
   /** WIDTH from an interactive resize; dragging the left edge keeps the right one still on screen. */
   | { type: "resizeColumn"; window: number; width: number; fromLeft?: boolean }
   | { type: "resizeTile"; window: number; height: number }
+  /** Every tile of WINDOW's column a share of its height, by WEIGHTS, top to bottom: a drag of a line between two. */
+  | { type: "tileWeights"; window: number; weights: number[] }
   /** An interactive resize of WINDOW ended: the view fits its column again if it is the active one. */
   | { type: "fitActive"; window: number }
   | { type: "placeFloating"; window: number; x: number; y: number; width?: number; height?: number }
@@ -1101,6 +1103,13 @@ export function niriReducer(state: NiriState, action: EnvAction): NiriState {
         const column = found.workspace.columns[found.column]!;
         draft.othersToAuto(column, found.tile, found.output);
         column.tiles[found.tile]!.height = { fixed: Math.max(1, Math.round(action.height)) };
+        return;
+      }
+      case "tileWeights": {
+        const found = draft.find(action.window);
+        if (!found || found.floating) return;
+        const column = found.workspace.columns[found.column]!;
+        column.tiles.forEach((tile, row) => (tile.height = { auto: Math.max(1e-3, action.weights[row] ?? 1) }));
         return;
       }
       case "fitActive": {

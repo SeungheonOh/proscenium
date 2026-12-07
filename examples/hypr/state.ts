@@ -12,9 +12,11 @@
 
 import type { Rectangle } from "proscenium";
 import * as dwindle from "./dwindle.js";
-import type { DwindleNode, Edge, Edges } from "./dwindle.js";
+import type { DwindleNode, Edge, Edges, Gaps } from "./dwindle.js";
+import { masterNodes, type MasterSizes } from "./master.js";
 
-export type Layout = "dwindle" | "master";
+/** How a workspace's windows are placed: dwindle's tree, master and stack, or (Omarchy's floating mode) each where it is put. */
+export type Layout = "dwindle" | "master" | "floating";
 
 export interface HyprState {
   /** Each window's workspace. */
@@ -30,6 +32,8 @@ export interface HyprState {
   /** Where each window last floated, for floating it again. */
   lastFloating: Record<number, Rectangle>;
   layouts: Record<number, Layout>;
+  /** Each master workspace's sizes, where a drag of its lines set them (master.ts). */
+  master?: Record<number, MasterSizes>;
   fullscreen: number | null;
   /** The window filling the work area, bar and gaps kept: Hyprland's maximized, Omarchy's "full width". */
   maximized: number | null;
@@ -71,6 +75,8 @@ const fallbackArea: Rectangle = { x: 0, y: 0, width: 1920, height: 1080 };
 export interface Placing {
   recent?: readonly number[];
   area?: Rectangle;
+  /** The gaps the tiles are drawn with: where a floating mode leaves them floating. */
+  gaps?: Gaps;
 }
 
 export type HyprAction =
@@ -90,8 +96,8 @@ export type HyprAction =
   | { type: "clientFullscreen"; window: number; value: boolean }
   /** Pop the window out (floating in `box`, pinned) or back in with null. */
   | ({ type: "pin"; window: number; box: Rectangle | null } & Placing)
-  | { type: "toggleLayout"; workspace: number }
-  | { type: "setLayout"; workspace: number; layout: Layout }
+  | ({ type: "toggleLayout"; workspace: number } & Placing)
+  | ({ type: "setLayout"; workspace: number; layout: Layout } & Placing)
   | { type: "toggleScratchpad"; window: number }
   /** Flip the split the window is in: side by side to stacked, or back. */
   | { type: "toggleSplit"; window: number }
@@ -103,7 +109,13 @@ export type HyprAction =
    * Put the line at EDGE of a tile at POSITION (an x, or a y for top and bottom, in the work area), as a drag of
    * its border does; MIN keeps each window at least its smallest size (dwindle.ts's `dividerAt`).
    */
-  | { type: "moveEdge"; window: number; edge: Edge; position: number; min?: Record<number, { width: number; height: number }>; area?: Rectangle };
+  | { type: "moveEdge"; window: number; edge: Edge; position: number; min?: Record<number, { width: number; height: number }>; area?: Rectangle }
+  /** Put the line of the split at PATH of a workspace's tree at POSITION, as a drag of it does (dwindle.ts's `splitLines`). */
+  | { type: "moveSplit"; workspace: number; path: string; position: number; min?: Record<number, { width: number; height: number }>; area?: Rectangle }
+  /** Take a tile out and put it back beside AT, first or second, as dropping a dragged tile there does. */
+  | ({ type: "insertBeside"; window: number; at: number; first: boolean } & Placing)
+  /** A master workspace's sizes, as a drag of its lines leaves them (master.ts): those given replace theirs. */
+  | { type: "masterSizes"; workspace: number; sizes: MasterSizes };
 
 function omit<T>(record: Record<number, T>, drop: (id: number) => boolean): Record<number, T> {
   const kept = Object.entries(record).filter(([id]) => !drop(Number(id)));
@@ -148,6 +160,42 @@ function tidy(state: HyprState, { recent = [], area }: Placing = {}): HyprState 
   };
 }
 
+/** Omarchy's floating-window size (windows.lua), where a window comes to a floating workspace with no box of its own. */
+const floatingSize = { width: 875, height: 600 };
+
+/** A box of the floating size, centered in AREA and no larger. */
+function centered(area: Rectangle): Rectangle {
+  const width = Math.min(floatingSize.width, area.width);
+  const height = Math.min(floatingSize.height, area.height);
+  return { x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height };
+}
+
+/**
+ * STATE with WORKSPACE laid out by LAYOUT. Into the floating mode each tile floats where it is, so nothing moves
+ * until it is moved; out of it every floating window tiles again, as Hyprland's workspace mode does.
+ */
+function withLayout(state: HyprState, workspace: number, layout: Layout, placing: Placing): HyprState {
+  const from = state.layouts[workspace] ?? "dwindle";
+  if (from === layout) return state;
+  const next = { ...state, layouts: { ...state.layouts, [workspace]: layout } };
+  const members = state.order.filter((id) => state.workspaces[id] === workspace && !state.scratchpad.includes(id));
+  if (layout === "floating") {
+    const root = placing.area ?? state.area ?? fallbackArea;
+    const gaps = placing.gaps ?? { gap: 0, outer: 0 };
+    const tiled = members.filter((id) => isTiled(state, id));
+    const placed =
+      from === "master"
+        ? dwindle.withGaps(masterNodes(tiled, root, state.master?.[workspace]), root, gaps)
+        : dwindle.layout(state.trees[workspace] ?? null, root, gaps);
+    const boxes = Object.fromEntries(tiled.map((id) => [id, placed.get(id) ?? centered(root)]));
+    return tidy({ ...next, floating: { ...state.floating, ...boxes }, lastFloating: { ...state.lastFloating, ...boxes } }, placing);
+  }
+  if (from !== "floating") return next;
+  // Pinned windows stay over every workspace; the rest tile, in their order.
+  const floating = omit(state.floating, (id) => members.includes(id) && !state.pinned.includes(id));
+  return tidy({ ...next, floating }, placing);
+}
+
 /**
  * New windows join the end of the order and closed ones are forgotten. Ids
  * restart with the compositor, so a new instance forgets every window saved.
@@ -190,6 +238,10 @@ function sync(state: HyprState, action: Extract<HyprAction, { type: "sync" }>): 
       floating: {
         ...omit(state.floating, isStale),
         ...Object.fromEntries(fresh.filter((id) => float[id]).map((id) => [id, float[id]!])),
+        // On a floating workspace every window floats, centered unless a rule puts it somewhere.
+        ...(state.layouts[workspace] === "floating"
+          ? Object.fromEntries(fresh.filter((id) => !float[id]).map((id) => [id, centered(action.area ?? state.area ?? fallbackArea)]))
+          : {}),
       },
       lastFloating: omit(state.lastFloating, isStale),
       scratchpad: state.scratchpad.filter((id) => !isStale(id)),
@@ -305,12 +357,11 @@ export function hyprReducer(saved: HyprState, action: HyprAction): HyprState {
 
     case "toggleLayout": {
       const current = state.layouts[action.workspace] ?? "dwindle";
-      const next: Layout = current === "dwindle" ? "master" : "dwindle";
-      return { ...state, layouts: { ...state.layouts, [action.workspace]: next } };
+      return withLayout(state, action.workspace, current === "dwindle" ? "master" : "dwindle", action);
     }
 
     case "setLayout":
-      return { ...state, layouts: { ...state.layouts, [action.workspace]: action.layout } };
+      return withLayout(state, action.workspace, action.layout, action);
 
     case "toggleScratchpad": {
       const stashed = state.scratchpad.includes(action.window);
@@ -346,5 +397,22 @@ export function hyprReducer(saved: HyprState, action: HyprAction): HyprState {
       const minimum = (window: number) => action.min?.[window] ?? { width: 0, height: 0 };
       return withTree(state, found.workspace, dwindle.moveEdge(found.tree, action.window, action.edge, action.position, root, minimum));
     }
+
+    case "moveSplit": {
+      const root = action.area ?? state.area ?? fallbackArea;
+      const minimum = (window: number) => action.min?.[window] ?? { width: 0, height: 0 };
+      const tree = state.trees[action.workspace] ?? null;
+      return withTree(state, action.workspace, dwindle.moveSplit(tree, action.path, action.position, root, minimum));
+    }
+
+    case "insertBeside": {
+      const found = treeOf(state, action.window);
+      if (!found || state.workspaces[action.at] !== found.workspace || !isTiled(state, action.window)) return state;
+      const root = action.area ?? state.area ?? fallbackArea;
+      return withTree(state, found.workspace, dwindle.insertBeside(found.tree, action.window, action.at, action.first, root));
+    }
+
+    case "masterSizes":
+      return { ...state, master: { ...state.master, [action.workspace]: { ...state.master?.[action.workspace], ...action.sizes } } };
   }
 }

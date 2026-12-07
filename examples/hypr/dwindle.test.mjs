@@ -245,3 +245,101 @@ test("a tile's border finds its split and moves it, kept to the windows' smalles
   tree = dwindle.moveEdge(tree, 1, "right", 5, area, minimum);
   assert.equal(dwindle.dividerAt(tree, 1, "right", area).position, 400);
 });
+
+test("every split's line is found by its path, and moves as a drag of it asks, kept in its bounds", () => {
+  // 1 | (2 over 3)
+  let tree = dwindle.fromOrder([1, 2, 3], area);
+  const lines = dwindle.splitLines(tree, area);
+  assert.deepEqual(lines.map(({ path, stacked, position }) => ({ path, stacked, position })), [
+    { path: "", stacked: false, position: 960 },
+    { path: "b", stacked: true, position: 600 },
+  ]);
+  // The line between 2 and 3 spans 2 and 3's half only.
+  assert.deepEqual(lines[1].box, { x: 960, y: 0, width: 960, height: 1200 });
+  tree = dwindle.moveSplit(tree, "", 1300.5, area);
+  assert.ok(Math.abs(dwindle.splitLines(tree, area)[0].position - 1300.5) < 1e-9);
+  assert.equal(boxes(tree)[2].x, Math.round(1300.5 + 5));
+  // Past the ratio's bound it stops dead, and comes back from where the pointer is, not from where it stopped.
+  tree = dwindle.moveSplit(tree, "", 1919, area);
+  assert.ok(Math.abs(dwindle.splitLines(tree, area)[0].position - 960 * 1.9) < 1e-9);
+  tree = dwindle.moveSplit(tree, "", 1000, area);
+  assert.ok(Math.abs(dwindle.splitLines(tree, area)[0].position - 1000) < 1e-9);
+  // A window's smallest size keeps it from going further, and no path is no change.
+  const minimum = (window) => (window === 3 ? { width: 0, height: 500 } : { width: 0, height: 0 });
+  tree = dwindle.moveSplit(tree, "b", 1100, area, minimum);
+  assert.ok(Math.abs(dwindle.splitLines(tree, area, minimum)[1].position - 700) < 1e-9);
+  assert.equal(dwindle.moveSplit(tree, "ab", 10, area), tree);
+});
+
+test("a dropped tile goes beside the one under the pointer, on the half it was let go over", () => {
+  // 1 | (2 over 3); 3 dropped on 1's first half. 1 is taller than wide, so they stack, 3 above.
+  let tree = dwindle.fromOrder([1, 2, 3], area);
+  let moved = dwindle.insertBeside(tree, 3, 1, true, area);
+  assert.deepEqual(dwindle.leaves(moved), [3, 1, 2]);
+  assert.deepEqual(boxes(moved)[3], { x: 10, y: 10, width: 945, height: 585 });
+  assert.deepEqual(boxes(moved)[2], { x: 965, y: 10, width: 945, height: 1180 });
+  // Over 2, which alone takes 960 by 1200 once 3 has left, second: below it.
+  moved = dwindle.insertBeside(tree, 1, 2, false, area);
+  assert.deepEqual(dwindle.leaves(moved), [2, 1, 3]);
+  // A wide tile splits side by side.
+  tree = dwindle.fromOrder([1, 2], area);
+  moved = dwindle.insertBeside(dwindle.insertBeside(tree, 2, 1, false, area), 2, 1, true, area);
+  assert.deepEqual(dwindle.leaves(moved), [2, 1]);
+  assert.equal(moved.stacked, false);
+  // On itself, or on a window not there, nothing changes.
+  assert.equal(dwindle.insertBeside(tree, 1, 1, true, area), tree);
+  assert.equal(dwindle.insertBeside(tree, 1, 9, true, area), tree);
+});
+
+test("the reducer moves a split by its path and drops a tile beside another", () => {
+  let state = hyprReducer(initialHyprState, { type: "sync", windows: [1, 2, 3], workspace: 1, instance: "a", area });
+  state = hyprReducer(state, { type: "moveSplit", workspace: 1, path: "", position: 700, area });
+  assert.ok(Math.abs(dwindle.splitLines(state.trees[1], area)[0].position - 700) < 1e-9);
+  state = hyprReducer(state, { type: "insertBeside", window: 1, at: 3, first: false, area });
+  assert.deepEqual(dwindle.leaves(state.trees[1]), [2, 3, 1]);
+  // A floating window is not dropped into the tree.
+  state = hyprReducer(state, { type: "float", window: 2, box: { x: 0, y: 0, width: 100, height: 100 } });
+  assert.equal(hyprReducer(state, { type: "insertBeside", window: 2, at: 3, first: true, area }), state);
+});
+
+const master = await load("./master.ts");
+
+test("master: the master's line is its share, and a line between stacked windows shares out just their two heights", () => {
+  const tiled = [1, 2, 3, 4];
+  let sizes = {};
+  let lines = master.masterLines(tiled, area, sizes);
+  assert.deepEqual(lines.map(({ index, stacked, position }) => ({ index, stacked, position })), [
+    { index: -1, stacked: false, position: 1920 * 0.55 },
+    { index: 0, stacked: true, position: 400 },
+    { index: 1, stacked: true, position: 800 },
+  ]);
+  sizes = master.moveMasterLine(tiled, area, sizes, -1, 960);
+  assert.equal(sizes.ratio, 0.5);
+  sizes = master.moveMasterLine(tiled, area, sizes, 0, 300);
+  const nodes = master.masterNodes(tiled, area, sizes);
+  assert.deepEqual([2, 3, 4].map((id) => Math.round(nodes.get(id).height)), [300, 500, 400]);
+  // Bounds: mfact 0.05 to 0.95, and windows' smallest sizes.
+  sizes = master.moveMasterLine(tiled, area, sizes, -1, 0);
+  assert.equal(sizes.ratio, 0.05);
+  const minimum = (window) => (window === 3 ? { width: 0, height: 450 } : { width: 0, height: 0 });
+  sizes = master.moveMasterLine(tiled, area, sizes, 0, 600, minimum);
+  assert.equal(Math.round(master.masterNodes(tiled, area, sizes).get(3).height), 450);
+  // One window alone has no line.
+  assert.deepEqual(master.masterLines([1], area), []);
+});
+
+test("the floating mode floats each tile where it is, takes new windows centered, and tiles all again", () => {
+  const area = { x: 0, y: 0, width: 1000, height: 600 };
+  const gaps = { gap: 10, outer: 10 };
+  const sync = (state, windows) => hyprReducer(state, { type: "sync", windows, workspace: 1, instance: "i", area });
+  let state = sync(initialHyprState, [1, 2]);
+  state = hyprReducer(state, { type: "setLayout", workspace: 1, layout: "floating", area, gaps });
+  assert.deepEqual(state.floating[1], { x: 10, y: 10, width: 485, height: 580 });
+  assert.deepEqual(state.floating[2], { x: 505, y: 10, width: 485, height: 580 });
+  assert.equal(state.trees[1] ?? null, null);
+  state = sync(state, [1, 2, 3]);
+  assert.deepEqual(state.floating[3], { x: 63, y: 0, width: 875, height: 600 });
+  state = hyprReducer(state, { type: "setLayout", workspace: 1, layout: "dwindle", area, gaps });
+  assert.deepEqual(Object.keys(state.floating), []);
+  assert.deepEqual(dwindle.leaves(state.trees[1]).sort(), [1, 2, 3]);
+});

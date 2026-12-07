@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Box, Rect, Text, useClipboard, usePersistentState } from "proscenium";
+import { Box, Preload, Rect, Text, useClipboard, usePersistentState } from "proscenium";
 import { iconFile, launchApplication, useApplications, type ApplicationInfo } from "../lib/system/applications.js";
 import { hasAbout, installed as installedProgram, nextTheme, openPopup, showAbout, surfaceGone, takeScreenshot } from "./launcher/actions.js";
 import { calculate, plainNumber, shownNumber } from "./launcher/calc.js";
@@ -30,6 +30,7 @@ export function Launcher() {
   return (
     <OverlayLayer>
       <Warmup />
+      <ListIcons />
       <Presence open={mode === "apps"}>
         <Applications key="apps" />
       </Presence>
@@ -86,6 +87,19 @@ function Warming({ onDone }: { onDone: () => void }) {
     if (installed.length > 0) onDone();
   }, [installed]);
   return null;
+}
+
+/**
+ * The icons the launcher's and the menu's rows draw, decoded and on the GPU from
+ * the start (the compositor drops a picture nothing drew for 30 seconds), so the
+ * first list to open has every icon in its first frame. A row's icon is 18 pixels:
+ * a few hundred apps cost about a megabyte (4 bytes x side^2 each).
+ */
+function ListIcons() {
+  const look = useLook();
+  const installed = useInstalled();
+  const sources = useMemo(() => installed.flatMap((application) => application.image ?? []), [installed]);
+  return <Preload sources={sources} size={look.type.iconLarge} />;
 }
 
 /** Something of the shell's own the launcher reaches by name. */

@@ -13,6 +13,16 @@ export const config = {
   /** Window borders, and the corners of windows and panels. */
   border: 2,
   rounding: 0,
+  /**
+   * Resizing with the pointer, as Hyprland's resize_on_border (which Omarchy
+   * turns on): the gap between two tiles takes hold of the line between them,
+   * where two lines meet both at once, and a floating window has a band this
+   * many pixels past its border, Hyprland's extend_border_grab_area. A double
+   * click on a line puts it back halfway, past Hyprland.
+   */
+  resizeOnBorder: true,
+  borderGrabArea: 8,
+  resetOnDoubleClick: true,
   /** How much what is behind a see-through window blurs. */
   blur: 12,
   /**

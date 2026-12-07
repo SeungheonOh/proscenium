@@ -1,5 +1,6 @@
-import { masterStack, type OutputInfo, type Rectangle } from "proscenium";
-import { layout as layoutTree, type Gaps } from "./dwindle.js";
+import type { OutputInfo, Rectangle } from "proscenium";
+import { layout as layoutTree, withGaps, type Gaps } from "./dwindle.js";
+import { masterNodes } from "./master.js";
 import { normalizeHypr, type HyprState } from "./state.js";
 
 export const workspaceNumbers = [1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -49,7 +50,7 @@ export function tileWorkspace(
   const tiled = windows.filter((id) => !state.floating[id]);
   const boxes = new Map<number, Rectangle>();
   if (state.layouts[workspace] === "master") {
-    for (const { key, ...box } of masterStack(tiled, area, gaps)) boxes.set(key, box);
+    for (const [id, box] of withGaps(masterNodes(tiled, area, state.master?.[workspace]), area, gaps)) boxes.set(id, box);
   } else {
     // A window fullscreen keeps its place in the tree, so the others keep theirs under it.
     const placed = layoutTree(state.trees[workspace] ?? null, area, gaps);

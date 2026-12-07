@@ -233,6 +233,7 @@ const root: Entry = {
           children: [
             layoutEntry("dwindle", "dwindle", "Tiling", "\u{f14fb}"),
             layoutEntry("master", "master", "Master", "\u{f0574}"),
+            layoutEntry("floating", "floating", "Floating", "\u{f0536}"),
             layoutEntry("scroll", "scrolling", "Scrolling", "\u{f0765}"),
           ],
         },
@@ -912,7 +913,7 @@ function MenuCard({ route }: { route?: string }) {
         })}
       </Box>
       {/* The applications' icons, read as the menu opens, so that a search shows them at once. */}
-      <Held sources={appImages} />
+      <Held sources={appImages} size={look.type.iconLarge} />
     </Overlay>
   );
 }

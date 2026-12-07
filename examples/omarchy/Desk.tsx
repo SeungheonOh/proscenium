@@ -18,21 +18,26 @@ import {
   instant,
   Rect,
   scale,
+  Shortcut,
+  spring,
   Text,
   translate,
   tween,
+  useFeature,
   Window,
   type Animation,
   type Rectangle,
   type StageDragEvent,
+  type StageResizeEvent,
 } from "proscenium";
+import type { Edge } from "../hypr/dwindle.js";
 import type { HyprAction, HyprState } from "../hypr/state.js";
 import { tileWorkspace, workspaceWindows } from "../hypr/tiling.js";
 import { boxAt, type Direction } from "../lib/geometry.js";
 import { moved, roomGap, type Size } from "../meta/geometry.js";
 import { MetaProvider, useMeta } from "../meta/MetaProvider.js";
 import { minimizedRoom } from "../meta/state.js";
-import { hyprWorkspace, type World } from "../meta/worlds.js";
+import { hyprWorkspace, reduceWorld, type World, type WorldAction } from "../meta/worlds.js";
 import { workspaceFocus } from "../niri/model.js";
 import type { NiriAction } from "../niri/state.js";
 import { backgroundAfter, backgroundFailed, backgroundRead, backgroundsOf, currentLayers, subscribeLayers, wantBackground, wipe, wipeMotion } from "./backgrounds.js";
@@ -46,8 +51,10 @@ import { followView, fullscreenOf, layoutOf, nextLayout, scrollLayout, stripOf, 
 import { useSession } from "./session.js";
 import { chosenEffects, effectSpeed, shaderError, windowEffects } from "./effects.js";
 import { workspaceGoing } from "./shaders.js";
-import { useLook } from "./style.js";
+import { alpha, useLook } from "./style.js";
 import { canvasFades, Changes, unsettledFor, useChange, type Going } from "./Transitions.js";
+import { useLocked } from "./Lock.js";
+import { Dividers, lineAt, linesOf, tileMinimum, type Line } from "./Resize.js";
 
 /** A theme's backgrounds, in the order Omarchy offers them: the user's own, then the theme's (backgrounds.ts). */
 function wallpaperOf(theme: string): readonly string[] {
@@ -393,6 +400,15 @@ const Wallpaper = memo(function Wallpaper({ name, width, height, radius }: { nam
 });
 
 /**
+ * A window picked up with the pointer is drawn as a picture of itself in the hand: no larger than this, so the
+ * place it would go shows beside it, and a little see-through.
+ */
+const liftedSize = 640;
+const liftedAlpha = 0.92;
+/** A window let go of into its new place settles with a little spring; motion off, at once. */
+const settle = config.reducedMotion ? instant : spring({ duration: 0.42, bounce: 0.14 });
+
+/**
  * A window pushed against an edge leans that way by a few pixels and back:
  * less than the gap, so no strip of wallpaper opens beside it.
  */
@@ -408,6 +424,8 @@ const pointer = { x: 0, y: 0 };
 export const stripViews = new Map<number, { view: number; total: number; span: number }>();
 /** When windows last moved: a window gliding in under a still pointer does not take focus. */
 let movedAt = 0;
+/** Whether a line or a window is being dragged: focus does not follow the pointer meanwhile, as tiles slide under it. */
+let pointerHeld = false;
 
 /**
  * Something over the windows went away, so the pointer finds itself in the window that was
@@ -445,15 +463,29 @@ interface TileProps {
   radius: number | null;
   /** Drawn without a border, as a rule may say (picture-in-picture). */
   noBorder: boolean;
+  /** Its touchpad scrolling, times this, as a rule may say (terminals); the input's own otherwise. */
+  scrollTouchpad: number | null;
   /** Whether focus follows the mouse into it; a rule may say not (JetBrains, DaVinci Resolve). */
   followMouse: boolean;
   /** Going down into the dock, minimized: it shrinks there and fades. */
   minimizing?: boolean;
   /** Coming back out of the dock: it starts there unseen. */
   fromDock?: boolean;
+  /** Following a drag of its edges, or of a line beside it: it moves with the pointer, at once. */
+  tracking: boolean;
+  /** Picked up with Super and the left button: drawn a little smaller about where it was taken hold of (fractions of its box). */
+  lifted: { x: number; y: number } | null;
+  /** Just let go of: it settles into its new place with a little spring. */
+  settling: boolean;
+  /** How it resizes: by request, the world laying it out; natively; or not at all. And its band, for floating windows. */
+  resizable: boolean | "request";
+  resizeBorder: number;
   onDragStart: (event: StageDragEvent) => void;
+  onDrag: (event: StageDragEvent) => void;
   onDrop: (event: StageDragEvent) => void;
-  onResize: (box: Rectangle) => void;
+  onResizeStart: (event: StageResizeEvent) => void;
+  onResize: (event: StageResizeEvent) => void;
+  onResizeEnd: (event: StageResizeEvent) => void;
   onFullscreen: (value: boolean) => void;
   onActivate: () => void;
 }
@@ -510,10 +542,17 @@ const Tile = memo(function Tile(props: TileProps) {
       tiled={!floating}
       fullscreen={fullscreen || props.clientFullscreen}
       movable={!fullscreen}
-      resizable={floating}
+      resizable={props.resizable}
+      resizeBorder={props.resizeBorder > 0 ? props.resizeBorder : undefined}
+      scrollTouchpad={props.scrollTouchpad ?? undefined}
       interactive={props.live}
-      opacity={hidden || !shown || props.minimizing ? 0 : props.alpha}
+      opacity={hidden || !shown || props.minimizing ? 0 : props.lifted ? props.alpha * liftedAlpha : props.alpha}
       border={{ width: borderWidth, color: focused ? color.activeBorder : color.inactiveBorder }}
+      // Picked up, it is drawn a little smaller about the pointer, over a soft shadow, as a picture of itself in the hand.
+      transform={[scale(props.lifted ? Math.min(0.95, liftedSize / Math.max(box.width, box.height)) : 1)]}
+      originX={props.lifted?.x ?? 0.5}
+      originY={props.lifted?.y ?? 0.5}
+      shadow={props.lifted || props.settling ? { color: color.shadow, blur: props.lifted ? 36 : 0, y: props.lifted ? 12 : 0 } : undefined}
       blur={config.blur}
       // A new window starts at its own box, only fading and scaling; one sent from elsewhere starts
       // where it showed there, whole, and travels.
@@ -540,6 +579,11 @@ const Tile = memo(function Tile(props: TileProps) {
         ...(fresh ? fx.arrive : fx.depart),
         ...fx.transition,
         ...(settling && fx.settle ? { blur: fx.settle } : null),
+        // Lifted and let go of, it eases between its sizes as a window does, and settles with a little spring.
+        ...(props.lifted || props.settling ? { transform: look.motion.window, opacity: look.motion.fade, shadow: look.motion.window } : null),
+        ...(props.settling ? { x: settle, y: settle, width: settle, height: settle } : null),
+        // Dragged, it keeps up with the pointer: no easing between where the drag puts it, frame by frame.
+        ...(props.tracking ? { x: instant, y: instant, width: instant, height: instant } : null),
       }}
       animate={nudge}
       // A shader written in the config that does not compile: the window is then drawn plain.
@@ -548,17 +592,20 @@ const Tile = memo(function Tile(props: TileProps) {
         pointer.x = worldX;
         pointer.y = worldY;
         // Focus follows the mouse into a window, but not when the window glides in under a still pointer, nor when
-        // the pointer was put there (a warp follows focus; it does not choose it).
-        if (entered && !focused && !warped && props.followMouse && performance.now() - movedAt > 450) focus(id);
+        // the pointer was put there (a warp follows focus; it does not choose it), nor while a drag is under way.
+        if (entered && !focused && !warped && !pointerHeld && props.followMouse && performance.now() - movedAt > 450) focus(id);
       }}
       onPointerMove={({ worldX, worldY }) => {
         pointer.x = worldX;
         pointer.y = worldY;
-        if (entered && !focused && props.followMouse) focus(id);
+        if (entered && !focused && !pointerHeld && props.followMouse) focus(id);
       }}
       onDragStart={props.onDragStart}
+      onDrag={props.onDrag}
       onDragEnd={props.onDrop}
-      onResizeEnd={({ x, y, width, height }) => props.onResize({ x, y, width, height })}
+      onResizeStart={props.onResizeStart}
+      onResize={props.onResize}
+      onResizeEnd={props.onResizeEnd}
       onFullscreenRequest={({ value }) => props.onFullscreen(Boolean(value))}
       onActivateRequest={props.onActivate}
     />
@@ -615,6 +662,44 @@ function tile(state: HyprState, area: Rectangle, present: ReadonlySet<number>, f
   return boxes;
 }
 
+/**
+ * A drag under way in a workspace, as it shows: the world it started from with the drag's actions done. A
+ * window picked up (Super and the left button) is drawn in the hand at its tile's size, with where it would go.
+ */
+type Held =
+  | { kind: "resize"; world: World }
+  | { kind: "lift"; world: World; window: number; box: Rectangle; grab: { x: number; y: number }; drop: Drop | null };
+
+/** Where a window picked up would go, let go of here: beside AT (first or second), into BOX. */
+interface Drop {
+  at: number;
+  first: boolean;
+  box: Rectangle;
+}
+
+/** What a drag took hold of, and what it has done so far. */
+interface Gesture {
+  /** The workspace's world when it began, and what was in it: a window coming or going ends the drag. */
+  base: World;
+  structure: string;
+  actions: WorldAction[];
+  /** Lines taken hold of in the gaps, each with how far it was from the pointer then, which it stays. */
+  lines?: { line: Line; offset: number }[];
+  /** A tile's edges, by Super and the right button or the client's own: the lines they move, where those were, and its box then. */
+  edges?: { line: Line; edge: Edge; start: number }[];
+  start?: Rectangle;
+  /** A floating window resized by EDGES from its box at the start. */
+  floating?: { window: number; start: Rectangle; edges: number };
+}
+
+/** Where the lines' handles go among a workspace's windows, whose ids are all above it. */
+const linesSlot = -1;
+
+/** Where EDGE of BOX is: an x, or a y. */
+function edgeOf(box: Rectangle, edge: Edge): number {
+  return edge === "left" ? box.x : edge === "right" ? box.x + box.width : edge === "top" ? box.y : box.y + box.height;
+}
+
 /** One workspace: its wallpaper and its windows, tiled or on a strip. */
 const Room = memo(function Room({ room, shown, fading, live, going, held }: RoomProps) {
   const meta = useMeta();
@@ -628,12 +713,20 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   const grab = useRef({ x: 0, y: 0 });
   const view = useRef(0);
   const lastIndex = useRef(0);
+  const locked = useLocked();
+  // An older compositor has no resizes by request: floating windows then resize natively, and tiles by their lines only.
+  const requests = useFeature("resize-border");
+  // A drag under way shows the workspace as it would be: the world it started from with the drag's actions.
+  const [drag, setDrag] = useState<Held | null>(null);
+  const gesture = useRef<Gesture | null>(null);
+  const [settling, setSettling] = useState<number | null>(null);
 
   const rect = rectOf(room);
   // Where it is drawn in the world: the workspaces lie wherever the canvas was last looked at from.
   const origin = { x: rect.x + offset.x, y: rect.y + offset.y };
   const entered = outputs.some((output) => enteredRoom(output) === room);
-  const world = worldOf(room);
+  const saved = worldOf(room);
+  const world = drag?.world ?? saved;
   const strip = stripOf(world);
   const members = windowsOf(room);
   const membersKey = members.join();
@@ -646,14 +739,19 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   );
   let scroll: ReturnType<typeof scrollLayout> | null = null;
   if (world.kind === "niri") {
-    view.current = followView(scrollLayout(strip, area, env, 0), view.current);
+    // While a line is dragged the strip holds still under it; let go of, it shows the active column again.
+    if (drag?.kind !== "resize") view.current = followView(scrollLayout(strip, area, env, 0), view.current);
     scroll = scrollLayout(strip, area, env, view.current);
     stripViews.set(room, { view: view.current, total: scroll.total, span: scroll.span });
   } else stripViews.delete(room);
   const boxes = new Map(scroll?.boxes ?? hyprBoxes ?? []);
   if (fullscreen !== null) boxes.set(fullscreen, { x: 0, y: 0, width: size.width, height: size.height });
-  const isFloating = (id: number) =>
-    world.kind === "hypr" ? Boolean(world.state.floating[id]) : Boolean(strip?.floating.some((each) => each.window === id));
+  const floatsIn = (some: World, id: number) =>
+    some.kind === "hypr" ? Boolean(some.state.floating[id]) : Boolean(stripOf(some)?.floating.some((each) => each.window === id));
+  // A tile picked up out of a dwindle tree floats while it is in the hand, but it is still a tile.
+  const liftedTile = drag?.kind === "lift" ? drag.window : null;
+  if (liftedTile !== null && drag?.kind === "lift") boxes.set(liftedTile, drag.box);
+  const isFloating = (id: number) => id !== liftedTile && floatsIn(world, id);
   // Where each window sent here from another workspace, or from the canvas, was showing, in this
   // workspace's terms: it starts there.
   const arrived = useRef(new Set<number>());
@@ -691,6 +789,107 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
 
   const hyprAct = (action: HyprAction) => act(room, { kind: "hypr", action });
   const niriAct = (action: NiriAction) => act(room, { kind: "niri", action });
+
+  // Drags of lines and edges. Each shows the world it began from with its actions, which only reach the workspace's
+  // state when it is let go of, so a drag re-lays this workspace alone, frame by frame.
+  const minimum = tileMinimum(infos);
+  const structure = `${saved.kind}:${layoutOf(saved)}:${membersKey}`;
+  const floatAction = (window: number, box: Rectangle): WorldAction =>
+    saved.kind === "hypr" ? { kind: "hypr", action: { type: "float", window, box } } : { kind: "niri", action: { type: "placeFloating", window, ...box } };
+  /** Shows ACTIONS done on the world G began from. */
+  function preview(g: Gesture, actions: WorldAction[]) {
+    g.actions = actions;
+    const next = actions.reduce((each, action) => reduceWorld(each, action, env), g.base);
+    setDrag((was) => (was?.kind === "lift" ? { ...was, world: next } : { kind: "resize", world: next }));
+  }
+  function begin(taken: Omit<Gesture, "base" | "structure" | "actions">) {
+    gesture.current = { base: saved, structure, actions: [], ...taken };
+    pointerHeld = true;
+    setDrag({ kind: "resize", world: saved });
+  }
+  /** Lets go: what the drag did stays as it shows, or with CANCEL is undone, the windows easing back. */
+  function end(cancel = false) {
+    const g = gesture.current;
+    gesture.current = null;
+    pointerHeld = false;
+    if (g && !cancel) for (const action of g.actions) act(room, action);
+    setDrag(null);
+  }
+  const along = (line: Line, x: number, y: number) => (line.axis === "x" ? x : y);
+  const within = (line: Line, position: number) => Math.min(Math.max(position, line.min), line.max);
+  function grabLines(taken: Line[], x: number, y: number) {
+    begin({ lines: taken.map((line) => ({ line, offset: line.position - along(line, x, y) })) });
+  }
+  function moveLines(x: number, y: number) {
+    const g = gesture.current;
+    if (g?.lines) preview(g, g.lines.flatMap(({ line, offset }) => line.place(within(line, along(line, x, y) + offset))));
+  }
+  /** A double click on a line: back halfway, easing as windows do. */
+  function resetLines(taken: Line[]) {
+    for (const line of taken) for (const action of line.place(line.rest)) act(room, action);
+  }
+  /** A floating window's box as a resize by EDGES asks for it, its smallest and largest size kept, the opposite edges where they were. */
+  function floatingBox({ window, start, edges }: NonNullable<Gesture["floating"]>, asked: Rectangle): Rectangle {
+    const info = infos.get(window);
+    const clamp = (value: number, least: number, most: number) => Math.round(Math.min(Math.max(value, least), most > 0 ? most : Infinity));
+    const width = edges & 12 ? clamp(asked.width, Math.max(120, info?.minWidth ?? 0), info?.maxWidth ?? 0) : start.width;
+    const height = edges & 3 ? clamp(asked.height, Math.max(80, info?.minHeight ?? 0), info?.maxHeight ?? 0) : start.height;
+    return { x: edges & 4 ? start.x + start.width - width : start.x, y: edges & 1 ? start.y + start.height - height : start.y, width, height };
+  }
+  /** Super and the right button, or a client's own edges: a floating window's box, or the lines along a tile's edges. */
+  function resizeStart(id: number, event: StageResizeEvent) {
+    const edges = event.edges ?? 0;
+    const start = { x: event.x, y: event.y, width: event.width, height: event.height };
+    if (isFloating(id)) {
+      begin({ floating: { window: id, start, edges } });
+      return;
+    }
+    const box = boxes.get(id);
+    if (!box) return;
+    const taken = linesOf(saved, area, present, minimum, scroll);
+    const picked: NonNullable<Gesture["edges"]> = [];
+    // An edge with no line (on the work area's border) moves the opposite one instead, as Hyprland's smart resizing.
+    const pick = (edge: Edge, other: Edge) => {
+      const line = lineAt(taken, box, edge) ?? lineAt(taken, box, other);
+      if (line) picked.push({ line, edge, start: line.position });
+    };
+    if (edges & 4) pick("left", "right");
+    else if (edges & 8) pick("right", "left");
+    if (edges & 1) pick("top", "bottom");
+    else if (edges & 2) pick("bottom", "top");
+    begin({ edges: picked, start });
+  }
+  function resizeMove(event: StageResizeEvent) {
+    const g = gesture.current;
+    if (g?.floating) preview(g, [floatAction(g.floating.window, floatingBox(g.floating, event))]);
+    else if (g?.edges && g.start) {
+      const start = g.start;
+      preview(g, g.edges.flatMap(({ line, edge, start: at }) => line.place(within(line, at + edgeOf(event, edge) - edgeOf(start, edge)))));
+    }
+  }
+  function resizeEnd(event: StageResizeEvent) {
+    resizeMove(event);
+    end();
+  }
+
+  // A drag ends cleanly when its world changes under it (a window comes or goes, the layout changes), the
+  // workspace goes out of sight or the session locks: a resize keeps what it did, a window picked up goes back.
+  useEffect(() => {
+    if (!gesture.current) return;
+    if (gesture.current.structure !== structure) end(true);
+    else if (!live || locked) end(drag?.kind === "lift");
+  }, [structure, live, locked]);
+  useEffect(
+    () => () => {
+      if (gesture.current) pointerHeld = false;
+    },
+    [],
+  );
+  useEffect(() => {
+    if (settling === null) return;
+    const timer = setTimeout(() => setSettling(null), 700);
+    return () => clearTimeout(timer);
+  }, [settling]);
 
   // A strip's focus is its own: it focuses what it activates, and activates what is focused, as niri does.
   const desired = strip ? workspaceFocus(strip) : null;
@@ -782,32 +981,86 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
       y: Math.min(Math.max(grabY ?? pointer.y - origin.y - box.y, 0), box.height),
     };
     setLifted(id);
+    if (floatsIn(saved, id) || id === fullscreen || id === maximized) return;
+    // A tile is picked up: in a dwindle tree it leaves its place and the others close up, as in Hyprland, until it
+    // is let go of beside one of them.
+    gesture.current = { base: saved, structure, actions: [] };
+    pointerHeld = true;
+    const out = saved.kind === "hypr" && layoutOf(saved) === "dwindle" ? reduceWorld(saved, floatAction(id, box), env) : saved;
+    setDrag({ kind: "lift", world: out, window: id, box, grab: grab.current, drop: null });
   }
 
-  function drop(id: number, box: Rectangle, { x, y }: StageDragEvent) {
-    setLifted(null);
-    if (!moved(dragStart.current, { x, y })) return;
-    if (isFloating(id)) {
-      if (world.kind === "hypr") hyprAct({ type: "float", window: id, box: { ...box, x, y } });
-      else niriAct({ type: "placeFloating", window: id, x, y });
-      return;
+  /** Where the tile ID would go, let go of with the pointer at (X, Y): beside the tile under it, on the half it is over. */
+  function dropAt(id: number, x: number, y: number): Drop | null {
+    const base = gesture.current?.base;
+    if (!base) return null;
+    const tiles = new Map(windows.filter((other) => other !== id && !isFloating(other) && other !== fullscreen).map((other) => [other, boxes.get(other)!]));
+    const at = boxAt(tiles, x, y, id);
+    if (at === null) return null;
+    const target = tiles.get(at)!;
+    if (base.kind === "hypr" && layoutOf(base) === "dwindle") {
+      // Hyprland's drop: side by side if the tile is wider than tall, else one above the other; the half decides which.
+      const first = target.width > target.height ? x < target.x + target.width / 2 : y < target.y + target.height / 2;
+      const next = reduceWorld(base, { kind: "hypr", action: { type: "insertBeside", window: id, at, first } }, env);
+      const box = next.kind === "hypr" ? tile(next.state, area, present, focused).get(id) : undefined;
+      return box ? { at, first, box } : null;
     }
-    // A tile let go of over another swaps with it.
-    const tiles = new Map(windows.filter((other) => !isFloating(other) && other !== fullscreen).map((other) => [other, boxes.get(other)!]));
-    const other = boxAt(tiles, x + grab.current.x, y + grab.current.y, id);
-    if (other === null) return;
-    if (world.kind === "hypr") {
-      hyprAct({ type: "swap", first: id, second: other });
-      return;
-    }
-    // On a strip a window alone in its column moves its column to where it was let go.
-    const columns = strip?.columns ?? [];
-    const from = columns.findIndex((column) => column.tiles.some((each) => each.window === id));
-    const to = columns.findIndex((column) => column.tiles.some((each) => each.window === other));
-    if (from < 0 || to < 0 || columns[from]!.tiles.length > 1) return;
-    niriAct({ type: "activate", window: id });
-    for (let step = 0; step < Math.abs(to - from); step++) niriAct({ type: "moveColumn", to: to > from ? "right" : "left" });
+    // Elsewhere it trades places with the window it is let go of over.
+    return { at, first: false, box: target };
   }
+
+  function dragging(id: number, { x, y, grabX, grabY }: StageDragEvent) {
+    if (liftedTile !== id) return;
+    const drop = dropAt(id, x + (grabX ?? grab.current.x), y + (grabY ?? grab.current.y));
+    setDrag((was) => {
+      if (was?.kind !== "lift" || was.window !== id) return was;
+      const same = was.drop === drop || (was.drop && drop && was.drop.at === drop.at && was.drop.first === drop.first);
+      return same ? was : { ...was, drop };
+    });
+  }
+
+  function drop(id: number, box: Rectangle, { x, y, grabX, grabY }: StageDragEvent) {
+    setLifted(null);
+    if (!floatsIn(saved, id) && id !== fullscreen && id !== maximized) {
+      // A tile: let go of over another it goes beside it, or trades places; anywhere else, or put down with Escape, back.
+      const g = gesture.current;
+      const target = g && moved(dragStart.current, { x, y }) ? dropAt(id, x + (grabX ?? grab.current.x), y + (grabY ?? grab.current.y)) : null;
+      gesture.current = null;
+      pointerHeld = false;
+      setDrag(null);
+      if (!target) return;
+      setSettling(id);
+      if (g!.base.kind === "hypr" && layoutOf(g!.base) === "dwindle") hyprAct({ type: "insertBeside", window: id, at: target.at, first: target.first });
+      else if (world.kind === "hypr") hyprAct({ type: "swap", first: id, second: target.at });
+      else {
+        // On a strip a window alone in its column moves its column to where it was let go.
+        const columns = strip?.columns ?? [];
+        const from = columns.findIndex((column) => column.tiles.some((each) => each.window === id));
+        const to = columns.findIndex((column) => column.tiles.some((each) => each.window === target.at));
+        if (from < 0 || to < 0 || columns[from]!.tiles.length > 1) return;
+        niriAct({ type: "activate", window: id });
+        for (let step = 0; step < Math.abs(to - from); step++) niriAct({ type: "moveColumn", to: to > from ? "right" : "left" });
+      }
+      return;
+    }
+    if (!moved(dragStart.current, { x, y })) return;
+    if (world.kind === "hypr") hyprAct({ type: "float", window: id, box: { ...box, x, y } });
+    else niriAct({ type: "placeFloating", window: id, x, y });
+  }
+
+  // The lines between the tiles as they show, while the workspace is the one on screen and no window covers them.
+  const lines =
+    live && !locked && config.resizeOnBorder && area.width >= 720 && fullscreen === null && maximized === null && drag?.kind !== "lift"
+      ? linesOf(world, area, present, minimum, scroll)
+      : [];
+  const fixedSize = (id: number) => {
+    const info = infos.get(id);
+    return !!info && info.minWidth > 0 && info.minWidth === info.maxWidth && info.minHeight > 0 && info.minHeight === info.maxHeight;
+  };
+  const resizableOf = (id: number): boolean | "request" =>
+    !live || id === fullscreen || id === maximized || id === liftedTile || fixedSize(id) ? false : requests ? "request" : isFloating(id);
+  const covering = (id: number) => isFloating(id) || id === fullscreen || id === maximized || id === liftedTile || pinned.includes(id);
+  const dropHint = drag?.kind === "lift" ? drag.drop : null;
 
   // A strip (or a phone's pages) is clipped to its workspace, except while windows sent here are still travelling in.
   const clipped = arriving === 0 && (scroll !== null || area.width < 720);
@@ -840,7 +1093,25 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
         <Wallpaper name={String(room)} width={rect.width} height={rect.height} radius={0} />
       </Group>
       <Group width={rect.width} height={rect.height} clip={clipped}>
-        {[...windows, ...ghosts.current.keys()].map((id) => {
+        {[...windows.filter((id) => !covering(id)), linesSlot, ...windows.filter(covering), ...ghosts.current.keys()].map((id) => {
+          // The lines' handles lie over the tiles and under what covers them; where a window is picked up, what
+          // would take it shows under it.
+          if (id === linesSlot)
+            return [
+              <Dividers key="lines" lines={lines} area={area} onGrab={grabLines} onMove={moveLines} onRelease={() => end()} onReset={resetLines} />,
+              dropHint && (
+                <Rect
+                  key="drop"
+                  {...dropHint.box}
+                  radius={look.radius}
+                  fill={alpha(look.color.accent, 0.14)}
+                  border={{ width: config.border, color: look.color.activeBorder }}
+                  initial={{ opacity: 0 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ default: look.motion.window, opacity: look.motion.fade }}
+                />
+              ),
+            ];
           // In one list with the others, so a window going down into the dock stays the same node.
           const ghost = ghosts.current.get(id);
           if (ghost)
@@ -864,11 +1135,20 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
                 alpha={0}
                 radius={null}
                 noBorder
+                scrollTouchpad={null}
                 followMouse={false}
                 minimizing
+                tracking={false}
+                lifted={null}
+                settling={false}
+                resizable={false}
+                resizeBorder={0}
                 onDragStart={() => undefined}
+                onDrag={() => undefined}
                 onDrop={() => undefined}
+                onResizeStart={() => undefined}
                 onResize={() => undefined}
+                onResizeEnd={() => undefined}
                 onFullscreen={() => undefined}
                 onActivate={() => undefined}
               />
@@ -899,14 +1179,19 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
               alpha={info ? windowAlpha(info, tags, id === focused) : 1}
               radius={tags.includes("pop") ? 8 : (rule?.rounding ?? null)}
               noBorder={Boolean(rule?.noBorder)}
+              scrollTouchpad={rule?.scrollTouchpad ?? null}
               followMouse={!rule?.noFollowMouse}
+              tracking={drag?.kind === "resize"}
+              lifted={id === liftedTile ? { x: grab.current.x / Math.max(1, box.width), y: grab.current.y / Math.max(1, box.height) } : null}
+              settling={id === settling}
+              resizable={resizableOf(id)}
+              resizeBorder={config.resizeOnBorder && isFloating(id) && resizableOf(id) ? config.border + config.borderGrabArea : 0}
               onDragStart={(event) => lift(id, box, event)}
+              onDrag={(event) => dragging(id, event)}
               onDrop={(event) => drop(id, box, event)}
-              onResize={(resized) =>
-                world.kind === "hypr"
-                  ? hyprAct({ type: "float", window: id, box: resized })
-                  : niriAct({ type: "placeFloating", window: id, ...resized })
-              }
+              onResizeStart={(event) => resizeStart(id, event)}
+              onResize={resizeMove}
+              onResizeEnd={resizeEnd}
               onFullscreen={(value) =>
                 world.kind === "hypr"
                   ? hyprAct({ type: "fullscreen", window: value ? id : null })
@@ -918,6 +1203,8 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
           );
         })}
       </Group>
+      {/* Escape puts down what a drag holds: lines go back where they were, a window picked up to its place. */}
+      {drag && live && <Shortcut keys="Escape" onPress={() => end(true)} />}
     </Group>
   );
 });

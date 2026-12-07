@@ -81,7 +81,7 @@ function LockedScreen() {
                            flexDirection: "column", alignItems: "center", justifyContent: "center" },
         createElement(Text, { color: "#a0a0a0", size: 16, maxLines: 2, width: Math.min(640, output.width - 40),
                               align: "center" },
-          "Locked. The desktop world failed to load; fix it and it will reload.")))));
+          "Locked. The world failed to load; fix it and it will reload.")))));
 }
 
 function log(message: string): void {

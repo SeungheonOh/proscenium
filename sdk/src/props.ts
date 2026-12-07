@@ -309,14 +309,13 @@ export interface WindowProps extends ShapeProps, MotionProps, ShaderProps, Eleme
   /**
    * Width of a band around the outside of the box, in the window's own units,
    * where the pointer shows a resize cursor instead of reaching the client and
-   * a left press resizes the window by the edges under it, as Hyprland's
-   * `resize_on_border`. Only for a `resizable` window.
+   * a left press resizes the window by the edges under it. Only for a `resizable` window.
    */
   resizeBorder?: number;
   /**
    * Scroll factors of this window, replacing InputSettings' for its touchpad scrolling and
-   * for its mouse wheel's, as Hyprland's `scroll_touchpad` and `scroll_mouse` window rules
-   * (Omarchy: 1.5 for terminals, 0.2 for Ghostty). Compositors without "scroll-settings"
+   * for its mouse wheel's: e.g. to scroll one client faster or slower than the rest.
+   * Compositors without "scroll-settings"
    * ignore them.
    */
   scrollTouchpad?: number;
@@ -432,7 +431,7 @@ export interface ShortcutProps {
   /**
    * For example "Super+Shift+Return": modifiers, then the key's keysym name, matched
    * with or without Shift applied, so "Super+Shift+minus" and "Super+Shift+Tab" bind as
-   * printed. Digits and "code:N" (xkb keycode N, as in Hyprland) bind by position.
+   * printed. Digits and "code:N" (xkb keycode N) bind by position.
    */
   keys: string;
   repeat?: boolean;
@@ -610,7 +609,7 @@ const shortcutKeys: Writer = (value: string, out) => {
   const parts = value.split("+").map((part) => part.trim()).filter(Boolean);
   const key = parts.pop();
   if (!key) throw new TypeError(`Shortcut ${JSON.stringify(value)} has no key`);
-  // "code:N" binds xkb keycode N wherever the layout puts it, as Hyprland's binds do.
+  // "code:N" binds xkb keycode N wherever the layout puts it.
   out.key = /^code:\d+$/i.test(key) ? key.toLowerCase() : keyAliases[key.toLowerCase()] ?? key;
   out.modifiers = modifierList(parts);
 };

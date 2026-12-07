@@ -104,8 +104,7 @@ export function copyData(mime: string, data: Uint8Array): Promise<void> {
  * panel off: its size and place stay, so nothing lays out anew, and it draws
  * nothing until it is on. With `wakeOnInput` (the default) any key, pointer
  * motion, click, wheel, touch or gesture powers the outputs on in the
- * compositor, a frame later, and still goes where it would have gone, as
- * Hyprland's `key_press_enables_dpms` and `mouse_move_enables_dpms`.
+ * compositor, a frame later, and still goes where it would have gone.
  * `useOutputs()` reports `power`. Returns false where the compositor lacks
  * "output-power", and then does nothing.
  */
@@ -135,8 +134,7 @@ export function setSessionLocked(locked: boolean): void {
 
 /**
  * Press and release the key of CHORD ("Ctrl+V", "Shift+Insert") in the focused
- * window, or WINDOW, as Hyprland's sendshortcut does: e.g. to paste where the
- * keyboard was after a picker closes. Resolves false where it could not be sent.
+ * window, or WINDOW: e.g. to paste where the keyboard was after a popup closes. Resolves false where it could not be sent.
  */
 export function sendKeys(chord: string, window?: number): Promise<boolean> {
   return currentSession().sendKeys(chord, window);

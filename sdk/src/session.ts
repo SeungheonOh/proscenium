@@ -66,7 +66,7 @@ export interface InputSettings {
   scrollFactor?: number;
   /**
    * Scrolling by fingers (touchpads) and by everything else (mouse wheels, trackpoints) set
-   * apart, as Hyprland's `input:touchpad` and `input` settings: `naturalScroll` (touchpads
+   * apart: `naturalScroll` (touchpads
    * default true, mice false) and `scrollFactor` (default 1; a mouse's scales its wheel's
    * notches too, in 120ths). Over `naturalScroll` and `scrollFactor` above, which are the
    * touchpad's. A window's `scrollTouchpad` or `scrollMouse` replaces the factor for its

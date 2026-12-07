@@ -1207,7 +1207,7 @@ void input_install_shortcuts(struct server *server) {
         int end = 0;
         if (key[0] >= '0' && key[0] <= '9' && !key[1])
             shortcut->physical = key[0] == '0' ? KEY_0 : KEY_1 + (uint32_t)(key[0] - '1');
-        /* "code:N" names xkb keycode N, as Hyprland's binds do: evdev N - 8. */
+        /* "code:N" names xkb keycode N, the number xkbcli and xev show: evdev N - 8. */
         else if (sscanf(key, "code:%u%n", &code, &end) == 1 && !key[end] && code > 8 &&
                  code < 8 + KEY_MAX)
             shortcut->physical = code - 8;
@@ -1842,8 +1842,7 @@ void input_check_idle_inhibitors(struct server *server, struct wlr_idle_inhibito
     bool inhibited = false;
     struct wlr_idle_inhibitor_v1 *inhibitor;
     wl_list_for_each(inhibitor, &server->idle_inhibit->inhibitors, link) {
-        /* Locked, no window shows, and none keeps the session from idling (the screen off,
-         * say), as in Sway. */
+        /* Not while the session is locked, nor for a surface that is not mapped. */
         if (inhibitor == leaving || !inhibitor->surface->mapped || server->seat_state.locked)
             continue;
         /* A window's surface inhibits while an output shows the window; any other (a
@@ -2761,15 +2760,15 @@ static bool is_remote_axis(const struct wlr_pointer_axis_event *event) {
            !strcmp(event->pointer->impl->name, "proscenium-remote-pointer");
 }
 
-/* Scroll EVENT FACTOR times as far, as Hyprland's factors do: its distance, and its notches
- * in 120ths, which clients add up to whole notches. */
+/* Scroll EVENT FACTOR times as far: both its distance and its notches in 120ths (which
+ * clients add up to whole notches). */
 static void scale_axis(struct wlr_pointer_axis_event *event, double factor) {
     event->delta *= factor;
     event->delta_discrete = (int32_t)lround(event->delta_discrete * factor);
 }
 
-/* The factor a window node replaces the world's with for EVENT's kind of scrolling, as
- * Hyprland's scroll_touchpad and scroll_mouse window rules do; 0 for none. */
+/* The factor a window node replaces the world's with for EVENT's kind of scrolling (fingers
+ * or anything else); 0 for none. */
 static double window_scroll_factor(const struct node *node,
                                    const struct wlr_pointer_axis_event *event) {
     if (!node || node->kind != KIND_WINDOW) return 0;

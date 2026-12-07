@@ -41,10 +41,11 @@ function sixteen(theme: Palette): string[] {
 
 function footOptions(theme: Palette): string[] {
   const colors = sixteen(theme);
-  const set = (key: string, value: string) => ["-o", `colors.${key}=${value}`];
+  const set = (key: string, value: string) => ["-o", `colors-dark.${key}=${value}`];
   return [
     "-o", `main.font=${config.font}:size=${config.terminalFontSize}`,
     "-o", "main.pad=14x14",
+    "-o", "main.initial-color-theme=dark",
     "-o", "csd.preferred=none",
     "-o", "cursor.style=block",
     ...set("alpha", String(config.terminalOpacity)),
@@ -82,6 +83,7 @@ export function openTerminal(theme: Palette, { run, hold, floating, title }: Ter
     // For the About screen: foot is given its font on the command line, where fastfetch cannot read it.
     `OMARCHY_TERMINAL_FONT=${config.font} (${config.terminalFontSize}pt)`,
     config.terminal,
+    "-D", process.env.HOME ?? "/",
     ...(floating ? ["-a", floatingAppId] : []),
     ...(title ? ["-T", title] : []),
     ...footOptions(theme),

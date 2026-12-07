@@ -22,6 +22,7 @@ import { CanvasWindows, SentToCanvas } from "./omarchy/Canvas.js";
 import { Capture } from "./omarchy/Capture.js";
 import { Center, NightLight } from "./omarchy/Center.js";
 import { Desk, DeskCamera, DeskRooms } from "./omarchy/Desk.js";
+import { DevShots } from "./omarchy/Dev.js";
 import { Dock } from "./omarchy/Dock.js";
 import { GroupSelection } from "./omarchy/Grouping.js";
 import { Hotkeys } from "./omarchy/Hotkeys.js";
@@ -64,6 +65,7 @@ export default function Omarchy() {
           <Keys />
           <Lock />
           <NightLight />
+          <DevShots />
         </PaperDesk>
       </Desk>
     </Session>

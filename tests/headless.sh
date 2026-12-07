@@ -7,7 +7,10 @@
 # own runtime, state and config directories and a private session bus, so its
 # clients and the services they activate never reach the desktop it runs in.
 # Screenshots land in the scratch directory, which the log line at the end names.
-# Env: OUTPUTS=N for more outputs, XWAYLAND=1 to start X11 support.
+# Env: OUTPUTS=N for more outputs, SIZE=WxH for their size, XWAYLAND=1 to start X11 support,
+# CHECK=0 to leave the frame check out, which slows every frame, when a motion is to be pictured.
+# The Omarchy world writes the pictures a drive file asks for (examples/omarchy/Dev.tsx) to
+# the scratch directory's shots/, which OMARCHY_SHOTS names for the drive file's `spawn`.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${PROSCENIUM_TEST_SCRATCH:-}" ]; then
@@ -21,6 +24,7 @@ if [ -z "${PROSCENIUM_TEST_SCRATCH:-}" ]; then
     printf '#!/bin/sh\nexec "%s" "$@" --no-sandbox\n' "$root/build/meson/web/proscenium-web-helper" > "$scratch/web-helper"
     chmod +x "$scratch/web-helper"
     export PROSCENIUM_WEB_HELPER="$scratch/web-helper"
+    export OMARCHY_SHOTS="$scratch/shots"
     unset DISPLAY DBUS_SESSION_BUS_ADDRESS
     exec dbus-run-session -- "$0" "$@"
 fi
@@ -28,7 +32,7 @@ scratch=$PROSCENIUM_TEST_SCRATCH
 world=$(realpath "$1") drive=$(realpath "$2") seconds=${3:-30}
 xwayland=--no-xwayland
 [ "${XWAYLAND:-0}" = 1 ] && xwayland=
-PROSCENIUM_CHECK=1 "$root/build/meson/proscenium" --headless --outputs "${OUTPUTS:-1}" $xwayland \
+PROSCENIUM_CHECK="${CHECK:-1}" "$root/build/meson/proscenium" --headless ${SIZE:+--size "$SIZE"} --outputs "${OUTPUTS:-1}" $xwayland \
     --run-for "$seconds" --script "$world" > "$scratch/log" 2>&1 &
 compositor=$!
 for _ in $(seq 50); do [ -S "$scratch/run/wayland-0" ] && break; sleep 0.1; done

@@ -20,4 +20,7 @@ cp "$data/proscenium.portal" "$portals/"
 export XDG_DESKTOP_PORTAL_DIR="$portals"
 dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
     XDG_DESKTOP_PORTAL_DIR
+if command -v uwsm >/dev/null 2>&1 && [ -n "${NOTIFY_SOCKET:-}" ]; then
+    uwsm finalize WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_DESKTOP_PORTAL_DIR || true
+fi
 systemctl --user restart xdg-desktop-portal-gtk.service xdg-desktop-portal.service

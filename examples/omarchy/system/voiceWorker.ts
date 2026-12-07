@@ -6,7 +6,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { startVoiceDesktopServer } from "./voiceTools.js";
 import voiceDesktopPath from "./voiceDesktop.mjs?url";
 
@@ -14,10 +14,19 @@ const defaultWorkerModel = process.env.OMARCHY_VOICE_WORKER_MODEL ?? "gemini-4-c
 
 export type WorkerStatus = "running" | "done" | "error" | "cancelled";
 
+export interface WorkerStep {
+  id: number;
+  label: string;
+  detail: string;
+  state: "active" | "done" | "error";
+  at: number;
+}
+
 export interface WorkerSnapshot {
   id: number;
   goal: string;
   step: string;
+  steps: readonly WorkerStep[];
   running: boolean;
   status: WorkerStatus;
   output: string;
@@ -37,6 +46,74 @@ function hasAgyBinary(): boolean {
     if (dir && existsSync(join(dir, "agy"))) return true;
   }
   return false;
+}
+
+const desktopSubLabels: Record<string, string> = {
+  "open-url": "Opening URL",
+  screenshot: "Capturing screen",
+  click: "Clicking screen",
+  move: "Moving pointer",
+  drag: "Dragging",
+  scroll: "Scrolling",
+  type: "Typing text",
+  keys: "Pressing keys",
+  launch: "Launching app",
+  window: "Managing windows",
+  workspace: "Switching workspace",
+  system: "Adjusting system",
+  clipboard: "Clipboard",
+};
+
+function clipDetail(text: string, max = 60): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+/** Formats raw agy stream-json tool calls into crisp human-readable activity rows. */
+export function describeToolCall(toolName: string, params?: Record<string, unknown>): { label: string; detail: string } {
+  if (toolName === "run_command") {
+    const cmd = typeof params?.CommandLine === "string" ? params.CommandLine.trim() : "";
+    const desktopMatch = cmd.match(/voiceDesktop\.mjs\s+([a-z-]+)(?:\s+(.*))?$/);
+    if (desktopMatch) {
+      const sub = desktopMatch[1] ?? "";
+      const rest = (desktopMatch[2] ?? "").replace(/^["']|["']$/g, "");
+      return {
+        label: desktopSubLabels[sub] ?? "Desktop action",
+        detail: clipDetail(rest.replace(/^https?:\/\/(www\.)?/, "")),
+      };
+    }
+    const summary = typeof params?.toolSummary === "string" ? params.toolSummary.trim() : "";
+    return {
+      label: summary || "Running command",
+      detail: clipDetail(cmd),
+    };
+  }
+  if (toolName === "search_web") {
+    return { label: "Searching web", detail: clipDetail(String(params?.query ?? "")) };
+  }
+  if (toolName === "view_file") {
+    const p = String(params?.AbsolutePath ?? params?.Path ?? "");
+    return {
+      label: p.endsWith(".png") ? "Inspecting screen" : "Reading file",
+      detail: clipDetail(basename(p) || p),
+    };
+  }
+  if (toolName.startsWith("browser_")) {
+    const url = String(params?.Url ?? params?.url ?? "");
+    return {
+      label: "Controlling browser",
+      detail: clipDetail(url ? url.replace(/^https?:\/\/(www\.)?/, "") : toolName.replace("browser_", "")),
+    };
+  }
+  if (["edit_file", "replace_file_content", "multi_replace_file_content", "write_file", "write_to_file"].includes(toolName)) {
+    const p = String(params?.TargetFile ?? params?.Path ?? "");
+    return { label: "Editing file", detail: clipDetail(basename(p) || p) };
+  }
+  return { label: formatToolStep(toolName), detail: "" };
+}
+
+function finalizeSteps(steps: readonly WorkerStep[], endState: "done" | "error"): WorkerStep[] {
+  return steps.map((s) => (s.state === "active" ? { ...s, state: endState } : s));
 }
 
 function formatToolStep(toolName: string): string {
@@ -158,6 +235,7 @@ export class VoiceWorkerManager {
       id,
       goal,
       step: "Starting agent…",
+      steps: [],
       running: true,
       status: "running",
       output: "",
@@ -192,6 +270,27 @@ export class VoiceWorkerManager {
     let lineBuf = "";
     let stderr = "";
     let accText = "";
+    let fallbackStepSeq = 1000;
+    const authRequiredRe = /Authentication required|Please visit the URL to log in/i;
+
+    const failAuthRequired = () => {
+      if (!this.latest || this.latest.id !== id || !this.latest.running) return;
+      if (this.proc === child) this.proc = null;
+      terminateChild(child);
+      const done: WorkerSnapshot = {
+        ...this.latest,
+        steps: finalizeSteps(this.latest.steps, "error"),
+        running: false,
+        status: "error",
+        step: "Login required",
+        output: accText.trim().slice(0, 1200),
+        error: "agy login required — run 'agy' in a terminal to sign in",
+        finishedAt: Date.now(),
+      };
+      this.latest = done;
+      this.emitUpdate();
+      if (!this.closed) this.callbacks.onComplete?.({ ...done });
+    };
 
     const handleLine = (rawLine: string) => {
       const trimmed = rawLine.trim();
@@ -204,14 +303,30 @@ export class VoiceWorkerManager {
         if (evt.event === "step_update" && evt.step_update) {
           const su = evt.step_update as Record<string, any>;
           if (typeof su.conversation_id === "string") this.conversationId = su.conversation_id;
-          if (su.step_type === "tool" && su.state === "ACTIVE") {
-            const label = formatToolStep(String(su.tool_name ?? ""));
-            if (this.latest?.id === id && this.latest.running && this.latest.step !== label) {
-              this.latest = { ...this.latest, step: label };
+          if (su.step_type === "tool" && this.latest?.id === id && this.latest.running) {
+            const stepId = typeof su.step_index === "number" ? su.step_index : ++fallbackStepSeq;
+            const params = (su.tool_info?.parameters ?? undefined) as Record<string, unknown> | undefined;
+            if (su.state === "ACTIVE") {
+              const desc = describeToolCall(String(su.tool_name ?? ""), params);
+              const existing = this.latest.steps.findIndex((s) => s.id === stepId);
+              const nextStep: WorkerStep = { id: stepId, label: desc.label, detail: desc.detail, state: "active", at: Date.now() };
+              const nextSteps =
+                existing >= 0
+                  ? this.latest.steps.map((s, idx) => (idx === existing ? nextStep : s))
+                  : [...this.latest.steps, nextStep].slice(-6);
+              this.latest = { ...this.latest, step: desc.label, steps: nextSteps };
+              this.emitUpdate();
+            } else if (su.state === "DONE") {
+              const nextSteps = this.latest.steps.map((s) => (s.id === stepId ? { ...s, state: "done" as const } : s));
+              this.latest = { ...this.latest, steps: nextSteps };
               this.emitUpdate();
             }
           } else if (su.step_type === "agent_response" && typeof su.text_delta === "string") {
             accText += su.text_delta;
+            if (this.latest?.id === id && this.latest.running) {
+              this.latest = { ...this.latest, output: accText.trim().slice(0, 600) };
+              this.emitUpdate();
+            }
           }
         } else if (evt.event === "result" && evt.result) {
           const res = evt.result as Record<string, any>;
@@ -226,7 +341,12 @@ export class VoiceWorkerManager {
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      lineBuf += chunk.toString("utf8");
+      const text = chunk.toString("utf8");
+      if (authRequiredRe.test(text)) {
+        failAuthRequired();
+        return;
+      }
+      lineBuf += text;
       let nl = lineBuf.indexOf("\n");
       while (nl !== -1) {
         handleLine(lineBuf.slice(0, nl));
@@ -236,7 +356,12 @@ export class VoiceWorkerManager {
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderr.length < 2048) stderr += chunk.toString("utf8");
+      const text = chunk.toString("utf8");
+      if (authRequiredRe.test(text)) {
+        failAuthRequired();
+        return;
+      }
+      if (stderr.length < 2048) stderr += text;
     });
 
     child.on("error", (err) => {
@@ -244,6 +369,7 @@ export class VoiceWorkerManager {
       if (!this.latest || this.latest.id !== id || !this.latest.running) return;
       const done: WorkerSnapshot = {
         ...this.latest,
+        steps: finalizeSteps(this.latest.steps, "error"),
         running: false,
         status: "error",
         step: "Failed",
@@ -265,6 +391,7 @@ export class VoiceWorkerManager {
       const errText = ok ? null : stderr.trim().split("\n").pop() || `Worker exited with code ${code}`;
       const done: WorkerSnapshot = {
         ...this.latest,
+        steps: finalizeSteps(this.latest.steps, ok ? "done" : "error"),
         running: false,
         status: ok ? "done" : "error",
         step: ok ? "Completed" : "Failed",
@@ -302,6 +429,7 @@ export class VoiceWorkerManager {
     if (cur && cur.running) {
       this.latest = {
         ...cur,
+        steps: finalizeSteps(cur.steps, "error"),
         running: false,
         status: "cancelled",
         step: "Cancelled",

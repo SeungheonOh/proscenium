@@ -31,12 +31,7 @@ export interface VoiceAction {
   at: number;
 }
 
-export interface VoiceWorkerInfo {
-  id: number;
-  goal: string;
-  step: string;
-  running: boolean;
-}
+export type { WorkerSnapshot, WorkerStep } from "./voiceWorker.js";
 
 export interface VoiceState {
   open: boolean;
@@ -52,7 +47,7 @@ export interface VoiceState {
   userTranscript: string;
   assistantTranscript: string;
   activeTool: string | null;
-  worker: VoiceWorkerInfo | null;
+  worker: WorkerSnapshot | null;
   recentActions: readonly VoiceAction[];
   actionRipple: { serial: number; x: number; y: number } | null;
   error: string | null;
@@ -178,6 +173,7 @@ interface VoiceRuntime {
   mic: MicStream | null;
   speaker: SpeakerStream | null;
   worker?: VoiceWorkerManager | null;
+  workerDismissTimer?: ReturnType<typeof setTimeout> | null;
   ultra?: { stop: () => void } | null;
   visionTimer: ReturnType<typeof setInterval> | null;
   demoTimer: ReturnType<typeof setInterval> | null;
@@ -239,9 +235,17 @@ function stopDemoTimer(): void {
   }
 }
 
+function stopWorkerDismissTimer(): void {
+  if (runtime.workerDismissTimer) {
+    clearTimeout(runtime.workerDismissTimer);
+    runtime.workerDismissTimer = null;
+  }
+}
+
 function stopStreams(): void {
   stopVisionTimer();
   stopDemoTimer();
+  stopWorkerDismissTimer();
   if (runtime.turnTimer) {
     clearTimeout(runtime.turnTimer);
     runtime.turnTimer = null;
@@ -406,13 +410,20 @@ function connectGeminiLive(): void {
       runtime.worker = new VoiceWorkerManager({
         onUpdate: (snap: WorkerSnapshot) => {
           if (gen !== runtime.sessionGen) return;
-          voiceStore.update({
-            worker: snap.running ? { id: snap.id, goal: snap.goal, step: snap.step, running: true } : null,
-          });
+          stopWorkerDismissTimer();
+          voiceStore.update({ worker: snap });
         },
         onComplete: (snap: WorkerSnapshot) => {
           if (gen !== runtime.sessionGen) return;
-          voiceStore.update({ worker: null });
+          stopWorkerDismissTimer();
+          voiceStore.update({ worker: snap });
+          runtime.workerDismissTimer = setTimeout(() => {
+            if (gen !== runtime.sessionGen) return;
+            const cur = voiceStore.get().worker;
+            if (cur && cur.id === snap.id && !cur.running) {
+              voiceStore.update({ worker: null });
+            }
+          }, 7000);
           if (snap.status === "cancelled" || runtime.ws?.readyState !== WebSocket.OPEN) return;
           const summary =
             snap.status === "done"
@@ -740,15 +751,47 @@ export function retryVoiceConnection(): void {
 
 export function cancelVoiceWorker(): void {
   runtime.worker?.cancelTask();
+  stopWorkerDismissTimer();
+  runtime.workerDismissTimer = setTimeout(() => {
+    const cur = voiceStore.get().worker;
+    if (cur && !cur.running) voiceStore.update({ worker: null });
+  }, 2500);
+}
+
+export function dismissVoiceWorker(): void {
+  stopWorkerDismissTimer();
   voiceStore.update({ worker: null });
 }
 
-// Optional headless screenshot preview hook (OMARCHY_VOICE_DEMO=listening|thinking|speaking|acting|needs_key|demo)
-const demoEnv = process.env.OMARCHY_VOICE_DEMO as VoicePhase | undefined;
+// Optional headless screenshot preview hook (OMARCHY_VOICE_DEMO=listening|thinking|speaking|acting|worker|needs_key|demo)
+const demoEnv = process.env.OMARCHY_VOICE_DEMO as (VoicePhase | "worker") | undefined;
 if (demoEnv) {
   setTimeout(() => {
     if (demoEnv === "needs_key") {
       voiceStore.update({ open: true, phase: "needs_key", editingKey: true, hasKey: false });
+    } else if (demoEnv === "worker") {
+      const now = Date.now();
+      startSyntheticDemoWave("listening");
+      voiceStore.update({
+        userTranscript: "Open Chrome, go to YouTube, and play an Omarchy video.",
+        assistantTranscript: "On it — I'm finding an Omarchy video and opening it in Chrome.",
+        worker: {
+          id: 1,
+          goal: "Open Google Chrome, go to YouTube, and play an Omarchy video",
+          step: "Opening URL",
+          steps: [
+            { id: 1, label: "Searching web", detail: "Omarchy youtube video", state: "done", at: now - 8000 },
+            { id: 2, label: "Managing windows", detail: "list", state: "done", at: now - 5000 },
+            { id: 3, label: "Opening URL", detail: "youtube.com/watch?v=oXJIPs3X55o chrome", state: "active", at: now - 2000 },
+          ],
+          running: true,
+          status: "running",
+          output: "",
+          error: null,
+          startedAt: now - 9000,
+          finishedAt: null,
+        },
+      });
     } else if (demoEnv === "listening" || demoEnv === "thinking" || demoEnv === "speaking" || demoEnv === "acting" || demoEnv === "demo") {
       startSyntheticDemoWave(demoEnv);
     }

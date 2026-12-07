@@ -31,6 +31,7 @@ import {
   cancelVoiceWorker,
   closeVoice,
   cycleVoiceName,
+  dismissVoiceWorker,
   loadGeminiApiKey,
   openVoiceKeyEditor,
   recordVoiceAction,
@@ -43,9 +44,10 @@ import {
   useVoice,
   type VoicePhase,
   type VoiceState,
+  type WorkerSnapshot,
 } from "./system/voice.js";
 import { registerVoiceDesk, voiceDeskOutputSync } from "./system/voiceTools.js";
-import { Button, Card, cardBorderWidth, cardInnerSize, controlPaint, Icon, IconButton, innerRadius, Label } from "./ui.js";
+import { Button, Card, cardBorderWidth, cardInnerSize, controlPaint, Divider, Icon, IconButton, innerRadius, Label } from "./ui.js";
 import { voiceAuraShader, voiceOrbShader, voicePalette } from "./voice/shaders.js";
 
 type StateVec = readonly [number, number, number, number]; // [listening, thinking, speaking, acting]
@@ -484,6 +486,186 @@ function SpokenHud({
   );
 }
 
+function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+/**
+ * Native Omarchy bottom-right live progress panel showing the autonomous background
+ * worker's goal, live step timeline, commands/URLs, elapsed time, and final answer.
+ */
+function AgentActivityCard({
+  worker,
+  outputWidth,
+  outputHeight,
+}: {
+  worker: WorkerSnapshot;
+  outputWidth: number;
+  outputHeight: number;
+}) {
+  const look = useLook();
+  const { color } = look;
+  const [collapsed, setCollapsed] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    setNow(Date.now());
+    if (!worker.running) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [worker.id, worker.running]);
+
+  const margin = look.size.edgeMargin;
+  const cardWidth = Math.min(look.px(344), Math.max(look.px(240), outputWidth - 2 * margin));
+  const pad = look.px(12);
+  const borderWidth = cardBorderWidth("popup");
+  const innerWidth = cardInnerSize(look, "popup", cardWidth, 0, pad).width;
+
+  const statusTone =
+    worker.status === "error"
+      ? color.red
+      : worker.running
+        ? color.green
+        : worker.status === "done"
+          ? color.accent
+          : color.dim;
+  const borderColor = worker.status === "error" ? color.red : worker.running ? color.green : color.popupBorder;
+  const statusWord =
+    worker.running
+      ? "Working"
+      : worker.status === "done"
+        ? "Done"
+        : worker.status === "error"
+          ? "Failed"
+          : "Cancelled";
+
+  const elapsed = formatElapsed((worker.finishedAt ?? now) - worker.startedAt);
+  const shownSteps = worker.steps.slice(-5);
+
+  return (
+    <Box
+      position="absolute"
+      x={0}
+      y={0}
+      width={outputWidth}
+      height={outputHeight}
+      interactive={false}
+      alignItems="flex-end"
+      justifyContent="flex-end"
+      paddingRight={margin}
+      paddingBottom={margin}
+    >
+      <Card
+        variant="popup"
+        width={cardWidth}
+        padding={borderWidth + pad}
+        gap={look.space.xs}
+        border={{ width: borderWidth, color: borderColor }}
+        initial={look.reduced ? undefined : { opacity: 0, transform: [translate(look.px(14), 0), scale(0.97)] }}
+        exit={look.reduced ? undefined : { opacity: 0, transform: [translate(look.px(10), 0), scale(0.98)], transition: look.motion.popupOut }}
+        transition={{
+          default: look.motion.resize,
+          opacity: look.motion.popupIn,
+          transform: look.motion.popupIn,
+          border: look.motion.control,
+          fill: look.motion.theme,
+        }}
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        {/* Header: status dot + Agent title + status + timer + collapse/close */}
+        <Box width={innerWidth} flexDirection="row" alignItems="center" gap={look.space.sm}>
+          <Rect
+            width={look.px(7)}
+            height={look.px(7)}
+            radius={999}
+            fill={statusTone}
+            flexShrink={0}
+            transition={{ fill: look.motion.control }}
+          />
+          <Label role="caption" tone="bright" weight={700}>
+            Agent
+          </Label>
+          <Label role="caption" color={statusTone} weight={600}>
+            {statusWord}
+          </Label>
+          <Box flexGrow={1} />
+          <Label role="caption" tone="dim">
+            {elapsed}
+          </Label>
+          <IconButton
+            icon={collapsed ? "chevronUp" : "chevronDown"}
+            variant="ghost"
+            size="sm"
+            onPress={() => setCollapsed((v) => !v)}
+          />
+          <IconButton
+            icon="close"
+            variant="ghost"
+            size="sm"
+            danger
+            onPress={() => (worker.running ? cancelVoiceWorker() : dismissVoiceWorker())}
+          />
+        </Box>
+
+        {!collapsed && (
+          <>
+            <Label role="small" tone="bright" weight={500} maxLines={2} width={innerWidth}>
+              {worker.goal}
+            </Label>
+
+            {shownSteps.length > 0 && (
+              <>
+                <Divider margin={look.px(2)} />
+                <Box width={innerWidth} flexDirection="column" gap={look.px(5)}>
+                  {shownSteps.map((step) => {
+                    const icon = step.state === "done" ? "check" : step.state === "error" ? "alert" : "bolt";
+                    const iconColor = step.state === "done" ? color.green : step.state === "error" ? color.red : color.accent;
+                    return (
+                      <Box key={step.id} width={innerWidth} flexDirection="row" alignItems="flex-start" gap={look.space.sm}>
+                        <Box paddingTop={look.px(2)} flexShrink={0}>
+                          <Icon icon={icon} size={11} color={iconColor} />
+                        </Box>
+                        <Box width={Math.max(80, innerWidth - look.px(15) - look.space.sm)} flexDirection="column">
+                          <Label
+                            role="caption"
+                            tone={step.state === "active" ? "bright" : "dim"}
+                            weight={step.state === "active" ? 600 : 400}
+                            maxLines={1}
+                            width="100%"
+                          >
+                            {step.label}
+                          </Label>
+                          {step.detail !== "" && (
+                            <Label role="caption" tone="faint" maxLines={1} width="100%">
+                              {step.detail}
+                            </Label>
+                          )}
+                        </Box>
+                      </Box>
+                    );
+                  })}
+                </Box>
+              </>
+            )}
+
+            {!worker.running && (worker.error || worker.output) && (
+              <>
+                <Divider margin={look.px(2)} />
+                <Label role="small" tone={worker.error ? "red" : "bright"} maxLines={3} width={innerWidth}>
+                  {worker.error ?? worker.output}
+                </Label>
+              </>
+            )}
+          </>
+        )}
+      </Card>
+    </Box>
+  );
+}
+
 /** Floating Omarchy toolbar beneath the voice loop (matches Capture / Paper / Grouping toolbars). */
 function ControlBar({ voice }: { voice: VoiceState }) {
   const look = useLook();
@@ -644,16 +826,12 @@ export function Voice() {
   const orbSize = look.px(148);
   const hudWidth = Math.min(look.px(440), Math.max(look.px(260), output.width - look.px(64)));
   const showKeyCard = voice.open && (voice.editingKey || voice.phase === "needs_key");
-  const actionBadge =
-    voice.worker?.running
-      ? voice.worker.step
-      : (voice.activeTool ?? (!staleActionExpired ? (voice.recentActions[0]?.label ?? null) : null));
+  const actionBadge = voice.activeTool ?? (!staleActionExpired ? (voice.recentActions[0]?.label ?? null) : null);
   const showHud =
     voice.open &&
     revealed &&
     !showKeyCard &&
     (voice.error !== null ||
-      workerRunning ||
       actionBadge !== null ||
       voice.userTranscript !== "" ||
       voice.assistantTranscript !== "" ||
@@ -806,6 +984,11 @@ export function Voice() {
                 <ControlBar voice={voice} />
               </Box>
             </Box>
+          )}
+
+          {/* 3. Bottom-right autonomous worker progress panel */}
+          {out.name === output.name && voice.worker && revealed && (
+            <AgentActivityCard worker={voice.worker} outputWidth={out.width} outputHeight={out.height} />
           )}
         </Screen>
       ))}

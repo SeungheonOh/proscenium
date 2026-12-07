@@ -158,10 +158,11 @@ struct render_texture_draw {
     /* Texture coordinates of the box's top-left, top-right, bottom-left and bottom-right. */
     const double *uv;
     /* Only MASK's corners are rounded, by RADIUS (0 for none): popups outside it are untouched;
-     * with CLIP, nothing outside it is drawn either. */
+     * with CLIP, nothing outside CUT is drawn either, a box around MASK. */
     struct box mask;
     double radius, opacity;
     bool clip;
+    struct box cut;
 };
 
 /*
@@ -216,6 +217,9 @@ void render_install_raster_rows(struct renderer *renderer, uint64_t slot, const 
                                 int width, int height, int y, int rows, GLenum format);
 /* Delete SLOT's raster, if any. */
 void render_drop_raster(struct renderer *renderer, uint64_t slot);
+/* Delete the texture render_install_raster_rows was filling for SLOT, if any, keeping SLOT's
+ * raster as it is. */
+void render_drop_filling(struct renderer *renderer, uint64_t slot);
 /* Delete blur chains, effect targets and mipmaps unused for two seconds before NOW. Rasters
  * go when render_drop_raster says. */
 void render_sweep(struct renderer *renderer, double now);

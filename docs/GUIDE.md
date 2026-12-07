@@ -252,7 +252,9 @@ the node's `transition`. Retargeting starts from the displayed value and keeps
 velocity, so interrupted moves stay continuous. Settled channels schedule
 nothing. A window is configured once with its target size, not on every frame;
 its content keeps its own scale in the animated box in between, held by its top
-left corner, and a frame of the new size crossfades in over the previous one as
+left corner and cut by the box grown by whatever the client draws outside its
+window geometry on purpose (its own shadow, a subsurface), so a stale frame never
+spills further, and a frame of the new size crossfades in over the previous one as
 the box gets there. A Window's `frameFit` chooses how a frame of another size
 shows: `"auto"` as just said, and stretched to a box at rest; `"stretch"`
 always stretched; `"anchor"` always held, which suits a box whose edge the
@@ -973,7 +975,8 @@ cameras, focus and shares, then streams scene `commit`s (`create`, `set`,
 `insert`, `remove`, `reset`) and a few imperative requests. The compositor
 streams state changes and handler events back. Reads and writes never block the
 compositor's event loop, both directions are bounded, and high-rate reports such
-as drag progress and camera positions are coalesced to at most one every 16 ms.
+as drag progress and camera positions are coalesced to at most one every quarter
+refresh.
 Wire values are canonical (straight-alpha colors in 0..1, radians, seconds, flat
 properties); the SDK translates ergonomic props, and the
 compositor decodes with its own bounded JSON parser and validates every value
@@ -1042,15 +1045,26 @@ committed.
   large one partly under opaque items, like a window's shadow or the canvas under
   rooms, is drawn only in the bands around them.
 - The cursor is wlroots', on the output's hardware cursor plane where it has
-  one, so it moves without a frame. Without a plane, wlroots draws it over the
-  frame, and the frame repairs only where it was and is.
+  one, so it moves without a frame being drawn: its place goes with the next
+  commit of the output, a frame already drawn or an empty one. Without a plane,
+  wlroots draws it over the frame as that is committed, and the frame repairs
+  only where it was and is. Either way it is where the pointer is at the commit.
 - Pointer input picks against the frame on screen while the next is on its way,
   so moving the pointer during an animation never rebuilds the display between
   frames.
 - Commands go to the GPU every millisecond of drawing rather than when the frame
-  ends, so the GPU draws while the CPU records the rest. Once frames follow each
-  other at the display's rate, each starts as late as its measured cost still
-  meets the next vblank, so input arriving meanwhile makes it into the frame.
+  ends, so the GPU draws while the CPU records the rest. Without a render
+  thread, once frames follow each other at the display's rate, each starts as
+  late as its measured cost still meets the next vblank, so input arriving
+  meanwhile makes it into the frame. With one, a frame starts at the flip and
+  may be built while the one before it draws, which keeps a heavy scene at
+  the display's rate but shows what came in a refresh later.
+  `PROSCENIUM_LATE_START=1` starts them as without a render thread, one at a
+  time and as late as what starting to drawn took lately still meets the
+  vblank, for as long as that fits a refresh (a heavier scene is pipelined as
+  before): input then reaches the screen about a refresh sooner, but a frame
+  that takes longer than it did lately misses its vblank. `PROSCENIUM_ONE_FRAME=1`
+  only keeps a frame from starting while the one before it draws.
 - Offscreen items are culled; windows join only outputs where they are visible,
   visible clients receive frame callbacks even when their pixels were not
   repainted, and pages nobody sees stop painting.
@@ -1069,20 +1083,29 @@ committed.
   is applied, on the main thread: only the damage when the texture can be
   updated in place, but all of it for a new size or while a frame still holds
   the texture, 5 to 25 ms for a large window. While something moves on an
-  output, such a commit is held back (`wlr_surface_lock_pending`), a frame is
-  asked for where the window shows, and it is applied just after that frame
-  starts drawing, one a frame, windows shown first. The hold is bounded: none
-  waits past 50 ms, one waiting 34 ms goes first, shown or not, and the
-  window's next commit lets it go at once rather than queue behind it. Nothing
-  moving, it is applied at once. So when every tile resizes at once, as one
-  opens or leaves, the copies are spread over frames instead of stopping them.
+  output, such a commit is applied at once only if its copy, as long as copies
+  of its size took lately, ends before any output showing motion needs the
+  loop again (a drawn frame's commit at the coming flip, or the start of the
+  next frame in time for its vblank). Otherwise it is held back
+  (`wlr_surface_lock_pending`), a frame is asked for where the window shows,
+  and it is applied just after that frame has been handed to be drawn, in time
+  for the frame after: one at each frame start, and more while they fit,
+  windows shown first. So a hold costs a client one frame at most, and only
+  when its copy would have made a frame late. The hold is bounded: none waits
+  past 50 ms, one waiting 34 ms goes first, shown or not, a timer lets one go
+  when no frame has started for 34 ms, and the window's next commit lets it go
+  at once rather than queue behind it. Nothing moving, it is applied at once.
+  So when every tile resizes at once, as one opens or leaves, the copies are
+  spread over frames instead of stopping them.
 - A picture is copied into a texture as soon as it is decoded, before a frame
   shows it; one of more than 2 MiB a slice of rows at a time, one slice just
   after each frame starts drawing, so no frame waits behind a copy of tens of
-  milliseconds. A picture with nothing of it on screen yet is shown, and its
-  load reported, once its texture is whole; one decoded again larger keeps
-  showing the smaller meanwhile. Slices of a picture no node holds any more
-  are dropped, and pictures a frame wants on screen go first.
+  milliseconds; only when no frame has started for two refreshes do slices go
+  on their own, one every 4 ms. A picture with nothing of it on screen yet is
+  shown, and its load reported, once its texture is whole; one decoded again
+  larger keeps showing the smaller meanwhile. Slices of a picture no node holds
+  any more, or that a larger picture of it replaces, are dropped, and pictures
+  a frame wants on screen go first.
 - A shader's programs start building as the director defines it, on the
   driver's threads (`KHR_parallel_shader_compile`), so by its first use, which
   waits for them to be ready rather than draw a node without its shader, they
@@ -1122,8 +1145,9 @@ not have to:
 - A shader its gate closes (a shadow without color, an effect at `amount: 0`)
   is skipped entirely; a `local` effect repaints only where its content
   changed.
-- Reports to the director (drag progress, camera positions) are coalesced to
-  at most one every 16 ms.
+- Reports to the director (pointer motion, drag progress, camera positions)
+  are coalesced to at most one every quarter refresh (4 ms at 60 Hz): the
+  first goes at once, and the latest position is never more than that late.
 - `useIdle` costs one timer for the nearest threshold not yet reached; input
   only notes its time, which the timer reads when it fires, and the director
   hears only as a threshold is reached or left.
@@ -1182,10 +1206,15 @@ the frames that differ; such frames are drawn while the main thread waits, and
 instead. `PROSCENIUM_FAIL_COMMITS=N,K` takes K commits in a row of every N as
 refused, to exercise the paths after a failed commit, and
 `PROSCENIUM_FAIL_DRAWS=N` skips the paints whose key N divides, as if they had
-no program. To find where a frame went late, `PROSCENIUM_FRAME_LOG=1` logs each frame's
+no program, and `PROSCENIUM_SLOW_SLICES=MS` makes each slice of a sliced picture
+take MS longer where it is put in place, so slices queue up behind the main thread. To find where a frame went late, `PROSCENIUM_FRAME_LOG=1` logs each frame's
 cost and how long after the frame before it started; `PROSCENIUM_TRACE_ANIM=1`
 adds when input, director commits, configures, resized client commits and
-frames happen, on one clock, with what each frame sampled;
+frames happen, on one clock, with what each frame sampled; with it the SDK logs
+when the director reads each event, has run its handlers, renders and sends its
+ops, so one input can be followed hop by hop to the frame that shows it
+(the input's own time, when it went to the director, when its ops were read and
+applied, when the frame showing them started, was drawn and committed);
 `PROSCENIUM_TRACE_STALLS=MS` logs every turn of the main loop and every render
 thread job that kept its thread busy MS or longer, with where the thread was
 every 2 ms of it (stack samples by frame records, as `module+offset`, which

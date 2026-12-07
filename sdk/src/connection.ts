@@ -6,6 +6,7 @@
 
 import { connect, type Socket } from "node:net";
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from "./protocol.js";
+import { monotonic, trace, traceMotion } from "./trace.js";
 
 export interface ConnectionHandlers {
   message(message: ServerMessage): void;
@@ -87,14 +88,25 @@ export class Connection {
   }
 
   private receive(chunk: string): void {
+    const read = traceMotion ? monotonic() : 0;
     const lines = (this.buffer + chunk).split("\n");
     this.buffer = lines.pop()!;
     for (const line of lines) {
       if (line.length === 0) continue;
       const message = JSON.parse(line) as ServerMessage;
+      if (traceMotion && message.type === "event") traceEvent("read", message, read);
       // Scene commits are only meaningful after the compositor's snapshot.
       if (message.type === "welcome") this.ready = true;
       this.handlers.message(message);
+      if (traceMotion && message.type === "event") traceEvent("handled", message);
     }
   }
+}
+
+/** One line of PROSCENIUM_TRACE_ANIM for an event: its node, name and where the pointer was. */
+function traceEvent(what: string, message: ServerMessage & { type: "event" }, at = monotonic()): void {
+  const event = message as unknown as Record<string, number | string | undefined>;
+  const x = event["screen-x"], y = event["screen-y"];
+  const where = typeof x === "number" && typeof y === "number" ? ` ${Math.round(x)},${Math.round(y)}` : "";
+  trace(`director ${what} event ${event.node}/${event.name}${where}`, at);
 }

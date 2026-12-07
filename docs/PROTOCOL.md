@@ -75,8 +75,9 @@ coalesced instead:
 - camera reports, keyed by output.
 
 A newer coalesced message replaces the pending one with the same key. Pending
-messages are flushed at most once every 16 ms: by a timer, or by an idle callback
-when that interval has already passed. Any other message flushes them first, so
+messages are flushed at most once every quarter of the shortest output refresh
+(clamped to 2..16 ms): by a timer, or by an idle callback when that interval has
+already passed. Any other message flushes them first, so
 the order of events is preserved.
 
 ## Session lifecycle
@@ -298,8 +299,9 @@ content (a window's surfaces, a page, an image, text) comes from
 
 A `window` node shows a client window and configures it to its declared size;
 while its size animates, a frame keeps its own scale, held by its top left
-corner and cut by the box (its corners rounded by `radius`; its popups are not
-cut), and a frame of a new size arriving on the way fades
+corner and cut by the box (its corners rounded by `radius`), grown on each side
+by as far as the frame's own surfaces reach past its window geometry there, as a
+client's own shadow does (its popups are not cut), and a frame of a new size arriving on the way fades
 in over the previous frame until the box arrives. At rest a frame of another
 size than the box (a client still drawing the size it was given) is stretched
 to the box. `frameFit` (`frame-fit`) chooses otherwise: `stretch` stretches it

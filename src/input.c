@@ -2452,10 +2452,14 @@ static void drag_frames(struct server *server) {
     in->drag_output = output;
 }
 
+/* The input time of the motion being handled, for the trace; 0 for none. */
+static uint32_t motion_event_ms;
+
 static void after_motion(struct server *server) {
     if (trace_motion())
-        wlr_log(WLR_INFO, "trace: pointer at %.0f,%.0f at=%.4f", server->cursor->x,
-                server->cursor->y, now_seconds());
+        wlr_log(WLR_INFO, "trace: pointer at %.0f,%.0f at=%.4f (event %u ms)", server->cursor->x,
+                server->cursor->y, now_seconds(), motion_event_ms);
+    motion_event_ms = 0;
     pointer_moved(server);
     /* Displays with shaders reading the pointer are rebuilt as it moves. */
     struct output *output;
@@ -2664,6 +2668,7 @@ static void handle_motion(struct wl_listener *listener, void *data) {
         wlr_cursor_move(server->cursor, &event->pointer->base, dx, dy);
     input_activity(server);
     in->key_hidden = false;
+    motion_event_ms = event->time_msec;
     after_motion(server);
 }
 
@@ -2674,6 +2679,7 @@ static void handle_motion_absolute(struct wl_listener *listener, void *data) {
         wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
     input_activity(server);
     input_of(server)->key_hidden = false;
+    motion_event_ms = event->time_msec;
     after_motion(server);
 }
 

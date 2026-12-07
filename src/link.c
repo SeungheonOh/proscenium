@@ -19,12 +19,14 @@
 
 #define MAX_MESSAGE_BYTES (8u << 20)
 #define MAX_PENDING_OUTPUT (16u << 20)
-/* About one frame: a drag or pan wakes the director at most at display rate. */
+/* The longest coalesced reports wait (coalesce_interval). */
 #define COALESCE_INTERVAL 0.016
 
 struct coalesced {
     char key[64];
     struct strbuf message;
+    /* When MESSAGE was last replaced, for the trace. */
+    double updated_at;
 };
 
 struct director {
@@ -48,6 +50,8 @@ struct director {
     double flushed_at;
     /* A closed director is freed once the loop is idle, as callers may still hold it. */
     struct wl_event_source *free_idle;
+    /* When what is being read now was read off the socket, for the trace. */
+    double read_at;
 };
 
 struct link {
@@ -118,9 +122,14 @@ static void flush_coalesced(struct director *director) {
         queue(director, entry->message.data, entry->message.length);
         strbuf_finish(&entry->message);
     }
-    vec_clear(&director->pending);
     director->flushed_at = now_seconds();
     flush_director(director);
+    if (trace_motion()) {
+        VEC_FOR(&director->pending, struct coalesced, entry)
+            wlr_log(WLR_INFO, "trace: sent event %s at=%.4f (held %.1fms)", entry->key,
+                    director->flushed_at, (director->flushed_at - entry->updated_at) * 1e3);
+    }
+    vec_clear(&director->pending);
 }
 
 static int flush_due(void *data) {
@@ -136,19 +145,18 @@ static void flush_idle(void *data) {
     flush_due(data);
 }
 
-/* Half an output's refresh period (clamped 2..16 ms) so pointer/drag coalescing
- * paces smoothly with 60/120/240 Hz displays instead of capping at 60 Hz. */
+/* A quarter of the shortest refresh among the outputs (clamped 2..16 ms): a drag or pan wakes
+ * the director at most four times a frame, so it is never told of the pointer more than that
+ * late, nor more often than it could show. */
 static double coalesce_interval(struct server *server) {
     double best = 0;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
-        if (output->refresh > 0) {
-            double period = output->refresh * 1e-9;
-            if (best <= 0 || period < best) best = period;
-        }
+        double period = output_refresh_seconds(output);
+        if (best <= 0 || period < best) best = period;
     }
-    if (best <= 0) return 0.008;
-    return CLAMP(best * 0.5, 0.002, COALESCE_INTERVAL);
+    if (best <= 0) return 0.004;
+    return CLAMP(best * 0.25, 0.002, COALESCE_INTERVAL);
 }
 
 static void schedule_coalesced(struct director *director) {
@@ -181,6 +189,7 @@ static void link_send_message(struct link *link, const char *text, size_t length
         if (!strcmp(entry->key, coalesce)) {
             strbuf_clear(&entry->message);
             strbuf_append(&entry->message, text, length);
+            if (trace_motion()) entry->updated_at = now_seconds();
             return;
         }
     }
@@ -188,6 +197,7 @@ static void link_send_message(struct link *link, const char *text, size_t length
     snprintf(entry->key, sizeof entry->key, "%s", coalesce);
     strbuf_init(&entry->message);
     strbuf_append(&entry->message, text, length);
+    if (trace_motion()) entry->updated_at = now_seconds();
     schedule_coalesced(director);
 }
 
@@ -390,8 +400,8 @@ static bool apply_commit(struct director *director, const struct json_value *mes
     scene_finish_commit(&server->scene, time);
     stage_reindex(server);
     if (trace_motion())
-        wlr_log(WLR_INFO, "trace: commit ops=%zu at=%.4f applied in %.1fms", ops->array.count,
-                received, (now_seconds() - received) * 1e3);
+        wlr_log(WLR_INFO, "trace: commit ops=%zu at=%.4f applied in %.1fms read=%.4f",
+                ops->array.count, received, (now_seconds() - received) * 1e3, director->read_at);
     if (rejected)
         return protocol_fail(error, "%d op%s rejected; first: %s", rejected,
                              rejected == 1 ? "" : "s", first.message);
@@ -955,6 +965,7 @@ static void read_director(struct director *director) {
             return;
         }
         strbuf_append(&director->input, buffer, (size_t)count);
+        if (trace_motion()) director->read_at = now_seconds();
         consume_lines(director);
     }
 }
@@ -1071,6 +1082,8 @@ bool event_begin(struct server *server, struct event *event, struct node *node,
 
 void event_end(struct server *server, struct event *event) {
     json_object_end(&event->writer);
+    if (trace_motion() && !event->coalesce)
+        wlr_log(WLR_INFO, "trace: sent event %s at=%.4f", event->key, now_seconds());
     link_send_message(server->link, event->message.data, event->message.length,
                       event->coalesce ? event->key : NULL);
     strbuf_finish(&event->message);

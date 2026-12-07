@@ -107,8 +107,9 @@ struct item {
             struct mat3 transform;
             struct box box, mask;
             double radius, opacity;
-            /* Cut by MASK, not only rounded at its corners. */
+            /* Cut by CUT, MASK grown by what the client draws outside it on purpose. */
             bool clip;
+            struct box cut;
             double uv[8];
             /* For a snapshot, whose surface is gone: its texture, and the buffer its window
              * holds for it. */
@@ -746,19 +747,39 @@ static struct mat3 content_transform(struct wlr_box bounds, double width, double
     return mat3_affine(scale_x, 0, 0, scale_y, -scale_x * bounds.x, -scale_y * bounds.y);
 }
 
+/* What a frame held at its own scale is cut by in the node's WIDTH x HEIGHT box, through
+ * CONTENT: the box, grown on each side by as far as the frame's own surfaces (SURFACES, within
+ * BOUNDS, its geometry) reach past its geometry there, as a client's own shadow does. A frame
+ * of another size than the box so never spills past it by more than what its client meant to
+ * draw outside it; popups are not cut at all. */
+static struct box frame_cut(const struct vec *surfaces, struct wlr_box bounds, struct mat3 content,
+                            double width, double height) {
+    double left = 0, top = 0, right = 0, bottom = 0;
+    VEC_FOR(surfaces, struct surface_draw, draw) {
+        if (draw->popup) continue;
+        left = fmax(left, bounds.x - draw->x);
+        top = fmax(top, bounds.y - draw->y);
+        right = fmax(right, draw->x + draw->width - (bounds.x + bounds.width));
+        bottom = fmax(bottom, draw->y + draw->height - (bounds.y + bounds.height));
+    }
+    left *= content.a, right *= content.a, top *= content.d, bottom *= content.d;
+    return (struct box){-left, -top, width + left + right, height + top + bottom};
+}
+
 /* The item of one surface of a window's frame, through CONTENT; PART tells the live
- * frame from one fading out. */
+ * frame from one fading out. CUT, if given, is what it is cut by (frame_cut). */
 static struct item *emit_surface(struct emit *e, struct node *node, struct window *window,
                                  const struct surface_draw *draw, struct mat3 t,
                                  struct mat3 content, double width, double height, double radius,
                                  double opacity, const struct filter *filter, int part, int index,
-                                 bool clip) {
+                                 const struct box *cut) {
     double local_x, local_y;
     mat3_apply(content, draw->x, draw->y, &local_x, &local_y);
     struct box box = {local_x, local_y, draw->width * content.a, draw->height * content.d};
     struct box mask = {0, 0, width, height}, drawn = box;
-    /* Cut by the box, it draws, and damages, only within it. */
-    if (clip && !box_intersect(box, mask, &drawn)) return NULL;
+    bool clip = cut && !draw->popup;
+    /* Cut, it draws, and damages, only within the cut. */
+    if (clip && !box_intersect(box, *cut, &drawn)) return NULL;
     struct item *item =
         emit_item(e, node->id, part, index, mat3_box_bounds(t, drawn, 1), ITEM_SURFACE);
     if (!item) return NULL;
@@ -766,6 +787,7 @@ static struct item *emit_surface(struct emit *e, struct node *node, struct windo
     item->surface.box = box;
     item->surface.mask = mask;
     item->surface.clip = clip;
+    if (clip) item->surface.cut = *cut;
     item->surface.radius = radius;
     item->surface.opacity = opacity;
     surface_uv(draw, item->surface.uv);
@@ -866,13 +888,15 @@ static void emit_window(struct emit *e, struct node *node, struct mat3 t, double
             held ? content_transform(window->fade_bounds, window->fade_bounds.width,
                                      window->fade_bounds.height)
                  : content_transform(window->fade_bounds, width, height);
+        struct box cut = frame_cut(&window->fade, window->fade_bounds, before, width, height);
         VEC_FOR(&window->fade, struct surface_draw, draw)
             emit_surface(e, node, window, draw, t, before, width, height, radius, under, filter,
-                         16, index++, held && !draw->popup);
+                         16, index++, held ? &cut : NULL);
     }
     struct wlr_box bounds = window_bounds(window);
     struct mat3 content = held ? content_transform(bounds, bounds.width, bounds.height)
                                : content_transform(bounds, width, height);
+    struct box cut = frame_cut(e->surfaces, bounds, content, width, height);
     int shown = 0;
     struct wlr_box content_bounds = {0};
     index = 0;
@@ -880,7 +904,7 @@ static void emit_window(struct emit *e, struct node *node, struct mat3 t, double
         box_union_wlr(&content_bounds,
                       &(struct wlr_box){draw->x, draw->y, draw->width, draw->height});
         struct item *item = emit_surface(e, node, window, draw, t, content, width, height, radius,
-                                         opacity * fade, filter, 6, index++, held && !draw->popup);
+                                         opacity * fade, filter, 6, index++, held ? &cut : NULL);
         if (item) shown++;
     }
     if (shown && live) {
@@ -2462,7 +2486,7 @@ static void draw_item(struct display_frame *frame, int set, int index) {
         struct render_texture_draw texture = {
             item->surface.transform, item->surface.box,    uv,
             item->surface.mask,      item->surface.radius, item->surface.opacity,
-            item->surface.clip,
+            item->surface.clip,      item->surface.cut,
         };
         if (render_draw_surface(renderer, &draw->surface, &texture, shading, item->key, &found))
             draw->presented = true;

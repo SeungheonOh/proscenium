@@ -44,6 +44,9 @@ enum content_upload_kind {
     CONTENT_RASTER_ROWS,
     CONTENT_GLYPH,
     CONTENT_DROP_RASTER,
+    /* The texture a sliced raster was going up into, left unfinished: its raster as shown
+     * stays. Owns the pixels the slices before it read, freed once they are all done. */
+    CONTENT_DROP_FILLING,
     CONTENT_CLEAR_ATLAS,
 };
 

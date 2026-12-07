@@ -74,7 +74,7 @@ export const hyprWorkspace = 1;
 
 /** A room of SIZE as an output, windows tiling in AREA. */
 export function roomInfo(size: Size, area: Rectangle): OutputInfo {
-  return { name: roomOutput, x: 0, ...size, scale: 1, workArea: area };
+  return { name: roomOutput, x: 0, ...size, scale: 1, workArea: area, power: true };
 }
 
 export function emptyWorld(kind: Kind): World {

@@ -35,6 +35,7 @@ export interface WorkerSnapshot {
   goal: string;
   model: string;
   step: string;
+  latestMessage: string;
   reasoning: string;
   steps: readonly WorkerStep[];
   running: boolean;
@@ -127,22 +128,112 @@ export function unwrapShellCommand(raw: string): string {
   return cmd.trim();
 }
 
+function splitShellChain(cmd: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < cmd.length) {
+        cur += ch + cmd[++i]!;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\n" || ch === ";") {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if ((ch === "&" && cmd[i + 1] === "&") || (ch === "|" && cmd[i + 1] === "|")) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
 /** Formats shell / voiceDesktop commands into crisp UI step labels + details. */
 export function describeCommand(rawCmd: string, summary?: string): { label: string; detail: string } {
   const cmd = unwrapShellCommand(rawCmd);
-  const desktopMatch = cmd.match(/voiceDesktop\.mjs\s+([a-z-]+)(?:\s+([\s\S]*))?$/);
-  if (desktopMatch) {
-    const sub = desktopMatch[1] ?? "";
-    const rest = (desktopMatch[2] ?? "").replace(/^["']|["']$/g, "");
-    return {
-      label: desktopSubLabels[sub] ?? "Desktop action",
-      detail: clipDetail(rest.replace(/^https?:\/\/(www\.)?/, "")),
-    };
+  const segments = splitShellChain(cmd);
+  const desktopSeg = segments.find((seg) => /voiceDesktop\.mjs\s+[a-z-]+/.test(seg));
+  if (desktopSeg) {
+    const cleanSeg = desktopSeg.replace(/\s+(?:\d?>&?\d*|\|).*$/, "").trim();
+    const match = cleanSeg.match(/voiceDesktop\.mjs\s+([a-z-]+)(?:\s+([\s\S]*))?$/);
+    if (match) {
+      const sub = match[1] ?? "";
+      const rest = (match[2] ?? "").replace(/^["']|["']$/g, "");
+      return {
+        label: desktopSubLabels[sub] ?? "Desktop action",
+        detail: clipDetail(rest.replace(/^https?:\/\/(www\.)?/, "")),
+      };
+    }
   }
   return {
     label: summary?.trim() || "Running command",
     detail: clipDetail(cmd),
   };
+}
+
+/** Formats structured voiceDesktop bridge tool calls (fired live over the Unix socket) for AgentStrip. */
+export function describeDesktopBridgeTool(name: string, args: Record<string, unknown>): { label: string; detail: string } {
+  switch (name) {
+    case "open_url":
+      return {
+        label: "Opening URL",
+        detail: clipDetail(String(args.url ?? "").replace(/^https?:\/\/(www\.)?/, "")),
+      };
+    case "take_screenshot_file":
+      return { label: "Capturing screen", detail: "" };
+    case "mouse_click":
+      return { label: "Clicking screen", detail: `(${Math.round(Number(args.x ?? 0))}, ${Math.round(Number(args.y ?? 0))})` };
+    case "mouse_move":
+      return { label: "Moving pointer", detail: `(${Math.round(Number(args.x ?? 0))}, ${Math.round(Number(args.y ?? 0))})` };
+    case "mouse_drag":
+      return { label: "Dragging", detail: "" };
+    case "mouse_scroll":
+      return { label: "Scrolling", detail: "" };
+    case "type_text":
+      return { label: "Typing text", detail: clipDetail(String(args.text ?? ""), 40) };
+    case "press_keys":
+      return { label: "Pressing keys", detail: clipDetail(String(args.keys ?? ""), 36) };
+    case "launch_app":
+      return { label: "Launching app", detail: clipDetail(String(args.command ?? ""), 40) };
+    case "manage_window":
+      return {
+        label: "Managing windows",
+        detail: clipDetail([args.action, args.query ?? args.id].filter((v) => v != null && v !== "").join(" "), 40),
+      };
+    case "switch_workspace":
+      return {
+        label: "Switching workspace",
+        detail: args.canvas ? "canvas" : String(args.workspace ?? ""),
+      };
+    case "control_system":
+      return { label: "Adjusting system", detail: "" };
+    case "clipboard":
+      return { label: "Clipboard", detail: String(args.action ?? "read") };
+    case "push_ui":
+      return {
+        label: args.kind === "math" ? "Rendering math" : "Updating UI",
+        detail: clipDetail(String(args.title ?? ""), 40),
+      };
+    default:
+      return { label: formatToolStep(name), detail: "" };
+  }
 }
 
 /** Formats raw worker tool calls into crisp human-readable activity rows. */
@@ -262,15 +353,63 @@ export class VoiceWorkerManager {
   private conversationId: string | null = null;
   private latest: WorkerSnapshot | null = null;
   private taskSeq = 0;
+  private bridgeStepSeq = 10000;
+  private readonly pendingBridgeSteps: number[] = [];
   private closed = false;
 
   constructor(callbacks: WorkerCallbacks = {}) {
     this.callbacks = callbacks;
   }
 
+  private upsertTaskStep(taskId: number, stepId: number, next: Omit<WorkerStep, "id" | "at">, activeLabel?: string): void {
+    if (!this.latest || this.latest.id !== taskId || !this.latest.running) return;
+    const existingIdx = this.latest.steps.findIndex((s) => s.id === stepId);
+    const entry: WorkerStep = {
+      id: stepId,
+      label: next.label,
+      detail: next.detail,
+      ...(next.output ? { output: next.output } : {}),
+      state: next.state,
+      at: existingIdx >= 0 ? this.latest.steps[existingIdx]!.at : Date.now(),
+    };
+    const nextSteps =
+      existingIdx >= 0
+        ? this.latest.steps.map((s, idx) => (idx === existingIdx ? entry : s))
+        : [...this.latest.steps, entry].slice(-20);
+    this.latest = {
+      ...this.latest,
+      step: activeLabel ?? (next.state === "active" ? next.label : this.latest.step),
+      steps: nextSteps,
+    };
+    this.emitUpdate();
+  }
+
   private ensureSocket(): string {
     if (!this.ctl) {
-      this.ctl = startVoiceDesktopServer();
+      this.ctl = startVoiceDesktopServer({
+        onToolCall: (name, args, phase, result) => {
+          const cur = this.latest;
+          if (!cur || !cur.running) return;
+          if (phase === "start") {
+            const desc = describeDesktopBridgeTool(name, args);
+            const stepId = ++this.bridgeStepSeq;
+            this.pendingBridgeSteps.push(stepId);
+            this.upsertTaskStep(cur.id, stepId, { label: desc.label, detail: desc.detail, state: "active" }, desc.label);
+            return;
+          }
+          const stepId = this.pendingBridgeSteps.shift();
+          if (stepId === undefined) return;
+          const existing = cur.steps.find((s) => s.id === stepId);
+          if (!existing) return;
+          const ok = result?.ok !== false;
+          this.upsertTaskStep(cur.id, stepId, {
+            label: existing.label,
+            detail: existing.detail,
+            output: existing.output,
+            state: ok ? "done" : "error",
+          });
+        },
+      });
     }
     return this.ctl.socketPath;
   }
@@ -296,6 +435,7 @@ export class VoiceWorkerManager {
     }
 
     if (opts.newSession) this.conversationId = null;
+    this.pendingBridgeSteps.length = 0;
     const sockPath = this.ensureSocket();
     const id = ++this.taskSeq;
     const modelTag = formatModelTag(defaultWorkerModel, workerFastMode);
@@ -304,6 +444,7 @@ export class VoiceWorkerManager {
       goal,
       model: modelTag,
       step: "Starting agent…",
+      latestMessage: "",
       reasoning: "",
       steps: [],
       running: true,
@@ -391,29 +532,10 @@ export class VoiceWorkerManager {
     };
 
     const upsertStep = (stepId: number, next: Omit<WorkerStep, "id" | "at">, activeLabel?: string) => {
-      if (!this.latest || this.latest.id !== id || !this.latest.running) return;
-      const existingIdx = this.latest.steps.findIndex((s) => s.id === stepId);
-      const entry: WorkerStep = {
-        id: stepId,
-        label: next.label,
-        detail: next.detail,
-        ...(next.output ? { output: next.output } : {}),
-        state: next.state,
-        at: existingIdx >= 0 ? this.latest.steps[existingIdx]!.at : Date.now(),
-      };
-      const nextSteps =
-        existingIdx >= 0
-          ? this.latest.steps.map((s, idx) => (idx === existingIdx ? entry : s))
-          : [...this.latest.steps, entry].slice(-20);
-      this.latest = {
-        ...this.latest,
-        step: activeLabel ?? (next.state === "active" ? next.label : this.latest.step),
-        steps: nextSteps,
-      };
-      this.emitUpdate();
+      this.upsertTaskStep(id, stepId, next, activeLabel);
     };
 
-    const rebuildOutput = (stepLabel?: string) => {
+    const rebuildOutput = (stepLabel?: string, latestMsg?: string) => {
       const combined = messageOrder
         .map((k) => messageText.get(k)?.trim() ?? "")
         .filter((s) => s.length > 0)
@@ -424,6 +546,7 @@ export class VoiceWorkerManager {
         this.latest = {
           ...this.latest,
           ...(stepLabel ? { step: stepLabel } : {}),
+          ...(latestMsg !== undefined ? { latestMessage: latestMsg } : {}),
           output: combined,
         };
         this.emitUpdate();
@@ -540,13 +663,22 @@ export class VoiceWorkerManager {
         if (item.type === "agent_message" && typeof item.text === "string") {
           if (!messageText.has(key)) messageOrder.push(key);
           messageText.set(key, item.text);
-          rebuildOutput(isDoneEvent ? "Responding" : "Writing response…");
+          const snippet = item.text.replace(/\s+/g, " ").trim().slice(0, 240);
+          rebuildOutput(isDoneEvent ? "Responding" : "Writing response…", snippet);
           return;
         }
         if (item.type === "error") {
           const msg = String(item.message ?? item.text ?? "").trim();
           if (msg) streamError = msg;
+          return;
         }
+        const fallbackStepId = allocStepId(key);
+        const detail = clipDetail(String(item.query ?? item.url ?? item.command ?? item.name ?? ""));
+        upsertStep(fallbackStepId, {
+          label: formatToolStep(String(item.type ?? "tool")),
+          detail,
+          state: isDoneEvent ? "done" : "active",
+        });
       }
     };
 
@@ -574,7 +706,12 @@ export class VoiceWorkerManager {
         } else if (su.step_type === "agent_response" && typeof su.text_delta === "string") {
           accText += su.text_delta;
           if (this.latest?.id === id && this.latest.running) {
-            this.latest = { ...this.latest, output: accText.trim().slice(0, 8000) };
+            const clean = accText.trim();
+            this.latest = {
+              ...this.latest,
+              output: clean.slice(0, 8000),
+              latestMessage: clean.replace(/\s+/g, " ").slice(-240),
+            };
             this.emitUpdate();
           }
         }

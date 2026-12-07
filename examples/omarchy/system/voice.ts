@@ -468,6 +468,7 @@ function connectGeminiLive(): void {
     },
     onError: (msg) => {
       if (gen !== runtime.sessionGen) return;
+      console.error("[voice] speaker:", msg);
       voiceStore.update({ error: msg });
     },
   });
@@ -585,6 +586,7 @@ function connectGeminiLive(): void {
         },
         onError: (err) => {
           if (gen !== runtime.sessionGen) return;
+          console.error("[voice] mic:", err);
           voiceStore.update({ error: err });
         },
       });
@@ -595,6 +597,7 @@ function connectGeminiLive(): void {
 
     if (msg.error) {
       const errMsg = typeof msg.error.message === "string" ? msg.error.message : JSON.stringify(msg.error);
+      console.error("[voice] server error:", errMsg);
       stopStreams();
       voiceStore.update({ phase: "error", error: errMsg });
       return;
@@ -696,8 +699,9 @@ function connectGeminiLive(): void {
     }
   });
 
-  ws.addEventListener("error", () => {
+  ws.addEventListener("error", (ev) => {
     if (gen !== runtime.sessionGen) return;
+    console.error("[voice] ws error:", (ev as { message?: string }).message ?? "Connection error to Gemini Live API");
     const cur = voiceStore.get();
     if (cur.open && cur.phase !== "closed") {
       voiceStore.update({ phase: "error", error: "Connection error to Gemini Live API" });
@@ -706,6 +710,9 @@ function connectGeminiLive(): void {
 
   ws.addEventListener("close", (event) => {
     if (gen !== runtime.sessionGen) return;
+    if (event.code !== 1000) {
+      console.error("[voice] ws close:", event.code, event.reason || "(no reason)");
+    }
     stopStreams();
     const cur = voiceStore.get();
     if (cur.open && cur.phase !== "needs_key" && cur.phase !== "error") {
@@ -900,6 +907,7 @@ if (demoEnv) {
           goal: "Open Google Chrome, go to YouTube, and play an Omarchy video",
           model: "GPT-6 Luna · Fast",
           step: "Opening URL",
+          latestMessage: "",
           reasoning: "",
           steps: [
             { id: 1, label: "Searching web", detail: "Omarchy youtube video", state: "done", at: now - 8000 },

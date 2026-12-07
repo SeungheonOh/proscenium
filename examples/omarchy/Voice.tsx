@@ -465,9 +465,10 @@ function SpokenHud({
           : "Visual";
 
   const hasTranscriptAbove = voice.error !== null || voice.userTranscript !== "" || voice.assistantTranscript !== "";
+  const headerBadge = voice.worker?.running ? null : actionBadge;
   const showHeader =
     voice.error !== null ||
-    actionBadge !== null ||
+    headerBadge !== null ||
     voice.phase === "connecting" ||
     voice.phase === "thinking";
 
@@ -511,9 +512,9 @@ function SpokenHud({
             </Label>
           </Box>
           <Box flexGrow={1} />
-          {actionBadge && voice.phase !== "error" && (
+          {headerBadge && voice.phase !== "error" && (
             <Box
-              key={actionBadge}
+              key={headerBadge}
               paddingX={look.space.md}
               paddingY={look.px(2)}
               radius={innerRadius(look)}
@@ -528,7 +529,7 @@ function SpokenHud({
             >
               <Icon icon="bolt" size={11} color={accentDot} />
               <Label role="caption" color={accentDot} weight={600}>
-                {actionBadge}
+                {headerBadge}
               </Label>
             </Box>
           )}
@@ -664,19 +665,19 @@ function AgentStrip({
           ? "check"
           : "close";
 
-  const latestStep = [...worker.steps].reverse().find((s) => s.state === "active") ?? worker.steps[worker.steps.length - 1];
-  const stepText = latestStep ? (latestStep.detail ? `${latestStep.label} · ${latestStep.detail}` : latestStep.label) : worker.step;
+  const activeStep = [...worker.steps].reverse().find((s) => s.state === "active");
+  const lastStep = worker.steps[worker.steps.length - 1];
   const flatOut = worker.output.replace(/\s+/g, " ").trim();
   const summaryText =
     worker.status === "error"
-      ? worker.error || worker.step || "Agent failed"
+      ? worker.error || worker.step || "Failed"
       : worker.running
-        ? stepText
-        : flatOut
-          ? `Done · ${flatOut}`
-          : latestStep
-            ? `${worker.status === "done" ? "Done" : "Cancelled"} · ${latestStep.label}`
-            : worker.step;
+        ? activeStep
+          ? activeStep.detail
+            ? `${activeStep.label} · ${activeStep.detail}`
+            : activeStep.label
+          : worker.latestMessage || worker.reasoning || worker.step
+        : flatOut || (lastStep ? (lastStep.detail ? `${lastStep.label} · ${lastStep.detail}` : lastStep.label) : worker.step);
 
   const hasOutput = worker.output !== "" || worker.error !== null;
   const hasDrawer = hasOutput || worker.steps.length > 0;
@@ -711,6 +712,9 @@ function AgentStrip({
           <Box flexShrink={0}>
             <Icon icon={rowIcon} size={11} color={statusTone} />
           </Box>
+          <Label role="caption" color={statusTone} weight={700} flexShrink={0}>
+            Agent
+          </Label>
           <Label
             role="caption"
             tone={worker.status === "error" ? "red" : "bright"}
@@ -723,6 +727,11 @@ function AgentStrip({
           </Label>
         </Pressable>
 
+        {worker.steps.length > 0 && (
+          <Label role="caption" tone="faint" flexShrink={0}>
+            {`${worker.steps.length}`}
+          </Label>
+        )}
         <Label role="caption" tone="faint" flexShrink={0} marginLeft={look.px(2)}>
           {elapsed}
         </Label>

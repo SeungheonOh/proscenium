@@ -878,11 +878,20 @@ export function voiceDeskOutputSync() {
   return useOutputVolume();
 }
 
+export interface VoiceDesktopServerOptions {
+  onToolCall?: (
+    name: string,
+    args: Record<string, unknown>,
+    phase: "start" | "done",
+    result?: Record<string, unknown>,
+  ) => void;
+}
+
 /**
- * Starts a local 0600 Unix domain socket bridge allowing the background `agy` worker
+ * Starts a local 0600 Unix domain socket bridge allowing the background worker
  * (via voiceDesktop.mjs) to invoke `executeVoiceTool` asynchronously for desktop control.
  */
-export function startVoiceDesktopServer(): { socketPath: string; stop: () => void } {
+export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): { socketPath: string; stop: () => void } {
   const dir = process.env.XDG_RUNTIME_DIR ?? tmpdir();
   const socketPath = join(dir, `omarchy-voice-worker-${process.pid}-${Date.now()}.sock`);
   try {
@@ -902,9 +911,15 @@ export function startVoiceDesktopServer(): { socketPath: string; stop: () => voi
         nl = buf.indexOf("\n");
         if (!line) continue;
         void (async () => {
+          let toolName = "";
+          let toolArgs: Record<string, unknown> = {};
           try {
             const req = JSON.parse(line) as { name?: string; args?: Record<string, unknown> };
-            const res = await executeVoiceTool(req.name ?? "", req.args ?? {}, { sendVisualFrame: () => {} });
+            toolName = req.name ?? "";
+            toolArgs = req.args ?? {};
+            opts.onToolCall?.(toolName, toolArgs, "start");
+            const res = await executeVoiceTool(toolName, toolArgs, { sendVisualFrame: () => {} });
+            opts.onToolCall?.(toolName, toolArgs, "done", res);
             if (!conn.destroyed && conn.writable) {
               try {
                 conn.write(JSON.stringify(res) + "\n");
@@ -913,9 +928,11 @@ export function startVoiceDesktopServer(): { socketPath: string; stop: () => voi
               }
             }
           } catch (err) {
+            const errRes = { ok: false, error: err instanceof Error ? err.message : String(err) };
+            if (toolName) opts.onToolCall?.(toolName, toolArgs, "done", errRes);
             if (!conn.destroyed && conn.writable) {
               try {
-                conn.write(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) + "\n");
+                conn.write(JSON.stringify(errRes) + "\n");
               } catch {
                 // ignore closing socket
               }

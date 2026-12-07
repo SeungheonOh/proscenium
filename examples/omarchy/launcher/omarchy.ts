@@ -73,20 +73,34 @@ export function onAnswers(listener: () => void): () => void {
   return () => void listeners.delete(listener);
 }
 
-/** Asks the shell conditions COMMANDS again in the background; listeners hear of answers that changed. */
+/** What ends each condition's output in the one shell that asks them all: a record separator, then its status. */
+const separator = "\x1e";
+
+/**
+ * Asks the shell conditions COMMANDS again in the background, all in one shell (starting a shell costs the
+ * director a few milliseconds each); listeners hear of answers that changed.
+ */
 export function refresh(commands: Iterable<string>): void {
   if (!omarchyPath) return;
-  for (const command of commands) {
-    if (asking.has(command)) continue;
-    asking.add(command);
-    execFile("bash", ["-c", command], { env: environment(), timeout: 5000 }, (error, stdout) => {
-      asking.delete(command);
-      const answer = error ? null : stdout.trim();
+  const asked = [...commands].filter((command) => !asking.has(command));
+  if (asked.length === 0) return;
+  for (const command of asked) asking.add(command);
+  // Each in a subshell of its own, its output then the separator and its status on a line of their own.
+  const script = asked.map((command) => `( ${command} ) 2>/dev/null; printf '\n${separator}%d\n' $?`).join("\n");
+  execFile("bash", ["-c", script], { env: environment(), timeout: 5000, maxBuffer: 1 << 20 }, (error, stdout) => {
+    for (const command of asked) asking.delete(command);
+    const parts = error ? [] : stdout.split(new RegExp(`\n${separator}(\\d+)\n`));
+    let changed = false;
+    asked.forEach((command, index) => {
+      const output = parts[index * 2];
+      const status = parts[index * 2 + 1];
+      const answer = output === undefined || status !== "0" ? null : output.trim();
       if (answers.get(command) === answer) return;
       answers.set(command, answer);
-      for (const listener of listeners) listener();
+      changed = true;
     });
-  }
+    if (changed) for (const listener of listeners) listener();
+  });
 }
 
 /** What the shell COMMAND printed when last asked, trimmed; null if it failed, undefined before it answered. */

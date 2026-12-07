@@ -9,9 +9,9 @@
 import { useState } from "react";
 import { Box, Rect, scale, Text, type StageKeyEvent } from "proscenium";
 import { Pressable } from "proscenium/ui";
-import { overlayMotion, useEscape, useLeaving, type OverlayFrame } from "./launcher/Overlay.js";
+import { useEscape, useLeaving, type OverlayFrame } from "./launcher/Overlay.js";
 import { alpha, useLook } from "./style.js";
-import { Card } from "./ui.js";
+import { Card, rowInk } from "./ui.js";
 
 export interface Question {
   message: string;
@@ -77,13 +77,18 @@ interface DialogProps {
 const shown = scale(1);
 const away = scale(0.97);
 
+/**
+ * The question as a card of the family: the 2-pixel edge and the glass of every
+ * card (config.glass), coming and going as every card does (look.motion.popupIn
+ * and popupOut), over the scrim's own color laid on the card that asked.
+ */
 function Dialog({ frame, question, choice, onChoose, onAnswer }: DialogProps) {
   const look = useLook();
   const leaving = useLeaving();
-  const { color } = look;
-  const pad = look.px(18);
+  const { color, motion } = look;
+  const pad = look.size.panelPad;
   const width = Math.min(frame.width - look.px(32), look.px(370));
-  const motion = { default: overlayMotion.leave, fill: look.motion.theme, border: look.motion.theme };
+  const come = leaving ? motion.popupOut : motion.popupIn;
   return (
     <Box
       position="absolute"
@@ -102,10 +107,10 @@ function Dialog({ frame, question, choice, onChoose, onAnswer }: DialogProps) {
         width={frame.width}
         height={frame.height}
         radius={look.radius}
-        fill={alpha(color.background, 0.7)}
+        fill={color.scrim}
         initial={{ opacity: 0 }}
-        exit={{ opacity: 0 }}
-        transition={motion}
+        exit={{ opacity: 0, transition: motion.popupOut }}
+        transition={{ default: come, fill: motion.theme }}
         onPointerDown={(event) => {
           event.stopPropagation();
           onAnswer(false);
@@ -115,19 +120,17 @@ function Dialog({ frame, question, choice, onChoose, onAnswer }: DialogProps) {
         variant="menu"
         width={width}
         padding={pad}
-        fill={color.background}
-        border={{ width: 1, color: color.accent }}
         transform={shown}
         initial={{ opacity: 0, transform: away }}
-        exit={{ opacity: 0, transform: away }}
-        transition={{ ...motion, opacity: overlayMotion.leave, transform: overlayMotion.leave }}
+        exit={{ opacity: 0, transform: away, transition: motion.popupOut }}
+        transition={{ default: come, fill: motion.theme, border: motion.theme }}
         onPointerDown={(event) => event.stopPropagation()}
       >
         <Text font={look.font} size={look.type.title} color={color.text} width={width - 2 * pad} maxLines={4}>
           {question.message}
         </Text>
         <Box height={look.px(20)} flexShrink={0} />
-        <Box flexDirection="row" justifyContent="flex-end" gap={look.px(10)}>
+        <Box flexDirection="row" justifyContent="flex-end" gap={look.space.lg}>
           {["Cancel", question.confirm].map((label, index) => (
             <Choice
               key={index}
@@ -152,32 +155,34 @@ interface ChoiceProps {
   onPress: () => void;
 }
 
-/** A button of the dialog: 88 by 34, square, its label in the caption size. */
+/**
+ * A button of the dialog: 88 wide, a control's height, its label in the body
+ * size, drawn as every button is (ui.tsx's Button): the 4% wash and hairline at
+ * rest; chosen, the hover wash with its lighter line, the text in the accent, or
+ * in the theme's red for a destructive action. Held, it gives to 0.97.
+ */
 function Choice({ label, selected, destructive, onHover, onPress }: ChoiceProps) {
   const look = useLook();
   const { color } = look;
-  const urgent = color.red;
-  const fill = selected ? (destructive ? alpha(urgent, 0.22) : color.fillHover) : alpha(color.text, 0);
-  const edge = destructive ? (selected ? urgent : alpha(urgent, 0.56)) : selected ? color.accent : alpha(color.text, 0.38);
-  const ink = destructive ? (selected ? urgent : color.text) : selected ? color.accent : color.text;
+  const ink = selected ? (destructive ? color.urgent : rowInk(look, { selected })) : color.text;
   return (
     <Pressable
       onPress={onPress}
       onHoverChange={(hovered) => hovered && onHover()}
       style={({ pressed }) => ({
         width: look.px(88),
-        height: look.px(34),
+        height: look.size.control,
         alignItems: "center",
         justifyContent: "center",
         radius: look.radius,
-        fill,
-        border: { width: 1, color: edge },
+        fill: pressed ? color.fillPressed : selected ? color.fillHover : color.fill,
+        border: { width: 1, color: selected ? (destructive ? alpha(color.urgent, 0.56) : color.lineHover) : color.line },
         cursor: "pointer",
         transform: scale(pressed ? 0.97 : 1),
-        transition: { default: look.motion.quick, transform: overlayMotion.glide },
+        transition: { default: look.motion.control, transform: look.motion.press },
       })}
     >
-      <Text font={look.font} size={look.type.caption} color={ink} transition={{ color: look.motion.quick }}>
+      <Text font={look.font} size={look.type.body} color={ink} transition={{ color: look.motion.quick }}>
         {label}
       </Text>
     </Pressable>

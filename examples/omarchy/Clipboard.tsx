@@ -36,8 +36,9 @@ import {
 import { layoutRows, PickList } from "./launcher/PickList.js";
 import { useLocked } from "./Lock.js";
 import { resolveRules } from "./rules.js";
-import { useSession } from "./session.js";
-import { alpha, useLook } from "./style.js";
+import { useSession, useSurfaceIs } from "./session.js";
+import { useLook } from "./style.js";
+import { rowFill, rowInk } from "./ui.js";
 
 /** How many entries the history keeps. */
 const kept = 100;
@@ -111,12 +112,12 @@ function Keeper() {
 }
 
 export function Clipboard() {
-  const { surface } = useSession();
+  const open = useSurfaceIs((surface) => surface?.kind === "launcher" && surface.mode === "clipboard");
   return (
     <OverlayLayer>
       <Keeper />
       <UniversalKeys />
-      <Presence open={surface?.kind === "launcher" && surface.mode === "clipboard"}>
+      <Presence open={open}>
         <ClipboardCard key="clipboard" />
       </Presence>
     </OverlayLayer>
@@ -133,7 +134,7 @@ function UniversalKeys() {
   const meta = useMeta();
   const sends = useFeature("send-keys");
   const locked = useLocked();
-  const { surface } = useSession();
+  const surface = useSurfaceIs((surface) => surface !== null);
   if (locked || surface) return null;
   // Held even by a compositor that cannot press keys for a window, as Omarchy always binds them: no stray letter reaches the window.
   const press = (chord: string, inTerminal = chord) => () => {
@@ -297,7 +298,7 @@ function ClipRow({ clip, selected }: { clip: string; selected: boolean }) {
       <Text
         font={look.font}
         size={look.type.title}
-        color={selected ? look.color.accent : look.color.text}
+        color={rowInk(look, { selected })}
         maxLines={1}
         flexShrink={1}
         transition={{ color: ink }}
@@ -330,11 +331,11 @@ function Preview({ text, width, height, onCopy, onOpen }: PreviewProps) {
         y={0}
         width={1}
         height={height}
-        fill={alpha(look.color.text, 0.28)}
+        fill={look.color.hairline}
         transition={{ fill: look.motion.theme }}
       />
       <ScrollView key={text} position="absolute" x={m.pad} y={0} width={width - m.pad} height={height - actions - m.headerGap} bounces={look.touch}>
-        <Text font={look.font} size={look.type.title} color={look.color.text} width={width - m.pad - look.px(8)} lineHeight={1.4}>
+        <Text font={look.font} size={look.type.title} color={look.color.text} width={width - m.pad - look.px(8)} lineHeight={Math.round(look.type.title * 1.4) / look.type.title}>
           {text}
         </Text>
       </ScrollView>
@@ -360,17 +361,17 @@ function Action({ glyph, label, onPress }: { glyph: string; label: string; onPre
         gap: look.space.md,
         paddingX: look.size.controlPadX,
         radius: look.radius,
-        fill: pressed ? color.fillPressed : hovered ? color.fillHover : alpha(color.text, 0),
+        fill: rowFill(look, { hovered, pressed }),
         cursor: "pointer",
         transition: { default: look.motion.quick },
       })}
     >
       {({ hovered }) => (
         <>
-          <Text font={look.font} size={look.type.small} color={hovered ? color.accent : alpha(color.text, 0.7)}>
+          <Text font={look.font} size={look.type.small} color={hovered ? color.current : color.dim}>
             {glyph}
           </Text>
-          <Text font={look.font} size={look.type.small} color={hovered ? color.accent : alpha(color.text, 0.7)}>
+          <Text font={look.font} size={look.type.small} color={hovered ? color.current : color.dim}>
             {label}
           </Text>
         </>
@@ -393,7 +394,7 @@ export function HeaderButton({ glyph, onPress, danger = false }: { glyph: string
         <Text
           font={look.font}
           size={look.type.heading}
-          color={hovered ? (danger ? color.red : color.accent) : alpha(color.text, 0.55)}
+          color={hovered ? (danger ? color.urgent : color.current) : color.dim}
           transition={{ color: look.motion.quick }}
         >
           {glyph}

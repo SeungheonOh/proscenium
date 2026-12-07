@@ -93,14 +93,18 @@ interface PowerState {
 function useSamplePower(): PowerState {
   const [profile, setProfile] = useState("balanced");
   const [limit, setLimit] = useState<"on" | "off" | "once">("on");
-  const now = Date.now();
-  const history = readBatteryHistory(0);
-  history.hours = history.hours.map((hour, index) => {
-    const level = Math.round(40 + 35 * Math.sin(index / 4) + index);
-    return { ...hour, start: Math.floor(now / 3_600_000 - 23 + index) * 3600, level, measured: index % 3 !== 1, plugged: index > 17 ? 3600 : index > 15 ? 1800 : 0, change: index > 0 ? 3 : 0 };
+  // Made once: read and drawn again on every render, it cost each opening of any surface a file read.
+  const [history] = useState(() => {
+    const now = Date.now();
+    const sample = readBatteryHistory(0);
+    sample.hours = sample.hours.map((hour, index) => {
+      const level = Math.round(40 + 35 * Math.sin(index / 4) + index);
+      return { ...hour, start: Math.floor(now / 3_600_000 - 23 + index) * 3600, level, measured: index % 3 !== 1, plugged: index > 17 ? 3600 : index > 15 ? 1800 : 0, change: index > 0 ? 3 : 0 };
+    });
+    sample.screen = 5 * 3600 + 20 * 60;
+    sample.used = 64;
+    return sample;
   });
-  history.screen = 5 * 3600 + 20 * 60;
-  history.used = 64;
   if (fixtures === "empty") {
     return {
       battery: null,

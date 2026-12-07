@@ -293,6 +293,14 @@ export function dismiss(id: number): void {
   close([id], "dismissed");
 }
 
+/**
+ * Takes cards IDS off the screen into the history, as if their time were up:
+ * what the control centre does to the cards as it opens, since it lists them.
+ */
+export function absorb(ids: readonly number[]): void {
+  close(ids, "expired");
+}
+
 export function dismissAll(): void {
   close(
     store.live.map((live) => live.notice.id),
@@ -414,7 +422,7 @@ export function readBody(raw: string, link: string): { markup: string; plain: st
       while (open.length > index) out += closeTag(open.pop()!);
     } else {
       open.push(style);
-      out += style === "a" ? `<span underline="single" foreground="${link.slice(0, 7)}">` : `<${style}>`;
+      out += style === "a" ? `<span underline="single"${link ? ` foreground="${link.slice(0, 7)}"` : ""}>` : `<${style}>`;
     }
   }
   text(raw.slice(at));
@@ -639,8 +647,8 @@ function handle(message: Incoming): void {
 /** Arrivals in the order they came: one looking up its icon must not let a later one, or its own update, pass it. */
 let arrivals: Promise<void> = Promise.resolve();
 
-/** The link color bodies are written with: the accent of the theme in effect, set by the cards. */
-let linkColor = "#7aa2f7";
+/** The link color bodies are written with: the accent of the theme in effect, set by the cards; until then, the text's own. */
+let linkColor = "";
 export function setLinkColor(color: string): void {
   linkColor = color;
 }

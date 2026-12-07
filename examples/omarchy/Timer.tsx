@@ -9,7 +9,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { scale, translate } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useSession, type SessionValue } from "./session.js";
-import { alpha, mix, useLook, type Look } from "./style.js";
+import { alpha, iconSize, mix, useLook, type Look } from "./style.js";
 import { Icon, Label } from "./ui.js";
 
 /** The timer under way: when it is up, as `Date.now()` counts, and how long it was set for, in seconds. */
@@ -122,11 +122,11 @@ function Chip({ timer }: { timer: Timer }) {
         transform: [translate(0, 0), scale(pressed ? 0.97 : 1)],
         // It comes down out of the bar's top edge, and goes back up into it.
         initial: { opacity: 0, transform: [translate(0, -look.px(8)), scale(1)] },
-        exit: { opacity: 0, transform: [translate(0, -look.px(8)), scale(1)] },
+        exit: { opacity: 0, transform: [translate(0, -look.px(8)), scale(1)], transition: look.motion.popupOut },
         transition: { default: look.motion.control, opacity: look.motion.popupIn, transform: look.motion.popupIn },
       })}
     >
-      <Icon icon="timer" size={11} tone="accent" />
+      <Icon icon="timer" size={iconSize.small} tone="accent" />
       <Label role="small" weight={600}>
         {text}
       </Label>

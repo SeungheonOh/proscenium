@@ -16,8 +16,10 @@ import {
   Group,
   Image,
   instant,
+  Mirror,
   Rect,
   scale,
+  Screen,
   Shortcut,
   spring,
   Text,
@@ -40,9 +42,9 @@ import { minimizedRoom } from "../meta/state.js";
 import { hyprWorkspace, reduceWorld, type World, type WorldAction } from "../meta/worlds.js";
 import { workspaceFocus } from "../niri/model.js";
 import type { NiriAction } from "../niri/state.js";
-import { backgroundAfter, backgroundFailed, backgroundRead, backgroundsOf, currentLayers, subscribeLayers, wantBackground, wipe, wipeMotion } from "./backgrounds.js";
+import { backgroundAfter, backgroundFailed, backgroundRead, backgroundsOf, currentLayers, subscribeLayers, wantBackground, wipe, wipeMotion, wipeSeconds } from "./backgrounds.js";
 import { CanvasProvider, canvasZoom, useCanvas } from "./Canvas.js";
-import { MinimizedContext, type Minimized } from "./dockModel.js";
+import { dockSlotOf, MinimizedContext, peekDock, type Minimized } from "./dockModel.js";
 import { config } from "./config.js";
 import { cancelGrouping, shownBoxes } from "./Grouping.js";
 import { Ground } from "./Ground.js";
@@ -54,6 +56,7 @@ import { workspaceGoing } from "./shaders.js";
 import { alpha, useLook } from "./style.js";
 import { canvasFades, Changes, unsettledFor, useChange, workspaceMotion, type Going } from "./Transitions.js";
 import { useLocked } from "./Lock.js";
+import { isTerminal } from "./terminal.js";
 import { Dividers, lineAt, linesOf, tileMinimum, type Line } from "./Resize.js";
 
 /** A theme's backgrounds, in the order Omarchy offers them: the user's own, then the theme's (backgrounds.ts). */
@@ -272,16 +275,33 @@ export function Desk({ children }: { children: ReactNode }) {
 
 /** How long a window takes to go down into the dock, minimized. */
 const minimizeTime = 0.303;
-/** Its fade on the way, almost even, so it is seen to go down rather than vanish at the start. */
-const minimizeFade = tween(minimizeTime, [0.5, 0.5, 0.75, 1]);
+/** Its fade on the way: whole for most of it, so it is seen to go down into the icon, gone as it gets there. */
+const minimizeFade = tween(minimizeTime, [0.5, 0, 0.9, 0.55]);
+/** Its way there: in and out, so it is still on its way as the dock comes out to take it, and lands softly. */
+const minimizeWay = tween(minimizeTime, [0.32, 0, 0.24, 1]);
+/** Coming back, it is whole again soon after it leaves the icon. */
+const restoreFade = tween(minimizeTime * 0.6, [0.23, 1, 0.32, 1]);
+/** How long a tucked dock stays out for a window going into it or coming back: the way, and a beat to see it land. */
+const dockPeek = minimizeTime * 1000 + 650;
 /** Windows coming back out of the dock, until they have arrived: they start there, unseen. */
 const fromDock = new Set<number>();
 
-/** Where in the dock a window of BOX goes down to: a small picture of it, at the bottom middle of a screen of SIZE. */
-function dockBox(box: Rectangle, size: Size): Rectangle {
-  const width = Math.max(48, Math.round(box.width * 0.12));
-  const height = Math.max(32, Math.round((box.height * width) / Math.max(1, box.width)));
-  return { x: Math.round(size.width / 2 - width / 2), y: size.height - height - 8, width, height };
+/**
+ * Where WINDOW, drawn in BOX, goes down to in the dock: its app's icon there (dockModel.ts), as a picture of it fitted
+ * in the icon's square. With no dock to go to it shrinks into itself, rather than toward a dock that is not there.
+ */
+function dockBox(window: number, box: Rectangle): Rectangle {
+  const slot = dockSlotOf(window);
+  const into = slot ?? { x: box.x + box.width * 0.2, y: box.y + box.height * 0.2, width: box.width * 0.6, height: box.height * 0.6 };
+  const fit = Math.min(into.width / Math.max(1, box.width), into.height / Math.max(1, box.height));
+  const width = Math.max(1, Math.round(box.width * fit));
+  const height = Math.max(1, Math.round(box.height * fit));
+  return { x: Math.round(into.x + (into.width - width) / 2), y: Math.round(into.y + (into.height - height) / 2), width, height };
+}
+
+/** Brings the dock out for a window going into it (Keys.tsx's Super+M) or coming back out of it. */
+export function peekForMinimize(): void {
+  peekDock(dockPeek);
 }
 
 /**
@@ -301,9 +321,10 @@ function MinimizedWindows({ children }: { children: ReactNode }) {
         if (state.roomOf[window] !== minimizedRoom) return;
         const room = activeRoom ?? state.current;
         const rect = rectOf(room);
-        const box = dockBox(state.minimized?.find((each) => each.window === window)?.floating ?? { x: 0, y: 0, ...size }, size);
+        const box = dockBox(window, state.minimized?.find((each) => each.window === window)?.floating ?? { x: 0, y: 0, ...size });
         shownBoxes.set(window, { ...box, x: rect.x + offset.x + box.x, y: rect.y + offset.y + box.y });
         fromDock.add(window);
+        peekForMinimize();
         dispatch({ type: "restore", window, room });
         setTimeout(() => focus(window), 0);
       },
@@ -358,7 +379,14 @@ const Wallpaper = memo(function Wallpaper({ name, width, height, radius }: { nam
   useEffect(() => wantBackground(background), [background]);
   const layers = useSyncExternalStore(subscribeLayers, currentLayers);
   const list = wallpaperOf(theme.id);
-  const ahead = list.length > 1 ? backgroundAfter(theme.id, background) : null;
+  // The next picture is read ahead only once a change has finished wiping in: its upload would drop frames mid-wipe.
+  const [wiped, setWiped] = useState(true);
+  useEffect(() => {
+    setWiped(false);
+    const timer = setTimeout(() => setWiped(true), wipeSeconds * 1000 + 100);
+    return () => clearTimeout(timer);
+  }, [background]);
+  const ahead = list.length > 1 && wiped ? backgroundAfter(theme.id, background) : null;
   const mark = Math.round(Math.min(width, height) * 0.22);
   return (
     <Group interactive={false}>
@@ -407,6 +435,10 @@ const liftedSize = 640;
 const liftedAlpha = 0.92;
 /** A window let go of into its new place settles with a little spring; motion off, at once. */
 const settle = config.reducedMotion ? instant : spring({ duration: 0.42, bounce: 0.14 });
+/** Picked up, it comes off its place quickly: small, lighter and over its shadow in this. */
+const pickUp = config.reducedMotion ? instant : tween(0.14, [0.23, 1, 0.32, 1]);
+/** Pixels the place a window picked up would go holds past where it changes (dropAt). */
+const dropHold = 24;
 
 /**
  * A window pushed against an edge leans that way by a few pixels and back:
@@ -417,6 +449,12 @@ function bump([dx, dy]: Direction, key: number): Animation {
   return { ...(dx ? { x: path(dx) } : { y: path(dy) }), composite: "add", duration: 0.28, ease: "ease-out", key };
 }
 
+/**
+ * How a window says its effect shader did not compile: the session's notify, kept here by the workspaces, so a window
+ * does not read the session and is not drawn again each time an overlay opens or closes.
+ */
+const notifyShader: { current: ReturnType<typeof useSession>["notify"] } = { current: () => undefined };
+
 /** The pointer on the canvas, as it last moved over a window: where a dragged window was picked up. */
 const pointer = { x: 0, y: 0 };
 
@@ -426,6 +464,15 @@ export const stripViews = new Map<number, { view: number; total: number; span: n
 let movedAt = 0;
 /** Whether a line or a window is being dragged: focus does not follow the pointer meanwhile, as tiles slide under it. */
 let pointerHeld = false;
+/** Whether a tile is held in the hand: Super+Escape then puts it down rather than opening the system menu (Keys.tsx). */
+let lifting: (() => void) | null = null;
+export function liftingWindow(): boolean {
+  return lifting !== null;
+}
+/** Puts down the tile held in the hand, back in its place. */
+export function putDownLift(): void {
+  lifting?.();
+}
 
 /**
  * Something over the windows went away, so the pointer finds itself in the window that was
@@ -459,6 +506,11 @@ interface TileProps {
   clientFullscreen: boolean;
   /** How opaque it is drawn: below 1 for Omarchy's see-through windows (rules.ts). */
   alpha: number;
+  /**
+   * See-through by its own drawing (the shell's terminals, config.terminalOpacity): it is not told when it fills the
+   * screen, as foot would turn opaque in one frame; it stays as see-through as it is tiled, floating or maximized.
+   */
+  ownAlpha: boolean;
   /** Its corners' radius, where a rule sets one; the look's otherwise. */
   radius: number | null;
   /** Drawn without a border, as a rule may say (picture-in-picture). */
@@ -518,6 +570,13 @@ const Tile = memo(function Tile(props: TileProps) {
   }, []);
   // At rest its opacity moves as it fades out on closing; coming into or going out of sight, it changes at once.
   const seen = !hidden && shown;
+  // Backed while its edges are dragged and a moment after, until a slow client has caught up (frameFit "anchor").
+  const [backed, setBacked] = useState(false);
+  useEffect(() => {
+    if (props.tracking && !props.ownAlpha && !floating) return setBacked(true);
+    const timer = setTimeout(() => setBacked(false), 400);
+    return () => clearTimeout(timer);
+  }, [props.tracking]);
   const [settledSeen, setSettledSeen] = useState(seen);
   useEffect(() => {
     if (settledSeen !== seen) setSettledSeen(seen);
@@ -533,82 +592,99 @@ const Tile = memo(function Tile(props: TileProps) {
     const timer = setTimeout(() => setSettling(false), fx.settled * 1000);
     return () => clearTimeout(timer);
   }, []);
-  const { notify } = useSession();
   return (
-    <Window
-      window={id}
-      {...box}
-      radius={fullscreen || bleed ? 0 : (props.radius ?? look.radius)}
-      tiled={!floating}
-      fullscreen={fullscreen || props.clientFullscreen}
-      movable={!fullscreen}
-      resizable={props.resizable}
-      resizeBorder={props.resizeBorder > 0 ? props.resizeBorder : undefined}
-      scrollTouchpad={props.scrollTouchpad ?? undefined}
-      interactive={props.live}
-      opacity={hidden || !shown || props.minimizing ? 0 : props.lifted ? props.alpha * liftedAlpha : props.alpha}
-      border={{ width: borderWidth, color: focused ? color.activeBorder : color.inactiveBorder }}
-      // Picked up, it is drawn a little smaller about the pointer, over a soft shadow, as a picture of itself in the hand.
-      transform={[scale(props.lifted ? Math.min(0.95, liftedSize / Math.max(box.width, box.height)) : 1)]}
-      originX={props.lifted?.x ?? 0.5}
-      originY={props.lifted?.y ?? 0.5}
-      shadow={props.lifted || props.settling ? { color: color.shadow, blur: props.lifted ? 36 : 0, y: props.lifted ? 12 : 0 } : undefined}
-      blur={config.blur}
-      // A new window starts at its own box, only fading and scaling; one sent from elsewhere starts
-      // where it showed there, whole, and travels.
-      initial={from ? { ...from, opacity: props.fromDock ? 0 : props.alpha, transform: scale(1) } : { ...box, ...fx.initial }}
-      shaders={fx.shaders}
-      exit={fx.exit}
-      transition={{
-        default: look.motion.window,
-        // To and from the canvas the windows are there before the wallpaper comes and after it has gone, so
-        // it never shows bare through them.
-        // Otherwise it comes and goes out of sight at once, and at rest fades out as it closes.
-        opacity: props.minimizing
-          ? minimizeFade
-          : fresh
-          ? (fx.appear ?? look.motion.fade)
-          : props.fading
-            ? shown
-              ? canvasFades(look).windowsIn
-              : canvasFades(look).windowsOut
-            : seen !== settledSeen
-              ? instant
-              : fx.fadeOut,
-        border: look.motion.border,
-        ...(fresh ? fx.arrive : fx.depart),
-        ...fx.transition,
-        ...(settling && fx.settle ? { blur: fx.settle } : null),
-        // Lifted and let go of, it eases between its sizes as a window does, and settles with a little spring.
-        ...(props.lifted || props.settling ? { transform: look.motion.window, opacity: look.motion.fade, shadow: look.motion.window } : null),
-        ...(props.settling ? { x: settle, y: settle, width: settle, height: settle } : null),
-        // Dragged, it keeps up with the pointer: no easing between where the drag puts it, frame by frame.
-        ...(props.tracking ? { x: instant, y: instant, width: instant, height: instant } : null),
-      }}
-      animate={nudge}
-      // A shader written in the config that does not compile: the window is then drawn plain.
-      onError={({ message }) => notify({ icon: "palette", title: "Effect shader", body: shaderError(message) })}
-      onPointerEnter={({ worldX, worldY, warped }) => {
-        pointer.x = worldX;
-        pointer.y = worldY;
-        // Focus follows the mouse into a window, but not when the window glides in under a still pointer, nor when
-        // the pointer was put there (a warp follows focus; it does not choose it), nor while a drag is under way.
-        if (entered && !focused && !warped && !pointerHeld && props.followMouse && performance.now() - movedAt > 450) focus(id);
-      }}
-      onPointerMove={({ worldX, worldY }) => {
-        pointer.x = worldX;
-        pointer.y = worldY;
-        if (entered && !focused && !pointerHeld && props.followMouse) focus(id);
-      }}
-      onDragStart={props.onDragStart}
-      onDrag={props.onDrag}
-      onDragEnd={props.onDrop}
-      onResizeStart={props.onResizeStart}
-      onResize={props.onResize}
-      onResizeEnd={props.onResizeEnd}
-      onFullscreenRequest={({ value }) => props.onFullscreen(Boolean(value))}
-      onActivateRequest={props.onActivate}
-    />
+    <>
+      {/* Under a drag of its edges, a window that has not yet drawn its new size shows its theme's ground beside
+          its last frame, not a bright strip of wallpaper. A see-through terminal keeps what shows through it. */}
+      {backed && (
+        <Rect key="backing" {...box} radius={props.radius ?? look.radius} fill={color.background} interactive={false} transition={{ default: instant, fill: look.motion.theme }} />
+      )}
+      <Window
+        window={id}
+        {...box}
+        radius={fullscreen || bleed ? 0 : (props.radius ?? look.radius)}
+        tiled={!floating}
+        // Under a drag of its edges it keeps its own scale while the client catches up, rather than stretching its text.
+        frameFit={props.tracking ? "anchor" : "auto"}
+        fullscreen={(fullscreen || props.clientFullscreen) && !props.ownAlpha}
+        movable={!fullscreen}
+        resizable={props.resizable}
+        resizeBorder={props.resizeBorder > 0 ? props.resizeBorder : undefined}
+        scrollTouchpad={props.scrollTouchpad ?? undefined}
+        interactive={props.live}
+        opacity={hidden || !shown || props.minimizing ? 0 : props.lifted ? props.alpha * liftedAlpha : props.alpha}
+        border={{ width: borderWidth, color: focused ? color.activeBorder : color.inactiveBorder }}
+        // Picked up, it is drawn a little smaller about the pointer, over a soft shadow, as a picture of itself in the hand.
+        transform={[scale(props.lifted ? Math.min(0.95, liftedSize / Math.max(box.width, box.height)) : 1)]}
+        originX={props.lifted?.x ?? 0.5}
+        originY={props.lifted?.y ?? 0.5}
+        shadow={windowShadow(look, props.lifted ? "lifted" : floating && !fullscreen && seen ? "floating" : "flat")}
+        blur={config.blur}
+        // A new window starts at its own box, only fading and scaling; one sent from elsewhere starts
+        // where it showed there, whole, and travels.
+        initial={from ? { ...from, opacity: props.fromDock ? 0 : props.alpha, transform: scale(1) } : { ...box, ...fx.initial }}
+        shaders={fx.shaders}
+        exit={fx.exit}
+        transition={{
+          default: look.motion.window,
+          // To and from the canvas the windows are there before the wallpaper comes and after it has gone, so
+          // it never shows bare through them.
+          // Otherwise it comes and goes out of sight at once, and at rest fades out as it closes.
+          shadow: look.motion.window,
+          opacity: props.minimizing
+            ? minimizeFade
+            : props.fromDock
+            ? restoreFade
+            : fresh
+            ? (fx.appear ?? look.motion.fade)
+            : props.fading
+              ? shown
+                ? canvasFades(look).windowsIn
+                : canvasFades(look).windowsOut
+              : seen !== settledSeen
+                ? instant
+                : // At rest it eases between its see-through and its whole self; a shader that has it go fades nothing.
+                  fx.fadeOut === instant
+                  ? look.motion.fade
+                  : fx.fadeOut,
+          border: look.motion.border,
+          ...(fresh ? fx.arrive : fx.depart),
+          ...fx.transition,
+          ...(settling && fx.settle ? { blur: fx.settle } : null),
+          // Lifted and let go of, it eases between its sizes as a window does, and settles with a little spring.
+          ...(props.lifted ? { transform: pickUp, opacity: pickUp, shadow: pickUp } : null),
+          // Let go of, the picture grows back to the window on the same spring as it flies to its place.
+          ...(props.settling && !props.lifted ? { x: settle, y: settle, width: settle, height: settle, transform: settle, opacity: look.motion.fade } : null),
+          // Down into the dock and back out of it, on the same way.
+          ...(props.minimizing || props.fromDock ? { x: minimizeWay, y: minimizeWay, width: minimizeWay, height: minimizeWay } : null),
+          // Dragged, it keeps up with the pointer: no easing between where the drag puts it, frame by frame.
+          ...(props.tracking ? { x: instant, y: instant, width: instant, height: instant } : null),
+        }}
+        animate={nudge}
+        // A shader written in the config that does not compile: the window is then drawn plain.
+        onError={({ message }) => notifyShader.current({ icon: "palette", title: "Effect shader", body: shaderError(message) })}
+        onPointerEnter={({ worldX, worldY, warped }) => {
+          pointer.x = worldX;
+          pointer.y = worldY;
+          // Focus follows the mouse into a window, but not when the window glides in under a still pointer, nor when
+          // the pointer was put there (a warp follows focus; it does not choose it), nor while a drag is under way.
+          if (entered && !focused && !warped && !pointerHeld && props.followMouse && performance.now() - movedAt > 450) focus(id);
+        }}
+        onPointerMove={({ worldX, worldY }) => {
+          pointer.x = worldX;
+          pointer.y = worldY;
+          if (entered && !focused && !pointerHeld && props.followMouse) focus(id);
+        }}
+        onDragStart={props.onDragStart}
+        onDrag={props.onDrag}
+        onDragEnd={props.onDrop}
+        onResizeStart={props.onResizeStart}
+        onResize={props.onResize}
+        onResizeEnd={props.onResizeEnd}
+        onFullscreenRequest={({ value }) => props.onFullscreen(Boolean(value))}
+        onActivateRequest={props.onActivate}
+      />
+    </>
   );
 });
 
@@ -627,6 +703,19 @@ interface RoomProps {
   going: (Going & { dx: number; dy: number }) | null;
   /** Going out of sight with the canvas while the workspaces move: how far it is drawn from its place, to stay put. */
   held: { dx: number; dy: number } | null;
+}
+
+/**
+ * The shadow under a window, in the cards' one language (style.ts `elevation`): none on a tile, which lies flat in
+ * its place; a floating window's, as a card's, so it reads as over what it overlaps; and a deeper one in the hand.
+ * Without depth (config.depth off) a floating window lies flat, as on Omarchy, and only one in the hand has one.
+ */
+function windowShadow(look: ReturnType<typeof useLook>, height: "flat" | "floating" | "lifted") {
+  const card = look.elevation.card;
+  const flat = { color: alpha(look.color.shadow, 0), blur: 0, y: 0 };
+  if (height === "flat") return flat;
+  if (height === "floating") return card ?? flat;
+  return card ? { color: card.color, blur: (card.blur ?? 0) + 12, y: (card.y ?? 0) + 6 } : { color: look.color.shadow, blur: 36, y: 12 };
 }
 
 /** BOX drawn in by BY on every side. */
@@ -708,6 +797,59 @@ export function lowerWindow(window: number) {
 /** Where each window was last drawn in its workspace, in the workspace's own terms: where it is on the screen. */
 const shownInRoom = new Map<number, Rectangle>();
 
+/**
+ * A window sent to another workspace and followed there where the screen changes in place (fade, none, or under an
+ * effect): drawn once more over both workspaces, on the screen, from where it was to its new place, as the real one
+ * moves under them, until the picture has changed. Without it, it would vanish with the workspace left and show
+ * only as that one fades off it. The box it goes from and to, as its own window draws them (inside its border).
+ */
+interface Carry {
+  from: Rectangle;
+  to: Rectangle;
+  border: number;
+  alpha: number;
+  until: number;
+  count: number;
+}
+const carried = new Map<number, Carry>();
+let carryCount = 0;
+/** At least as long as a window's own move, and a frame past it, so the real one is there as the copy goes. */
+const carryTime = 340;
+
+/** The windows being carried over a change of workspace (`Carry`), over the workspaces and under the bar and the effect. */
+function Carried() {
+  const look = useLook();
+  const [, tick] = useState(0);
+  const now = performance.now();
+  for (const [id, carry] of carried) if (carry.until <= now) carried.delete(id);
+  const next = Math.min(...[...carried.values()].map((carry) => carry.until));
+  useEffect(() => {
+    if (!Number.isFinite(next)) return;
+    const timer = setTimeout(() => tick((count) => count + 1), Math.max(next - performance.now(), 0) + 1);
+    return () => clearTimeout(timer);
+  });
+  if (carried.size === 0) return null;
+  return (
+    <Screen>
+      {[...carried].map(([id, carry]) => (
+        <Mirror
+          key={`carried:${id}:${carry.count}`}
+          window={id}
+          {...carry.to}
+          radius={look.radius}
+          border={{ width: carry.border, color: look.color.activeBorder }}
+          blur={config.blur}
+          opacity={carry.alpha}
+          initial={carry.from}
+          // It goes by fading off the real window under it, so the see-through window does not change in one frame.
+          exit={{ opacity: 0, transition: look.motion.fadeOut }}
+          transition={{ default: look.motion.window }}
+        />
+      ))}
+    </Screen>
+  );
+}
+
 /** Where the lines' handles go among a workspace's windows, whose ids are all above it. */
 const linesSlot = -1;
 
@@ -721,6 +863,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   const meta = useMeta();
   const look = useLook();
   const session = useSession();
+  notifyShader.current = session.notify;
   const { offset } = useCanvas();
   const { size, area, env, outputs, present, focused, bumped, keyRoom, windows: infos } = meta;
   const { rectOf, enteredRoom, worldOf, windowsOf, act, reveal } = meta;
@@ -784,14 +927,31 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   // workspace's terms: it starts there.
   const arrived = useRef(new Set<number>());
   const cameFrom = new Map<number, Rectangle>();
+  const followed = meta.activeRoom === room;
   for (const id of members) {
     const was = shownBoxes.get(id);
     if (!was || arrived.current.has(id)) continue;
     // Where the camera flies, it starts where it was in the world, and travels with the camera. Where the screen
     // changes in place (fade, none), it starts where it was on the screen, and eases from there into its tile.
+    // One coming back out of the dock starts at its icon, whatever the motion.
     const onScreen = shownInRoom.get(id);
-    if (workspaceMotion() !== "slide" && onScreen) cameFrom.set(id, onScreen);
-    else cameFrom.set(id, { ...was, x: was.x - origin.x, y: was.y - origin.y });
+    if (workspaceMotion() !== "slide" && onScreen && !fromDock.has(id)) {
+      cameFrom.set(id, onScreen);
+      // Followed here, it is what the eye is on: it is carried over both workspaces as the picture changes.
+      const to = boxes.get(id);
+      if (followed && to && !carried.has(id)) {
+        const framed = !floatsIn(world, id) && id !== fullscreen && config.border > 0;
+        const info = infos.get(id);
+        carried.set(id, {
+          from: framed ? inset(onScreen, config.border) : onScreen,
+          to: framed ? inset(to, config.border) : to,
+          border: id === fullscreen ? 0 : config.border,
+          alpha: info ? windowAlpha(info, meta.state.tags?.[id] ?? [], true) : 1,
+          until: performance.now() + Math.max(look.reduced ? 0 : carryTime, unsettledFor() + 40),
+          count: ++carryCount,
+        });
+      }
+    } else cameFrom.set(id, { ...was, x: was.x - origin.x, y: was.y - origin.y });
   }
   for (const [id, box] of boxes) {
     shownBoxes.set(id, { ...box, x: origin.x + box.x, y: origin.y + box.y });
@@ -805,7 +965,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   for (const id of lastMembers.current) {
     const box = lastBoxes.current.get(id);
     if (box && !members.includes(id) && meta.state.roomOf[id] === minimizedRoom && !ghosts.current.has(id)) {
-      ghosts.current.set(id, { box: dockBox(box, size), until: now + minimizeTime * 1000 });
+      ghosts.current.set(id, { box: dockBox(id, box), until: now + minimizeTime * 1000 });
     }
   }
   for (const [id, ghost] of ghosts.current) if (ghost.until <= now || members.includes(id)) ghosts.current.delete(id);
@@ -848,6 +1008,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
     const g = gesture.current;
     gesture.current = null;
     pointerHeld = false;
+    lifting = null;
     if (g && !cancel) for (const action of g.actions) act(room, action);
     if (g && !cancel && g.lines && g.base.kind === "niri") keptView.current = "held";
     setDrag(null);
@@ -1035,21 +1196,32 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
     // is let go of beside one of them.
     gesture.current = { base: saved, structure, actions: [] };
     pointerHeld = true;
+    lifting = () => {
+      setSettling(id);
+      end(true);
+    };
     const out = saved.kind === "hypr" && layoutOf(saved) === "dwindle" ? reduceWorld(saved, floatAction(id, box), env) : saved;
     setDrag({ kind: "lift", world: out, window: id, box, grab: grab.current, drop: null });
   }
 
   /** Where the tile ID would go, let go of with the pointer at (X, Y): beside the tile under it, on the half it is over. */
-  function dropAt(id: number, x: number, y: number): Drop | null {
+  function dropAt(id: number, x: number, y: number, previous: Drop | null = null): Drop | null {
     const base = gesture.current?.base;
     if (!base) return null;
     const tiles = new Map(windows.filter((other) => other !== id && !isFloating(other) && other !== fullscreen).map((other) => [other, boxes.get(other)!]));
-    const at = boxAt(tiles, x, y, id);
+    // The place it would go holds a little past where it changes: crossing a gap between two tiles, or wavering at
+    // the middle of one, does not make the hint flicker between places.
+    const near = (box: Rectangle, by: number) => x >= box.x - by && x <= box.x + box.width + by && y >= box.y - by && y <= box.y + box.height + by;
+    const held = previous && tiles.has(previous.at) && near(tiles.get(previous.at)!, dropHold) ? previous.at : null;
+    const over = boxAt(tiles, x, y, id);
+    const at = over ?? held;
     if (at === null) return null;
     const target = tiles.get(at)!;
     if (base.kind === "hypr" && layoutOf(base) === "dwindle") {
       // Hyprland's drop: side by side if the tile is wider than tall, else one above the other; the half decides which.
-      const first = target.width > target.height ? x < target.x + target.width / 2 : y < target.y + target.height / 2;
+      const across = target.width > target.height;
+      const past = across ? x - (target.x + target.width / 2) : y - (target.y + target.height / 2);
+      const first = previous?.at === at && Math.abs(past) < dropHold ? previous.first : past < 0;
       const next = reduceWorld(base, { kind: "hypr", action: { type: "insertBeside", window: id, at, first } }, env);
       const box = next.kind === "hypr" ? tile(next.state, area, present, focused).get(id) : undefined;
       return box ? { at, first, box } : null;
@@ -1060,7 +1232,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
 
   function dragging(id: number, { x, y, grabX, grabY }: StageDragEvent) {
     if (liftedTile !== id) return;
-    const drop = dropAt(id, x + (grabX ?? grab.current.x), y + (grabY ?? grab.current.y));
+    const drop = dropAt(id, x + (grabX ?? grab.current.x), y + (grabY ?? grab.current.y), drag?.kind === "lift" ? drag.drop : null);
     setDrag((was) => {
       if (was?.kind !== "lift" || was.window !== id) return was;
       const same = was.drop === drop || (was.drop && drop && was.drop.at === drop.at && was.drop.first === drop.first);
@@ -1073,12 +1245,14 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
     if (!floatsIn(saved, id) && id !== fullscreen && id !== maximized) {
       // A tile: let go of over another it goes beside it, or trades places; anywhere else, or put down with Escape, back.
       const g = gesture.current;
-      const target = g && moved(dragStart.current, { x, y }) ? dropAt(id, x + (grabX ?? grab.current.x), y + (grabY ?? grab.current.y)) : null;
+      const target = g && moved(dragStart.current, { x, y }) ? dropAt(id, x + (grabX ?? grab.current.x), y + (grabY ?? grab.current.y), drag?.kind === "lift" ? drag.drop : null) : null;
       gesture.current = null;
       pointerHeld = false;
+      lifting = null;
       setDrag(null);
-      if (!target) return;
+      // Put down anywhere, or back where it was, it settles into its place on the same spring.
       setSettling(id);
+      if (!target) return;
       if (g!.base.kind === "hypr" && layoutOf(g!.base) === "dwindle") hyprAct({ type: "insertBeside", window: id, at: target.at, first: target.first });
       else if (world.kind === "hypr") hyprAct({ type: "swap", first: id, second: target.at });
       else {
@@ -1182,8 +1356,9 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
                 nudge={null}
                 clientFullscreen={false}
                 alpha={0}
+                ownAlpha={false}
                 radius={null}
-                noBorder
+                noBorder={false}
                 scrollTouchpad={null}
                 followMouse={false}
                 minimizing
@@ -1226,6 +1401,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
               nudge={bumped?.window === id ? bump(bumped.direction, bumped.count) : null}
               clientFullscreen={world.kind === "hypr" && world.state.clientFullscreen.includes(id)}
               alpha={info ? windowAlpha(info, tags, id === focused) : 1}
+              ownAlpha={Boolean(info && isTerminal(info.appId)) && config.terminalOpacity < 1}
               radius={tags.includes("pop") ? 8 : (rule?.rounding ?? null)}
               noBorder={Boolean(rule?.noBorder)}
               scrollTouchpad={rule?.scrollTouchpad ?? null}
@@ -1253,7 +1429,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
         })}
       </Group>
       {/* Escape puts down what a drag holds: lines go back where they were, a window picked up to its place. */}
-      {drag && live && <Shortcut keys="Escape" onPress={() => end(true)} />}
+      {drag && live && <Shortcut keys="Escape" onPress={() => (drag.kind === "lift" ? putDownLift() : end(true))} />}
     </Group>
   );
 });
@@ -1272,7 +1448,7 @@ function overlaps(a: Rectangle, b: Rectangle): boolean {
  * the grid the camera passes over with no workspace on it shows the bare
  * wallpaper, so the way is never ground.
  */
-export function DeskRooms() {
+export const DeskRooms = memo(function DeskRooms() {
   const { rooms, room: canvasRoom, offset } = useCanvas();
   const { activeRoom, rectOf, size } = useMeta();
   const change = useChange();
@@ -1290,36 +1466,39 @@ export function DeskRooms() {
   const places = Array.from({ length: Math.ceil(Math.max(rooms.length, 1) / columns) * columns }, (_, index) => gridSpot(index, size));
   const empty = places.filter((spot) => !taken.has(`${spot.x}:${spot.y}`));
   return (
-    <Group x={offset.x} y={offset.y}>
-      {empty.map((spot) => (
-        <Group
-          key={`place:${spot.x}:${spot.y}`}
-          x={spot.x}
-          y={spot.y}
-          interactive={false}
-          opacity={!onCanvas && inSight({ ...spot, width: size.width, height: size.height }) ? 1 : 0}
-          transition={{ default: instant }}
-        >
-          <Wallpaper name={`place:${spot.x}:${spot.y}`} width={size.width} height={size.height} radius={0} />
-        </Group>
-      ))}
-      {ordered.map((room) => {
-        const leaving = going.get(room.id);
-        const rect = rectOf(room.id);
-        const over = leaving ? rectOf(leaving.over) : null;
-        const seen = room.id === shown || leaving !== undefined || inSight(rect);
-        return (
-          <Room
-            key={room.id}
-            room={room.id}
-            shown={!onCanvas && seen}
-            fading={fading}
-            live={!onCanvas && room.id === shown && room.id === activeRoom && !leaving}
-            going={leaving && over ? { ...leaving, dx: over.x - rect.x, dy: over.y - rect.y } : null}
-            held={change.held?.room === room.id ? change.held : null}
-          />
-        );
-      })}
-    </Group>
+    <>
+      <Group x={offset.x} y={offset.y}>
+        {empty.map((spot) => (
+          <Group
+            key={`place:${spot.x}:${spot.y}`}
+            x={spot.x}
+            y={spot.y}
+            interactive={false}
+            opacity={!onCanvas && inSight({ ...spot, width: size.width, height: size.height }) ? 1 : 0}
+            transition={{ default: instant }}
+          >
+            <Wallpaper name={`place:${spot.x}:${spot.y}`} width={size.width} height={size.height} radius={0} />
+          </Group>
+        ))}
+        {ordered.map((room) => {
+          const leaving = going.get(room.id);
+          const rect = rectOf(room.id);
+          const over = leaving ? rectOf(leaving.over) : null;
+          const seen = room.id === shown || leaving !== undefined || inSight(rect);
+          return (
+            <Room
+              key={room.id}
+              room={room.id}
+              shown={!onCanvas && seen}
+              fading={fading}
+              live={!onCanvas && room.id === shown && room.id === activeRoom && !leaving}
+              going={leaving && over ? { ...leaving, dx: over.x - rect.x, dy: over.y - rect.y } : null}
+              held={change.held?.room === room.id ? change.held : null}
+            />
+          );
+        })}
+      </Group>
+      <Carried />
+    </>
   );
-}
+});

@@ -47,6 +47,7 @@ import {
   tween,
   useCamera,
   useKeyboardGrab,
+  type Motion,
   type Rectangle,
   type Shading,
   type StageKeyEvent,
@@ -58,11 +59,12 @@ import { useMeta } from "../meta/MetaProvider.js";
 import { shownBoxes } from "./Grouping.js";
 import { encodeShot } from "./system/pngencode.js";
 import { nightTint, useSession, type CaptureMode, type SessionValue } from "./session.js";
-import { alpha, useLook, type Look } from "./style.js";
+import { alpha, iconSize, useLook, type Look } from "./style.js";
 import { advance } from "./system/glyphs.js";
 import { call } from "./system/exec.js";
 import { SoundUnavailable, startRecording, type AudioSource, type Recording } from "./system/recorder.js";
-import { Button, Card, Icon, Keycap, Label, type GlyphName } from "./ui.js";
+import { dockMetrics } from "./DesktopDock.js";
+import { Button, Card, Icon, innerRadius, Keycap, Label, type GlyphName } from "./ui.js";
 
 /** Where pictures are saved: Omarchy's place for them, and its name for it. */
 const screenshotDirectory = process.env.OMARCHY_SCREENSHOT_DIR ?? process.env.XDG_PICTURES_DIR ?? join(homedir(), "Pictures");
@@ -494,6 +496,8 @@ const loupeCells = 19;
  * a third of its color and is shaded with `shade`; the hole is left as it is,
  * edged with a line in `line` and held at its corners by brackets twice as
  * thick. `held` is how much of that edge shows: none before there is a hole.
+ * An area's edge is a pixel just outside it; a window's (`band` its border's
+ * width) lies on the window's own border, inside the hole, in its place.
  *
  * Two hairlines cross the screen at `aim`, the pointer, by as much as `cross`
  * says. The loupe is a square at `loupe`, shown by as much as `lens` says: the
@@ -501,7 +505,7 @@ const loupeCells = 19;
  * the one under the aim outlined.
  */
 const viewfinder = paintShader({
-  uniforms: { hole: 4, shade: 4, line: 4, held: 1, aim: 2, cross: 1, loupe: 2, cell: 1, lens: 1, show: 1 },
+  uniforms: { hole: 4, shade: 4, line: 4, held: 1, band: 1, aim: 2, cross: 1, loupe: 2, cell: 1, lens: 1, show: 1 },
   reads: { backdrop: true },
   gate: { uniform: "show" },
   source: `
@@ -522,9 +526,12 @@ vec4 paint(vec2 position) {
   float hair = clamp(1.0 - min(off.x, off.y) / pixel, 0.0, 1.0) * cross * 0.34;
   color = mix(color, line.rgb, hair * line.a);
 
-  /* The hole's edge, just outside it, and the brackets: the stretches of it within 12 of a corner, thicker. */
-  float reach = mix(1.0, 2.0, step(max(inside.x, inside.y), 12.0));
-  float edge = outside * clamp((reach - out_by) / pixel + 0.5, 0.0, 1.0) * held * line.a;
+  /* The hole's edge and the brackets, the stretches of it within 12 of a corner, twice as thick: just outside an
+     area; over a window's border, inside it. */
+  float corner = step(max(inside.x, inside.y), 12.0 + band);
+  float outer = outside * clamp((mix(1.0, 2.0, corner) - out_by) / pixel + 0.5, 0.0, 1.0);
+  float inner = (1.0 - outside) * clamp((band * mix(1.0, 2.0, corner) + out_by) / pixel + 0.5, 0.0, 1.0);
+  float edge = mix(outer, inner, step(0.5, band)) * held * line.a;
   color = mix(color, line.rgb, edge);
 
   /* The loupe. */
@@ -557,6 +564,11 @@ vec4 paint(vec2 position) {
 }
 `,
 });
+
+/** MOTION, starting DELAY seconds later. */
+function later(motion: Motion, delay: number): Motion {
+  return delay <= 0 || motion.type === "instant" ? motion : { ...motion, delay: (motion.delay ?? 0) + delay };
+}
 
 /** A press that moves less than this is a press, not a drag. */
 const dragSlop = 6;
@@ -636,16 +648,19 @@ function Chooser({ mode }: { mode: Mode }) {
     set({ taken: null });
   }, []);
 
+  const zoom = camera?.zoom ?? 1;
+  // A window's border is part of its picture; the viewfinder's edge lies on it.
+  const border = Math.round(config.border * zoom);
   const toScreen = (box: Rectangle): Rectangle => {
-    const zoom = camera?.zoom ?? 1;
     const [cx, cy] = [camera?.x ?? screen.width / 2, camera?.y ?? screen.height / 2];
-    // A window's border is part of its picture.
-    const edge = config.border * zoom;
+    // On whole pixels, as the window is drawn: its edges are where the hole's are.
+    const x = Math.round((box.x - cx) * zoom + screen.width / 2) - border;
+    const y = Math.round((box.y - cy) * zoom + screen.height / 2) - border;
     return {
-      x: (box.x - cx) * zoom + screen.width / 2 - edge,
-      y: (box.y - cy) * zoom + screen.height / 2 - edge,
-      width: box.width * zoom + 2 * edge,
-      height: box.height * zoom + 2 * edge,
+      x,
+      y,
+      width: Math.round((box.x + box.width - cx) * zoom + screen.width / 2) + border - x,
+      height: Math.round((box.y + box.height - cy) * zoom + screen.height / 2) + border - y,
     };
   };
 
@@ -664,13 +679,12 @@ function Chooser({ mode }: { mode: Mode }) {
     else if (mode === "recording" && event.key.toLowerCase() === "a" && !event.repeat) setRecordingAudio(nextAudio());
   });
 
-  const areaTo = (event: StagePointerEvent): Rectangle | null =>
-    start && {
-      x: Math.min(start.x, event.screenX),
-      y: Math.min(start.y, event.screenY),
-      width: Math.abs(event.screenX - start.x),
-      height: Math.abs(event.screenY - start.y),
-    };
+  // On whole pixels from the first, so its edges are crisp while it is dragged and it is what is taken.
+  const areaTo = (event: StagePointerEvent): Rectangle | null => {
+    if (!start) return null;
+    const [x0, y0, x1, y1] = [start.x, start.y, event.screenX, event.screenY].map(Math.round) as [number, number, number, number];
+    return { x: Math.min(x0, x1), y: Math.min(y0, y1), width: Math.abs(x1 - x0), height: Math.abs(y1 - y0) };
+  };
 
   function point(event: StagePointerEvent) {
     const area = areaTo(event);
@@ -680,9 +694,11 @@ function Chooser({ mode }: { mode: Mode }) {
     else if (!start) setHovered(windowAt(event.screenX, event.screenY, showing, toScreen, screen));
   }
 
-  const margin = 2 * look.px(config.gapsOut);
+  const margin = look.size.edgeMargin;
   const toolbarHeight = look.size.control + 2 * look.space.lg + 2;
-  const toolbarTop = screen.height - toolbarHeight - 3 * look.px(config.gapsOut);
+  // The edge margin from the screen's bottom, or from the dock's top where the dock is out.
+  const dock = session.dock.visibility === "always" || (session.dock.visibility === "first-app" && showing.length === 0);
+  const toolbarTop = screen.height - toolbarHeight - margin - (dock && !look.touch ? dockMetrics(look).cell : 0);
 
   // The loupe: beside the pointer, below and to its right, or on the other side where the screen or the toolbar ends.
   const cell = look.px(6);
@@ -701,9 +717,11 @@ function Chooser({ mode }: { mode: Mode }) {
       shader: viewfinder,
       uniforms: {
         hole: hole ? [hole.x, hole.y, hole.width, hole.height] : [screen.width / 2, screen.height / 2, 0, 0],
-        shade: alpha(look.palette.mode === "dark" ? "#000000" : look.color.background, 0.46),
+        shade: look.color.scrim,
         line: ink,
         held: hole ? 1 : 0,
+        // A window's edge lies on its border; an area's, outside it.
+        band: hole && !dragged ? border : 0,
         aim: aim ? [aim.x, aim.y] : [0, 0],
         // The hairlines aim; once an area is being dragged its own edge does.
         cross: aim && !dragged ? 1 : 0,
@@ -715,15 +733,27 @@ function Chooser({ mode }: { mode: Mode }) {
       // Dragged, the hole keeps to the pointer; from window to window it travels. What follows the pointer keeps to it.
       transition: { default: look.motion.quick, hole: dragged ? instant : look.motion.layout, aim: instant, loupe: instant },
     }),
-    [hole, aim, dragged !== null, look, ink, cell, loupe?.x, loupe?.y, screen.width, screen.height],
+    [hole, aim, dragged !== null, look, ink, cell, loupe?.x, loupe?.y, screen.width, screen.height, border],
   );
 
   // The viewfinder comes and goes by how much of itself it shows over the screen.
   const unseen = { shaders: { viewfinder: { show: 0 } } };
   const lowered = { opacity: 0, transform: translate(0, look.px(10)) };
   const size = hole && `${Math.round(hole.width)} × ${Math.round(hole.height)}`;
+  // The size's tag: outside the hole, clear of its edge and brackets, over its top left corner; under its bottom left
+  // where the bar is in the way; inside its top left where neither has room (an area the screen's height). Kept on the
+  // screen at the edge margin, however small the hole or near the screen's side.
   const tagHeight = look.px(20);
-  const above = hole !== null && hole.y - tagHeight - look.space.md >= look.barHeight;
+  const tagWidth = size ? Math.ceil(size.length * look.type.small * advance) + 2 * look.space.md + 2 : 0;
+  // Clear of the edge: an area's lies outside it, its brackets two pixels; a window's inside, its brackets twice its border.
+  const clearance = look.space.md + (hole && !dragged ? 0 : 2);
+  const within = 2 * border + look.space.md;
+  const outside = hole && (hole.y - clearance - tagHeight >= look.barHeight + margin ? "above" : hole.y + hole.height + clearance + tagHeight <= toolbarTop - margin ? "below" : null);
+  const tag = hole && {
+    // Square with the edge's outer side: an area's brackets stand two pixels out of it.
+    x: Math.max(margin, Math.min(outside ? hole.x - (dragged ? 2 : 0) : hole.x + within, screen.width - margin - tagWidth)),
+    y: outside === "above" ? hole.y - clearance - tagHeight : outside === "below" ? hole.y + hole.height + clearance : Math.max(hole.y, look.barHeight) + within,
+  };
 
   return (
     <>
@@ -751,13 +781,14 @@ function Chooser({ mode }: { mode: Mode }) {
         onPointerLeave={() => !start && setAim(null)}
       />
       {/* The hole's size: over its top left corner, or in it where the bar is in the way. */}
-      {hole && size && (
+      {tag && size && (
         <Box
-          x={Math.max(0, above ? hole.x : hole.x + look.space.md)}
-          y={above ? hole.y - tagHeight - look.space.md : hole.y + look.space.md}
+          x={tag.x}
+          y={tag.y}
+          width={tagWidth}
           height={tagHeight}
           paddingX={look.space.md}
-          radius={look.radius}
+          radius={innerRadius(look)}
           fill={alpha(look.color.background, 0.92)}
           border={{ width: 1, color: alpha(ink, 0.6) }}
           alignItems="center"
@@ -781,8 +812,8 @@ function Chooser({ mode }: { mode: Mode }) {
         justifyContent="center"
         interactive={false}
         initial={lowered}
-        exit={taking ? undefined : lowered}
-        transition={{ default: look.motion.popup }}
+        exit={taking ? undefined : { ...lowered, transition: look.motion.popupOut }}
+        transition={{ default: look.motion.popupIn }}
       >
         <Card
           variant="menu"
@@ -838,7 +869,7 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
   const session = useSession();
   const look = useLook();
   const { from } = taken;
-  const margin = 2 * look.px(config.gapsOut);
+  const margin = look.size.edgeMargin;
   const pad = look.px(6);
   const caption = look.px(28);
   const line = look.px(2);
@@ -867,16 +898,18 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
 
   // It stays where it was taken for the blink of the shutter, then goes; once it has landed it leaves with the card.
   const picture = taken.kind === "picture";
+  // The shutter's light: the lightest of the theme's own.
+  const shutter = look.palette.mode === "dark" ? look.color.bright : look.color.background;
   const flight = useMemo(() => tween(0.44, [0.33, 1, 0.68, 1], { delay: picture ? 0.05 : 0 }), [picture]);
   const [landed, setLanded] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setLanded(true), 700);
     return () => clearTimeout(timer);
   }, []);
-  const arrive = useMemo(() => tween(0.2, "ease-out", { delay: 0.24 }), []);
+  const arrive = useMemo(() => later(look.motion.popupIn, 0.24), [look]);
   const away = translate(look.px(24), 0);
   const playMark = look.px(28);
-  const settled = useMemo(() => tween(0.2, "ease-out", { delay: 0.46 }), []);
+  const settled = useMemo(() => later(look.motion.popupIn, 0.46), [look]);
   // The picture and the hairline around it, which keeps its weight as the picture changes size.
   const inFlight = {
     x: thumbX,
@@ -886,8 +919,8 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
     interactive: false,
     opacity: hidden ? 0 : 1,
     initial: { x: from.x, y: from.y, width: from.width, height: from.height, opacity: picture ? 1 : 0 },
-    exit: { opacity: 0, transform: away },
-    transition: { default: landed ? look.motion.popup : flight, opacity: hidden ? instant : look.motion.popup, border: look.motion.theme },
+    exit: { opacity: 0, transform: away, transition: look.motion.popupOut },
+    transition: { default: landed ? look.motion.popupIn : flight, opacity: hidden ? instant : look.motion.popupIn, border: look.motion.theme },
   };
 
   return (
@@ -902,8 +935,8 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
         onPointerLeave={() => setHovered(false)}
         opacity={hidden ? 0 : 1}
         initial={{ opacity: 0 }}
-        exit={{ opacity: 0, transform: away }}
-        transition={{ default: look.motion.layout, opacity: hidden ? instant : landed ? look.motion.popup : arrive, transform: look.motion.popup, fill: look.motion.theme, border: look.motion.theme }}
+        exit={{ opacity: 0, transform: away, transition: look.motion.popupOut }}
+        transition={{ default: look.motion.layout, opacity: hidden ? instant : landed ? look.motion.popupIn : arrive, transform: look.motion.popupIn, fill: look.motion.theme, border: look.motion.theme }}
       >
         <Pressable
           onPress={() => {
@@ -914,7 +947,7 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
         >
           <Rect marginLeft={pad} marginTop={pad} width={well.width} height={well.height} radius={Math.round(look.radius * 0.6)} fill={look.color.sunken} interactive={false} />
           <Box height={caption} flexDirection="row" alignItems="center" gap={look.space.md} paddingX={inset} interactive={false}>
-            <Icon icon={taken.kind === "picture" ? "check" : "circle"} size={12} tone={taken.kind === "picture" ? "green" : "red"} flexShrink={0} />
+            <Icon icon={taken.kind === "picture" ? "check" : "circle"} size={iconSize.small} tone={taken.kind === "picture" ? "green" : "red"} flexShrink={0} />
             <Label tone="bright" weight={600} flexShrink={1}>
               {said}
             </Label>
@@ -993,14 +1026,14 @@ function TakenCard({ taken, hidden }: { taken: Taken; hidden: boolean }) {
           interactive={false}
           opacity={hidden ? 0 : 1}
           initial={{ opacity: 0 }}
-          exit={{ opacity: 0, transform: away }}
-          transition={{ default: look.motion.popup, opacity: hidden ? instant : landed ? look.motion.popup : settled }}
+          exit={{ opacity: 0, transform: away, transition: look.motion.popupOut }}
+          transition={{ default: look.motion.popupIn, opacity: hidden ? instant : landed ? look.motion.popupIn : settled }}
         >
-          <Icon icon="play" size={12} tone="bright" />
+          <Icon icon="play" size={iconSize.small} tone="bright" />
         </Box>
       )}
       {/* The shutter: the place a picture was taken from lights up for a moment. A recording has none. */}
-      {picture && <Rect {...from} fill="#ffffff" opacity={0} initial={{ opacity: 0.6 }} transition={{ opacity: tween(0.16, "ease-out") }} interactive={false} />}
+      {picture && <Rect {...from} fill={shutter} opacity={0} initial={{ opacity: 0.6 }} transition={{ opacity: look.motion.dim }} interactive={false} />}
     </>
   );
 }
@@ -1018,7 +1051,7 @@ function RecordingEdge({ area }: { area: Rectangle }) {
   return (
     <>
       {sides.map((side, index) => (
-        <Rect key={index} {...side} fill={look.color.red} interactive={false} initial={{ opacity: 0 }} exit={{ opacity: 0 }} transition={{ opacity: look.motion.popup }} />
+        <Rect key={index} {...side} fill={look.color.urgent} interactive={false} initial={{ opacity: 0 }} exit={{ opacity: 0, transition: look.motion.popupOut }} transition={{ opacity: look.motion.popupIn, fill: look.motion.theme }} />
       ))}
     </>
   );
@@ -1063,8 +1096,8 @@ function Chip({ startedAt }: { startedAt: number }) {
         border: { width: 1, color: hovered ? look.color.red : alpha(look.color.red, 0.8) },
         // It comes down out of the bar's top edge, and goes back up into it.
         initial: { opacity: 0, transform: translate(0, -look.px(8)) },
-        exit: { opacity: 0, transform: translate(0, -look.px(8)) },
-        transition: { default: look.motion.quick, opacity: look.motion.popup, transform: look.motion.popup },
+        exit: { opacity: 0, transform: translate(0, -look.px(8)), transition: look.motion.popupOut },
+        transition: { default: look.motion.control, opacity: look.motion.popupIn, transform: look.motion.popupIn },
       })}
     >
       {({ hovered }) => (

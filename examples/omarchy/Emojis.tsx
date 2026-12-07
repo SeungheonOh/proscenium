@@ -19,8 +19,9 @@ import { Box, Group, instant, Rect, Text, useClipboard, useFocusedWindow, type S
 import { pasteInto } from "./Clipboard.js";
 import { omarchyPath } from "./launcher/omarchy.js";
 import { EmptyState, Field, metrics, Overlay, OverlayLayer, overlayMotion, Presence, useFixedFrame } from "./launcher/Overlay.js";
-import { useSession } from "./session.js";
+import { useSession, useSurfaceIs } from "./session.js";
 import { useLook } from "./style.js";
+import { rowFill } from "./ui.js";
 
 interface Emoji {
   /** The emoji. */
@@ -44,10 +45,10 @@ const emojis: readonly Emoji[] = (() => {
 const most = 1000;
 
 export function Emojis() {
-  const { surface } = useSession();
+  const open = useSurfaceIs((surface) => surface?.kind === "emoji");
   return (
     <OverlayLayer>
-      <Presence open={surface?.kind === "emoji"}>
+      <Presence open={open}>
         <EmojiCard key="emoji" />
       </Presence>
     </OverlayLayer>
@@ -59,7 +60,8 @@ function EmojiCard() {
   const look = useLook();
   const m = metrics(look);
   const { copy } = useClipboard();
-  const frame = useFixedFrame(400, 500);
+  // Eight columns and nine rows of 44-pixel cells inside the card's padding and search line: whole rows, none cut at the foot.
+  const frame = useFixedFrame(8 * 44 + 2 * 18, 9 * 44 + 2 * 18 + 34 + 6);
   // The window the keyboard was in as the card came: what the emoji goes into.
   const focusedNow = useFocusedWindow();
   const target = useRef(focusedNow);
@@ -151,7 +153,7 @@ function EmojiCard() {
           onPick={pick}
           cell={cell}
           columns={columns}
-          width={inner}
+          width={columns * cell}
           height={height}
           resetKey={query}
         />
@@ -204,7 +206,7 @@ function Grid({ found, selected, onSelect, onPick, cell, columns, width, height,
   };
 
   return (
-    <Box width={width} height={height} flexShrink={0} clip>
+    <Box width={width} height={height} flexShrink={0} alignSelf="center" clip>
       <Group position="absolute" x={0} y={-s} transition={leap ? instant : { default: overlayMotion.scroll }}>
         {selected >= 0 && (
           <Rect
@@ -213,7 +215,7 @@ function Grid({ found, selected, onSelect, onPick, cell, columns, width, height,
             width={cell}
             height={cell}
             radius={look.radius}
-            fill={look.color.fillHover}
+            fill={rowFill(look, { selected: true })}
             transition={{ default: leap ? instant : overlayMotion.glide, fill: look.motion.theme }}
           />
         )}

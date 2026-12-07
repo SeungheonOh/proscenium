@@ -59,7 +59,7 @@ export function ListRow({ icon, iconFont, image, label, detail, selected, submen
   const ink = useInkMotion();
   const m = metrics(look);
   const { color } = look;
-  const tone = selected ? color.accent : color.text;
+  const tone = selected ? color.current : color.text;
   const size = look.type.iconLarge;
   const hasIcon = icon !== undefined || image !== undefined;
   return (
@@ -101,8 +101,7 @@ export function ListRow({ icon, iconFont, image, label, detail, selected, submen
           <Text
             font={look.font}
             size={look.type.small}
-            color={color.text}
-            opacity={0.52}
+            color={color.dim}
             maxLines={1}
             marginLeft={hasIcon ? m.iconSlot + m.labelGap : 0}
             transition={{ color: look.motion.theme }}
@@ -112,7 +111,7 @@ export function ListRow({ icon, iconFont, image, label, detail, selected, submen
         )}
       </Box>
       {trailing !== undefined ? (
-        <Text font={look.font} size={look.type.small} color={color.text} opacity={0.52} maxLines={1} flexShrink={0} marginLeft={m.labelGap}>
+        <Text font={look.font} size={look.type.small} color={color.dim} maxLines={1} flexShrink={0} marginLeft={m.labelGap}>
           {trailing}
         </Text>
       ) : (

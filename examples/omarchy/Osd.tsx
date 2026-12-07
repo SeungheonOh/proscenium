@@ -5,24 +5,26 @@
  * glyph and a few words (the microphone muted, the track a media key went
  * to, notifications silenced). One card for all of
  * them: a key pressed again keeps it up and moves its bar, and what comes
- * next takes the card over where it stands, its width gliding to the new
- * content. It is only seen: it takes no pointer and no keys, and goes 1.2 s
- * after the last change.
+ * next takes the card over where it stands, its content crossfading and its
+ * width gliding to the new content's. The volume muted says so: its glyph,
+ * its bar drained to a trace of where it was, and "Muted" for the number. It
+ * is only seen: it takes no pointer and no keys, and goes 1.2 s after the
+ * last change; a key pressed as it goes brings it back from where it is.
  *
  * OsdKeys binds the keys of default/hypr/bindings/media.lua; system/levels.ts
  * does what they do. OMARCHY_OSD_FIXTURE=1 shows it without hardware.
  */
 
-import { useEffect, useRef, useSyncExternalStore } from "react";
-import { Box, Rect, Screen, Shortcut, Text, scale, tween, useOutputs } from "proscenium";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Box, Rect, Screen, Shortcut, Text, instant, scale, useOutputs, type Motion } from "proscenium";
 import type { Level } from "../components/LevelIndicator.js";
 import { useBrightness } from "../lib/system/brightness.js";
 import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
 import { useVolume } from "../lib/system/sound.js";
 import { useSession } from "./session.js";
-import { alpha, useLook } from "./style.js";
+import { alpha, faint, useLook, type Look } from "./style.js";
 import { stepBrightness, stepKeyboard, stepVolume, toggleMicrophone, type LevelReading } from "./system/levels.js";
-import { inkShift, inkTop, inkWidth, placed } from "./system/glyphs.js";
+import { advance, inkShift, inkTop, inkWidth, placed } from "./system/glyphs.js";
 import { Card } from "./ui.js";
 
 /** Omarchy's OSD glyphs (OsdModel.js iconFor). */
@@ -45,18 +47,23 @@ const levelMarks = [marks.volume, marks.volumeMuted, marks.brightness, marks.key
 
 /** What the OSD says: a level with its bar, or a glyph and words. KIND names what it is about, for the morph. */
 export type Shown =
-  | { kind: string; mark: string; percent: number }
+  | { kind: string; mark: string; percent: number; muted?: boolean }
   | { kind: string; mark: string; message: string; media?: boolean };
+
+/**
+ * What comes in where something else was, as the card changes what it says: it waits until what was there is gone,
+ * so the two are never read over each other.
+ */
+function swapIn(look: Look): Motion {
+  const out = look.motion.contentOut;
+  const gone = out.type === "tween" || out.type === "curve" ? out.duration : 0;
+  const fade = look.motion.contentFade;
+  return gone > 0 && fade.type !== "instant" ? { ...fade, delay: (fade.delay ?? 0) + gone } : fade;
+}
 
 /** How long what was said stays after the last change (Osd.qml duration). */
 const showMilliseconds = 1200;
 
-/** Omarchy's ease-out, for the card coming up; it goes quicker than it came. */
-const easeOutQuint: [number, number, number, number] = [0.23, 1, 0.32, 1];
-const appear = tween(0.15, easeOutQuint);
-const vanish = tween(0.12, easeOutQuint);
-/** The bar's fill (Osd.qml: 140 ms OutCubic). */
-const fill = tween(0.14, [0.33, 1, 0.68, 1]);
 
 interface Flash {
   shown: Shown | null;
@@ -104,8 +111,9 @@ function subscribe(listener: () => void): () => void {
 /** A level as shown: the volume's glyph is the muted one when muted or at 0 (MediaModel.js volumeOsdIcon). */
 function showLevel(kind: "volume" | "brightness" | "keyboard", reading: LevelReading | null): void {
   if (!reading) return;
-  const mark = kind === "volume" ? (reading.muted || reading.percent === 0 ? marks.volumeMuted : marks.volume) : marks[kind];
-  show({ kind, mark, percent: reading.percent });
+  const muted = kind === "volume" && !!reading.muted;
+  const mark = kind === "volume" ? (muted || reading.percent === 0 ? marks.volumeMuted : marks.volume) : marks[kind];
+  show({ kind, mark, percent: reading.percent, muted });
 }
 
 /** The card's measures, Omarchy's (Osd.qml): 16 around and between, a bar of 142 by 6, 67 above the screen's bottom. */
@@ -122,8 +130,8 @@ function useMeasures() {
     levelSlot: Math.ceil(Math.max(...levelMarks.map(inkWidth)) * iconSize),
     barWidth: look.px(142),
     barHeight: Math.max(look.px(6), look.space.sm),
-    // As wide as "100%", so the digits do not move the card between 9% and 100%.
-    valueSlot: Math.ceil(4 * look.type.title * 0.6) + 1,
+    // As wide as "Muted", the longest it says, so the card does not move between 9%, 100% and muted.
+    valueSlot: Math.ceil(5 * look.type.title * advance) + 1,
     textSize: look.type.title,
   };
 }
@@ -135,63 +143,78 @@ function useLive(): Shown | null {
   const brightness = useBrightness();
   if (liveLevel === "volume" && volume) {
     const percent = Math.round(Math.min(volume.volume, 1) * 100);
-    return { kind: "volume", mark: volume.muted || percent === 0 ? marks.volumeMuted : marks.volume, percent };
+    return { kind: "volume", mark: volume.muted || percent === 0 ? marks.volumeMuted : marks.volume, percent, muted: volume.muted };
   }
   if (liveLevel === "brightness" && brightness) return { kind: "brightness", mark: marks.brightness, percent: brightness.percent };
   return null;
 }
 
-/** A large glyph in a column SLOT wide: its cell is wider than its ink, and its margins take the rest back. */
+/**
+ * A large glyph in a column SLOT wide: its cell is wider than its ink, and its margins take the rest back. A new glyph
+ * (the volume muted, a level of another kind) crossfades with the one before it in the same place.
+ */
 function Mark({ mark, slot, m }: { mark: string; slot: number; m: Measures }) {
   const look = useLook();
   const outputScale = useOutputs()[0]?.scale ?? 1;
   const cell = Math.round(m.iconSize * 1.25);
   const trim = (cell - slot) / 2;
   const shift = Math.round(inkShift(mark) * m.iconSize * outputScale) / outputScale;
+  const { marginTop, transform } = placed(inkTop(m.iconSize, m.iconSize, outputScale), shift);
   return (
-    <Text
-      font={look.font}
-      size={m.iconSize}
-      width={cell}
-      align="center"
-      color={look.color.text}
-      maxLines={1}
-      flexShrink={0}
-      marginLeft={-Math.floor(trim)}
-      marginRight={-Math.ceil(trim)}
-      {...placed(inkTop(m.iconSize, m.iconSize, outputScale), shift)}
-      transition={{ color: look.motion.theme }}
-    >
-      {mark}
-    </Text>
+    <Box width={slot} height={m.iconSize} flexShrink={0}>
+      <Text
+        key={mark}
+        position="absolute"
+        x={-Math.floor(trim)}
+        y={marginTop}
+        font={look.font}
+        size={m.iconSize}
+        width={cell}
+        align="center"
+        color={look.color.text}
+        maxLines={1}
+        transform={transform}
+        initial={{ opacity: 0 }}
+        exit={{ opacity: 0, transition: look.motion.contentOut }}
+        transition={{ opacity: swapIn(look), color: look.motion.theme }}
+      >
+        {mark}
+      </Text>
+    </Box>
   );
 }
 
-/** What the card holds, and how wide that is. */
-function contentOf(shown: Shown, m: Measures) {
+/** What the card holds, and how wide that is: WORDS, a message's width as it is set, where it has been measured. */
+function contentOf(shown: Shown, m: Measures, words: number | undefined) {
   if ("percent" in shown) return { width: m.levelSlot + m.gap + m.barWidth + m.gap + m.valueSlot, slot: m.levelSlot };
   const slot = Math.ceil(inkWidth(shown.mark) * m.iconSize);
   const most = shown.media ? 325 : 190;
-  const words = Math.min(Math.ceil(shown.message.length * m.textSize * 0.6) + 1, most);
-  return { width: slot + (shown.message ? m.messageGap + words : 0), slot, words };
+  const width = Math.min(words ?? Math.ceil(shown.message.length * m.textSize * advance) + 1, most);
+  return { width: slot + (shown.message ? m.messageGap + width : 0), slot, words: width };
 }
 
-function OsdCard({ shown }: { shown: Shown }) {
+function OsdCard({ shown, up }: { shown: Shown; up: boolean }) {
   const look = useLook();
   const { color } = look;
   const { output } = useSession();
   const m = useMeasures();
   const outputScale = useOutputs()[0]?.scale ?? 1;
-  // What the card arrives with arrives with it; what takes the card over later comes up in its place.
-  const arrived = useRef(false);
-  useEffect(() => {
-    arrived.current = true;
-  }, []);
+  // A message's words as they are set, so the card is as wide as they are and no wider: the same room on each side.
+  const [measured, setMeasured] = useState<{ message: string; width: number } | null>(null);
+  const message = "message" in shown ? shown.message : "";
+  const words = measured && measured.message === message ? Math.ceil(measured.width) : undefined;
+  // Up a moment ago: what changes now changes in place. Coming up, it takes the new content's size at once.
+  const wasUp = useRef(false);
+  const glide = wasUp.current && up;
+  wasUp.current = up;
 
-  const content = contentOf(shown, m);
+  const content = contentOf(shown, m, words);
   const width = 2 * m.edge + 2 * m.pad + content.width;
   const height = 2 * m.edge + 2 * m.pad + m.iconSize;
   const textTop = Math.floor(inkTop(m.iconSize, m.textSize, outputScale));
+  const level = "percent" in shown;
+  const muted = level && !!shown.muted;
+  const pop = up ? look.motion.popupIn : look.motion.popupOut;
   return (
     <Card
       variant="popup"
@@ -201,25 +224,42 @@ function OsdCard({ shown }: { shown: Shown }) {
       width={width}
       height={height}
       padding={0}
-      fill={alpha(color.background, 0.97)}
+      // What it said a moment ago goes inside its edge as the card narrows to what it says now.
+      clip
       originY={1}
       initial={{ opacity: 0, transform: [scale(0.97)] }}
-      exit={{ opacity: 0, transform: [scale(0.97)] }}
-      transform={[scale(1)]}
+      opacity={up ? 1 : 0}
+      transform={[scale(up ? 1 : 0.97)]}
       transition={{
-        opacity: arrived.current ? vanish : appear,
-        transform: arrived.current ? vanish : appear,
+        opacity: pop,
+        transform: pop,
         // A new kind of content: the card's edges glide to its width.
-        x: appear,
-        width: appear,
+        x: glide ? look.motion.resize : instant,
+        width: glide ? look.motion.resize : instant,
         fill: look.motion.theme,
         border: look.motion.theme,
       }}
     >
-      {/* Words go at once and the next come up from faint in their place: never both, never empty. A level
-          taking over from a level keeps its bar, which glides to the new value as the glyph changes. */}
+      {message && (
+        <Text
+          position="absolute"
+          x={0}
+          y={0}
+          font={look.font}
+          size={m.textSize}
+          weight={700}
+          maxLines={1}
+          opacity={0}
+          interactive={false}
+          onLayout={(box) => (measured?.message !== message || measured.width !== box.width) && setMeasured({ message, width: box.width })}
+        >
+          {message}
+        </Text>
+      )}
+      {/* What it says crossfades with what it said: a level taking over from a level keeps its bar, which glides to the
+          new value as the glyph changes. */}
       <Box
-        key={"percent" in shown ? "level" : shown.kind}
+        key={level ? "level" : shown.kind}
         position="absolute"
         x={0}
         y={0}
@@ -229,38 +269,47 @@ function OsdCard({ shown }: { shown: Shown }) {
         flexDirection="row"
         alignItems="flex-start"
         justifyContent="center"
-        gap={"percent" in shown ? m.gap : m.messageGap}
-        initial={arrived.current ? { opacity: 0.3 } : undefined}
-        transition={{ opacity: look.motion.quick }}
+        gap={level ? m.gap : m.messageGap}
+        initial={glide ? { opacity: 0 } : undefined}
+        exit={{ opacity: 0, transition: look.motion.contentOut }}
+        transition={{ opacity: swapIn(look) }}
       >
         <Mark mark={shown.mark} slot={content.slot} m={m} />
         {"percent" in shown ? (
           <>
             <Box width={m.barWidth} height={m.barHeight} marginTop={Math.round((m.iconSize - m.barHeight) / 2)} flexShrink={0}>
-              <Rect position="absolute" x={0} y={0} width={m.barWidth} height={m.barHeight} fill={alpha(color.text, 0.45)} transition={{ fill: look.motion.theme }} />
+              <Rect position="absolute" x={0} y={0} width={m.barWidth} height={m.barHeight} fill={color.fillSelected} transition={{ fill: look.motion.theme }} />
+              {/* Muted, the level drains to a trace of where it was: what unmuting brings back. */}
               <Rect
                 position="absolute"
                 x={0}
                 y={0}
                 width={Math.round((m.barWidth * Math.max(0, Math.min(100, shown.percent))) / 100)}
                 height={m.barHeight}
-                fill={color.accent}
-                transition={{ width: fill, fill: look.motion.theme }}
+                fill={muted ? alpha(color.value, 0.3) : color.value}
+                transition={{ width: look.motion.slider, fill: look.motion.slider }}
               />
             </Box>
-            <Text
-              font={look.font}
-              size={m.textSize}
-              weight={700}
-              color={color.text}
-              width={m.valueSlot}
-              align="end"
-              maxLines={1}
-              marginTop={textTop}
-              transition={{ color: look.motion.theme }}
-            >
-              {`${Math.round(shown.percent)}%`}
-            </Text>
+            <Box width={m.valueSlot} height={m.iconSize} flexShrink={0}>
+              <Text
+                key={muted ? "muted" : "percent"}
+                position="absolute"
+                x={0}
+                y={textTop}
+                width={m.valueSlot}
+                font={look.font}
+                size={m.textSize}
+                weight={700}
+                color={muted ? faint(look, 1.4) : color.text}
+                align="end"
+                maxLines={1}
+                initial={glide ? { opacity: 0 } : undefined}
+                exit={{ opacity: 0, transition: look.motion.contentOut }}
+                transition={{ opacity: swapIn(look), color: look.motion.theme }}
+              >
+                {muted ? "Muted" : `${Math.round(shown.percent)}%`}
+              </Text>
+            </Box>
           </>
         ) : (
           shown.message && (
@@ -274,12 +323,17 @@ function OsdCard({ shown }: { shown: Shown }) {
   );
 }
 
-/** The OSD itself: what was flashed, while it is. */
+/**
+ * The OSD itself: what was flashed, while it is. The card stays once it has been up, unseen between, so a key pressed
+ * as it goes turns it round where it is rather than starting it over.
+ */
 export function Osd() {
   const own = useSyncExternalStore(subscribe, () => flash.shown);
   const live = useLive();
   const shown = own && own.kind.startsWith("live.") ? live : own;
-  return <Screen>{shown && <OsdCard key="osd" shown={shown} />}</Screen>;
+  const last = useRef<Shown | null>(null);
+  if (shown) last.current = shown;
+  return <Screen>{last.current && <OsdCard key="osd" shown={shown ?? last.current} up={shown !== null} />}</Screen>;
 }
 
 /** What a media key says: the track and its artist, or what it did when the player says nothing (MediaModel.js osdMessage). */

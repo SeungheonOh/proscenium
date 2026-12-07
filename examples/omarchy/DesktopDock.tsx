@@ -48,21 +48,24 @@ import {
   orderWithKeyAt,
   pickClickWindow,
   pinsInOrder,
+  setDockSlots,
   standInKey,
+  useDockPeek,
   useMinimized,
   type DockItem,
   type DockWindow,
 } from "./dockModel.js";
 import { useInstalled, type Application } from "./Launcher.js";
 import { installed as installedProgram } from "./launcher/actions.js";
-import { layoutOf, stripOf, useSetLayout, type Layout } from "./layouts.js";
+import { fullscreenOf, layoutOf, stripOf, useSetLayout, type Layout } from "./layouts.js";
 import { useLocked } from "./Lock.js";
 import { useSession } from "./session.js";
 import { frosted } from "./shaders.js";
 import { alpha, easeOut, useLook, type Look } from "./style.js";
 import { openTerminal } from "./terminal.js";
+import { unsettledFor, useChange, workspaceMotion } from "./Transitions.js";
 import type { Palette } from "./themes.js";
-import { Card, Icon } from "./ui.js";
+import { Card, cardBorder, Icon, rowFill, rowInk } from "./ui.js";
 
 /** Omarchy's OutCubic, which the dock's hover and slide ease on. */
 const outCubic: [number, number, number, number] = [0.33, 1, 0.68, 1];
@@ -74,6 +77,10 @@ const pulseOpacity = 0.7;
 const launchTimeout = 10000;
 /** How long an auto-hidden dock waits after the pointer leaves before it goes. */
 const hideDelay = 150;
+/** Seconds into a window's way down into the dock that it reaches its icon, which then shows its mark. */
+const minimizeLanding = 0.22;
+/** Milliseconds before the camera lands (and the changes' slack after it) that a dock coming with a workspace starts to rise. */
+const slideSettle = 180;
 
 /** The dock's sizes, after DockWindow.qml:80-92 at font size 12. */
 export interface DockMetrics {
@@ -150,18 +157,22 @@ function Dock() {
   const minimizedSet = new Set(minimized.windows);
 
   const windows: DockWindow[] = [];
+  // Which item each window would go to, its own or one it would add, for a window going down into the dock.
+  const keyOf = new Map<number, string>();
   const ids = new Set([...[...meta.windows.keys()].filter((id) => meta.present.has(id)), ...minimized.windows]);
   for (const id of [...ids].sort((a, b) => a - b)) {
     const info = meta.windows.get(id);
     if (!info || !info.appId) continue;
+    const entry = entryForAppId(info.appId, installed);
+    const key = entry ? standInKey(entry.id, entry.categories ?? [], pinned) : info.appId;
+    keyOf.set(id, key);
     const isMinimized = minimizedSet.has(id);
     // A dialog belongs to its parent's window, unless it is minimized: the dock is then the only way back to it.
     if (info.parent !== null && !isMinimized) continue;
     const room = meta.state.roomOf[id];
-    const entry = entryForAppId(info.appId, installed);
     windows.push({
       id,
-      key: entry ? standInKey(entry.id, entry.categories ?? [], pinned) : info.appId,
+      key,
       hasEntry: !!entry,
       room: isMinimized || room === undefined || room === canvas.room ? -1 : room,
       minimized: isMinimized,
@@ -177,22 +188,30 @@ function Dock() {
 
   // ---------------------------------------------------------------- when it is out
 
+  // What the dock acts on is the workspace with the keyboard; whether it is out follows the one the screen shows,
+  // which a change of workspace under a fade or an effect swaps a moment later: it never changes over the one left.
   const room = meta.activeRoom;
-  const here = workspaces.list.find((each) => each.active);
+  const change = useChange();
+  const screenRoom = canvas.on ? room : (change.shown ?? room);
+  const here = workspaces.list.find((each) => each.id === screenRoom);
   const occupied = (here?.windows ?? 0) > 0;
-  const maximized = room !== null && !canvas.on && isMaximized(meta.worldOf(room), meta.windowsOf(room));
+  const screenWorld = screenRoom !== null && !canvas.on ? meta.worldOf(screenRoom) : null;
+  const maximized = screenWorld !== null && isMaximized(screenWorld, meta.windowsOf(screenRoom!));
+  const full = screenWorld !== null ? fullscreenOf(screenWorld) : null;
   // Until the apps are read it would show the apps button alone, and then grow under the eye.
   const present = visibility !== "off" && !canvas.on && !locked && room !== null && installed.length > 0;
-  const shown = present && !workspaces.fullscreen;
+  const shown = present && !(full !== null && meta.present.has(full));
   const autohide = visibility === "hidden" || maximized || (visibility === "first-app" && occupied);
 
+  // Out of its own accord while a window goes down into it or comes back out (Desk.tsx's minimize).
+  const peeking = useDockPeek();
   const [menu, setMenu] = useState<Menu | null>(null);
   const [submenu, setSubmenu] = useState<Submenu>("");
   const [revealed, setRevealed] = useState(false);
   const [drag, setDrag] = useState<{ index: number; offset: number; drop: number } | null>(null);
   const hover = useRef({ body: false, edge: false });
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const tucked = autohide && !(revealed || menu !== null || drag !== null);
+  const tucked = autohide && !(revealed || menu !== null || drag !== null || peeking);
 
   const scheduleHide = () => {
     if (hideTimer.current) clearTimeout(hideTimer.current);
@@ -214,15 +233,16 @@ function Dock() {
     if (session.surface) closeMenu();
   }, [session.surface]);
 
-  // Auto-hide slides, but only on the workspace it was already out on: arriving with a switch of workspace
-  // it is where it belongs at once, as Omarchy's.
-  const lastRoom = useRef(room);
-  const switched = lastRoom.current !== room;
+  // It slides in and out, a change of workspace included. Going to a workspace where it is out, it comes as the
+  // camera lands there, not over the workspace being left; going where it is tucked, it goes as the camera leaves.
+  const lastRoom = useRef(screenRoom);
+  const switched = lastRoom.current !== screenRoom;
   useEffect(() => {
-    lastRoom.current = room;
+    lastRoom.current = screenRoom;
   });
   const tuck = tucked ? m.cell : 0;
-  const slide: Motion = switched || look.reduced ? instant : tween(tucked ? 0.156 : 0.18, outCubic);
+  const landing = switched && !tucked && workspaceMotion() === "slide" ? Math.max(0, unsettledFor() - slideSettle) / 1000 : 0;
+  const slide: Motion = look.reduced ? instant : tween(tucked ? 0.156 : 0.18, outCubic, landing > 0 ? { delay: landing } : undefined);
 
   // The shelf: glassy by its mode, or for "auto" once the workspace has a window. A dock on its way out keeps
   // the look it had, so the window that sends it away does not flash a shelf onto it as it goes.
@@ -315,6 +335,17 @@ function Dock() {
   const menuItem = menu?.kind === "app" ? items.find((item) => item.key === menu.key) : undefined;
   const menuSlot = menu?.kind === "app" ? shownKeys.indexOf(menu.key) + 1 : 0;
 
+  // Where a window goes down to, and comes back from: its app's icon with the dock out, a new item at the end.
+  setDockSlots((window) => {
+    const key = keyOf.get(window);
+    if (!present || key === undefined) return null;
+    const at = shownKeys.indexOf(key);
+    const total = at < 0 ? items.length + 1 : items.length;
+    const left = Math.round((output.width - (total + 1) * m.slot) / 2);
+    const index = at < 0 ? items.length : at;
+    return { x: left + (index + 1) * m.slot + m.inset, y: output.height - m.cell + m.inset, width: m.icon, height: m.icon };
+  });
+
   const edgeMargin = Math.round((m.slot + m.gap) / 2);
   const edgeDepth = tucked ? (m.gap + look.space.xxs) * 2 : m.gap + m.slot + edgeMargin;
 
@@ -391,6 +422,7 @@ function Dock() {
                 x={(index + 1) * m.slot + shiftOf(index)}
                 image={iconOf(byId.get(item.key))}
                 lifted={drag?.index === index}
+                minimized={item.windows.some((window) => window.minimized)}
                 // While a drag is on, the others step aside in 150 ms; the dragged one follows the pointer.
                 motion={drag?.index === index ? instant : tween(0.15, easeOut)}
                 launching={launches[item.key] !== undefined && !look.reduced}
@@ -564,6 +596,8 @@ interface AppSlotProps {
   x: number;
   image: string | null;
   lifted: boolean;
+  /** Whether a window of the app waits here, minimized: a dot under the icon says where it went. */
+  minimized: boolean;
   motion: Motion;
   launching: boolean;
   onPress: (button: Button) => void;
@@ -571,7 +605,7 @@ interface AppSlotProps {
   onDrag: (offset: number, ended: boolean) => void;
 }
 
-function AppSlot({ x, image, lifted, motion, launching, onPress, onMenu, onDrag }: AppSlotProps) {
+function AppSlot({ x, image, lifted, minimized, motion, launching, onPress, onMenu, onDrag }: AppSlotProps) {
   const look = useLook();
   const m = dockMetrics(look);
   const { hovered, handlers } = useSlotPointer({ onPress, onMenu, onDrag });
@@ -612,7 +646,36 @@ function AppSlot({ x, image, lifted, motion, launching, onPress, onMenu, onDrag 
           </Box>
         </Group>
       )}
+      <MinimizedMark on={minimized} />
     </Group>
+  );
+}
+
+/**
+ * The mark of an app with a window minimized: a small dot under its icon, in the text's ink. The dock has no
+ * running marks, so this one answers only "where did my window go". It comes as the window lands in the icon.
+ */
+function MinimizedMark({ on }: { on: boolean }) {
+  const look = useLook();
+  const m = dockMetrics(look);
+  const size = look.px(4);
+  const below = m.inset + m.icon;
+  return (
+    <Rect
+      x={Math.round((m.slot - size) / 2)}
+      y={below + Math.round((m.slot - below - size) / 2)}
+      width={size}
+      height={size}
+      radius={size / 2}
+      fill={look.color.text}
+      opacity={on ? 1 : 0}
+      transform={scale(on ? 1 : 0.5)}
+      interactive={false}
+      transition={{
+        default: on ? tween(0.18, easeOut, { delay: minimizeLanding }) : look.motion.mark,
+        fill: look.motion.theme,
+      }}
+    />
   );
 }
 
@@ -672,21 +735,25 @@ export function menuWidth(look: Look, labels: readonly string[]): number {
   // The font is monospaced: a letter advances six tenths of its size.
   const widest = Math.max(...labels.map((label) => Math.ceil(label.length * look.type.body * 0.6)));
   const row = widest + look.size.controlPadX * 3 + look.type.body;
-  return Math.max(look.px(140), row) + (look.space.sm + 1) * 2;
+  return Math.max(look.px(140), row) + menuInset(look) * 2;
 }
 
 export function menuHeight(look: Look, rows: number): number {
-  return rows * look.size.row + (look.space.sm + 1) * 2;
+  return rows * look.size.row + menuInset(look) * 2;
+}
+
+/** From a dock menu's outer edge to its rows: the card's 2-pixel line and a little room inside it. */
+function menuInset(look: Look): number {
+  return cardBorder(look, "popup").width + look.space.sm;
 }
 
 /**
- * A small menu card over the dock (Omarchy's BorderSurface with the popups'
- * colors: a 1-pixel edge, 4 of padding). It pops from the dock as a bar panel
- * does: 0.97 to 1 in 180 ms, and leaves in 120.
+ * A small menu card over the dock (Omarchy's BorderSurface): the 2-pixel edge
+ * of every card, 4 of padding inside it. It pops from the dock as a bar panel
+ * does, 0.97 to 1 on the card's entrance, and leaves faster than it came.
  */
 export function MenuCard({ x, y, width, rows, origin = 1 }: { x: number; y: number; width: number; rows: readonly MenuRowSpec[]; origin?: number }) {
   const look = useLook();
-  const padding = look.space.sm + 1;
   return (
     <Card
       variant="popup"
@@ -694,13 +761,13 @@ export function MenuCard({ x, y, width, rows, origin = 1 }: { x: number; y: numb
       y={y}
       width={width}
       height={menuHeight(look, rows.length)}
-      padding={padding}
-      border={{ width: 1, color: look.color.popupBorder }}
+      padding={look.space.sm}
+      border={cardBorder(look, "popup")}
       transform={scale(1)}
       originX={0.5}
       originY={origin}
       initial={{ opacity: 0, transform: scale(0.97) }}
-      exit={{ opacity: 0, transform: scale(0.97) }}
+      exit={{ opacity: 0, transform: scale(0.97), transition: look.motion.popupOut }}
       transition={{ default: look.motion.popupIn, fill: look.motion.theme, border: look.motion.theme }}
       onPointerDown={(event: StagePointerEvent) => event.stopPropagation()}
     >
@@ -711,10 +778,12 @@ export function MenuCard({ x, y, width, rows, origin = 1 }: { x: number; y: numb
   );
 }
 
+/** A menu's row in the shell's one selection language (ui.tsx): the wash under the pointer, held darker, the open submenu's row in the accent. */
 function MenuRow({ label, mark, highlighted = false, onPress, onHover }: MenuRowSpec) {
   const look = useLook();
   const [hovered, setHovered] = useState(false);
-  const lit = hovered || highlighted;
+  const [pressed, setPressed] = useState(false);
+  const state = { selected: highlighted, hovered, pressed };
   return (
     <Box
       height={look.size.row}
@@ -723,20 +792,26 @@ function MenuRow({ label, mark, highlighted = false, onPress, onHover }: MenuRow
       alignItems="center"
       paddingX={look.size.controlPadX}
       radius={look.radius}
-      fill={lit ? look.color.fillHover : alpha(look.color.text, 0)}
+      fill={rowFill(look, state)}
+      transform={scale(pressed ? 0.97 : 1)}
       cursor="pointer"
-      transition={{ fill: look.motion.control }}
+      transition={{ fill: look.motion.quick, transform: look.motion.press }}
       onPointerEnter={() => {
         setHovered(true);
         onHover?.();
       }}
-      onPointerLeave={() => setHovered(false)}
+      onPointerLeave={() => {
+        setHovered(false);
+        setPressed(false);
+      }}
+      onPointerDown={() => setPressed(true)}
       onPointerUp={(event: StagePointerEvent) => {
+        setPressed(false);
         const box = event.currentTarget.layout;
         if (box && event.localX >= 0 && event.localY >= 0 && event.localX <= box.width && event.localY <= box.height) onPress();
       }}
     >
-      <Text font={look.font} size={look.type.body} color={look.color.text} maxLines={1} flexShrink={1} interactive={false} transition={{ color: look.motion.theme }}>
+      <Text font={look.font} size={look.type.body} color={rowInk(look, state)} maxLines={1} flexShrink={1} interactive={false} transition={{ color: look.motion.quick }}>
         {label}
       </Text>
       <Box flexGrow={1} />
@@ -873,8 +948,10 @@ function SettingsMenu(props: SettingsMenuProps) {
   let sub: ReactNode = null;
   if (open) {
     const subHeight = menuHeight(look, open.length);
-    const after = x + width - 1;
-    const subX = after + subWidth <= output.width - look.space.xs ? after : x - subWidth + 1;
+    // It overlaps the menu by its line, so the two share one 2-pixel edge rather than drawing two side by side.
+    const line = cardBorder(look, "popup").width;
+    const after = x + width - line;
+    const subX = after + subWidth <= output.width - look.space.xs ? after : x - subWidth + line;
     const subY = Math.min(props.bottom - subHeight, y + at * look.size.row);
     sub = <MenuCard key={submenu} x={subX} y={subY} width={subWidth} rows={open} origin={0} />;
   }

@@ -57,9 +57,10 @@ import { LayoutMark } from "./LayoutItem.js";
 import { flashLevel } from "./Osd.js";
 import { isoWeek, monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
 import { panelAnchors, prebuildPanels } from "./popups/parts.js";
-import { useSession, type PopupId } from "./session.js";
+import { useSession, useSurfaceIs, type PopupId } from "./session.js";
 import { alpha, mix, useLook, type Look } from "./style.js";
-import { useAudioGraph } from "./system/audio.js";
+import { defaults, useAudioGraph } from "./system/audio.js";
+import { fixtures } from "./system/fixtures.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
 import { advance, fitGlyph, inkTop } from "./system/glyphs.js";
 import { useKept } from "./system/kept.js";
@@ -317,6 +318,8 @@ interface ItemProps {
   opacity?: number;
   /** Whether it takes the pointer: an indicator out of sight does not. */
   interactive?: boolean;
+  /** Whether it glides to a new place rather than jumping there: an indicator its neighbours make room for. */
+  glides?: boolean;
   children: ReactNode;
 }
 
@@ -341,6 +344,7 @@ export function Item({
   tip,
   opacity = 1,
   interactive = true,
+  glides = false,
   children,
 }: ItemProps) {
   const look = useLook();
@@ -366,7 +370,7 @@ export function Item({
   const pressed = held !== null && gives;
 
   return (
-    <Group x={x} width={width} height={height} opacity={opacity} transition={{ opacity: look.motion.dim }}>
+    <Group x={x} width={width} height={height} opacity={opacity} transition={{ opacity: look.motion.dim, x: glides ? look.motion.layout : look.motion.instant }}>
       <SlotContext.Provider value={middle}>
         <Group
           width={width}
@@ -424,6 +428,28 @@ export function Item({
   );
 }
 
+/**
+ * The tooltip the bar shows, and the screen's width it is kept inside, for BarTips: the bar publishes it, and the
+ * tooltip is drawn by a surface of its own mounted over the notifications, which would otherwise cover it.
+ */
+let shownTip: { tip: Tip; screen: number } | null = null;
+const tipListeners = new Set<() => void>();
+function publishTip(next: { tip: Tip; screen: number } | null): void {
+  if (next === shownTip || (next && shownTip && next.tip === shownTip.tip && next.screen === shownTip.screen)) return;
+  shownTip = next;
+  for (const listener of tipListeners) listener();
+}
+const subscribeTip = (listener: () => void) => {
+  tipListeners.add(listener);
+  return () => tipListeners.delete(listener);
+};
+
+/** The bar's tooltip, over everything the shell floats (omarchy.tsx mounts it after the notifications). */
+export function BarTips() {
+  const shown = useSyncExternalStore(subscribeTip, () => shownTip);
+  return <Screen>{shown && <BarTip key={shown.tip.text + shown.tip.x} tip={shown.tip} screen={shown.screen} />}</Screen>;
+}
+
 /** The tooltip under a bar item: 6 pixels below it, kept inside the screen. */
 function BarTip({ tip, screen }: { tip: Tip; screen: number }) {
   const look = useLook();
@@ -439,7 +465,8 @@ function BarTip({ tip, screen }: { tip: Tip; screen: number }) {
       interactive={false}
       // The first fades in; the next, following at once as the pointer slides along the bar, is just there.
       initial={tip.warm ? undefined : { opacity: 0 }}
-      transition={{ default: look.motion.quick, opacity: look.motion.popupIn }}
+      exit={{ opacity: 0, transition: look.motion.tipOut }}
+      transition={{ default: look.motion.quick, opacity: look.motion.tipIn }}
     >
       <Label>{tip.text}</Label>
     </Card>
@@ -565,9 +592,9 @@ interface StatusProps {
 
 /** Opens the popup ID under the item at X, or closes it; and whether it is the open one. */
 function usePopup(id: PopupId, { x, width, center }: StatusProps): { open: boolean; toggle: () => void } {
-  const { surface, toggle } = useSession();
+  const { toggle } = useSession();
   return {
-    open: surface?.kind === "popup" && surface.id === id,
+    open: useSurfaceIs((surface) => surface?.kind === "popup" && surface.id === id),
     toggle: () => toggle({ kind: "popup", id, anchor: Math.round(x + (center ?? width / 2)) }),
   };
 }
@@ -591,8 +618,19 @@ function speakerGlyph(volume: number, muted: boolean, device: string): GlyphName
  * Scrolling leaves a muted output muted; only the volume keys and the mute
  * button unmute. It is never dimmed: the speaker's own glyph says muted.
  */
+/**
+ * The output's volume as the bar shows it: the system's; with OMARCHY_FIXTURES, the sample graph's default output,
+ * which the audio panel shows too, so the two never disagree. Chosen once: `fixtures` never changes while running.
+ */
+const useBarVolume: () => { volume: number; muted: boolean; device: string } | null = fixtures
+  ? () => {
+      const output = defaults(useAudioGraph()).output;
+      return output && { volume: output.volume, muted: output.muted, device: output.label };
+    }
+  : () => useKept("volume", useVolume());
+
 const AudioItem = memo(function AudioItem(place: StatusProps) {
-  const volume = useKept("volume", useVolume());
+  const volume = useBarVolume();
   const popup = usePopup("audio", place);
   const [near, setNear] = useState(false);
   return (
@@ -828,8 +866,8 @@ const ActivityItem = memo(function ActivityItem(place: StatusProps) {
 
 /** The control center's own item: what Super+N opens. */
 const CenterItem = memo(function CenterItem(place: StatusProps) {
-  const { surface, toggle } = useSession();
-  const open = surface?.kind === "center";
+  const { toggle } = useSession();
+  const open = useSurfaceIs((surface) => surface?.kind === "center");
   return (
     <Item {...place} open={open} onPress={() => toggle({ kind: "center" })} tip="Control center · Super+N">
       <BarIcon icon="tune" />
@@ -884,6 +922,8 @@ function Indicators({ right, list }: { right: number; list: readonly Indicator[]
             width={slot}
             opacity={each.active ? 1 : seen ? 0.45 : 0}
             interactive={seen}
+            // One turned on or off takes its place among the others, and they make room for it, gliding.
+            glides
             onPress={each.onPress}
             onHover={hover}
             tip={each.tip}
@@ -993,7 +1033,9 @@ export function Bar() {
   const attachable = useMemo(() => remoteAccess() !== null, []);
   const wheel = useRef(0);
 
-  const { output, surface, theme, night, setNight, quiet, setQuiet } = session;
+  const { output, theme, night, setNight, quiet, setQuiet } = session;
+  // What of the open surface the bar shows: drawn again only when that changes, not with every overlay that opens.
+  const opened = useSurfaceIs((surface) => (surface?.kind === "popup" ? (surface.id === "clock" ? "clock" : "popup") : surface?.kind === "menu" ? "menu" : null));
   const { space, size } = look;
   const height = look.barHeight;
   const screen = output.width;
@@ -1096,8 +1138,8 @@ export function Bar() {
   panelAnchors.set("clock", Math.round(clockLeft + clock / 2));
 
   const barMetrics = useMemo(() => ({ height, scale: output.scale }), [height, output.scale]);
-  const popupOpen = surface?.kind === "popup";
-  const clockOpen = popupOpen && surface.id === "clock";
+  const popupOpen = opened === "popup" || opened === "clock";
+  const clockOpen = opened === "clock";
 
   /** Scrolled over the workspaces: one workspace a notch, held at either end rather than wrapping round, as Omarchy's. */
   function scrollWorkspaces(event: StageWheelEvent) {
@@ -1138,7 +1180,8 @@ export function Bar() {
             prebuildPanels();
           }}
           onPointerLeave={() => setPointerOnBar(false)}
-          transition={look.motion.window}
+          // It leaves as every card does (popupOut) and comes back as one comes (popupIn).
+          transition={away ? look.motion.popupOut : look.motion.popupIn}
         >
           <Rect
             width={screen}
@@ -1166,7 +1209,7 @@ export function Bar() {
                   x={0}
                   width={edge + slot}
                   center={edge + slot / 2}
-                  open={surface?.kind === "menu"}
+                  open={opened === "menu"}
                   onPress={() => session.toggle({ kind: "menu" })}
                   onSecondaryPress={() => openTerminal(theme)}
                 >
@@ -1236,10 +1279,17 @@ export function Bar() {
             <TimerChip />
           </Box>
         </Group>
-        {tip && !popupOpen && !away && <BarTip key={tip.text + tip.x} tip={tip} screen={screen} />}
+        <TipPublisher shown={tip && !popupOpen && !away ? { tip, screen } : null} />
       </Screen>
     </>
   );
+}
+
+/** Hands the bar's tooltip to BarTips; takes it back when the bar goes. */
+function TipPublisher({ shown }: { shown: { tip: Tip; screen: number } | null }) {
+  useEffect(() => publishTip(shown), [shown?.tip, shown?.screen]);
+  useEffect(() => () => publishTip(null), []);
+  return null;
 }
 
 const statusItems: Record<Exclude<StatusId, "battery">, (place: StatusProps) => ReactNode> = {

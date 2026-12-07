@@ -17,7 +17,7 @@
  * with the mark as its wallpaper and the system's font.
  */
 
-import { Bar } from "./omarchy/Bar.js";
+import { Bar, BarTips } from "./omarchy/Bar.js";
 import { CanvasWindows, SentToCanvas } from "./omarchy/Canvas.js";
 import { Capture } from "./omarchy/Capture.js";
 import { Clipboard } from "./omarchy/Clipboard.js";
@@ -66,6 +66,8 @@ export default function Omarchy() {
             <Dock />
             <DesktopDock />
             <PaperTools />
+            {/* Under the bar's panels and everything opened on purpose: the cards make way for them, sliding out from under. */}
+            <Notifications />
             <Popups />
             <Center />
             <Menu />
@@ -74,7 +76,7 @@ export default function Omarchy() {
             <Hotkeys />
             <Clipboard />
             <Emojis />
-            <Notifications />
+            <BarTips />
             <Capture />
             <Keys />
             <Input />

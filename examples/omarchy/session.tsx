@@ -5,7 +5,7 @@
  * never stack, so Escape always means "back to the desktop".
  */
 
-import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useOutputs, usePersistentState, useRemote, type OutputInfo } from "proscenium";
 import { backgroundOf } from "./backgrounds.js";
 import { config, type DockBackground, type DockVisibility } from "./config.js";
@@ -144,10 +144,54 @@ export interface SessionValue {
 
 const SessionContext = createContext<SessionValue | null>(null);
 
+/**
+ * Which surface is open, kept out of the session's context value: it changes with every overlay and panel that
+ * opens, and a context change draws every component under it again (some thirty), which made each opening a frame
+ * late. Only what reads it is drawn again when it changes.
+ */
+let openSurface: Surface | null = null;
+const surfaceListeners = new Set<() => void>();
+function setOpenSurface(next: Surface | null): void {
+  if (next === openSurface) return;
+  openSurface = next;
+  for (const listener of surfaceListeners) listener();
+}
+const subscribeSurface = (listener: () => void) => {
+  surfaceListeners.add(listener);
+  return () => void surfaceListeners.delete(listener);
+};
+const readSurface = () => openSurface;
+
+/** The open surface, for a component that needs nothing else of the session. */
+export function useSurface(): Surface | null {
+  return useSyncExternalStore(subscribeSurface, readSurface);
+}
+
+/** Whether SELECT of the open surface changed: a component drawn again only when its own answer does. */
+export function useSurfaceIs<T>(select: (surface: Surface | null) => T): T {
+  return useSyncExternalStore(subscribeSurface, () => select(openSurface));
+}
+
+/**
+ * The session. Its `surface` is read through the surface store: a component that reads it is drawn again when it
+ * changes, one that does not (most of them, which only open and close) is not.
+ */
 export function useSession(): SessionValue {
   const value = useContext(SessionContext);
   if (!value) throw new Error("useSession must be used inside <Session>.");
-  return value;
+  const reads = useRef(false);
+  useSyncExternalStore(subscribeSurface, () => (reads.current ? openSurface : null));
+  return useMemo(
+    () =>
+      Object.defineProperty({ ...value }, "surface", {
+        enumerable: true,
+        get: () => {
+          reads.current = true;
+          return openSurface;
+        },
+      }),
+    [value],
+  );
 }
 
 function sameSurface(a: Surface | null, b: Surface): boolean {
@@ -164,7 +208,8 @@ export function Session({ children }: { children: ReactNode }) {
   const remote = useRemote();
   const [chosen, setChosen] = usePersistentState("omarchy.theme", config.theme);
   const [preview, setPreview] = useState<string | null>(null);
-  const [surface, setSurface] = useState<Surface | null>(null);
+  // A reload of the world starts with nothing open.
+  useLayoutEffect(() => setOpenSurface(null), []);
   const notices = useNotices();
   const history = useHistory();
   const [quiet, setQuiet] = usePersistentState("omarchy.quiet", false);
@@ -194,10 +239,10 @@ export function Session({ children }: { children: ReactNode }) {
               setChosen(id);
             },
             previewTheme: setPreview,
-            surface,
-            open: setSurface,
-            close: () => setSurface(null),
-            toggle: (next) => setSurface((current) => (sameSurface(current, next) ? null : next)),
+            surface: openSurface,
+            open: setOpenSurface,
+            close: () => setOpenSurface(null),
+            toggle: (next) => setOpenSurface(sameSurface(openSurface, next) ? null : next),
             notices,
             notify,
             dismiss: dismissNotice,
@@ -220,7 +265,7 @@ export function Session({ children }: { children: ReactNode }) {
             setDock: (change) => setDockChanges((all) => ({ ...all, ...change })),
           }
         : null,
-    [theme, surface, notices, notify, history, quiet, night, background, output, setChosen, dock],
+    [theme, notices, notify, history, quiet, night, background, output, setChosen, dock],
   );
 
   if (!value) return null;

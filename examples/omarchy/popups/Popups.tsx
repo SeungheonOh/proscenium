@@ -14,16 +14,17 @@
  * it again at once carries on from where it is instead of starting over.
  */
 
-import { useEffect, useState } from "react";
-import { Box, Rect, scale, Screen, useKeyboardGrab, type StageKeyEvent } from "proscenium";
-import { useSession, type PopupId, type SessionValue } from "../session.js";
-import { alpha, useLook, type Look } from "../style.js";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useState } from "react";
+import { Box, Rect, scale, Screen, tween, useKeyboardGrab, type StageKeyEvent } from "proscenium";
+import { useSession, useSurfaceIs, type PopupId, type SessionValue } from "../session.js";
+import { panelShown, reportPanel } from "../system/panel.js";
+import { alpha, easeOut, useLook, type Look } from "../style.js";
 import { Card } from "../ui.js";
 import { AudioPopup } from "./AudioPopup.js";
 import { BluetoothPopup } from "./BluetoothPopup.js";
 import { ClockPopup } from "./ClockPopup.js";
 import { NetworkPopup } from "./NetworkPopup.js";
-import { contentFade, morphMotion, narrowScreen, panelAnchors, panelGap, panelPrebuild, panelSection, PanelLive, popupKey, sectionPanels } from "./parts.js";
+import { morphMotion, narrowScreen, panelAnchors, panelGap, panelPrebuild, panelSection, PanelLive, popupKey, sectionPanels } from "./parts.js";
 import { PowerPopup } from "./PowerPopup.js";
 import { RemotePopup, remoteWidth } from "./RemotePopup.js";
 
@@ -86,12 +87,17 @@ interface Placed {
 }
 
 /** One section's card: the panels of that part of the bar, the one shown in place, the rest hidden. */
-function SectionCard({ placed, live, built }: { placed: Placed | null; live: boolean; built: PopupId[] }) {
+const SectionCard = memo(function SectionCard({ placed, live, built }: { placed: Placed | null; live: boolean; built: PopupId[] }) {
   const look = useLook();
   const { close, output } = useSession();
   // The card is hidden once it has faded, and until it is first opened.
   const [hidden, setHidden] = useState(true);
   if (live && hidden) setHidden(false);
+  // Where the card is while it is up, for the notifications, which drop below it (system/panel.ts). Its box is its
+  // layout's, where it settles, whatever its pop or glide shows; it is withdrawn on the first frame of its going.
+  const key = useId();
+  useLayoutEffect(() => panelShown(key, live), [live]);
+  useEffect(() => () => panelShown(key, false), []);
   useEffect(() => {
     if (live || hidden) return;
     const timer = setTimeout(() => setHidden(true), lingerMilliseconds);
@@ -119,6 +125,7 @@ function SectionCard({ placed, live, built }: { placed: Placed | null; live: boo
   const x = fullWidth ? gap : Math.round(Math.min(Math.max(anchor - width / 2, gap), output.width - width - gap));
   const pop = live ? look.motion.popupIn : look.motion.popupOut;
   const glide = placed?.snap ? look.motion.instant : morphMotion;
+  const arrive = look.reduced ? look.motion.instant : tween(0.14, easeOut, { delay: 0.07 });
   const inner = (panel: PopupId) => Math.min(panelWidth(panel, look), output.width - 2 * gap) - 2 * look.size.popupPad - 4;
   return (
     <>
@@ -148,6 +155,8 @@ function SectionCard({ placed, live, built }: { placed: Placed | null; live: boo
         transform={scale(live ? 1 : 0.97)}
         // A press on the card between its controls is not a press outside it.
         onPointerDown={() => {}}
+        // A store, not React state: telling it draws only the notifications again, never the panels.
+        onLayout={(box) => reportPanel(key, box)}
         transition={{
           default: glide,
           height: placed?.snap ? look.motion.instant : look.motion.resize,
@@ -173,7 +182,9 @@ function SectionCard({ placed, live, built }: { placed: Placed | null; live: boo
                 width={current ? undefined : inner(panel)}
                 visible={current || outgoing}
                 opacity={current ? 1 : 0}
-                transition={{ opacity: placed?.snap ? look.motion.instant : contentFade }}
+                // In a switch, the old panel's text is gone (contentOut, 80 ms) before the new one's starts to show, so
+                // the two are never read at once; the new one is in well before the card lands.
+                transition={{ opacity: placed?.snap ? look.motion.instant : current ? arrive : look.motion.contentOut }}
               >
                 <Panel />
               </Box>
@@ -183,12 +194,12 @@ function SectionCard({ placed, live, built }: { placed: Placed | null; live: boo
       </Card>
     </>
   );
-}
+});
 
 export function Popups() {
   const session = useSession();
-  const { surface } = session;
-  const open = surface?.kind === "popup" ? surface : null;
+  // Only a panel's opening and closing draws the panels again; the menu or the launcher opening does not.
+  const open = useSurfaceIs((surface) => (surface?.kind === "popup" ? surface : null));
   // What each section's card shows, or showed last.
   const [placed, setPlaced] = useState<Record<Section, Placed | null>>({ right: null, center: null });
   // The panels built so far: each one opened, or built hidden ahead of its first opening.
@@ -230,6 +241,12 @@ export function Popups() {
     };
   }, []);
 
+  // Each section's panels, the same array while nothing is added, so a section's card is not drawn again for nothing.
+  const builtBySection = useMemo(
+    () => Object.fromEntries(sections.map((section) => [section, built.filter((id) => panelSection(id) === section)])) as Record<Section, PopupId[]>,
+    [built],
+  );
+
   useKeyboardGrab(
     open
       ? (event: StageKeyEvent) => {
@@ -252,7 +269,7 @@ export function Popups() {
   return (
     <Screen>
       {sections.map((section) => {
-        const own = built.filter((id) => panelSection(id) === section);
+        const own = builtBySection[section];
         if (own.length === 0) return null;
         return <SectionCard key={section} placed={placed[section]} live={section === liveSection} built={own} />;
       })}

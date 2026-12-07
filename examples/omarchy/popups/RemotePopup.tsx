@@ -81,8 +81,15 @@ function Address({ address, roomy, cursor, copied, onCopy }: { address: RemoteAd
 }
 
 /** The panel's width: Omarchy's 380, or enough for the longest address beside what reaches it. */
+const widestRead = { at: -Infinity, widest: 0 };
+
 export function remoteWidth(look: Look): number {
-  const widest = Math.max(0, ...(remoteAccess()?.addresses ?? []).map((address) => address.url.length + address.via.length));
+  // Asked on every render of the panels' card: the addresses are read from the system at most every few seconds.
+  if (Date.now() - widestRead.at > 5000) {
+    widestRead.widest = Math.max(0, ...(remoteAccess()?.addresses ?? []).map((address) => address.url.length + address.via.length));
+    widestRead.at = Date.now();
+  }
+  const widest = widestRead.widest;
   return Math.max(look.size.panelWidth, Math.ceil((widest + 6) * look.type.body * 0.6) + 2 * look.size.popupPad + 3 * look.space.xl + look.px(16));
 }
 

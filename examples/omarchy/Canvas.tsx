@@ -37,12 +37,12 @@ import type { Room } from "../meta/geometry.js";
 import { useMeta } from "../meta/MetaProvider.js";
 import { config } from "./config.js";
 import { cancelGrouping, holdOffer, offerMarked, selectedNow, shownBoxes, useSelected } from "./Grouping.js";
-import { pulseGround } from "./Ground.js";
+import { canvasGround, pulseGround } from "./Ground.js";
 import { useSession } from "./session.js";
 import { chosenEffects, effectSpeed, shaderError, windowEffects } from "./effects.js";
 import { Marked } from "./shaders.js";
 import { cameraNow, canvasFades, restingPlace } from "./Transitions.js";
-import { useLook } from "./style.js";
+import { alpha, useLook } from "./style.js";
 
 /** How far out and in the canvas zooms. */
 export const canvasZoom = { min: 0.1, max: 1 };
@@ -599,17 +599,39 @@ export function CanvasWindows() {
       {/* The marked windows, lights travelling around their edges. */}
       {on && members.filter((id) => selected.has(id)).map((id) => <Marked key={`marked:${id}`} box={id === held && heldAt ? { ...boxOf(id), ...heldAt } : boxOf(id)} moving={held !== null} />)}
       <Screen>
-        {empty && output && (
-          <Group key="empty" y={Math.round(output.height * 0.46)} width={output.width} interactive={false} initial={{ opacity: 0 }} exit={{ opacity: 0 }} transition={{ opacity: look.motion.camera }}>
-            <Text width={output.width} align="center" font={look.font} size={look.type.title} weight={700} color={look.color.bright}>
-              The canvas is empty
-            </Text>
-            <Text y={Math.round(look.type.title * 2)} width={output.width} align="center" font={look.font} size={look.type.body} color={look.color.dim}>
-              Super+Alt+S sends a window here · Super+Return opens one · Super+S goes back
-            </Text>
-          </Group>
-        )}
+        {empty && output && <EmptyHint width={output.width} y={Math.round(output.height * 0.46)} />}
       </Screen>
     </>
+  );
+}
+
+const emptyTitle = "The canvas is empty";
+const emptyHint = "Super+Alt+S sends a window here · Super+Return opens one · Super+S goes back";
+
+/**
+ * What the empty canvas says, in the middle of the screen. It lies on a patch of the ground's own color, so the
+ * dots, lit where the pointer goes, stop short of the words rather than running through them: the hint keeps its
+ * contrast whatever lights up under it.
+ */
+function EmptyHint({ width, y }: { width: number; y: number }) {
+  const look = useLook();
+  // The font is monospaced: a letter advances six tenths of its size.
+  const across = (text: string, size: number) => Math.ceil(text.length * size * 0.6);
+  const padX = look.space.huge;
+  const padY = look.space.xl;
+  const hintY = Math.round(look.type.title * 2);
+  const patchWidth = Math.max(across(emptyTitle, look.type.title), across(emptyHint, look.type.body)) + padX * 2;
+  const patchHeight = hintY + Math.ceil(look.type.body * 1.5) + padY * 2;
+  const x = Math.round((width - patchWidth) / 2);
+  return (
+    <Group key="empty" x={x} y={y - padY} width={patchWidth} interactive={false} initial={{ opacity: 0 }} exit={{ opacity: 0 }} transition={{ opacity: look.motion.camera }}>
+      <Rect width={patchWidth} height={patchHeight} radius={look.radius} fill={alpha(canvasGround(look), 0.94)} transition={{ fill: look.motion.theme }} />
+      <Text y={padY} width={patchWidth} align="center" font={look.font} size={look.type.title} weight={700} color={look.color.bright} transition={{ color: look.motion.theme }}>
+        {emptyTitle}
+      </Text>
+      <Text y={padY + hintY} width={patchWidth} align="center" font={look.font} size={look.type.body} color={look.color.dim} transition={{ color: look.motion.theme }}>
+        {emptyHint}
+      </Text>
+    </Group>
   );
 }

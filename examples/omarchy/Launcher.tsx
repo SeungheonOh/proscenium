@@ -18,15 +18,14 @@ import { Picker } from "./launcher/Picker.js";
 import { ListRow, SlotGlyph } from "./launcher/Row.js";
 import { backgroundsOf } from "./backgrounds.js";
 import { config } from "./config.js";
-import { useSession, type SessionValue } from "./session.js";
+import { useSession, useSurfaceIs, type SessionValue } from "./session.js";
 import { useLook, type Look } from "./style.js";
 import { openTerminal } from "./terminal.js";
 import { themes, type Palette } from "./themes.js";
 import { glyph, innerRadius, type GlyphName } from "./ui.js";
 
 export function Launcher() {
-  const { surface } = useSession();
-  const mode = surface?.kind === "launcher" ? surface.mode : null;
+  const mode = useSurfaceIs((surface) => (surface?.kind === "launcher" ? surface.mode : null));
   return (
     <OverlayLayer>
       <Warmup />

@@ -11,7 +11,7 @@
 
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { Box, Group, instant, Rect, type StagePointerEvent, type StageWheelEvent } from "proscenium";
-import { alpha, useLook } from "../style.js";
+import { useLook } from "../style.js";
 import { metrics, overlayMotion, useInkMotion, useLeaving, type Metrics } from "./Overlay.js";
 
 /** Where each row of a list starts, where the hairline goes (-1 for none), and how tall it all is. */
@@ -229,7 +229,7 @@ export function PickList<T>({
             y={layout.divider}
             width={width - 2 * look.px(4)}
             height={1}
-            fill={alpha(color.text, 0.2)}
+            fill={color.hairline}
             transition={{ default: instant, fill: look.motion.theme }}
           />
         )}

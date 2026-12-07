@@ -28,7 +28,7 @@ import { FocusScope, Pressable, TextField, useFocusable, type TextFieldHandle } 
 import { config } from "../config.js";
 import { restPointer } from "../Desk.js";
 import { useSession } from "../session.js";
-import { alpha, easeOut, placeholderOpacity, useLook, type Look } from "../style.js";
+import { alpha, easeExit, easeOut, scrimBlur, useLook, type Look } from "../style.js";
 import { Card, type CardVariant } from "../ui.js";
 
 /** Omarchy's Style.easeOut, Hyprland's easeOutQuint: what every overlay eases on (style.ts). */
@@ -42,7 +42,7 @@ export { easeOut };
  */
 export const overlayMotion = {
   enter: tween(0.18, easeOut),
-  leave: tween(0.12, easeOut),
+  leave: tween(0.14, easeExit),
   resize: tween(0.2, easeOut),
   glide: tween(0.14, easeOut),
   scroll: tween(0.2, easeOut),
@@ -105,7 +105,7 @@ export function cardChrome(look: Look): number {
 
 /** The placeholder's ink, and an empty state's: the text color, faded as Omarchy fades it. */
 export function placeholderInk(look: Look): string {
-  return alpha(look.color.text, placeholderOpacity);
+  return look.color.quiet;
 }
 
 /**
@@ -274,9 +274,15 @@ const away = scale(0.97);
 
 /**
  * The scrim and the card, inside an OverlayLayer and a Presence. It arrives
- * fading and growing from 97%, and leaves the same way, faster; it is usable
- * from its first frame and out of the way from the first frame it leaves. A
- * press on the scrim closes; the keyboard is held for as long as it is open.
+ * fading and growing from 97% (look.motion.popupIn), and leaves the same way,
+ * faster, opacity and size in step, the scrim fading with it
+ * (look.motion.popupOut); it is usable from its first frame and out of the way
+ * from the first frame it leaves. A press on the scrim closes; the keyboard is
+ * held for as long as it is open.
+ *
+ * The tree is the same open and leaving: only the focus trap lets go. Were the
+ * leaving overlay a different tree, its card would be built anew, invisible,
+ * while the one on screen left on its entrance's motion.
  */
 export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "menu", children }: OverlayProps) {
   const look = useLook();
@@ -284,21 +290,21 @@ export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "men
   const { output } = useSession();
   const { color, motion } = look;
   const m = metrics(look);
-  const come = leaving ? overlayMotion.leave : overlayMotion.enter;
+  const come = leaving ? motion.popupOut : motion.popupIn;
   // When the overlay goes, the pointer is in the window under it without having moved: focus
   // stays with the window a launch just opened, or with the one that had it before.
   useLayoutEffect(() => restPointer, []);
-  const body = (
-    <>
+  return (
+    <FocusScope trap={!leaving}>
       {/* One scrim for every overlay: when one surface opens another, it stays as it is. The desktop under it goes a little out of focus, and the card is what is read. */}
       <Rect
         layoutId="omarchy.scrim"
         width={output.width}
         height={output.height}
         fill={color.scrim}
-        blur={6}
+        blur={scrimBlur}
         initial={{ opacity: 0 }}
-        exit={{ opacity: 0 }}
+        exit={{ opacity: 0, transition: motion.popupOut }}
         interactive={!leaving}
         transition={{ default: come, fill: motion.theme }}
         onPointerDown={onClose}
@@ -310,11 +316,10 @@ export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "men
         width={frame.width}
         height={frame.height}
         padding={m.pad}
-        border={{ width: m.border, color: color.menuBorder }}
         clip
         transform={shown}
         initial={{ opacity: 0, transform: away }}
-        exit={{ opacity: 0, transform: away }}
+        exit={{ opacity: 0, transform: away, transition: motion.popupOut }}
         interactive={!leaving}
         transition={{
           default: overlayMotion.resize,
@@ -331,10 +336,8 @@ export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "men
         {children}
       </Card>
       {over}
-    </>
+    </FocusScope>
   );
-  // Leaving, it holds nothing: the keyboard goes back to the desktop in this frame.
-  return leaving ? body : <FocusScope trap>{body}</FocusScope>;
 }
 
 // ---------------------------------------------------------------- keys
@@ -465,7 +468,7 @@ export function Field({ value, onChange, placeholder, onKey, onTab, onBack, trai
             <Text
               font={look.font}
               size={look.type.heading}
-              color={hovered ? color.accent : alpha(color.text, 0.55)}
+              color={hovered ? color.current : color.dim}
               transition={{ color: look.motion.quick }}
             >
               ←
@@ -494,8 +497,8 @@ export function Field({ value, onChange, placeholder, onKey, onTab, onBack, trai
           border: { width: 0, color: alpha(color.text, 0) },
         }}
         textStyle={{ ...text, color: color.text }}
-        // Clear of the caret, which stands on the first letter's place.
-        placeholderStyle={{ ...text, color: placeholderInk(look), marginLeft: look.px(3) }}
+        // Clear of the caret, which stands on the first letter's place: its 2 pixels and a small space's 4 beyond.
+        placeholderStyle={{ ...text, color: placeholderInk(look), marginLeft: 2 + look.space.sm }}
       />
       {onTab && <TabStop onTab={() => tab(1)} />}
       {onTab && <TabStop onTab={() => tab(-1)} />}
@@ -515,7 +518,7 @@ export function EmptyState({ text, width, height, glyph = "󰈉" }: { text: stri
       <Text
         font={look.font}
         size={look.type.displayLarge}
-        color={alpha(look.color.accent, 0.8)}
+        color={look.color.current}
         maxLines={1}
         transition={{ color: look.motion.theme }}
       >
@@ -524,7 +527,7 @@ export function EmptyState({ text, width, height, glyph = "󰈉" }: { text: stri
       <Text
         font={look.font}
         size={look.type.title}
-        color={alpha(look.color.text, 0.7)}
+        color={look.color.dim}
         width={width}
         align="center"
         maxLines={1}

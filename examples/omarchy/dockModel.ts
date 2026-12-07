@@ -32,6 +32,54 @@ export function useMinimized(): Minimized {
   return useContext(MinimizedContext);
 }
 
+/** A box on the screen, in pixels. */
+export interface ScreenBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Where the dock shows each window's app, as it last laid out: the icon's box on the screen with the dock out, for
+ * a window going down into it to shrink into and one coming back to rise from. Null where the dock is not there.
+ */
+let dockSlots: (window: number) => ScreenBox | null = () => null;
+
+/** The dock tells where its icons are (DesktopDock.tsx). */
+export function setDockSlots(slots: (window: number) => ScreenBox | null): void {
+  dockSlots = slots;
+}
+
+/** The box of the icon WINDOW goes down into, or comes back out of; null with no dock to go to. */
+export function dockSlotOf(window: number): ScreenBox | null {
+  return dockSlots(window);
+}
+
+/** Until when (performance.now()) a tucked dock comes out of its own accord: a window is going into it or coming out. */
+let peekUntil = 0;
+const peekListeners = new Set<() => void>();
+
+/** Brings a tucked dock out for MS milliseconds, from now: it then tucks again of itself. */
+export function peekDock(ms: number): void {
+  peekUntil = Math.max(peekUntil, performance.now() + ms);
+  for (const listener of peekListeners) listener();
+  setTimeout(() => {
+    for (const listener of peekListeners) listener();
+  }, ms + 1);
+}
+
+/** Whether the dock is out of its own accord just now (peekDock). */
+export function useDockPeek(): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      peekListeners.add(listener);
+      return () => peekListeners.delete(listener);
+    },
+    () => performance.now() < peekUntil,
+  );
+}
+
 // ---------------------------------------------------------------- windows and entries
 
 /** A window as the dock counts it. */

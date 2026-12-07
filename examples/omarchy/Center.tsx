@@ -14,19 +14,18 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Box, instant, paintShader, Rect, Screen, translate, tween, useClipboard, useKeyboardGrab, type BoxProps, type StageKeyEvent } from "proscenium";
+import { Box, instant, paintShader, Rect, scale, Screen, tween, useClipboard, useKeyboardGrab, type BoxProps, type Motion, type StageKeyEvent } from "proscenium";
 import { focusNext, focusPrevious, Pressable } from "proscenium/ui";
 import { setBrightness, useBrightness } from "../lib/system/brightness.js";
 import { useTime } from "../lib/system/clock.js";
 import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
 import { setVolume, toggleMute, useVolume } from "../lib/system/sound.js";
 import { stopRecording, useCapture } from "./Capture.js";
-import { config } from "./config.js";
 import { openPopup } from "./launcher/actions.js";
 import { lockSession } from "./Lock.js";
 import { IconButton, LevelRow, LevelSlider, volumeGlyph } from "./popups/parts.js";
 import { nightKelvin, nightTint, useSession, type PastNotice } from "./session.js";
-import { alpha, useLook } from "./style.js";
+import { alpha, iconSize, useLook } from "./style.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
 import { setWifiEnabled, useNetwork } from "./system/network.js";
 import { useUsage } from "./system/usage.js";
@@ -77,23 +76,25 @@ export function NightLight() {
   );
 }
 
-/** Eases what arrives: out, as the shell's popups do. */
-const easeOut: [number, number, number, number] = [0.33, 1, 0.68, 1];
+/** MOTION, starting DELAY seconds later. */
+function later(motion: Motion, delay: number): Motion {
+  return delay <= 0 || motion.type === "instant" ? motion : { ...motion, delay: (motion.delay ?? 0) + delay };
+}
 
 /**
- * One part of the panel. The parts follow the panel in, each a moment after the
- * one above it, so the panel fills from its top as it comes to rest.
+ * One part of the panel. The parts fade in as the card comes, each a moment
+ * after the one above it, so the panel fills from its top as it comes to rest.
  */
 function Part({ order, children, ...box }: { order: number; children: ReactNode } & BoxProps) {
   const look = useLook();
-  const arrive = useMemo(() => tween(0.22, easeOut, { delay: 0.02 + 0.022 * order }), [order]);
+  const arrive = useMemo(() => later(look.motion.contentFade, 0.02 * order), [order, look]);
   return (
     <Box
       flexDirection="column"
       flexShrink={0}
-      initial={{ opacity: 0, transform: translate(look.px(20), 0) }}
+      initial={{ opacity: 0 }}
       // A part moves to its new place when one above it grows.
-      transition={{ default: look.motion.layout, opacity: arrive, transform: arrive }}
+      transition={{ default: look.motion.layout, opacity: arrive }}
       {...box}
     >
       {children}
@@ -112,17 +113,20 @@ interface TileProps {
 }
 
 /**
- * One of the panel's switches: filled with the accent while what it stands for
- * is on. With more behind it, its end is a second button that goes there.
+ * One of the panel's switches, after the shell's buttons: off, a wash and a
+ * hairline; on, filled with the text's ink, as every switch that is on is (the
+ * accent is for focus). Under the pointer, or the keyboard, a wash of its own
+ * ink; held, more. With more behind it, its end is a second button that
+ * goes there.
  */
 function Tile({ icon, label, detail, on, onPress, onMore }: TileProps) {
   const look = useLook();
   const { color } = look;
-  const ink = on ? color.onAccent : color.text;
+  const ink = on ? color.background : color.text;
   // Washes over the tile's own fill: the ink it is written in, thinned.
-  const wash = (hovered: boolean, pressed: boolean) => alpha(ink, pressed ? 0.2 : hovered ? 0.1 : 0);
+  const wash = (hovered: boolean, pressed: boolean) => alpha(ink, pressed ? 0.16 : hovered ? 0.08 : 0);
   // What is written on the tile turns with its fill, in the same time.
-  const turn = { color: look.motion.quick };
+  const turn = { color: look.motion.control };
   return (
     <Box
       height={look.px(52)}
@@ -131,9 +135,9 @@ function Tile({ icon, label, detail, on, onPress, onMore }: TileProps) {
       flexDirection="row"
       radius={innerRadius(look)}
       clip
-      fill={on ? color.accent : color.fill}
-      border={{ width: 1, color: on ? color.accent : alpha(color.text, 0.25) }}
-      transition={{ default: look.motion.quick }}
+      fill={on ? color.value : color.fill}
+      border={{ width: 1, color: on ? color.value : color.line }}
+      transition={{ default: look.motion.control }}
     >
       <Pressable
         onPress={onPress}
@@ -148,22 +152,22 @@ function Tile({ icon, label, detail, on, onPress, onMore }: TileProps) {
           paddingRight: onMore ? look.space.sm : look.space.xl,
           cursor: "pointer",
           fill: wash(hovered || focusVisible, pressed),
-          transition: { default: look.motion.quick },
+          transition: { default: look.motion.control },
         })}
       >
-        <Icon icon={icon} size={16} color={ink} flexShrink={0} transition={turn} />
+        <Icon icon={icon} size={iconSize.body} color={ink} flexShrink={0} transition={turn} />
         <Box flexDirection="column" flexShrink={1}>
-          <Label weight={600} color={on ? color.onAccent : color.bright} transition={turn}>
+          <Label weight={600} color={on ? color.background : color.bright} transition={turn}>
             {label}
           </Label>
-          <Label role="small" color={on ? alpha(color.onAccent, 0.72) : color.dim} transition={turn}>
+          <Label role="small" color={on ? alpha(color.background, 0.72) : color.dim} transition={turn}>
             {detail}
           </Label>
         </Box>
       </Pressable>
       {onMore && (
         <>
-          <Rect width={1} marginTop={look.space.lg} marginBottom={look.space.lg} fill={alpha(ink, 0.22)} transition={{ default: look.motion.quick }} />
+          <Rect width={1} marginTop={look.space.lg} marginBottom={look.space.lg} fill={alpha(ink, 0.22)} transition={{ default: look.motion.control }} />
           <Pressable
             onPress={onMore}
             focusable
@@ -174,10 +178,10 @@ function Tile({ icon, label, detail, on, onPress, onMore }: TileProps) {
               justifyContent: "center",
               cursor: "pointer",
               fill: wash(hovered || focusVisible, pressed),
-              transition: { default: look.motion.quick },
+              transition: { default: look.motion.control },
             })}
           >
-            <Icon icon="chevronRight" size={14} color={on ? alpha(color.onAccent, 0.8) : color.dim} />
+            <Icon icon="chevronRight" size={iconSize.body} color={on ? alpha(color.background, 0.8) : color.dim} transition={turn} />
           </Pressable>
         </>
       )}
@@ -331,7 +335,7 @@ function TimerPart() {
             {remaining(timer, now)}
           </Label>
           <Box flexGrow={1} flexBasis={0} minWidth={0} height={look.px(4)} radius={look.radius} fill={look.color.fillSelected} clip>
-            <Rect width={`${left * 100}%`} height={look.px(4)} fill={look.color.accent} transition={{ fill: look.motion.theme }} />
+            <Rect width={`${left * 100}%`} height={look.px(4)} fill={look.color.value} transition={{ fill: look.motion.theme }} />
           </Box>
           <IconButton icon="plus" onPress={() => extendTimer(session, 1)} />
           <IconButton icon="close" onPress={stopTimer} />
@@ -391,7 +395,7 @@ function Meter({ label, value, readings }: { label: string; value: string; readi
         alignItems="flex-end"
         justifyContent="flex-end"
         fill={look.color.fill}
-        border={{ width: 1, color: look.color.divider }}
+        border={{ width: 1, color: look.color.hairline }}
         radius={innerRadius(look)}
         clip
         paddingX={look.px(3)}
@@ -402,7 +406,7 @@ function Meter({ label, value, readings }: { label: string; value: string; readi
             key={index}
             width={bar}
             height={Math.max(1, Math.round(Math.min(1, reading) * (height - 6)))}
-            fill={alpha(look.color.accent, 0.45 + 0.45 * ((index + 1) / readings.length))}
+            fill={alpha(look.color.value, 0.3 + 0.5 * ((index + 1) / readings.length))}
             flexShrink={0}
             transition={{ fill: look.motion.theme }}
           />
@@ -423,10 +427,14 @@ function ago(at: number, now: number): string {
   return minutes < 1 ? "now" : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h`;
 }
 
-/** A notification there has been: under the pointer its time gives way to the mark that takes it off the list. */
-function Past({ notice, now, onForget }: { notice: PastNotice; now: number; onForget: () => void }) {
+/**
+ * A notification there has been: under the pointer its time gives way to the mark that takes it off the list. One that
+ * came while the panel is open is marked new.
+ */
+function Past({ notice, now, fresh, onForget }: { notice: PastNotice; now: number; fresh: boolean; onForget: () => void }) {
   const look = useLook();
   const { color } = look;
+  const dot = look.px(6);
   return (
     <Pressable
       onPress={onForget}
@@ -439,12 +447,12 @@ function Past({ notice, now, onForget }: { notice: PastNotice; now: number; onFo
         paddingX: look.space.lg,
         radius: innerRadius(look),
         fill: pressed ? color.fillPressed : hovered ? color.fillHover : alpha(color.text, 0),
-        transition: { default: look.motion.quick },
+        transition: { default: look.motion.control },
       })}
     >
       {({ hovered }) => (
         <>
-          <Icon icon={notice.icon ?? "info"} tone="accent" flexShrink={0} />
+          <Icon icon={notice.icon ?? (notice.urgency === 2 ? "alert" : "info")} color={notice.urgency === 2 ? color.urgent : color.dim} flexShrink={0} />
           <Box flexDirection="column" flexGrow={1} flexShrink={1} flexBasis={0}>
             <Label tone="bright">{notice.title}</Label>
             {notice.body !== undefined && (
@@ -454,15 +462,107 @@ function Past({ notice, now, onForget }: { notice: PastNotice; now: number; onFo
             )}
           </Box>
           {hovered ? (
-            <Icon icon="close" size={12} tone="dim" flexShrink={0} />
+            <Icon icon="close" size={iconSize.small} tone="dim" flexShrink={0} />
           ) : (
-            <Label role="small" tone="faint" flexShrink={0}>
-              {ago(notice.at, now)}
-            </Label>
+            <Box flexDirection="row" alignItems="center" gap={look.space.md} flexShrink={0}>
+              {fresh && <Rect width={dot} height={dot} radius={dot / 2} fill={color.current} interactive={false} transition={{ fill: look.motion.theme }} />}
+              <Label role="small" tone="faint">
+                {ago(notice.at, now)}
+              </Label>
+            </Box>
           )}
         </>
       )}
     </Pressable>
+  );
+}
+
+/** How many notifications the panel lists. */
+const pastShown = 8;
+/** Rows going together go top first, the last no later than this after the first, as the cards do. */
+const staggerMost = 0.12;
+
+/**
+ * The notifications there have been, the newest first. A row goes as a card
+ * does, fading as it closes up, and the rows under it glide up; one that comes
+ * while the panel is open opens its place at the top, marked new. Clear takes
+ * them all, top first, each a moment after the one above.
+ */
+function History({ history, quiet, now }: { history: readonly PastNotice[]; quiet: boolean; now: number }) {
+  const session = useSession();
+  const look = useLook();
+  const row = look.px(40);
+  // What was there as the panel opened comes with it; what comes later arrives, and stays marked new.
+  const known = useRef<Set<number> | null>(null);
+  known.current ??= new Set(history.map((notice) => notice.id));
+  const shown = history.slice(0, pastShown);
+  // All at once, close behind each other and within a moment, however many.
+  const step = shown.length > 1 ? Math.min(0.025, staggerMost / (shown.length - 1)) : 0;
+  // Clearing: the rows take their delays first, then go; their room is kept until the last has, and the panel closes
+  // up after them.
+  const [clearing, setClearing] = useState(false);
+  const [holding, setHolding] = useState(0);
+  useEffect(() => {
+    if (!clearing) return;
+    session.clearHistory();
+    setClearing(false);
+  }, [clearing]);
+  useEffect(() => {
+    if (!holding) return;
+    const out = look.motion.notifyOut;
+    const seconds = staggerMost + (out.type === "tween" || out.type === "curve" ? out.duration : 0);
+    const timer = setTimeout(() => setHolding(0), seconds * 1000 + 20);
+    return () => clearTimeout(timer);
+  }, [holding]);
+  return (
+    <>
+      <SectionHead
+        more={history.length > 0 ? "Clear" : undefined}
+        onMore={() => {
+          setHolding(shown.length * row);
+          setClearing(true);
+        }}
+      >
+        Notifications
+      </SectionHead>
+      {/* The rows' list stays, empty or not, so the last rows to go play their going; it does not clip them, as its
+          height closes up at once while they glide and fade (the panel's own edge clips a list too long for it). */}
+      <Box flexDirection="column" flexShrink={1} minHeight={holding} marginLeft={-look.space.lg} marginRight={-look.space.lg}>
+        {shown.map((notice, index) => {
+          const fresh = !known.current!.has(notice.id);
+          return (
+            <Box
+              key={notice.id}
+              height={row}
+              flexShrink={0}
+              flexDirection="column"
+              // One that comes fades in once the rows under it have made its room, as they glide down.
+              initial={fresh ? { opacity: 0 } : undefined}
+              exit={{ opacity: 0, transition: later(look.motion.notifyOut, clearing ? index * step : 0) }}
+              transition={{ default: look.motion.notifyOut, opacity: later(look.motion.notifyIn, fresh ? 0.08 : 0) }}
+            >
+              <Past notice={notice} now={now} fresh={fresh} onForget={() => session.forget(notice.id)} />
+            </Box>
+          );
+        })}
+      </Box>
+      {history.length === 0 && !holding && (
+        <Box
+          key="none"
+          height={look.size.row}
+          flexShrink={0}
+          flexDirection="row"
+          alignItems="center"
+          gap={look.space.lg}
+          // Once the last row has gone; a panel opening on an empty list has it at once.
+          initial={known.current.size > 0 ? { opacity: 0 } : undefined}
+          transition={{ opacity: look.motion.notifyIn }}
+        >
+          <Icon icon={quiet ? "bellOff" : "bell"} tone="faint" />
+          <Label tone="dim">{quiet ? "None kept. Do not disturb is on." : "None yet."}</Label>
+        </Box>
+      )}
+    </>
   );
 }
 
@@ -491,13 +591,11 @@ function Panel({ usage, cpu, memory }: PanelProps) {
     else if (event.key === "Tab") focusNext();
   });
 
-  const inset = 2 * look.px(config.gapsOut);
+  // It hangs from the bar at the right as a bar panel does, the same margin from the bar and the screen's side.
+  const inset = look.size.edgeMargin;
   const width = Math.min(look.px(panelWidth), output.width - 2 * inset);
-  const away = { transform: translate(width + inset + look.px(24), 0) };
-  // It leaves for a place further off than it came from: what is seen of its going is the fast first of it.
-  const gone = { transform: translate(Math.round(1.25 * (width + inset)), 0) };
-  // Moving from the first frame, and slowing all the way in.
-  const slide = useMemo(() => tween(0.34, [0.16, 1, 0.3, 1]), []);
+  // Every card's coming and going: from a little smaller and faint, grown from its corner under the bar; it goes quicker.
+  const shrunk = { opacity: 0, transform: scale(0.97) };
   const connected = bluetooth.devices.filter((device) => device.connected).length;
   const wifi = network.wifi;
   const gap = look.space.lg;
@@ -505,16 +603,14 @@ function Panel({ usage, cpu, memory }: PanelProps) {
 
   return (
     <>
-      {/* A press anywhere else puts it away; the desktop behind dims a little. */}
+      {/* A press anywhere else puts it away. The desktop is not dimmed: it hangs from the bar as the bar's panels do, and
+          they leave the desktop as it is. */}
       <Rect
         key="outside"
         y={look.barHeight}
         width={output.width}
         height={output.height - look.barHeight}
-        fill={alpha(look.palette.mode === "dark" ? "#000000" : look.color.background, 0.22)}
-        initial={{ opacity: 0 }}
-        exit={{ opacity: 0 }}
-        transition={{ opacity: tween(0.3, "ease-out"), fill: look.motion.theme }}
+        fill={alpha(look.color.background, 0)}
         onPointerDown={session.close}
       />
       <Card
@@ -526,11 +622,14 @@ function Panel({ usage, cpu, memory }: PanelProps) {
         // As tall as what it holds, up to the screen's own height.
         maxHeight={output.height - look.barHeight - 2 * inset}
         clip
-        initial={away}
-        exit={gone}
+        originX={1}
+        originY={0}
+        transform={scale(1)}
+        initial={shrunk}
+        exit={{ ...shrunk, transition: look.motion.popupOut }}
         // A press on the panel between its controls is not a press outside it.
         onPointerDown={() => {}}
-        transition={{ default: look.motion.layout, transform: slide, fill: look.motion.theme, border: look.motion.theme }}
+        transition={{ default: look.motion.layout, opacity: look.motion.popupIn, transform: look.motion.popupIn, fill: look.motion.theme, border: look.motion.theme }}
       >
         <Part order={0} flexDirection="row" alignItems="center">
           <Box flexDirection="column" flexGrow={1}>
@@ -650,7 +749,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
               Disk
             </Label>
             <Box flexGrow={1} height={look.px(4)} radius={look.radius} fill={look.color.fillSelected} clip>
-              <Rect width={`${usage && usage.diskTotal > 0 ? (100 * usage.diskUsed) / usage.diskTotal : 0}%`} height={look.px(4)} fill={look.color.accent} transition={{ default: look.motion.layout, fill: look.motion.theme }} />
+              <Rect width={`${usage && usage.diskTotal > 0 ? (100 * usage.diskUsed) / usage.diskTotal : 0}%`} height={look.px(4)} fill={look.color.value} transition={{ default: look.motion.layout, fill: look.motion.theme }} />
             </Box>
             <Label role="small" tone="bright">
               {usage && usage.diskTotal > 0 ? `${usage.diskUsed} of ${usage.diskTotal} GiB` : "…"}
@@ -669,22 +768,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
 
         <Part order={5} flexShrink={1}>
           <Divider />
-          <SectionHead more={history.length > 0 ? "Clear" : undefined} onMore={session.clearHistory}>
-            Notifications
-          </SectionHead>
-          {history.length === 0 ? (
-            <Box height={look.size.row} flexShrink={0} flexDirection="row" alignItems="center" gap={look.space.lg}>
-              <Icon icon={quiet ? "bellOff" : "bell"} tone="faint" />
-              <Label tone="dim">{quiet ? "None kept. Do not disturb is on." : "None yet."}</Label>
-            </Box>
-          ) : (
-            // The rows run to the panel's own inset on each side: their wash under the pointer is as wide as a tile.
-            <Box flexDirection="column" flexShrink={1} clip marginLeft={-look.space.lg} marginRight={-look.space.lg}>
-              {history.slice(0, 8).map((notice) => (
-                <Past key={notice.id} notice={notice} now={now.getTime()} onForget={() => session.forget(notice.id)} />
-              ))}
-            </Box>
-          )}
+          <History history={history} quiet={quiet} now={now.getTime()} />
         </Part>
       </Card>
     </>

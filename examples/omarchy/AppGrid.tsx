@@ -3,7 +3,8 @@
  * Omarchy's plugins/dock/AppGrid.qml: seven columns of 123-pixel cells, four
  * rows in view, a 56-pixel icon over the app's name. Type to narrow it, as
  * Omarchy's AppSearch scores a match; the arrows, Tab, Home, End and the page
- * keys move the selection, which marks the app's name and shows its version;
+ * keys move the selection, which washes the app's cell, shows its whole name
+ * (every other name keeps to one line, cut with "…") and its version;
  * Return launches; Escape clears what was typed, then closes. The grid scrolls
  * by whole rows, gliding, to keep the selection in view. A right click has
  * Open and Keep in Dock.
@@ -20,9 +21,9 @@ import { refreshVersions, searchApps, useVersions } from "./dockModel.js";
 import { useInstalled, useRememberLaunch, type Application } from "./Launcher.js";
 import { Field, isModifier, Overlay, OverlayLayer, overlayMotion, Presence, useEscape, useInkMotion, useLeaving } from "./launcher/Overlay.js";
 import { Held } from "./launcher/Picker.js";
-import { useSession } from "./session.js";
+import { useSession, useSurfaceIs } from "./session.js";
 import { alpha, useLook, type Look } from "./style.js";
-import { Icon } from "./ui.js";
+import { Icon, rowFill, rowInk } from "./ui.js";
 
 /** The grid's sizes, after AppGrid.qml:31-52 at font size 12. */
 interface GridMetrics {
@@ -78,6 +79,11 @@ function gridMetrics(look: Look): GridMetrics {
   };
 }
 
+/** NAME on one line of LETTERS, ending in "…" if it is cut: how a name stands in a cell that is not selected. */
+export function shortName(name: string, letters: number): string {
+  return name.length <= letters ? name : `${name.slice(0, letters - 1).trimEnd()}…`;
+}
+
 /** NAME in at most two lines of LETTERS, broken between words where it can, the second ending in "…" if it is cut. */
 export function wrapName(name: string, letters: number): string[] {
   const lines: string[] = [];
@@ -108,14 +114,20 @@ export function wrapName(name: string, letters: number): string[] {
   return lines.slice(0, 2);
 }
 
-const iconOf = (app: Application) => largeIconFile(app.icon);
+/** An app's large icon file, looked up once: the search of the icon theme takes a while, and every opening asks for all of them. */
+const icons = new Map<string, string | null>();
+const iconOf = (app: Application) => {
+  const key = app.icon ?? "";
+  if (!icons.has(key)) icons.set(key, largeIconFile(app.icon) ?? null);
+  return icons.get(key) ?? undefined;
+};
 
 export function AppGrid() {
-  const { surface } = useSession();
+  const open = useSurfaceIs((surface) => surface?.kind === "apps");
   return (
     <OverlayLayer>
       <FirstPage />
-      <Presence open={surface?.kind === "apps"}>
+      <Presence open={open}>
         <Grid key="apps" />
       </Presence>
     </OverlayLayer>
@@ -168,17 +180,18 @@ function Grid() {
   // Every icon the grid can show is held while it is open.
   const held = useMemo(() => installed.flatMap((app) => iconOf(app) ?? []), [installed]);
 
-  // The card fits whole columns, centred, at least 40 from the screen's edges.
+  // The card fits whole columns, centred in the room under the bar, at least 40 from its edges.
   const inset = m.pad + m.border;
+  const room = output.height - look.barHeight;
   const cardWidth = Math.min(output.width - m.margin * 2, m.columns * m.cellWidth + inset * 2);
   const columns = Math.max(1, Math.floor((cardWidth - inset * 2) / m.cellWidth));
   const gridWidth = columns * m.cellWidth;
-  const cardHeight = Math.min(output.height - m.margin * 2, inset * 2 + m.header + m.headerGap + m.rows * m.cellHeight);
+  const cardHeight = Math.min(room - m.margin * 2, inset * 2 + m.header + m.headerGap + m.rows * m.cellHeight);
   const gridHeight = cardHeight - inset * 2 - m.header - m.headerGap;
   const rows = Math.max(1, Math.floor(gridHeight / m.cellHeight));
   const frame = {
     x: Math.round((output.width - cardWidth) / 2),
-    y: Math.round((output.height - cardHeight) / 2),
+    y: look.barHeight + Math.round((room - cardHeight) / 2),
     width: cardWidth,
     height: cardHeight,
   };
@@ -295,11 +308,6 @@ function Grid() {
   const shown = apps.slice(first, last);
   const ink = useInkMotion();
   const selectedApp = apps[index];
-  const lines = selectedApp ? wrapName(selectedApp.name, m.letters) : [];
-  const widest = Math.max(0, ...lines.map((line) => line.length));
-  const pillWidth = Math.min(m.cellWidth - m.gutter * 2, Math.ceil(widest * look.type.body * 0.6) + look.space.md * 2);
-  const pillHeight = lines.length * m.line + look.space.xs * 2;
-  const labelTop = m.cellPad + m.icon + m.labelGap;
   const glide = jump ? instant : overlayMotion.glide;
 
   return (
@@ -339,20 +347,21 @@ function Grid() {
         <Group width={gridWidth} height={gridHeight} clip onWheel={onWheel}>
           {apps.length === 0 ? (
             <Box width={gridWidth} height={gridHeight} alignItems="center" justifyContent="center">
-              <Text font={look.font} size={look.type.title} color={alpha(look.color.text, 0.7)} maxLines={1} transition={{ color: look.motion.theme }}>
+              <Text font={look.font} size={look.type.title} color={look.color.dim} maxLines={1} transition={{ color: look.motion.theme }}>
                 {installed.length === 0 ? "Looking for apps…" : `No apps match “${query.trim()}”`}
               </Text>
             </Box>
           ) : (
             <Group x={0} y={-top * m.cellHeight} transition={{ y: jump ? instant : overlayMotion.scroll }}>
+              {/* The selection: the wash every list's selected row takes, over the whole cell, gliding between cells. */}
               {selectedApp && (
                 <Rect
-                  x={(index % columns) * m.cellWidth + Math.round((m.cellWidth - pillWidth) / 2)}
-                  y={Math.floor(index / columns) * m.cellHeight + labelTop - look.space.xs}
-                  width={pillWidth}
-                  height={pillHeight}
+                  x={(index % columns) * m.cellWidth + m.gutter}
+                  y={Math.floor(index / columns) * m.cellHeight + m.gutter}
+                  width={m.cellWidth - m.gutter * 2}
+                  height={m.cellHeight - m.gutter * 2}
                   radius={look.radius}
-                  fill={look.color.fillHover}
+                  fill={rowFill(look, { selected: true })}
                   interactive={false}
                   transition={{ default: glide, fill: look.motion.theme }}
                 />
@@ -404,10 +413,11 @@ function Cell({ app, x, y, selected, version, ink, onHover, onPress }: CellProps
   const look = useLook();
   const m = gridMetrics(look);
   const image = iconOf(app);
-  const lines = wrapName(app.name, m.letters);
+  // Selected, the whole name, on two lines if it needs them; otherwise one line, so every row of names reads as one line.
+  const lines = selected ? wrapName(app.name, m.letters) : [shortName(app.name, m.letters)];
   const labelWidth = m.cellWidth - (m.gutter + look.space.md) * 2;
   const labelTop = m.cellPad + m.icon + m.labelGap;
-  const color = selected ? look.color.accent : look.color.text;
+  const color = rowInk(look, { selected });
   return (
     <Group
       x={x}
@@ -455,7 +465,7 @@ function Cell({ app, x, y, selected, version, ink, onHover, onPress }: CellProps
           align="center"
           font={look.font}
           size={look.type.caption}
-          color={alpha(look.color.text, 0.58)}
+          color={look.color.dim}
           maxLines={1}
           interactive={false}
           initial={{ opacity: 0 }}

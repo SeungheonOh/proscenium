@@ -28,15 +28,80 @@ export function darker(color: string, factor: number): string {
   return mix(color, "#000000", 1 - 1 / factor);
 }
 
+/** The relative luminance of a "#rrggbb" color, as WCAG defines it. */
+function luminance(color: string): number {
+  const [red, green, blue] = [1, 3, 5].map((at) => {
+    const channel = parseInt(color.slice(at, at + 2), 16) / 255;
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red! + 0.7152 * green! + 0.0722 * blue!;
+}
+
+/** The WCAG contrast ratio of two "#rrggbb" colors, 1 to 21. */
+export function contrast(a: string, b: string): number {
+  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (light! + 0.05) / (dark! + 0.05);
+}
+
+/** The least contrast a role's ink keeps with the surface under it: captions and labels 4.5, placeholders and what is disabled 3. */
+export const legibility = { label: 4.5, quiet: 3 } as const;
+
+/**
+ * How much of the theme's background a frosted card keeps over what is behind it, and how far that blurs (shaders.ts
+ * `frosted`, which every card uses). The bar's glass keeps less (Bar.tsx): it is a strip over the wallpaper, not a
+ * card over windows, and its ink has a shadow of its own to stand on.
+ */
+export const frost = { tint: 0.8, blur: 22 } as const;
+
+/**
+ * The surfaces secondary text sits on in a theme of BACKGROUND: the flat card, and the frosted one over a mid-grey
+ * desktop, which is as far as an ordinary wallpaper pulls the card's color.
+ */
+function surfaces(background: string): string[] {
+  return [background, mix("#808080", background, frost.tint)];
+}
+
+/**
+ * INK, moved toward TOWARD (the text color) only as far as it must go to keep RATIO against every surface a card of
+ * BACKGROUND can be: a theme whose quiet colors already read keeps them as they are.
+ */
+export function legible(ink: string, toward: string, background: string, ratio: number): string {
+  // Asked on every render of what uses faint(): remembered, as the answer only changes with the theme.
+  const key = `${ink}${toward}${background}${ratio}`;
+  const known = legibleCache.get(key);
+  if (known !== undefined) return known;
+  const under = surfaces(background);
+  let found = toward;
+  for (let step = 0; step <= 64; step++) {
+    const color = mix(ink, toward, step / 64);
+    if (under.every((surface) => contrast(color, surface) >= ratio)) {
+      found = color;
+      break;
+    }
+  }
+  legibleCache.set(key, found);
+  return found;
+}
+const legibleCache = new Map<string, string>();
+
 /**
  * The text color a step quieter, as Omarchy dims its labels with Qt.darker
  * (1.4 a section's title, 1.5 a hint, 2.2 a day outside the month), but
  * toward the theme's background rather than black: on a light theme a darker
- * text would be louder, not quieter.
+ * text would be louder, not quieter. Never quieter than its role can be read:
+ * up to 1.6 it is a label (4.5:1 on the card), past that a hint or what is
+ * disabled (3:1).
  */
 export function faint(look: Look, factor: number): string {
-  return mix(look.color.text, look.color.background, 1 - 1 / factor);
+  const { text, background } = look.color;
+  const key = `${text}${background}${factor}`;
+  const known = faintCache.get(key);
+  if (known !== undefined) return known;
+  const color = legible(mix(text, background, 1 - 1 / factor), text, background, factor <= 1.6 ? legibility.label : legibility.quiet);
+  faintCache.set(key, color);
+  return color;
 }
+const faintCache = new Map<string, string>();
 
 /** Spacing, in pixels at font size 12 (shell.toml [spacing]). */
 const spacing = { xxs: 2, xs: 3, sm: 4, md: 6, lg: 8, xl: 10, xxl: 12, xxxl: 14, huge: 18 } as const;
@@ -114,7 +179,19 @@ const parts = {
   tooltipPadX: 10,
   tooltipPadY: 7,
   tooltipGap: 6,
+  /**
+   * How far every card that hangs off an edge keeps from it: a bar panel from the bar and the screen's side,
+   * notifications, the control centre, the capture card and toolbar. At 10 a card's 2-pixel edge lands on a
+   * window's border rather than drawing a second line beside it.
+   */
+  edgeMargin: 10,
 } as const;
+
+/**
+ * Icon sizes, in pixels at font size 12, for `<Glyph size>`: the scale every icon is on. 12 beside small text and on
+ * the bar, 14 in a row or a button, 18 in a keyboard overlay's row or a panel's header, 24 a hero or an empty state.
+ */
+export const iconSize = { small: 12, body: 14, large: 18, hero: 24 } as const;
 
 type Scaled<T> = { readonly [K in keyof T]: number };
 
@@ -149,9 +226,9 @@ export interface Look {
     text: string;
     /** Headings and values that should stand out. */
     bright: string;
-    /** Secondary text, hints, off states. */
+    /** Secondary text, captions, labels, off states: the theme's dark foreground, raised to 4.5:1 on the card where it is fainter. */
     dim: string;
-    /** Hairlines and disabled text. */
+    /** Disabled text and marks: the theme's muted color, raised to 3:1 on the card where it is fainter. */
     faint: string;
     accent: string;
     /** Text and icons on the accent. */
@@ -163,8 +240,20 @@ export interface Look {
     blue: string;
     magenta: string;
     orange: string;
-    /** The dim layer behind a menu or the launcher. */
+    /** The dim layer behind a menu or the launcher: the one scrim, for anything that dims the desktop (with `scrimBlur`). */
     scrim: string;
+    /** The one hairline: a divider, a rule between sections, a card's inner line. */
+    hairline: string;
+    // Roles (the lead's): the accent marks focus, the selection and what is current; values and what is on are in
+    // the text's ink; what is urgent is the theme's red.
+    /** A value or an on-state: a slider's fill, a progress or level bar, a switch or a tile that is on. */
+    value: string;
+    /** The focused, selected or current thing: a selected row's text, the current workspace, an armed state. */
+    current: string;
+    /** What is critical or urgent. */
+    urgent: string;
+    /** A placeholder, a hint, what is disabled: 3:1 on the card. */
+    quiet: string;
     /** Control chrome by state (shell.toml [controls]). */
     fill: string;
     fillHover: string;
@@ -213,9 +302,12 @@ export interface Look {
     /** A layout change inside a surface: rows appearing, a highlight sliding. */
     layout: Motion;
     // Omarchy's own, on its ease-out (`easeOut`) unless said otherwise.
-    /** A bar panel or popup card opening: 180 ms. */
+    /**
+     * A card opening: a bar panel, a popup card, a keyboard overlay, a dialog, and the scrim under it: 180 ms on
+     * easeOut. The one card entrance: opacity from 0 and scale from 0.97, the scrim's opacity from 0.
+     */
     popupIn: Motion;
-    /** And closing: 120 ms, so it never holds up what comes next. */
+    /** And closing: 140 ms on easeExit, opacity and scale in step, the scrim with it, so it never holds up what comes next. */
     popupOut: Motion;
     /** A press giving under the pointer (a button's 0.97, a bar item's 0.9) and coming back: 160 ms. */
     press: Motion;
@@ -227,7 +319,7 @@ export interface Look {
     dim: Motion;
     /** The open-panel mark under a bar item: 120 ms. */
     mark: Motion;
-    /** A notification dropping in from above: 250 ms; and leaving, rising: 200 ms. */
+    /** A notification dropping in from above: 250 ms; and leaving, rising: 160 ms. */
     notifyIn: Motion;
     notifyOut: Motion;
     /** A panel's height following its content: 200 ms. */
@@ -236,6 +328,11 @@ export interface Look {
     morph: Motion;
     /** The new panel's content fading in over the morph, done before the card lands: 140 ms. */
     contentFade: Motion;
+    /** The old panel's content fading out as the morph starts, gone before the new content shows: 80 ms. */
+    contentOut: Motion;
+    /** A tooltip showing (after its delay) and going: 140 ms in, 100 ms out. */
+    tipIn: Motion;
+    tipOut: Motion;
     /** What Omarchy shows and hides at once. */
     instant: Motion;
   };
@@ -252,6 +349,15 @@ export const easeOut: [number, number, number, number] = [0.23, 1, 0.32, 1];
 export const morphMotion = tween(0.22, easeOut);
 /** The new panel's content fading in over the morph, done well before the card lands (Omarchy's opacity = morph × 1.6). */
 export const contentFade = tween(0.14, easeOut);
+
+/**
+ * How what leaves eases: away gently at first and gone without a last-frame drop. An exit on easeOut would lose
+ * nine tenths of its opacity in its first third and read as a pop followed by a ghost of the rest.
+ */
+export const easeExit: [number, number, number, number] = [0.4, 0, 0.6, 1];
+
+/** How far the desktop under the scrim goes out of focus. */
+export const scrimBlur = 6;
 
 /** How much of the text color a placeholder or an empty state's line keeps (Omarchy's Style.qml). */
 export const placeholderOpacity = 0.58;
@@ -350,8 +456,8 @@ export function makeLook(palette: Palette, touch: boolean): Look {
       raised: p.lighterBackground,
       text: p.foreground,
       bright: p.brightForeground,
-      dim: p.darkForeground,
-      faint: p.muted,
+      dim: legible(p.darkForeground, p.foreground, p.background, legibility.label),
+      faint: legible(p.muted, p.foreground, p.background, legibility.quiet),
       accent: p.accent,
       onAccent: p.background,
       red: p.red,
@@ -362,6 +468,11 @@ export function makeLook(palette: Palette, touch: boolean): Look {
       magenta: p.magenta,
       orange: p.orange,
       scrim: alpha(p.background, 0.5),
+      hairline: alpha(p.foreground, 0.12),
+      value: p.foreground,
+      current: p.accent,
+      urgent: p.red,
+      quiet: legible(mix(p.foreground, p.background, 1 - placeholderOpacity), p.foreground, p.background, legibility.quiet),
       fill: alpha(p.foreground, 0.04),
       fillHover: alpha(p.foreground, 0.08),
       fillSelected: alpha(p.foreground, 0.18),
@@ -387,22 +498,25 @@ export function makeLook(palette: Palette, touch: boolean): Look {
       fadeOut: tween(0.117, [0.5, 0.5, 0.75, 1]),
       border: tween(0.431, easeOut),
       popup: tween(0.18, easeOut),
-      quick: tween(0.12, "ease-out"),
+      quick: tween(0.12, easeOutCubic),
       theme: tween(themeFade, easeOutCubic),
       camera: tween(cameraSeconds, flight),
       layout: spring({ duration: 0.3, bounce: 0 }),
       popupIn: tween(0.18, easeOut),
-      popupOut: tween(0.12, easeOut),
+      popupOut: tween(0.14, easeExit),
       press: tween(0.16, easeOut),
       control: tween(0.12, easeOutCubic),
       slider: tween(0.14, easeOutCubic),
       dim: tween(0.14, easeOutCubic),
       mark: tween(0.12, easeOutCubic),
       notifyIn: tween(0.25, easeOut),
-      notifyOut: tween(0.2, easeOut),
+      notifyOut: tween(0.16, easeExit),
       resize: tween(0.2, easeOut),
       morph: morphMotion,
       contentFade,
+      contentOut: tween(0.08, easeExit),
+      tipIn: tween(0.14, easeOut),
+      tipOut: tween(0.1, easeExit),
       instant,
     }),
   };

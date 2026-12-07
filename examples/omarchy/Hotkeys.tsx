@@ -11,13 +11,13 @@ import { bindings, type Binding } from "./Keys.js";
 import { OverlayLayer, Presence } from "./launcher/Overlay.js";
 import { Picker } from "./launcher/Picker.js";
 import { ListRow } from "./launcher/Row.js";
-import { useSession } from "./session.js";
+import { useSession, useSurfaceIs } from "./session.js";
 
 export function Hotkeys() {
-  const { surface } = useSession();
+  const open = useSurfaceIs((surface) => surface?.kind === "hotkeys");
   return (
     <OverlayLayer>
-      <Presence open={surface?.kind === "hotkeys"}>
+      <Presence open={open}>
         <HotkeysCard key="hotkeys" />
       </Presence>
     </OverlayLayer>

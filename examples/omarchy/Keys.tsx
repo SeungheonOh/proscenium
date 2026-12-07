@@ -16,7 +16,7 @@ import { config } from "./config.js";
 import { toggleBar } from "./Bar.js";
 import { useCanvas } from "./Canvas.js";
 import { captureText, pickColor, shoot, toggleCapture } from "./Capture.js";
-import { lowerWindow, useWorkspaces } from "./Desk.js";
+import { liftingWindow, lowerWindow, peekForMinimize, putDownLift, useWorkspaces } from "./Desk.js";
 import { cancelGrouping, useMarking } from "./Grouping.js";
 import { layoutGlyphs, nextLayout, stripOf, useSetLayout, type Layout } from "./layouts.js";
 import { nextBackground, pickBackground } from "./backgrounds.js";
@@ -374,6 +374,8 @@ export function Keys() {
    */
   function minimize(window: number) {
     if (session.dock.visibility === "off") return;
+    // A tucked dock comes out to take it, and tucks again once it has landed.
+    peekForMinimize();
     dispatch({ type: "minimize", window });
     focus(null);
   }
@@ -698,7 +700,7 @@ export function Keys() {
       <Shortcut keys="Super+Ctrl+Space" onPress={() => pickBackground(session)} />
       <Shortcut keys="Super+Ctrl+W" onPress={() => nextBackground(session)} />
       {/* TODO(menu): open at the System section once the menu takes a starting place. */}
-      <Shortcut keys="Super+Escape" onPress={open({ kind: "menu", route: "system" })} />
+      <Shortcut keys="Super+Escape" onPress={() => (liftingWindow() ? putDownLift() : open({ kind: "menu", route: "system" })())} />
       <Shortcut keys="Super+K" onPress={open({ kind: "hotkeys" })} />
       <Shortcut keys="Super+Ctrl+E" onPress={open({ kind: "emoji" })} />
       <Shortcut keys="Super+Ctrl+L" onPress={lockSession} />

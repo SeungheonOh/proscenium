@@ -14,11 +14,11 @@ import { config } from "../config.js";
 import type { PopupId } from "../session.js";
 import { alpha, contentFade, easeOut, faint, morphMotion, useLook, type Look } from "../style.js";
 import { advance, inkShift } from "../system/glyphs.js";
-import { batteryGlyphs, chargingGlyphs, glyph, Icon, Label, Slider, Toggle, type GlyphName, type TextRole } from "../ui.js";
+import { batteryGlyphs, chargingGlyphs, glyph, Icon, Label, rowFill, Slider, Toggle, type GlyphName, type TextRole } from "../ui.js";
 
-/** Between the bar and a panel, and between a panel and the screen's sides: the outer gap. */
+/** Between the bar and a panel, and between a panel and the screen's sides: the edge margin every card keeps. */
 export function panelGap(look: Look): number {
-  return look.px(config.gapsOut);
+  return look.size.edgeMargin;
 }
 
 /** The bar's tooltips keep this far from the bar and the screen's sides. */
@@ -409,13 +409,12 @@ export function Pending({ children }: { children: string }) {
   );
 }
 
-/** A row's fill and edge for its state, as Omarchy's CursorSurface paints them. */
+/**
+ * A row's fill for its state: the wash every list in the shell gives the row the cursor is on, and the held one's
+ * (ui.tsx's rowFill), with no ring; the row in use keeps the selected wash.
+ */
 function rowPaint(look: Look, { cursor, current, pressed }: { cursor: boolean; current: boolean; pressed: boolean }) {
-  const { color } = look;
-  return {
-    fill: pressed ? color.fillPressed : cursor ? color.fillHover : current ? color.fillSelected : alpha(color.text, 0),
-    border: { width: 1, color: cursor ? color.lineHover : alpha(color.text, 0) },
-  };
+  return { fill: !cursor && !pressed && current ? look.color.fillSelected : rowFill(look, { hovered: cursor, pressed }) };
 }
 
 interface PanelRowProps {
@@ -491,7 +490,7 @@ export function PanelRow({
       radius={look.radius}
       {...rowPaint(look, { cursor, current, pressed: held && active })}
       opacity={disabled ? 0.45 : 1}
-      transition={{ default: tween(0.06, "linear"), opacity: look.motion.control }}
+      transition={{ default: look.motion.control, opacity: look.motion.control }}
     >
       {icon && (
         <Box width={iconSlot} flexShrink={0} alignItems="center">
@@ -581,7 +580,7 @@ export function ActionButton({ icon, onPress, danger = false, color, cursor = fa
         transform: scale(pressed ? 0.97 : 1),
         opacity: disabled ? 0.45 : 1,
         cursor: disabled ? "default" : "pointer",
-        transition: { default: tween(0.06, "linear"), transform: look.motion.press },
+        transition: { default: look.motion.control, transform: look.motion.press },
       })}
     >
       {({ hovered }) => <PanelIcon icon={icon} size={iconSize} color={hovered || cursor ? ink : (color ?? ink)} />}

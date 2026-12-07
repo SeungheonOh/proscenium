@@ -511,7 +511,8 @@ function Face({ output, leaving, arrives, count, checking, refused, refusals }: 
   const inner = width - 2 * (field.edge + field.inset);
   // A long password's dots shrink to stay in the field, as Omarchy's do.
   const fits = Math.min(1, inner / Math.max(1, count * dot.pitch));
-  const pitch = dot.pitch * fits;
+  // Whole pixels, so every dot lands on the grid and none is drawn soft.
+  const pitch = Math.floor(dot.pitch * fits);
   const size = Math.max(2, Math.round(dot.size * fits));
   const text = Math.round(look.type.heading * 1.125);
   const words = checking ? "Checking…" : refused ? `Authentication failed (${refusals})` : "Enter Password";

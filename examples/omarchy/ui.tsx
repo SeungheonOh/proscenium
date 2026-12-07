@@ -321,7 +321,29 @@ export function Card({ variant = "popup", children, shaders, ...props }: CardPro
 /** A hairline across a card. */
 export function Divider({ margin }: { margin?: number }) {
   const look = useLook();
-  return <Rect height={1} fill={look.color.divider} marginTop={margin ?? look.space.lg} marginBottom={margin ?? look.space.lg} />;
+  return <Rect height={1} fill={look.color.hairline} marginTop={margin ?? look.space.lg} marginBottom={margin ?? look.space.lg} />;
+}
+
+/** What a row, a cell or a menu item is in: the one selection and hover language of every list in the shell. */
+export interface RowState {
+  /** The keyboard's choice, or the current thing. */
+  selected?: boolean;
+  hovered?: boolean;
+  pressed?: boolean;
+}
+
+/**
+ * A row's wash in STATE: the 8% wash under the pointer or the keyboard, 22% held, nothing at rest. No ring and no
+ * border in any state: the selected row says so with its text (`rowInk`), on the same wash.
+ */
+export function rowFill(look: Look, { selected = false, hovered = false, pressed = false }: RowState): string {
+  const { color } = look;
+  return pressed ? color.fillPressed : selected || hovered ? color.fillHover : alpha(color.text, 0);
+}
+
+/** A row's text in STATE: the accent when selected, the text color otherwise. */
+export function rowInk(look: Look, { selected = false }: RowState): string {
+  return selected ? look.color.current : look.color.text;
 }
 
 /** A small caption over a group of rows. */
@@ -586,7 +608,8 @@ interface SliderProps {
 export function Slider({ value, onChange, width, max = 1, step = 0.05, off = false, disabled = false, focusable = true }: SliderProps) {
   const look = useLook();
   const { color, size } = look;
-  const [box, setBox] = useState<LayoutBox | null>(null);
+  // The width it was given, as a number: a layout that moved it without resizing it draws nothing again.
+  const [laidWidth, setLaidWidth] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [hovered, setHovered] = useState(false);
   const latest = useRef({ value, onChange, max });
@@ -613,7 +636,7 @@ export function Slider({ value, onChange, width, max = 1, step = 0.05, off = fal
   const track = size.sliderTrack;
   const device = useOutputs()[0]?.scale ?? 1;
   const whole = (length: number) => Math.round(length * device) / device;
-  const span = Math.max((width ?? box?.width ?? 0) - knob, 0);
+  const span = Math.max((width ?? laidWidth) - knob, 0);
   const fraction = Math.min(Math.max(value / (max || 1), 0), 1);
   const at = whole(fraction * span);
   const pick = (event: StagePointerEvent) => set(((event.localX - knob / 2) / Math.max(span, 1)) * latest.current.max);
@@ -628,7 +651,7 @@ export function Slider({ value, onChange, width, max = 1, step = 0.05, off = fal
       flexBasis={width === undefined ? 0 : undefined}
       height={height}
       opacity={disabled ? 0.45 : 1}
-      onLayout={width === undefined ? setBox : undefined}
+      onLayout={width === undefined ? (box: LayoutBox) => setLaidWidth(box.width) : undefined}
     >
       <Rect position="absolute" x={knob / 2} y={trackTop} width={span} height={track} radius={track / 2} fill={color.fillSelected} />
       <Rect

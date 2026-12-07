@@ -42,7 +42,7 @@ import { ListRow } from "./launcher/Row.js";
 import { useInstalled, useRememberLaunch, type Application } from "./Launcher.js";
 import { type Layout } from "./layouts.js";
 import { lockSession } from "./Lock.js";
-import { useSession, type SessionValue } from "./session.js";
+import { useSession, useSurfaceIs, type SessionValue } from "./session.js";
 import { useLook, type Look } from "./style.js";
 import { glyph } from "./ui.js";
 
@@ -630,8 +630,8 @@ interface MenuRow {
 // ---------------------------------------------------------------- the card
 
 export function Menu() {
-  const { surface } = useSession();
-  const open = surface?.kind === "menu";
+  const surface = useSurfaceIs((surface) => (surface?.kind === "menu" ? surface : null));
+  const open = surface !== null;
   // The route it opened at, kept while it leaves: another route is another card.
   const route = useRef<string | undefined>(undefined);
   if (open) route.current = surface.route;
@@ -643,6 +643,18 @@ export function Menu() {
     </OverlayLayer>
   );
 }
+
+/** When the shell conditions are asked again: after the world starts, once startup's own motion is over, and after the menu closes. */
+const startAskMilliseconds = 2500;
+const closedAskMilliseconds = 600;
+let asked: ReturnType<typeof setTimeout> | undefined;
+/** Asks the menu's shell conditions in MILLISECONDS, in the background, so the menu opens on answers it already has. */
+function askAhead(milliseconds: number): void {
+  clearTimeout(asked);
+  asked = setTimeout(() => refresh(conditions), milliseconds);
+  asked.unref?.();
+}
+askAhead(startAskMilliseconds);
 
 /** How long a menu that is left takes to fade before the next one starts to show, in seconds. */
 const handOver = 0.06;
@@ -668,12 +680,15 @@ function MenuCard({ route }: { route?: string }) {
     recording: capture.recording !== null,
   };
 
-  // The shell's answers come in the background; each one that changed draws the menu again.
+  // The shell's answers come in the background; each one that changed draws the menu again. They are asked
+  // ahead (askAhead), never as the menu opens: starting the shells costs the opening frame some 20 ms.
   const [answers, redraw] = useReducer((count: number) => count + 1, 0);
   useEffect(() => {
     const stop = onAnswers(redraw);
-    refresh(conditions);
-    return stop;
+    return () => {
+      stop();
+      askAhead(closedAskMilliseconds);
+    };
   }, []);
 
   // The submenus stepped into, and how many of them deep the open one is: going
@@ -884,7 +899,8 @@ function MenuCard({ route }: { route?: string }) {
               interactive={active}
               // A submenu first shown arrives like one come back to; the top level comes with the card.
               initial={at > 0 ? { opacity: 0, x: step } : undefined}
-              transition={{ default: overlayMotion.resize, opacity: active ? arrive : overlayMotion.leave }}
+              // The level left is all but gone (look.motion.contentOut, 80 ms) by the time the next starts to show.
+              transition={{ default: overlayMotion.resize, opacity: active ? arrive : look.motion.contentOut }}
             >
               {shown.length > 0 ? (
                 <PickList

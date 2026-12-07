@@ -74,7 +74,8 @@ export function Ground({ canvas, onPointerDown }: GroundProps) {
           else pickBackground(session);
         }
       }}
-      transition={{ fill: look.motion.theme }}
+      // The dots change with the ground: on a theme's change, and brighter as the screen goes out to the canvas.
+      transition={{ fill: look.motion.theme, grid: look.motion.theme }}
     />
   );
 }

@@ -3187,6 +3187,7 @@ static void draw_frame(void *data) {
          * thread commits it to the backend: prevents racing async driver flushes against DRM
          * commits without stalling the main thread or relying on DRM explicit sync timelines. */
         if (server->render_thread) glFinish();
+        else glFlush();
         atomic_store_explicit(&frame->drawn, true, memory_order_release);
     }
     /* Mipmaps of surfaces shown but not drawn stay; the rest go once unused a while. */

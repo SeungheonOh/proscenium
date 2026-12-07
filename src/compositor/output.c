@@ -85,6 +85,8 @@ struct gpu_timer {
 };
 
 static struct gpu_timer *gpu_timer_create(void) {
+    const char *vendor = (const char *)glGetString(GL_VENDOR);
+    if (vendor && strstr(vendor, "freedreno")) return NULL;
     const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
     if (!extensions || !strstr(extensions, "GL_EXT_disjoint_timer_query")) return NULL;
     struct gpu_timer *timer = xcalloc(1, sizeof *timer);

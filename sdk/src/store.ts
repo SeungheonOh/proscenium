@@ -54,6 +54,8 @@ export interface OutputInfo {
   readonly scale: number;
   /** Output-local area left for windows after reservations such as a bar. */
   readonly workArea: Rectangle;
+  /** False while powered off by `setOutputPower`: the panel is dark, its size and place kept. */
+  readonly power: boolean;
 }
 
 /** Where an output's camera is headed. Pans and zooms update it as they happen. */
@@ -185,8 +187,8 @@ function toWindow(window: WireWindow): WindowInfo {
 }
 
 function toOutput(output: WireOutput): OutputInfo {
-  const { "work-area": workArea, ...rest } = output;
-  return Object.freeze({ ...rest, workArea: Object.freeze({ ...workArea }) });
+  const { "work-area": workArea, power, ...rest } = output;
+  return Object.freeze({ ...rest, workArea: Object.freeze({ ...workArea }), power: power ?? true });
 }
 
 const noModifiers: readonly Modifier[] = Object.freeze([]);

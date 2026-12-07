@@ -115,6 +115,7 @@ export class Session {
   private inputSettings: InputSettings = {};
   /** Idle thresholds watched, by how many watch each. */
   private readonly idleWatches = new Map<number, number>();
+  private idleInhibits = 0;
   /** What the world last asked of the lock, null before it asks; kept when the world fails or reloads. */
   private lockWanted: boolean | null = null;
   /** This connection holds the compositor's lock. */
@@ -353,6 +354,16 @@ export class Session {
   }
 
   /** Move the pointer to (X, Y) on OUTPUT, in its logical pixels. */
+  /**
+   * Power OUTPUT, or every output, on or off as DPMS does; false where the compositor
+   * lacks "output-power". With WAKEONINPUT (the default) any input powers them on again.
+   */
+  setOutputPower(output: string | undefined, on: boolean, wakeOnInput = true): boolean {
+    if (!this.connection.connected || !this.store.hasFeature("output-power")) return false;
+    this.connection.send({ type: "output-power", output: output ?? null, on, "wake-on-input": wakeOnInput });
+    return true;
+  }
+
   warpPointer(output: string, x: number, y: number): void {
     this.connection.send({ type: "warp-pointer", output, x, y });
   }
@@ -421,6 +432,26 @@ export class Session {
       if (count > 1) this.idleWatches.set(seconds, count - 1);
       else if (this.idleWatches.delete(seconds)) this.sendIdleWatch();
     };
+  }
+
+  /**
+   * Inhibit idling while the returned function is not yet called, as a window's idle
+   * inhibitor does: e.g. for an application's ScreenSaver inhibit. Idle counts from when
+   * the last inhibitor lets go.
+   */
+  inhibitIdle(): () => void {
+    let held = true;
+    if (++this.idleInhibits === 1) this.sendIdleInhibit();
+    return () => {
+      if (!held) return;
+      held = false;
+      if (--this.idleInhibits === 0) this.sendIdleInhibit();
+    };
+  }
+
+  private sendIdleInhibit(): void {
+    if (this.connection.connected && this.store.hasFeature("idle-inhibit"))
+      this.connection.send({ type: "idle-inhibit", inhibit: this.idleInhibits > 0 });
   }
 
   private sendIdleWatch(): void {
@@ -508,6 +539,7 @@ export class Session {
           if (this.remoteIdentity) this.sendRemoteIdentity();
           this.sendInput();
           if (this.idleWatches.size) this.sendIdleWatch();
+          if (this.idleInhibits) this.sendIdleInhibit();
           // A world that holds the lock takes it again before its scene is replayed.
           this.lockHeld = false;
           this.sendLock();

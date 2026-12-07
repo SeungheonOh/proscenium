@@ -1012,13 +1012,14 @@ static void destroy_shaded(struct shaded *shaded) {
     free(shaded);
 }
 
-/* SHADED once it can run; NULL while it builds or once it failed, as REPORT says. */
+/* SHADED once it can run; NULL while it builds or once it failed, as REPORT says. With
+ * WAIT, it is waited for rather than left building. */
 static struct shaded *ready(struct renderer *renderer, const struct shader *shader,
-                            struct shaded *shaded, struct render_report *report) {
+                            struct shaded *shaded, struct render_report *report, bool wait) {
     struct render_report ignored;
     if (!report) report = &ignored;
     if (shaded->build.program) {
-        if (!build_ready(renderer, &shaded->build)) {
+        if (!wait && !build_ready(renderer, &shaded->build)) {
             report->building = true;
             return NULL;
         }
@@ -1042,16 +1043,33 @@ bool render_shader_ready(const struct render_shader *shader) {
     return atomic_load(&shader->usable);
 }
 
-/* OWNER's paint or effect program once it can run, started on first use; NULL while it
- * builds or once it failed, as REPORT says. */
+/* A program first used is built while the frame waits: drawn without it, a node would show
+ * for a frame as it never should, its content plain or its paint missing (a lock's face
+ * over the desktop). Building one costs 1 to 40 ms once per process, a few with the
+ * driver's shader cache warm; started at STARTED. */
+static struct shaded *first_use(struct renderer *renderer, const struct shader *shader,
+                                struct shaded *shaded, struct render_report *report,
+                                int64_t started) {
+    struct shaded *built = ready(renderer, shader, shaded, report, true);
+    wlr_log(WLR_DEBUG, "a shader program took %.2f ms to build",
+            (now_nanoseconds() - started) / 1e6);
+    return built;
+}
+
+/* OWNER's paint or effect program once it can run, built on first use; NULL once it failed,
+ * as REPORT says. Its batched program builds meanwhile, without waiting. */
 static struct shaded *main_program(struct renderer *renderer, struct render_shader *owner,
                                    struct render_report *report) {
+    struct shaded *shaded;
     if (!owner->programs[0]) {
-        owner->programs[0] = start_shaded(owner, owner->shader, false, false);
         owner->batched = batch_layout_for(renderer, owner->shader, &owner->layout);
         if (owner->batched) owner->batch_program = start_shaded(owner, owner->shader, false, true);
+        int64_t started = now_nanoseconds();
+        owner->programs[0] = start_shaded(owner, owner->shader, false, false);
+        shaded = first_use(renderer, owner->shader, owner->programs[0], report, started);
+    } else {
+        shaded = ready(renderer, owner->shader, owner->programs[0], report, false);
     }
-    struct shaded *shaded = ready(renderer, owner->shader, owner->programs[0], report);
     if (shaded && !atomic_load(&owner->usable)) atomic_store(&owner->usable, true);
     return shaded;
 }
@@ -1852,9 +1870,12 @@ static void uv_filter(const double uv[8], int from, int to, double local_length,
 static struct shaded *filter_program(struct renderer *renderer, const struct render_shading *filter,
                                      bool external, struct render_report *report) {
     struct render_shader *shader = filter->shader;
-    if (!shader->programs[external])
+    if (!shader->programs[external]) {
+        int64_t started = now_nanoseconds();
         shader->programs[external] = start_shaded(shader, shader->shader, external, false);
-    return ready(renderer, shader->shader, shader->programs[external], report);
+        return first_use(renderer, shader->shader, shader->programs[external], report, started);
+    }
+    return ready(renderer, shader->shader, shader->programs[external], report, false);
 }
 
 /* render_draw_texture, sampling the mipmapped copy of SURFACE kept under SLOT when
@@ -2217,7 +2238,7 @@ bool render_draw_paint(struct renderer *renderer, const struct render_shading *s
         struct box bounds = mat3_box_bounds(t, draw->quad, 0);
         /* Until its batched program builds, or if it failed, the paint draws alone. */
         struct shaded *batched = bounds.width * bounds.height <= BATCH_PIXELS
-                                     ? ready(renderer, shader, owner->batch_program, NULL)
+                                     ? ready(renderer, shader, owner->batch_program, NULL, false)
                                      : NULL;
         if (owner->batch_program->error) owner->batched = false;
         if (batched) {

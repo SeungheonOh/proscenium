@@ -77,6 +77,17 @@ export function useIdle(seconds: number): boolean {
   return useSyncExternalStore(session.store.subscribe, () => session.store.idle(seconds));
 }
 
+/**
+ * Inhibit idling while ACTIVE, as a window's idle inhibitor does: for what inhibits
+ * it outside Wayland, such as an application's ScreenSaver inhibit. `useIdle`
+ * counts from when the last inhibitor, a window's or the world's, lets go.
+ * Needs "idle-inhibit"; elsewhere nothing is inhibited.
+ */
+export function useIdleInhibit(active: boolean): void {
+  const session = currentSession();
+  useEffect(() => (active ? session.inhibitIdle() : undefined), [session, active]);
+}
+
 /** Whether a shown window inhibits idling, as a video player does while it plays. */
 export function useIdleInhibited(): boolean {
   const store = currentSession().store;

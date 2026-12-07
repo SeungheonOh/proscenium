@@ -655,3 +655,57 @@ test("sendKeys sends the chord's key and modifiers, after this turn's messages, 
     session.stop();
   }
 });
+
+test("the world's idle inhibit is sent while any holds it, again on reconnect, and not without idle-inhibit", async () => {
+  const { session, sent } = connectedSession(["idle-inhibit"]);
+  try {
+    const first = session.inhibitIdle();
+    const second = session.inhibitIdle();
+    first();
+    first();
+    assert.deepEqual(sent, [{ type: "idle-inhibit", inhibit: true }], "sent when the first holds it, not as one of two lets go");
+    second();
+    assert.deepEqual(sent.at(-1), { type: "idle-inhibit", inhibit: false });
+    const again = session.inhibitIdle();
+    sent.length = 0;
+    session.receive({ type: "welcome", protocol: 3, instance: "2", display: "wayland-1", outputs: [], cameras: [], focus: [],
+                      shares: [], modifiers: [], windows: [], features: ["idle-inhibit"] });
+    assert.deepEqual(sent.filter((message) => message.type === "idle-inhibit"), [{ type: "idle-inhibit", inhibit: true }]);
+    again();
+  } finally {
+    session.stop();
+  }
+  const old = connectedSession(undefined);
+  try {
+    old.session.inhibitIdle()();
+    assert.deepEqual(old.sent, []);
+  } finally {
+    old.session.stop();
+  }
+});
+
+test("setOutputPower sends output-power where the compositor has it, and outputs report power", () => {
+  const output = { name: "DP-1", x: 0, width: 800, height: 600, scale: 1, "work-area": { x: 0, y: 0, width: 800, height: 600 } };
+  const { session, sent } = connectedSession(["output-power"]);
+  try {
+    assert.equal(session.setOutputPower(undefined, false), true);
+    assert.equal(session.setOutputPower("DP-1", true, false), true);
+    assert.deepEqual(sent, [
+      { type: "output-power", output: null, on: false, "wake-on-input": true },
+      { type: "output-power", output: "DP-1", on: true, "wake-on-input": false },
+    ]);
+    session.receive({ type: "output", output: { ...output, power: false } });
+    assert.equal(session.store.outputs()[0].power, false);
+  } finally {
+    session.stop();
+  }
+  const old = connectedSession(undefined);
+  try {
+    assert.equal(old.session.setOutputPower(undefined, false), false);
+    assert.deepEqual(old.sent, []);
+    old.session.receive({ type: "output", output });
+    assert.equal(old.session.store.outputs()[0].power, true, "an older compositor's outputs are on");
+  } finally {
+    old.session.stop();
+  }
+});

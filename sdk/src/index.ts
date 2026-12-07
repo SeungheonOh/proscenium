@@ -1,6 +1,6 @@
 export { Background, Box, Camera, GestureBinding, Group, Image, Instances, Mirror, PointerBinding, Rect,
   Reserve, Screen, Shortcut, Spacer, Text, WheelBinding, Window } from "./components.js";
-export { useCamera, useClipboard, useCompositorInstance, useFeature, useFocusedWindow, useIdle, useIdleInhibited, useInput,
+export { useCamera, useClipboard, useCompositorInstance, useFeature, useFocusedWindow, useIdle, useIdleInhibit, useIdleInhibited, useInput,
   useKeyboardGrab, useModifiers, useOutputs, usePeers, useRemote, useSessionLock, useSessionLocked,
   usePersistentReducer, usePersistentState, useShares, useWindow, useWindowIds, useWindows } from "./hooks.js";
 export { decay, ease, instant, spring, tween } from "./motion.js";
@@ -97,6 +97,21 @@ export function moveCamera(move: CameraMove, options?: { output?: string; transi
 /** Put DATA on the clipboard as MIME, e.g. a screenshot's PNG as "image/png". */
 export function copyData(mime: string, data: Uint8Array): Promise<void> {
   return currentSession().copyData(mime, data);
+}
+
+/**
+ * Power OUTPUT, or every output when undefined, off or on, as DPMS turns a
+ * panel off: its size and place stay, so nothing lays out anew, and it draws
+ * nothing until it is on. With `wakeOnInput` (the default) any key, pointer
+ * motion, click, wheel, touch or gesture powers the outputs on in the
+ * compositor, a frame later, and still goes where it would have gone, as
+ * Hyprland's `key_press_enables_dpms` and `mouse_move_enables_dpms`.
+ * `useOutputs()` reports `power`. Returns false where the compositor lacks
+ * "output-power", and then does nothing.
+ */
+export function setOutputPower(output: string | undefined, on: boolean,
+                               options: { wakeOnInput?: boolean } = {}): boolean {
+  return currentSession().setOutputPower(output, on, options.wakeOnInput ?? true);
 }
 
 /**

@@ -204,6 +204,11 @@ struct output {
     int frame_count;
     /* Going: frames drawn now are freed, not shown. */
     bool closing;
+    /* Powered off (DPMS): disabled, its mode, place and size kept, so nothing lays out anew.
+     * A commit that fails to make it so is tried again by POWER_TIMER, backing off. */
+    bool power_off;
+    int power_failures;
+    struct wl_event_source *power_timer;
     struct wl_listener frame, request_state, destroy, present, needs_frame, damage, commit;
 };
 
@@ -245,6 +250,9 @@ struct server {
     struct wlr_pointer_gestures_v1 *pointer_gestures;
     struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
+    struct wlr_output_power_manager_v1 *output_power;
+    /* Input powers on the outputs powered off. */
+    bool wake_on_input;
     struct wlr_xwayland *xwayland;
 
     struct wl_list outputs;   /* struct output */
@@ -297,8 +305,8 @@ struct server {
     bool check;
     bool screen_sharing;
 
-    struct wl_listener new_output, new_input, new_xdg_toplevel, new_xdg_popup, new_decoration,
-        activation_request, cursor_motion, cursor_motion_absolute, cursor_button, cursor_axis,
+    struct wl_listener new_output, output_power_set_mode, new_input, new_xdg_toplevel,
+        new_xdg_popup, new_decoration, activation_request, cursor_motion, cursor_motion_absolute, cursor_button, cursor_axis,
         cursor_frame, cursor_touch_down, cursor_touch_up, cursor_touch_motion,
         cursor_touch_cancel, cursor_touch_frame, swipe_begin, swipe_update, swipe_end,
         pinch_begin, pinch_update, pinch_end, hold_begin, hold_end, request_cursor,
@@ -400,6 +408,10 @@ void request_frames(struct server *server);
 void output_describe(struct output *output, struct json_writer *writer);
 const char *output_name(struct output *output);
 void outputs_update_reservations(struct server *server);
+/* Power OUTPUT, or every output when NULL, on or off (DPMS). */
+void outputs_set_power(struct server *server, struct output *output, bool on);
+/* Input came: with wake_on_input, the outputs powered off power on. */
+void outputs_wake(struct server *server);
 /* SIGUSR1: log how every output's frames stand, then repaint them whole. */
 void outputs_dump(struct server *server);
 

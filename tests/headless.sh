@@ -8,11 +8,21 @@
 # clients and the services they activate never reach the desktop it runs in.
 # Screenshots land in the scratch directory, which the log line at the end names.
 # Env: OUTPUTS=N for more outputs, SIZE=WxH for their size, XWAYLAND=1 to start X11 support,
-# CHECK=0 to leave the frame check out, which slows every frame, when a motion is to be pictured.
+# CHECK=0 to leave the frame check out, which slows every frame, when a motion is to be pictured,
+# MEMORY=4G for the run's memory limit.
 # The Omarchy world writes the pictures a drive file asks for (examples/omarchy/Dev.tsx) to
 # the scratch directory's shots/, which OMARCHY_SHOTS names for the drive file's `spawn`.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
+# A run gets a memory limit of its own (MEMORY=3G unless set) and is the first to go when the
+# machine runs short, so that a client that runs away cannot take the desktop it runs in down with it.
+if [ -z "${PROSCENIUM_TEST_SCRATCH:-}" ] && [ -z "${PROSCENIUM_TEST_SCOPED:-}" ]; then
+    export PROSCENIUM_TEST_SCOPED=1
+    if command -v systemd-run > /dev/null && systemd-run --user --scope -q -- true 2> /dev/null; then
+        exec systemd-run --user --scope -q -p MemoryMax="${MEMORY:-3G}" -p MemorySwapMax=0 -- "$0" "$@"
+    fi
+fi
+echo 1000 > /proc/$$/oom_score_adj 2> /dev/null
 if [ -z "${PROSCENIUM_TEST_SCRATCH:-}" ]; then
     # Unix socket paths are short, so the scratch directory lives right under /tmp.
     # TAG=name puts the name in the directory, so that whoever shares the machine can tell their runs apart.

@@ -127,3 +127,26 @@ void content_node_dead(struct server *server, struct node *node);
 void content_release_stale(struct server *server);
 /* A text or image node's size. */
 void content_node_size(struct server *server, struct node *node, double *width, double *height);
+
+/*
+ * Client textures. A large shared-memory buffer a window's client commits is copied
+ * into a texture where the renderer draws, in frame order, rather than by wlroots on
+ * the main thread at commit, where the upload waits on the driver while a frame
+ * draws. The compositor's surfaces get their textures from client_textures_renderer,
+ * which hands buffers content_mark_client_buffer named to the render thread and the
+ * rest to wlroots' renderer.
+ */
+struct wlr_buffer;
+struct wlr_texture;
+/* The renderer wlroots' surfaces make their textures with; NULL when it cannot be made. */
+struct wlr_renderer *client_textures_create(struct server *server);
+void client_textures_finish(struct server *server);
+/* BUFFER, which a window's surface is to show, goes up where the renderer draws, if it can.
+ * Whether it will. */
+bool content_mark_client_buffer(struct server *server, struct wlr_buffer *buffer);
+/* TEXTURE as the renderer draws it, on the main thread: its name is 0 for a client
+ * texture, which client_texture_name gives where the renderer draws. */
+void client_texture_attribs(struct wlr_texture *texture, struct render_texture *out);
+/* Where the renderer draws: the name of SOURCE (a struct wlr_texture), if a client texture
+ * put in place, else 0. */
+GLuint client_texture_name(const void *source);

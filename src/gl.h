@@ -12,6 +12,7 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 /* A texture with linear filtering and clamped edges; PIXELS may be NULL. 0 on failure. */
 GLuint gl_create_texture(int width, int height, const void *pixels, GLenum format);
@@ -67,3 +68,31 @@ void gl_copy_framebuffer(const struct render_target *target, int x, int y, int w
  * rows tightly packed, first row first.
  */
 void gl_read_pixels(int x, int y, int width, int height, void *pixels);
+
+/*
+ * Pixels on their way back from the GPU: read into a pixel buffer behind a fence, so
+ * the context reading does not wait for the GPU. GLES 3 only. Every call is made where
+ * the reading context is current; only FD, when not -1, may be waited on anywhere: a
+ * sync file that turns readable once the pixels arrived (EGL_ANDROID_native_fence_sync).
+ */
+struct gl_readback {
+    GLuint buffer;
+    void *fence;
+    int fd;
+    size_t size;
+    const void *mapped;
+};
+
+/* Whether the current context can read back without waiting (GLES 3). */
+bool gl_readback_supported(void);
+/*
+ * Start reading the bound framebuffer's WIDTH x HEIGHT RGBA pixels at (X, Y), rows
+ * as gl_read_pixels lays them, into READBACK, and send the commands to the GPU;
+ * false when that failed, READBACK then holding nothing.
+ */
+bool gl_readback_start(struct gl_readback *readback, int x, int y, int width, int height);
+/* Wait for the pixels, if they have not arrived, and map them for reading until
+ * gl_readback_release; NULL on failure. The pointer may be read on any thread. */
+const void *gl_readback_map(struct gl_readback *readback);
+/* Unmap and delete what READBACK holds, its FD too. */
+void gl_readback_release(struct gl_readback *readback);

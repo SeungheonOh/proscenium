@@ -414,7 +414,8 @@ static bool server_start(struct server *server, const struct options *options) {
     wlr_renderer_init_wl_display(server->wlr_renderer, server->wl_display);
     server->allocator = wlr_allocator_autocreate(server->backend, server->wlr_renderer);
 
-    server->compositor = wlr_compositor_create(server->wl_display, 6, server->wlr_renderer);
+    server->compositor =
+        wlr_compositor_create(server->wl_display, 6, client_textures_create(server));
     wlr_subcompositor_create(server->wl_display);
     wlr_data_device_manager_create(server->wl_display);
     wlr_primary_selection_v1_device_manager_create(server->wl_display);
@@ -518,6 +519,7 @@ static bool server_start(struct server *server, const struct options *options) {
 static void server_finish(struct server *server) {
     remote_finish(server);
     share_finish(server);
+    capture_finish(server);
     if (server->link) link_destroy(server->link);
     server->link = NULL;
     web_finish(server);
@@ -534,6 +536,7 @@ static void server_finish(struct server *server) {
     scene_finish(&server->scene);
     scene_finish(&server->fallback);
     content_finish(server);
+    client_textures_finish(server);
     if (server->renderer && server_gl_current(server)) {
         server_render(server, destroy_renderer, server);
     } else {

@@ -333,6 +333,20 @@ static const struct shader passthrough_effect = {
 #define MIPMAP_MINIMUM 64
 /* Effect targets come in sizes stepped by this, so a moving effect keeps reusing one. */
 #define EFFECT_TARGET_STEP 256
+/* Seconds a pooled target is kept unused. */
+#define TARGET_LINGER 2
+/*
+ * The first use of a new output-sized target costs the driver several milliseconds, for its
+ * memory, in the frame that starts an effect; and on a desktop effects come seconds apart.
+ * So the targets that make the next effect's first frame cheap stay at rest past
+ * TARGET_LINGER: the largest effect target of each role outside any other effect, and the
+ * blur chains, for TARGET_REST seconds unused (dropped sooner when an output changes,
+ * render_drop_resting), within TARGET_REST_BYTES. At 1920x1200 that is at most two
+ * 2048x1280 targets (10 MB each) and a 12 MB blur chain; the cap leaves room for one 4K
+ * output's content target and chain but not much more.
+ */
+#define TARGET_REST RENDER_TARGET_REST
+#define TARGET_REST_BYTES (48u << 20)
 #define MAX_BLUR_PASSES 5
 /* Vertices of the most triangles one draw takes: a ring's eight. */
 #define MAX_VERTICES 24
@@ -578,6 +592,8 @@ struct renderer {
     struct vec rasters, mipmaps; /* struct slot_entry */
     struct vec blur_chains;      /* struct blur_chain */
     struct vec effect_targets;   /* struct effect_target */
+    /* Targets last used before this may not rest (render_drop_resting). */
+    double rest_since;
     /* Seconds this frame may still spend on work that could come later. */
     double spare;
     /* When drawing last handed its commands to the GPU. */
@@ -1992,6 +2008,32 @@ bool render_draw_texture(struct renderer *renderer, const struct render_texture 
  * and sampled once per pixel, as GNOME does for its overview.
  */
 
+/* Bytes the pooled targets hold: blur chains, effect targets and mipmaps. */
+static size_t pooled_bytes(const struct renderer *renderer) {
+    size_t bytes = 0;
+    VEC_FOR(&renderer->blur_chains, struct blur_chain, chain) {
+        for (int i = 0; i < chain->count; i++)
+            bytes += (size_t)chain->levels[i]->width * chain->levels[i]->height * 4;
+    }
+    VEC_FOR(&renderer->effect_targets, struct effect_target, target)
+        bytes += (size_t)target->width * target->height * 4;
+    VEC_FOR(&renderer->mipmaps, struct slot_entry, entry) {
+        const struct render_target *target = ((struct mipmap *)entry->value)->target;
+        bytes += (size_t)target->width * target->height * 16 / 3;
+    }
+    return bytes;
+}
+
+/* PROSCENIUM_TRACE_ANIM: a pooled target made (its first use pays the driver for its memory)
+ * or let go, and what the pools hold after. */
+static void trace_target(const struct renderer *renderer, const char *what, int width,
+                         int height, double started) {
+    if (!trace_motion()) return;
+    double now = now_seconds();
+    wlr_log(WLR_INFO, "trace: target %s %dx%d in %.2fms, pools hold %.1f MB at=%.4f", what, width,
+            height, (now - started) * 1e3, pooled_bytes(renderer) / 1048576.0, now);
+}
+
 /* Draw SURFACE's whole texture into TARGET, then fill TARGET's smaller levels. */
 static void copy_into_mipmap(struct renderer *renderer, const struct render_surface *surface,
                              const struct render_target *target) {
@@ -2041,6 +2083,7 @@ GLuint render_surface_mipmap(struct renderer *renderer, uint64_t slot,
             mipmap = xcalloc(1, sizeof(*mipmap));
             mipmap->target = target;
             slot_insert(&renderer->mipmaps, slot, mipmap);
+            trace_target(renderer, "mipmap made", width, height, start);
         }
         copy_into_mipmap(renderer, surface, mipmap->target);
         mipmap->source = surface->source;
@@ -2118,26 +2161,100 @@ void render_install_raster_rows(struct renderer *renderer, uint64_t slot, const 
     raster->height = height;
 }
 
+static size_t target_bytes(int width, int height) {
+    return (size_t)width * height * 4;
+}
+
+static size_t chain_bytes(const struct blur_chain *chain) {
+    size_t bytes = 0;
+    for (int i = 0; i < chain->count; i++)
+        bytes += target_bytes(chain->levels[i]->width, chain->levels[i]->height);
+    return bytes;
+}
+
+/* Whether effect target ENTRY may stay at rest: the largest of its role outside any effect. */
+static bool effect_target_rests(const struct renderer *renderer,
+                                const struct effect_target *entry) {
+    if (entry->depth) return false;
+    VEC_FOR(&renderer->effect_targets, struct effect_target, other) {
+        if (other == entry || other->depth || other->role != entry->role) continue;
+        int64_t area = (int64_t)other->width * other->height;
+        int64_t own = (int64_t)entry->width * entry->height;
+        if (area > own || (area == own && other < entry)) return false;
+    }
+    return true;
+}
+
+/* Free the effect targets and blur chains unused for TARGET_LINGER seconds before NOW, but
+ * those that may rest (all when not RESTING), oldest first while the rest exceed their bytes. */
+static void sweep_targets(struct renderer *renderer, double now, bool resting) {
+    size_t rest_bytes = 0;
+    VEC_FOR(&renderer->blur_chains, struct blur_chain, chain) {
+        if (now - chain->used > TARGET_LINGER) rest_bytes += chain_bytes(chain);
+    }
+    VEC_FOR(&renderer->effect_targets, struct effect_target, target) {
+        if (now - target->used > TARGET_LINGER)
+            rest_bytes += target_bytes(target->width, target->height);
+    }
+    for (;;) {
+        /* The next to go: any not allowed to rest, else the oldest while over the bytes. */
+        double oldest = now;
+        bool chain = false;
+        size_t index = SIZE_MAX;
+        for (size_t i = 0; i < renderer->blur_chains.length; i++) {
+            struct blur_chain *candidate = vec_at(&renderer->blur_chains, i);
+            if (now - candidate->used <= TARGET_LINGER) continue;
+            bool rests = resting && now - candidate->used <= TARGET_REST &&
+                         candidate->used >= renderer->rest_since;
+            if (!rests || (rest_bytes > TARGET_REST_BYTES && candidate->used < oldest)) {
+                oldest = rests ? candidate->used : -INFINITY;
+                chain = true;
+                index = i;
+            }
+        }
+        for (size_t i = 0; i < renderer->effect_targets.length; i++) {
+            struct effect_target *candidate = vec_at(&renderer->effect_targets, i);
+            if (now - candidate->used <= TARGET_LINGER) continue;
+            bool rests = resting && now - candidate->used <= TARGET_REST &&
+                         candidate->used >= renderer->rest_since &&
+                         effect_target_rests(renderer, candidate);
+            if (!rests || (rest_bytes > TARGET_REST_BYTES && candidate->used < oldest)) {
+                oldest = rests ? candidate->used : -INFINITY;
+                chain = false;
+                index = i;
+            }
+        }
+        if (index == SIZE_MAX) return;
+        int width, height;
+        if (chain) {
+            struct blur_chain *gone = vec_at(&renderer->blur_chains, index);
+            width = gone->width;
+            height = gone->height;
+            rest_bytes -= chain_bytes(gone);
+            destroy_blur_chain(gone);
+            vec_remove(&renderer->blur_chains, index);
+        } else {
+            struct effect_target *gone = vec_at(&renderer->effect_targets, index);
+            width = gone->width;
+            height = gone->height;
+            rest_bytes -= target_bytes(width, height);
+            render_target_destroy(gone->target);
+            vec_remove(&renderer->effect_targets, index);
+        }
+        trace_target(renderer, chain ? "blur chain freed" : "effect freed", width, height,
+                     now_seconds());
+    }
+}
+
+void render_drop_resting(struct renderer *renderer, double now) {
+    flush_batch(renderer);
+    renderer->rest_since = now;
+    sweep_targets(renderer, now, false);
+}
+
 void render_sweep(struct renderer *renderer, double now) {
     flush_batch(renderer);
-    for (size_t i = 0; i < renderer->blur_chains.length;) {
-        struct blur_chain *chain = vec_at(&renderer->blur_chains, i);
-        if (now - chain->used > 2) {
-            destroy_blur_chain(chain);
-            vec_remove(&renderer->blur_chains, i);
-        } else {
-            i++;
-        }
-    }
-    for (size_t i = 0; i < renderer->effect_targets.length;) {
-        struct effect_target *target = vec_at(&renderer->effect_targets, i);
-        if (now - target->used > 2) {
-            render_target_destroy(target->target);
-            vec_remove(&renderer->effect_targets, i);
-        } else {
-            i++;
-        }
-    }
+    sweep_targets(renderer, now, true);
     /* Sorted slot tables are compacted in place, keeping their order. */
     size_t kept = 0;
     VEC_FOR(&renderer->mipmaps, struct slot_entry, entry) {
@@ -2221,10 +2338,12 @@ static struct blur_chain *blur_chain(struct renderer *renderer, int width, int h
     }
     for (int level = chain->count; level <= passes; level++) {
         int factor = 1 << level;
+        double started = now_seconds();
         struct render_target *target = render_target_create(
             MAX(1, (width + factor - 1) / factor), MAX(1, (height + factor - 1) / factor), false);
         if (!target) break;
         chain->levels[chain->count++] = target;
+        trace_target(renderer, "blur level made", target->width, target->height, started);
     }
     chain->used = now_seconds();
     return chain->count > passes ? chain : NULL;
@@ -2366,18 +2485,28 @@ struct render_target *render_effect_target(struct renderer *renderer, int width,
     int stepped_height =
         EFFECT_TARGET_STEP * MAX(1, (height + EFFECT_TARGET_STEP - 1) / EFFECT_TARGET_STEP);
     double now = now_seconds();
+    /* The smallest one it fits: samples never leave the area an effect draws, so a larger
+     * target serves as well, and one kept at rest serves every smaller effect after it. */
+    struct effect_target *fit = NULL;
     VEC_FOR(&renderer->effect_targets, struct effect_target, entry) {
-        if (entry->width == stepped_width && entry->height == stepped_height &&
-            entry->depth == renderer->effect_depth && entry->role == role) {
-            entry->used = now;
-            return entry->target;
-        }
+        if (entry->depth == renderer->effect_depth && entry->role == role &&
+            entry->width >= stepped_width && entry->height >= stepped_height &&
+            (!fit || (int64_t)entry->width * entry->height < (int64_t)fit->width * fit->height))
+            fit = entry;
+    }
+    if (fit) {
+        if (now - fit->used > TARGET_LINGER)
+            trace_target(renderer, "effect woken", fit->width, fit->height, now);
+        fit->used = now;
+        return fit->target;
     }
     struct render_target *target = render_target_create(stepped_width, stepped_height, false);
     if (!target) return NULL;
     struct effect_target *entry = vec_push(&renderer->effect_targets);
     *entry = (struct effect_target){stepped_width, stepped_height, renderer->effect_depth,
                                     role,          target,         now};
+    trace_target(renderer, role == RENDER_EFFECT_BACKDROP ? "effect backdrop made" : "effect made",
+                 stepped_width, stepped_height, now);
     return target;
 }
 

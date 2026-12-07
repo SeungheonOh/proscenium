@@ -780,6 +780,10 @@ compositor returns its logical `width` and `height`. The SDK:
 **Screenshots** (`capture` / `captured`).
 - *Rendering:* the compositor renders the source offscreen, as the outputs show
   it now, at full resolution, scaled down only to fit 8192 pixels per side.
+  What it shows is taken when the request arrives; the drawing, the readback
+  and the file's writing then happen without holding up the compositor's loop,
+  so `captured` may follow later messages. Answers keep the order of the
+  requests, and a director that went or was replaced hears none of its own.
 - *Handoff:* it writes the pixels to
   `$XDG_RUNTIME_DIR/proscenium-<compositor pid>-capture-<id>.rgba` as
   `width × height × 4` bytes of RGBA, top row first, then sends the path.

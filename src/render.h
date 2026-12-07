@@ -220,9 +220,15 @@ void render_drop_raster(struct renderer *renderer, uint64_t slot);
 /* Delete the texture render_install_raster_rows was filling for SLOT, if any, keeping SLOT's
  * raster as it is. */
 void render_drop_filling(struct renderer *renderer, uint64_t slot);
-/* Delete blur chains, effect targets and mipmaps unused for two seconds before NOW. Rasters
- * go when render_drop_raster says. */
+/* Delete blur chains, effect targets and mipmaps unused for two seconds before NOW, but the
+ * targets kept at rest for the next effect (render.c, TARGET_REST). Rasters go when
+ * render_drop_raster says. */
 void render_sweep(struct renderer *renderer, double now);
+/* Seconds targets stay at rest unused: past them, render_sweep frees them too. */
+#define RENDER_TARGET_REST (5 * 60)
+/* Delete the targets kept at rest too, and let none used before NOW rest, as when an output
+ * went or changed size. */
+void render_drop_resting(struct renderer *renderer, double now);
 /* Draw RASTER as render_draw_texture does. */
 void render_draw_raster(struct renderer *renderer, const struct render_raster *raster,
                         const struct render_texture_draw *draw, const struct render_shading *filter,
@@ -294,8 +300,9 @@ enum render_effect_role {
 
 /*
  * A target of at least WIDTH x HEIGHT pixels, sizes stepped by 256, for an
- * effect's content or backdrop at the current nesting depth; NULL when the
- * driver cannot make one. Unused for two seconds, it goes at render_sweep.
+ * effect's content or backdrop at the current nesting depth: the smallest kept
+ * one that fits, or a new one; NULL when the driver cannot make one. Unused for
+ * two seconds, it goes at render_sweep unless it stays at rest.
  */
 struct render_target *render_effect_target(struct renderer *renderer, int width, int height,
                                            enum render_effect_role role);

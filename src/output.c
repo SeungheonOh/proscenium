@@ -1361,8 +1361,9 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
     output->pace_timer = output->idle_frame = output->beat_source = output->commit_source = NULL;
     output->beat_fd = output->commit_fd = -1;
     output->commit_due = false;
-    /* Frames on their way finish drawing, and go unshown. */
+    /* Frames on their way finish drawing, and go unshown; so do screenshots of it. */
     output->closing = true;
+    capture_output_removed(server, output);
     if (output->frame_count && server->render_thread) {
         server_render(server, nothing, NULL);
         render_thread_dispatch(server->render_thread);

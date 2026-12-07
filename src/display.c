@@ -214,6 +214,8 @@ struct display {
     pixman_region32_t overflow;
     struct wl_event_source *skip_timer;
     bool skip_due;
+    /* Sweeps the renderer's pools once nothing was drawn for as long as targets rest. */
+    struct wl_event_source *rest_timer;
     long skips[SKIP_REASONS];
     /* Frames built, and the frames repainting skipped items at once in the second from
      * HURRIED_SINCE, the last of them HURRIED_FRAME; skip lines logged since LOGGED_SINCE,
@@ -1502,6 +1504,36 @@ struct display *display_create(struct output *output) {
     return display;
 }
 
+static void drop_resting_job(void *data) {
+    struct server *server = data;
+    render_drop_resting(server->renderer, now_seconds());
+}
+
+/* An output went or changed size: the targets kept at rest for its effects go. */
+static void drop_resting(struct server *server) {
+    if (!server->renderer) return;
+    if (server->render_thread)
+        render_thread_queue(server->render_thread, drop_resting_job, NULL, server);
+    else if (server_gl_current(server))
+        drop_resting_job(server);
+}
+
+static void sweep_job(void *data) {
+    struct server *server = data;
+    render_sweep(server->renderer, now_seconds());
+}
+
+/* Frames sweep the pools as they draw; an output left still sweeps them once all rested. */
+static int rest_timer_fired(void *data) {
+    struct display *display = data;
+    struct server *server = display->output->server;
+    if (server->renderer && server->render_thread)
+        render_thread_queue(server->render_thread, sweep_job, NULL, server);
+    else if (server->renderer && server_gl_current(server))
+        sweep_job(server);
+    return 0;
+}
+
 /* Where frames draw, which alone touches it. */
 static void destroy_check_target(void *data) {
     struct display *display = data;
@@ -1513,6 +1545,8 @@ void display_stop(struct display *display) {
     if (!display) return;
     if (display->skip_timer) wl_event_source_remove(display->skip_timer);
     display->skip_timer = NULL;
+    if (display->rest_timer) wl_event_source_remove(display->rest_timer);
+    display->rest_timer = NULL;
     display->skip_due = false;
 }
 
@@ -1524,6 +1558,7 @@ void display_destroy(struct display *display) {
                 output_name(display->output), atomic_load(&display->mismatched),
                 atomic_load(&display->checked));
     server_render(display->output->server, destroy_check_target, display);
+    drop_resting(display->output->server);
     vec_finish(&display->skipped);
     pixman_region32_fini(&display->overflow);
     item_set_release(display->scene);
@@ -2482,6 +2517,8 @@ static void draw_item(struct display_frame *frame, int set, int index) {
             cover_failed(frame, item->paint.transform, item->paint.quad, item->paint.plane);
         break;
     case ITEM_SURFACE: {
+        if (!draw->surface.texture.name)
+            draw->surface.texture.name = client_texture_name(draw->surface.source);
         if (!draw->surface.texture.name) {
             skip(frame, set, index, SKIP_TEXTURE);
             return;
@@ -2757,11 +2794,11 @@ static void prepare_frame(struct display_frame *frame, bool all) {
                 struct wlr_texture *texture =
                     surface ? wlr_surface_get_texture(surface) : item->surface.texture;
                 if (!texture) break;
-                struct wlr_gles2_texture_attribs attribs;
-                wlr_gles2_texture_get_attribs(texture, &attribs);
+                /* A client texture's name is found where it is drawn. */
+                struct render_texture attribs;
+                client_texture_attribs(texture, &attribs);
                 draw->surface = (struct render_surface){
-                    .texture = {attribs.target, attribs.tex, texture->width, texture->height,
-                                attribs.has_alpha},
+                    .texture = attribs,
                     .source = texture,
                     .generation = surface ? surface->current.seq : 0,
                 };
@@ -3123,6 +3160,12 @@ static void draw_frame(void *data) {
 /* Back on the main thread once FRAME is drawn. */
 static void frame_finished(void *data) {
     struct display_frame *frame = data;
+    struct display *display = frame->output->display;
+    if (frame->drawn && !display->rest_timer)
+        display->rest_timer = wl_event_loop_add_timer(frame->output->server->loop,
+                                                      rest_timer_fired, display);
+    if (frame->drawn && display->rest_timer)
+        wl_event_source_timer_update(display->rest_timer, (RENDER_TARGET_REST + 1) * 1000);
     take_results(frame);
     if (frame->done) frame->done(frame, frame->data);
 }
@@ -3136,6 +3179,9 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
     if (display->buffer_width != wlr_output->width ||
         display->buffer_height != wlr_output->height ||
         display->transform != (int)wlr_output->transform) {
+        if (display->buffer_width != wlr_output->width ||
+            display->buffer_height != wlr_output->height)
+            drop_resting(server);
         display->buffer_width = wlr_output->width;
         display->buffer_height = wlr_output->height;
         display->transform = wlr_output->transform;
@@ -3351,44 +3397,90 @@ void display_release_targets(struct server *server, struct display_targets *targ
 struct region_read {
     struct display_frame *frame;
     struct box region;
+    struct mat3 to_buffer;
     int width, height;
+    /* Where the pixels go: PIXELS, waited for, or READBACK, on their way. */
     void *pixels;
+    struct gl_readback *readback;
     struct display_targets *targets;
     bool done;
+    /* Not waited for: what to call on the main thread once drawn. */
+    void (*finished)(void *data, bool read);
+    void *data;
 };
 
 static void read_region(void *data);
 
-bool display_read_region(struct output *output, struct box region, int width, int height,
-                         void *pixels, struct display_targets *targets) {
-    struct server *server = output->server;
+/* A frame repairing what of OUTPUT's REGION the capture shows, built now; NULL when OUTPUT has
+ * no buffer yet. */
+static struct display_frame *region_frame(struct output *output, struct box region,
+                                          struct mat3 *to_buffer) {
     struct display *display = output->display;
     int buffer_width = display->buffer_width, buffer_height = display->buffer_height;
-    if (buffer_width <= 0 || buffer_height <= 0) return false;
+    if (buffer_width <= 0 || buffer_height <= 0) return NULL;
     refresh(output);
     emit_seat_items(output);
     /* Only the region, and what its readers sample, is drawn. */
-    struct mat3 to_buffer = screen_transform(output);
+    *to_buffer = screen_transform(output);
     struct pixel_box area =
-        box_pixels(mat3_box_bounds(to_buffer, region, 0), buffer_width, buffer_height);
+        box_pixels(mat3_box_bounds(*to_buffer, region, 0), buffer_width, buffer_height);
     pixman_region32_t repair;
     pixman_region32_init_rect(&repair, area.x, area.y, (unsigned)area.width, (unsigned)area.height);
     struct display_frame *frame = frame_new(output);
     frame_passes(&repair, &display->scene->items, buffer_width, buffer_height, &frame->passes);
     pixman_region32_fini(&repair);
     prepare_frame(frame, false);
-    frame->sync = true;
-    struct region_read read = {frame, region, width, height, pixels, targets, false};
-    server_render(server, read_region, &read);
-    display_frame_free(frame);
+    return frame;
+}
+
+bool display_read_region(struct output *output, struct box region, int width, int height,
+                         void *pixels, struct display_targets *targets) {
+    struct region_read read = {.region = region, .width = width, .height = height,
+                               .pixels = pixels, .targets = targets};
+    read.frame = region_frame(output, region, &read.to_buffer);
+    if (!read.frame) return false;
+    read.frame->sync = true;
+    server_render(output->server, read_region, &read);
+    display_frame_free(read.frame);
     return read.done;
+}
+
+static void region_read_finished(void *data) {
+    struct region_read *read = data;
+    display_frame_free(read->frame);
+    read->finished(read->data, read->done);
+    free(read);
+}
+
+bool display_read_region_async(struct output *output, struct box region, int width, int height,
+                               struct display_targets *targets, struct gl_readback *readback,
+                               void (*finished)(void *data, bool read), void *data) {
+    struct server *server = output->server;
+    struct region_read *read = xcalloc(1, sizeof *read);
+    *read = (struct region_read){.region = region, .width = width, .height = height,
+                                 .readback = readback, .targets = targets,
+                                 .finished = finished, .data = data};
+    read->frame = region_frame(output, region, &read->to_buffer);
+    if (!read->frame) {
+        free(read);
+        return false;
+    }
+    /* Web pages draw from the main thread's state, so a frame showing one is drawn while it
+     * waits; the GPU's part is still not waited for. */
+    if (!server->render_thread || read->frame->sync) {
+        server_render(server, read_region, read);
+        region_read_finished(read);
+        return true;
+    }
+    if (server_gl_current(server)) render_thread_fence_main(server->render_thread);
+    render_thread_queue(server->render_thread, read_region, region_read_finished, read);
+    return true;
 }
 
 static void read_region(void *data) {
     struct region_read *read = data;
     struct display_frame *frame = read->frame;
-    struct output *output = frame->output;
-    struct server *server = output->server;
+    struct server *server = frame->output->server;
     struct renderer *renderer = server->renderer;
     struct box region = read->region;
     int width = read->width, height = read->height;
@@ -3397,7 +3489,6 @@ static void read_region(void *data) {
     struct render_target *full = fitted_target(&read->targets->full, buffer_width, buffer_height);
     struct render_target *scaled = fitted_target(&read->targets->scaled, width, height);
     if (!full || !scaled) return;
-    struct mat3 to_buffer = screen_transform(output);
     struct gl_binding saved;
     render_target_bind(full, &saved);
     render_begin_frame(renderer, buffer_width, buffer_height);
@@ -3411,7 +3502,7 @@ static void read_region(void *data) {
     double uv[8];
     for (int i = 0; i < 4; i++) {
         double bx, by;
-        mat3_apply(to_buffer, corners[i][0], corners[i][1], &bx, &by);
+        mat3_apply(read->to_buffer, corners[i][0], corners[i][1], &bx, &by);
         uv[2 * i] = bx / buffer_width;
         uv[2 * i + 1] = by / buffer_height;
     }
@@ -3426,9 +3517,13 @@ static void read_region(void *data) {
                         &(struct render_texture_draw){MAT3_IDENTITY, whole, uv, whole, 0, 1}, NULL,
                         NULL);
     render_finish_frame(renderer);
-    gl_read_pixels(0, 0, width, height, read->pixels);
+    if (read->readback) {
+        read->done = gl_readback_start(read->readback, 0, 0, width, height);
+    } else {
+        gl_read_pixels(0, 0, width, height, read->pixels);
+        read->done = true;
+    }
     gl_restore_binding(&saved);
-    read->done = true;
 }
 
 struct window_read {
@@ -3436,9 +3531,14 @@ struct window_read {
     struct box bounds;
     int width, height;
     void *pixels;
+    struct gl_readback *readback;
     struct display_targets *targets;
-    struct vec *surfaces;
+    struct vec surfaces;
+    /* Not waited for: the buffers held while it draws, and what to call once drawn. */
+    struct vec locks;
     bool done;
+    void (*finished)(void *data, bool read);
+    void *data;
 };
 
 static void read_window(void *data);
@@ -3446,16 +3546,61 @@ static void read_window(void *data);
 bool display_read_window(struct server *server, struct window *window, struct box bounds, int width,
                          int height, void *pixels, struct display_targets *targets) {
     if (!(bounds.width > 0 && bounds.height > 0)) return false;
-    struct vec surfaces;
-    vec_init(&surfaces, sizeof(struct surface_draw));
-    window_surfaces(window, &surfaces);
-    struct window_read read = {server, bounds, width, height, pixels, targets, &surfaces, false};
+    struct window_read read = {server, bounds, width, height, pixels, NULL, targets};
+    vec_init(&read.surfaces, sizeof(struct surface_draw));
+    window_surfaces(window, &read.surfaces);
     server_render(server, read_window, &read);
-    vec_finish(&surfaces);
+    vec_finish(&read.surfaces);
     return read.done;
 }
 
-/* The surfaces' textures are read while the main thread waits: nothing changes them. */
+static void window_read_finished(void *data) {
+    struct window_read *read = data;
+    VEC_FOR(&read->locks, struct wlr_buffer *, buffer) wlr_buffer_unlock(*buffer);
+    vec_finish(&read->locks);
+    vec_finish(&read->surfaces);
+    read->finished(read->data, read->done);
+    free(read);
+}
+
+bool display_read_window_async(struct server *server, struct window *window, struct box bounds,
+                               int width, int height, struct display_targets *targets,
+                               struct gl_readback *readback,
+                               void (*finished)(void *data, bool read), void *data) {
+    if (!(bounds.width > 0 && bounds.height > 0)) return false;
+    struct window_read *read = xcalloc(1, sizeof *read);
+    *read = (struct window_read){server, bounds, width, height, NULL, readback, targets};
+    read->finished = finished;
+    read->data = data;
+    vec_init(&read->surfaces, sizeof(struct surface_draw));
+    vec_init(&read->locks, sizeof(struct wlr_buffer *));
+    window_surfaces(window, &read->surfaces);
+    /* The textures as they are now, held as frames hold them: the client's buffer, which it
+     * must not draw into again before they are read, or the snapshot's. */
+    VEC_FOR(&read->surfaces, struct surface_draw, draw) {
+        struct wlr_surface *surface = draw->surface;
+        if (surface) draw->texture = wlr_surface_get_texture(surface);
+        struct wlr_buffer *held[2] = {
+            surface ? (surface->buffer ? &surface->buffer->base : NULL) : draw->buffer,
+            surface ? surface->current.buffer : NULL,
+        };
+        for (int k = 0; k < 2; k++) {
+            if (held[k])
+                *(struct wlr_buffer **)vec_push(&read->locks) = wlr_buffer_lock(held[k]);
+        }
+        draw->surface = NULL;
+    }
+    if (!server->render_thread) {
+        server_render(server, read_window, read);
+        window_read_finished(read);
+        return true;
+    }
+    if (server_gl_current(server)) render_thread_fence_main(server->render_thread);
+    render_thread_queue(server->render_thread, read_window, window_read_finished, read);
+    return true;
+}
+
+/* The surfaces' textures are read while the main thread waits, or held for the read. */
 static void read_window(void *data) {
     struct window_read *read = data;
     struct server *server = read->server;
@@ -3470,14 +3615,14 @@ static void read_window(void *data) {
     render_target_bind(scaled, &saved);
     render_begin_frame(renderer, width, height);
     render_clear(renderer, 0.035, 0.04, 0.05, 1);
-    VEC_FOR(read->surfaces, struct surface_draw, draw) {
+    VEC_FOR(&read->surfaces, struct surface_draw, draw) {
         struct wlr_texture *texture =
             draw->surface ? wlr_surface_get_texture(draw->surface) : draw->texture;
         if (!texture) continue;
-        struct wlr_gles2_texture_attribs attribs;
-        wlr_gles2_texture_get_attribs(texture, &attribs);
-        struct render_texture source = {attribs.target, attribs.tex, texture->width,
-                                        texture->height, attribs.has_alpha};
+        struct render_texture source;
+        client_texture_attribs(texture, &source);
+        if (!source.name) source.name = client_texture_name(texture);
+        if (!source.name) continue;
         double uv[8];
         surface_uv(draw, uv);
         struct box box = {draw->x, draw->y, draw->width, draw->height};
@@ -3486,7 +3631,11 @@ static void read_window(void *data) {
                             NULL);
     }
     render_finish_frame(renderer);
-    gl_read_pixels(0, 0, width, height, read->pixels);
+    if (read->readback) {
+        read->done = gl_readback_start(read->readback, 0, 0, width, height);
+    } else {
+        gl_read_pixels(0, 0, width, height, read->pixels);
+        read->done = true;
+    }
     gl_restore_binding(&saved);
-    read->done = true;
 }

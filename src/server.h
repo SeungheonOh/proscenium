@@ -30,6 +30,8 @@ struct display;
 struct camera;
 struct input;
 struct shares;
+struct captures;
+struct client_textures;
 struct remote;
 struct clipboard;
 struct json_writer;
@@ -348,6 +350,10 @@ struct server {
     struct shares *share;
     struct remote *remote;
     struct clipboard *clipboard;
+    /* Screenshots on their way to the director (capture.c). */
+    struct captures *captures;
+    /* The renderer surfaces make their textures with (content.c). */
+    struct client_textures *client_textures;
 
     /* Options. */
     bool damage_debug;
@@ -513,6 +519,8 @@ void node_size(struct server *server, const struct node *node, double *width, do
 
 /* Director link. */
 bool link_connected(struct server *server);
+/* Which director is connected: a number of its own, never reused; 0 when none. */
+uint64_t link_director_serial(struct server *server);
 
 /* main.c */
 /* Make the compositor's EGL context current; false when it cannot be. */

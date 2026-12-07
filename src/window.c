@@ -18,6 +18,7 @@
 #include <wlr/util/log.h>
 #include <wlr/xwayland.h>
 
+#include "content.h"
 #include "display.h"
 #include "input.h"
 #include "link.h"
@@ -386,11 +387,13 @@ static void hold_frame(struct window *window) {
 }
 
 /*
- * Whole uploads. wlroots copies a shared-memory buffer into a texture as its commit is applied,
- * on the main thread: only what the client damaged when the texture can be updated in place,
- * but all of it for a buffer of a new size, or while the texture is still held (a frame drawing
- * it, a kept frame). For a large window that takes 5 to 25 ms, and a commit applied just before
- * a frame was due made that frame late, or several frames when windows resized together, as
+ * Whole uploads. With a render thread, a window's large shared-memory buffers go up there
+ * (content.c, client textures), and none of this applies to them; what follows is for the rest,
+ * and for all without one. wlroots copies a shared-memory buffer into a texture as its commit is
+ * applied, on the main thread: only what the client damaged when the texture can be updated in
+ * place, but all of it for a buffer of a new size, or while the texture is still held (a frame
+ * drawing it, a kept frame). For a large window that takes 5 to 25 ms, and a commit applied just
+ * before a frame was due made that frame late, or several frames when windows resized together, as
  * every tile does when one comes or goes.
  *
  * So while something moves on an output, such a commit is applied at once only if its copy,
@@ -464,6 +467,18 @@ static void copy_ended(struct window *window) {
                 " pixels in %.2fms (%.2fns a pixel, taken as %.2f) at=%.4f",
                 window->id, window->copy_pixels, took / 1e6, cost, server->copy_cost,
                 now_seconds());
+}
+
+/* PROSCENIUM_HOLD_COMMITS=1 holds a commit whose copy would make a frame late. Unless it is set
+ * no commit is held and every copy is applied as it comes. */
+static bool holds_commits(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *setting = getenv("PROSCENIUM_HOLD_COMMITS");
+        on = setting && !strcmp(setting, "1");
+        if (on) wlr_log(WLR_INFO, "commits may be held for a frame (PROSCENIUM_HOLD_COMMITS)");
+    }
+    return on;
 }
 
 /* Whether a copy of PIXELS begun now ends before any output showing motion needs the loop;
@@ -563,9 +578,12 @@ void window_client_commit(struct window *window, struct wlr_surface *surface) {
     if (!window_presentable(window) || !(surface->pending.committed & WLR_SURFACE_STATE_BUFFER))
         return;
     struct wlr_buffer *next = surface->pending.buffer;
-    if (next && surface == window->surface && uploads_whole(surface, next)) {
+    /* A large buffer going up where the renderer draws costs the main thread only a copy
+     * into memory of its own: nothing to hold it back for. */
+    bool deferred = content_mark_client_buffer(window->server, next);
+    if (next && !deferred && surface == window->surface && uploads_whole(surface, next)) {
         int64_t pixels = (int64_t)next->width * next->height;
-        if (copy_fits(window->server, pixels)) copy_begins(window, pixels);
+        if (!holds_commits() || copy_fits(window->server, pixels)) copy_begins(window, pixels);
         else hold_commit(window, surface);
     }
     if (!next) {

@@ -15,6 +15,8 @@
 #include "geometry.h"
 #include "server.h"
 
+struct gl_readback;
+
 struct wlr_buffer;
 struct wlr_surface;
 
@@ -110,3 +112,16 @@ bool display_read_region(struct output *output, struct box region, int width, in
 /* Read WINDOW's content BOUNDS scaled to WIDTH x HEIGHT into PIXELS likewise. */
 bool display_read_window(struct server *server, struct window *window, struct box bounds, int width,
                          int height, void *pixels, struct display_targets *targets);
+/*
+ * The same without waiting: what the region or window shows is taken now, drawn where frames
+ * draw, and its pixels started on their way into READBACK (gl.h); FINISHED(DATA, READ) runs on
+ * the main thread once that started, READ false when it could not. TARGETS are used where
+ * frames draw until then. False, with nothing started, when there is nothing to draw.
+ */
+bool display_read_region_async(struct output *output, struct box region, int width, int height,
+                               struct display_targets *targets, struct gl_readback *readback,
+                               void (*finished)(void *data, bool read), void *data);
+bool display_read_window_async(struct server *server, struct window *window, struct box bounds,
+                               int width, int height, struct display_targets *targets,
+                               struct gl_readback *readback,
+                               void (*finished)(void *data, bool read), void *data);

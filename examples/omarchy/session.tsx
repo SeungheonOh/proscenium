@@ -10,6 +10,7 @@ import { useOutputs, usePersistentState, useRemote, type OutputInfo } from "pros
 import { backgroundOf } from "./backgrounds.js";
 import { config, type DockBackground, type DockVisibility } from "./config.js";
 import { LookContext, makeLook } from "./style.js";
+import { createStore } from "./system/store.js";
 import {
   clearHistory,
   currentHistory,
@@ -29,7 +30,7 @@ import { themeById, type Palette } from "./themes.js";
 import { KitTheme } from "./ui.js";
 
 /** What drops from a bar item. */
-export type PopupId = "audio" | "bluetooth" | "network" | "clock" | "remote" | "power";
+export type PopupId = "agents" | "audio" | "bluetooth" | "network" | "clock" | "remote" | "power";
 
 export type Surface =
   /** The launcher: applications and a calculator, the clipboard's history, the themes, or the theme's backgrounds. */
@@ -147,27 +148,12 @@ const SessionContext = createContext<SessionValue | null>(null);
  * opens, and a context change draws every component under it again (some thirty), which made each opening a frame
  * late. Only what reads it is drawn again when it changes.
  */
-let openSurface: Surface | null = null;
-const surfaceListeners = new Set<() => void>();
-function setOpenSurface(next: Surface | null): void {
-  if (next === openSurface) return;
-  openSurface = next;
-  for (const listener of surfaceListeners) listener();
-}
-const subscribeSurface = (listener: () => void) => {
-  surfaceListeners.add(listener);
-  return () => void surfaceListeners.delete(listener);
-};
-const readSurface = () => openSurface;
-
-/** The open surface, for a component that needs nothing else of the session. */
-export function useSurface(): Surface | null {
-  return useSyncExternalStore(subscribeSurface, readSurface);
-}
+const openSurfaceStore = createStore<Surface | null>(null);
+const setOpenSurface = openSurfaceStore.set;
 
 /** Whether SELECT of the open surface changed: a component drawn again only when its own answer does. */
 export function useSurfaceIs<T>(select: (surface: Surface | null) => T): T {
-  return useSyncExternalStore(subscribeSurface, () => select(openSurface));
+  return useSyncExternalStore(openSurfaceStore.subscribe, () => select(openSurfaceStore.get()));
 }
 
 /** Active toast notifications currently shown on screen. */
@@ -191,7 +177,7 @@ export function useSession(): SessionValue {
 }
 
 /** The open surface now, without drawing anything again when it changes: for handlers and effects. */
-export const currentSurface = readSurface;
+export const currentSurface = openSurfaceStore.get;
 
 /**
  * Calls RUN after each commit in which what SELECT makes of the open surface changed (not on mounting): an effect of
@@ -254,7 +240,7 @@ export function Session({ children }: { children: ReactNode }) {
             previewTheme: setPreview,
             open: setOpenSurface,
             close: () => setOpenSurface(null),
-            toggle: (next) => setOpenSurface(sameSurface(openSurface, next) ? null : next),
+            toggle: (next) => setOpenSurface(sameSurface(openSurfaceStore.get(), next) ? null : next),
             notify,
             dismiss: dismissNotice,
             remember: rememberNotice,

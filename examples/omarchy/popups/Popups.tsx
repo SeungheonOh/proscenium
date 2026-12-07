@@ -20,6 +20,7 @@ import { useSession, useSurfaceIs, type PopupId, type SessionValue } from "../se
 import { forgetPanel, panelShown, reportPanel } from "../system/panel.js";
 import { alpha, revealAfter, useLook, type Look } from "../style.js";
 import { Card, cardBorderWidth, cardInnerSize } from "../ui.js";
+import { AgentsPopup } from "./AgentsPopup.js";
 import { AudioPopup } from "./AudioPopup.js";
 import { BluetoothPopup } from "./BluetoothPopup.js";
 import { ClockPopup } from "./ClockPopup.js";
@@ -29,6 +30,7 @@ import { PowerPopup } from "./PowerPopup.js";
 import { RemotePopup, remoteWidth } from "./RemotePopup.js";
 
 const panels: Record<PopupId, () => React.ReactNode> = {
+  agents: AgentsPopup,
   audio: AudioPopup,
   bluetooth: BluetoothPopup,
   network: NetworkPopup,
@@ -50,8 +52,14 @@ function panelWidth(id: PopupId, look: Look): number {
  * (no battery for the power panel), under the bar's right end.
  */
 export function togglePanel(session: SessionValue, id: PopupId): void {
-  const anchor = panelAnchors.get(id) ?? session.output.width - 40;
+  const anchor = panelAnchors.get(id) ?? (id === "clock" ? session.output.width / 2 : session.output.width - 40);
   session.toggle({ kind: "popup", id, anchor });
+}
+
+/** Opens panel ID under its bar item from a menu, launcher, or control center link. */
+export function openPanel(session: SessionValue, id: PopupId): void {
+  const anchor = panelAnchors.get(id) ?? (id === "clock" ? session.output.width / 2 : session.output.width - 40);
+  session.open({ kind: "popup", id, anchor });
 }
 
 /** Opens or closes the Nth panel (1-based) of the bar's right section, as Omarchy's Super+Ctrl+1…9. */
@@ -72,7 +80,7 @@ const lingerMilliseconds = 200;
 /** When the hidden panels are built after the world loads, one at a time, apart, so startup's own motion goes first. */
 const prebuildDelayMilliseconds = 2000;
 const prebuildStepMilliseconds = 300;
-const prebuildOrder: PopupId[] = ["audio", "network", "bluetooth", "power", "clock", "remote"];
+const prebuildOrder: PopupId[] = ["audio", "network", "agents", "bluetooth", "power", "clock", "remote"];
 
 type Section = "right" | "center";
 const sections: Section[] = ["right", "center"];

@@ -3,7 +3,7 @@
  */
 
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Camera, focus, Group, instant, type Rectangle } from "proscenium";
+import { Camera, crossfade, focus, Group, instant, type Rectangle } from "proscenium";
 import { MetaProvider, useMeta } from "../meta/MetaProvider.js";
 import { minimizedRoom } from "../meta/state.js";
 import { CanvasProvider, canvasZoom, useCanvas } from "./Canvas.js";
@@ -11,7 +11,10 @@ import { config } from "./config.js";
 import { MinimizedContext, type Minimized } from "./dockModel.js";
 import { cancelGrouping, shownBoxes } from "./Grouping.js";
 import { Ground } from "./Ground.js";
-import { pruneInitialTitles, windowRule } from "./rules.js";
+import { pruneInitialTitles, resolveRules, windowRule } from "./rules.js";
+import { useSession } from "./session.js";
+import { themeFade } from "./style.js";
+import { isTerminal, recolorTerminals } from "./terminal.js";
 import { Changes, unsettledFor, useChange } from "./Transitions.js";
 import { Carried, dockBox, lowerWindow, peekForMinimize, Room } from "./desk/Room.js";
 import { fromDock, liftingWindow, putDownLift, restPointer, stripViews } from "./desk/Tile.js";
@@ -31,10 +34,18 @@ export {
   type Workspaces,
 };
 
+function centeredBox(area: Rectangle, boxSize: { width: number; height: number }): Rectangle {
+  const width = Math.round(Math.min(boxSize.width, area.width));
+  const height = Math.round(Math.min(boxSize.height, area.height));
+  return { x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height };
+}
+
 function Arrange() {
   const meta = useMeta();
-  const { rooms, shift } = useCanvas();
-  const { state, size, dispatch, focusOutput } = meta;
+  const { theme } = useSession();
+  const canvas = useCanvas();
+  const { rooms, shift } = canvas;
+  const { state, size, dispatch, focusOutput, act, activeRoom, focused, worldOf, windows } = meta;
   const laidOut = useRef<string | null>(null);
   const roomsKey = rooms.map((room) => room.id).join();
 
@@ -88,6 +99,58 @@ function Arrange() {
   useEffect(() => {
     pruneInitialTitles(meta.present);
   }, [meta.present]);
+
+  // Recolor open terminals live on theme switch, crossfading from their current frame.
+  const themed = useRef(theme.id);
+  useEffect(() => {
+    if (themed.current === theme.id) return;
+    themed.current = theme.id;
+    for (const [id, info] of windows) {
+      if (isTerminal(info.appId)) crossfade(id, themeFade);
+    }
+    recolorTerminals(theme);
+  }, [theme]);
+
+  // Auto-float new windows on scrolling workspaces per Omarchy's window rules.
+  const floated = useRef(new Set<number>());
+  useEffect(() => {
+    for (const id of floated.current) if (!windows.has(id)) floated.current.delete(id);
+    for (const [id, info] of windows) {
+      const room = state.roomOf[id];
+      if (floated.current.has(id) || room === undefined) continue;
+      floated.current.add(id);
+      const rule = resolveRules(info);
+      if (worldOf(room).kind !== "niri" || !rule.float || rule.tile) continue;
+      const targetSize = rule.size?.(size) ?? { width: info.width, height: info.height };
+      const box = centeredBox(meta.area, targetSize);
+      act(room, { kind: "niri", action: { type: "toggleFloating", window: id } });
+      act(room, { kind: "niri", action: { type: "placeFloating", window: id, ...box } });
+    }
+  }, [windows, state.roomOf]);
+
+  // Pinned windows follow workspace changes on hypr workspaces and keep keyboard focus if they had it.
+  const pinned = rooms.flatMap(({ id }) => {
+    const world = worldOf(id);
+    return world.kind === "hypr" ? world.state.pinned.map((window) => [window, id] as const) : [];
+  });
+  const focusBefore = useRef<{ room: number | null; window: number | null }>({ room: activeRoom, window: focused });
+  useEffect(() => {
+    if (focusBefore.current.room === activeRoom) focusBefore.current.window = focused;
+  }, [focused]);
+  const inRoom = activeRoom !== null && !canvas.on;
+  useEffect(() => {
+    const had = focusBefore.current.window;
+    focusBefore.current = { room: activeRoom, window: focused };
+    if (!inRoom || worldOf(activeRoom).kind !== "hypr") return;
+    for (const [window, room] of pinned) {
+      const world = worldOf(room);
+      const box = world.kind === "hypr" ? world.state.floating[window] : undefined;
+      if (room === activeRoom || !box) continue;
+      dispatch({ type: "move", window, room: activeRoom });
+      act(activeRoom, { kind: "hypr", action: { type: "pin", window, box } });
+      if (window === had) focus(window);
+    }
+  }, [activeRoom, inRoom, pinned.join()]);
 
   return null;
 }

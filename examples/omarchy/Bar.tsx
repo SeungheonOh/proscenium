@@ -12,7 +12,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 import {
   Box,
@@ -39,6 +38,7 @@ import { useBluetooth } from "./system/bluetooth.js";
 import { advance } from "./system/glyphs.js";
 import { useKept } from "./system/kept.js";
 import { remoteAccess } from "./system/remote.js";
+import { createProcessStore, createStore } from "./system/store.js";
 import { openTerminal } from "./terminal.js";
 import { TimerChip, timerChipWidth, useTimer } from "./Timer.js";
 import { config } from "./config.js";
@@ -59,7 +59,7 @@ import {
   textWidth,
   type Backdrop,
 } from "./bar/primitives.js";
-import { BatteryItem, LowBattery, percentWidth, statusItems, statusOrder, type StatusId } from "./bar/StatusItems.js";
+import { LowBattery, statusSpecs } from "./bar/StatusItems.js";
 import { BarTips, TipContext, TipPublisher, useTips } from "./bar/Tooltips.js";
 
 export { backdropKey, BarIcon, barSlotCenter, BarTips, Item, textWidth, type Backdrop };
@@ -104,44 +104,23 @@ function fit<T extends { width: number; priority: number }>(list: readonly T[], 
   return kept;
 }
 
-let pointerOnBar = false;
-const pointerOnBarListeners = new Set<() => void>();
-
-function setPointerOnBar(on: boolean): void {
-  if (pointerOnBar === on) return;
-  pointerOnBar = on;
-  for (const listener of pointerOnBarListeners) listener();
-}
-
-function subscribePointerOnBar(listener: () => void): () => void {
-  pointerOnBarListeners.add(listener);
-  return () => pointerOnBarListeners.delete(listener);
-}
+const pointerOnBarStore = createStore(false);
+const setPointerOnBar = pointerOnBarStore.set;
 
 /** Whether the pointer is on the bar. */
 export function usePointerOnBar(): boolean {
-  return useSyncExternalStore(subscribePointerOnBar, () => pointerOnBar);
+  return pointerOnBarStore.useStore();
 }
 
-const hiding = ((globalThis as { omarchyBarHidden?: { hidden: boolean; listeners: Set<() => void> } }).omarchyBarHidden ??= {
-  hidden: false,
-  listeners: new Set(),
-});
+const barHiddenStore = createProcessStore("omarchyBarHidden", false);
 
 /** Hides the bar, and the room kept for it, or brings it back: Super+Shift+Space. */
 export function toggleBar(): void {
-  hiding.hidden = !hiding.hidden;
-  for (const listener of hiding.listeners) listener();
+  barHiddenStore.set(!barHiddenStore.get());
 }
 
 function useBarHidden(): boolean {
-  return useSyncExternalStore(
-    (listener) => {
-      hiding.listeners.add(listener);
-      return () => void hiding.listeners.delete(listener);
-    },
-    () => hiding.hidden,
-  );
+  return barHiddenStore.useStore();
 }
 
 const notch = 15;
@@ -206,24 +185,19 @@ export function Bar() {
   ];
   const indicatorsWidth = indicators.length * size.barIndicatorSlot;
 
-  const status = statusOrder
-    .filter(({ id }) =>
-      id === "battery"
-        ? hasBattery
-        : id === "remote"
-          ? attachable || remote.viewers > 0
-          : id === "bluetooth"
-            ? bluetooth.status === "on" || bluetooth.status === "off"
-            : true,
-    )
-    .map((each) => ({ ...each, width: each.id === "battery" && showPercent ? slot + percentWidth(look) : slot }));
+  const status = statusSpecs
+    .filter((spec) => !spec.visible || spec.visible({ hasBattery, attachable, remoteViewers: remote.viewers, bluetoothStatus: bluetooth.status }))
+    .map((spec) => ({
+      spec,
+      width: spec.width ? spec.width({ showPercent, onTogglePercent: () => {} }, look) : slot,
+    }));
 
   const numbers = workspaces.list.map((workspace) => ({
     workspace,
     width: cell + cellGap,
     priority: workspace.active ? 3000 : (workspace.windows > 0 ? 2000 : 0) - workspace.number,
   }));
-  const ranked = status.map((each) => ({ ...each, priority: 1000 + each.priority }));
+  const ranked = status.map((each) => ({ ...each, priority: 1000 + each.spec.priority }));
   const needs = (list: readonly { width: number }[]) => list.reduce((sum, each) => sum + each.width, 0);
   const trailing = look.px(2);
   const leftFixed = edge + slot + slot + trailing;
@@ -248,18 +222,10 @@ export function Bar() {
 
   // Publish button & panel anchor geometry outside render.
   const anchors = useMemo(() => {
-    const panelOf: Partial<Record<StatusId, PopupId>> = {
-      remote: "remote",
-      bluetooth: "bluetooth",
-      audio: "audio",
-      network: "network",
-      battery: "power",
-    };
     const entries: [PopupId, number][] = [["clock", Math.round(clockLeft + clock / 2)]];
     let left = statusLeftStart;
-    for (const { id, width } of shownStatus) {
-      const panel = panelOf[id];
-      if (panel) entries.push([panel, Math.round(left + width / 2)]);
+    for (const { spec, width } of shownStatus) {
+      if (spec.popupId) entries.push([spec.popupId, Math.round(left + width / 2)]);
       left += width;
     }
     return entries;
@@ -389,14 +355,11 @@ export function Bar() {
                   <ClockText format={shownFormat} />
                 </Item>
 
-                {shownStatus.map(({ id, width }, index) => {
+                {shownStatus.map(({ spec, width }, index) => {
                   const last = index === shownStatus.length - 1;
                   const place = { x: statusLeft, width: width + (last ? edge : 0), center: width / 2 };
                   statusLeft += width;
-                  if (id === "battery") {
-                    return <BatteryItem key="battery" {...place} showPercent={showPercent} onTogglePercent={toggleBatteryPercent} />;
-                  }
-                  return statusItems[id](place);
+                  return spec.render(place, { showPercent, onTogglePercent: toggleBatteryPercent });
                 })}
               </Group>
             </BarContext.Provider>

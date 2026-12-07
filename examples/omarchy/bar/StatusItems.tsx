@@ -8,6 +8,7 @@ import { useSession, useSurfaceIs, type PopupId } from "../session.js";
 import { useLook, type Look } from "../style.js";
 import { useAudioGraph } from "../system/audio.js";
 import { setBluetoothPower, useBluetooth } from "../system/bluetooth.js";
+import { launchDefaultAgent, refreshAgents, useAgents } from "../system/agents.js";
 import { fixtures } from "../system/fixtures.js";
 import { fitGlyph } from "../system/glyphs.js";
 import { useKept } from "../system/kept.js";
@@ -24,17 +25,28 @@ export interface StatusProps {
   center?: number;
 }
 
-export type StatusId = "activity" | "remote" | "center" | "bluetooth" | "audio" | "network" | "battery";
+export type StatusId = "activity" | "remote" | "center" | "agents" | "bluetooth" | "audio" | "network" | "battery";
 
-export const statusOrder: readonly { id: StatusId; priority: number }[] = [
-  { id: "activity", priority: 0 },
-  { id: "remote", priority: 3 },
-  { id: "center", priority: 6 },
-  { id: "bluetooth", priority: 1 },
-  { id: "audio", priority: 4 },
-  { id: "network", priority: 2 },
-  { id: "battery", priority: 5 },
-];
+export interface StatusVisibilityContext {
+  hasBattery: boolean;
+  attachable: boolean;
+  remoteViewers: number;
+  bluetoothStatus: string;
+}
+
+export interface StatusRenderContext {
+  showPercent: boolean;
+  onTogglePercent: () => void;
+}
+
+export interface StatusSpec {
+  id: StatusId;
+  priority: number;
+  popupId?: PopupId;
+  visible?: (ctx: StatusVisibilityContext) => boolean;
+  width?: (ctx: StatusRenderContext, look: Look) => number;
+  render: (place: StatusProps, ctx: StatusRenderContext) => ReactNode;
+}
 
 function usePopup(id: PopupId, { x, width, center }: StatusProps): { open: boolean; toggle: () => void } {
   const { toggle } = useSession();
@@ -279,6 +291,32 @@ export const ActivityItem = memo(function ActivityItem(place: StatusProps) {
   );
 });
 
+export const AgentsItem = memo(function AgentsItem(place: StatusProps) {
+  const look = useLook();
+  const { theme } = useSession();
+  const agents = useAgents();
+  const popup = usePopup("agents", place);
+  const topLine =
+    agents.lines.find((line) => line.defaultId && line.defaultId === agents.defaultAgent && (!line.account || line.account.active === true)) ??
+    agents.lines[0];
+  const topLimit = topLine?.limits[0];
+  const tip = topLine
+    ? `${topLine.name}${topLimit ? ` · ${Math.round(topLimit.percent * 100)}%` : ""} · Right-click to launch`
+    : "Agents · Right-click to pick";
+  return (
+    <Item
+      {...place}
+      open={popup.open}
+      onPress={popup.toggle}
+      onSecondaryPress={() => launchDefaultAgent(theme)}
+      onMiddlePress={() => refreshAgents(true)}
+      tip={tip}
+    >
+      <BarIcon icon="agents" color={agents.alarming ? look.color.barActive : undefined} />
+    </Item>
+  );
+});
+
 export const CenterItem = memo(function CenterItem(place: StatusProps) {
   const { toggle } = useSession();
   const open = useSurfaceIs((surface) => surface?.kind === "center");
@@ -289,11 +327,58 @@ export const CenterItem = memo(function CenterItem(place: StatusProps) {
   );
 });
 
-export const statusItems: Record<Exclude<StatusId, "battery">, (place: StatusProps) => ReactNode> = {
-  activity: (place) => <ActivityItem key="activity" {...place} />,
-  remote: (place) => <RemoteItem key="remote" {...place} />,
-  center: (place) => <CenterItem key="center" {...place} />,
-  bluetooth: (place) => <BluetoothItem key="bluetooth" {...place} />,
-  audio: (place) => <AudioItem key="audio" {...place} />,
-  network: (place) => <NetworkItem key="network" {...place} />,
-};
+/** Single unified source of truth for bar right-hand status items, ordering, visibility, width, popups, and rendering. */
+export const statusSpecs: readonly StatusSpec[] = [
+  {
+    id: "activity",
+    priority: 0,
+    render: (place) => <ActivityItem key="activity" {...place} />,
+  },
+  {
+    id: "remote",
+    priority: 3,
+    popupId: "remote",
+    visible: ({ attachable, remoteViewers }) => attachable || remoteViewers > 0,
+    render: (place) => <RemoteItem key="remote" {...place} />,
+  },
+  {
+    id: "center",
+    priority: 7,
+    render: (place) => <CenterItem key="center" {...place} />,
+  },
+  {
+    id: "agents",
+    priority: 5,
+    popupId: "agents",
+    render: (place) => <AgentsItem key="agents" {...place} />,
+  },
+  {
+    id: "bluetooth",
+    priority: 1,
+    popupId: "bluetooth",
+    visible: ({ bluetoothStatus }) => bluetoothStatus === "on" || bluetoothStatus === "off",
+    render: (place) => <BluetoothItem key="bluetooth" {...place} />,
+  },
+  {
+    id: "audio",
+    priority: 4,
+    popupId: "audio",
+    render: (place) => <AudioItem key="audio" {...place} />,
+  },
+  {
+    id: "network",
+    priority: 2,
+    popupId: "network",
+    render: (place) => <NetworkItem key="network" {...place} />,
+  },
+  {
+    id: "battery",
+    priority: 6,
+    popupId: "power",
+    visible: ({ hasBattery }) => hasBattery,
+    width: ({ showPercent }, look) => look.size.barSlot + (showPercent ? percentWidth(look) : 0),
+    render: (place, { showPercent, onTogglePercent }) => (
+      <BatteryItem key="battery" {...place} showPercent={showPercent} onTogglePercent={onTogglePercent} />
+    ),
+  },
+];

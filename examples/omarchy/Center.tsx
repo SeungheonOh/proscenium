@@ -14,76 +14,34 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Box, instant, paintShader, Rect, scale, Screen, tween, useClipboard, useKeyboardGrab, type BoxProps, type Motion, type StageKeyEvent } from "proscenium";
+import { Box, Rect, scale, Screen, useKeyboardGrab, type BoxProps, type StageKeyEvent } from "proscenium";
 import { focusNext, focusPrevious, Pressable } from "proscenium/ui";
 import { useTime } from "../lib/system/clock.js";
 import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
 import { stopRecording, useCapture } from "./Capture.js";
-import { openPopup } from "./launcher/actions.js";
+import { oneLine, useClipHistory } from "./Clipboard.js";
 import { lockSession } from "./Lock.js";
+import { ago } from "./notifications/layout.js";
 import { Expand } from "./Reveal.js";
-import { IconButton, LevelRow, LevelSlider, PanelScroll, volumeGlyph } from "./popups/parts.js";
-import { nightKelvin, nightTint, useHistory as useNoticeHistory, useSession, useSurfaceIs, type PastNotice } from "./session.js";
-import { alpha, iconSize, measureMonospace, useLook } from "./style.js";
+import { openPanel } from "./popups/Popups.js";
+import { LevelRow, PanelScroll, volumeGlyph } from "./popups/parts.js";
+import { useHistory as useNoticeHistory, useSession, useSurfaceIs, type PastNotice } from "./session.js";
+import { nightKelvin } from "./session.js";
+import { after, alpha, iconSize, measureMonospace, useLook } from "./style.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
 import { setDisplayBrightness, setOutputMuted, setOutputVolume, useDisplayBrightness, useOutputVolume } from "./system/levels.js";
 import { setWifiEnabled, useNetwork } from "./system/network.js";
+import { formatBytes } from "./system/store.js";
 import { useUsage } from "./system/usage.js";
 import { extendTimer, remaining, startTimer, stopTimer, useSeconds, useTimer } from "./Timer.js";
-import { Button, Card, cardBorderWidth, Divider, Icon, innerRadius, Label, ProgressBar, SectionLabel, type GlyphName } from "./ui.js";
+import { Button, Card, cardBorderWidth, Divider, Icon, IconButton, innerRadius, Label, ProgressBar, SectionHeader, Slider, type GlyphName } from "./ui.js";
 
 /** The panel's width, at font size 12. */
 const panelWidth = 360;
 
-/**
- * Warms what is under it: at `amount` 1 each channel keeps what `warm` says of
- * its light, as light of a lower color temperature leaves it. At 0 it is skipped.
- */
-const warmth = paintShader({
-  uniforms: { amount: 1, warm: 4 },
-  reads: { backdrop: true },
-  gate: "amount",
-  source: `
-vec4 paint(vec2 position) {
-  vec3 seen = backdrop(position).rgb;
-  return vec4(seen * mix(vec3(1.0), warm.rgb, amount), 1.0);
-}
-`,
-});
-
-const eased = tween(0.6, "ease-in-out");
-
 // Made once: a formatter costs milliseconds to make, which toLocaleTimeString pays on every call.
 const clockFormat = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" });
 const dateFormat = new Intl.DateTimeFormat("en-GB", { weekday: "long", day: "numeric", month: "long" });
-
-/** The night light, over everything the shell draws: mounted last. */
-export function NightLight() {
-  const { night, output } = useSession();
-  const look = useLook();
-  const { bare } = useCapture();
-  // Lifted for a picture and put back as it was, at once; changed by hand, it eases.
-  const lifted = useRef(false);
-  const jump = bare || lifted.current || look.reduced;
-  lifted.current = bare;
-  const amount = bare || !night.on ? 0 : 1;
-  // Its color keeps to the slider's last while it goes off, so it fades out rather than changing on the way.
-  const [red, green, blue] = nightTint({ ...night, on: true });
-  const use = useMemo(
-    () => ({ id: "warmth", shader: warmth, uniforms: { amount, warm: [red, green, blue, 1] as const }, transition: jump ? instant : eased }),
-    [amount, red, green, blue, jump],
-  );
-  return (
-    <Screen>
-      <Rect width={output.width} height={output.height} interactive={false} shaders={[use]} />
-    </Screen>
-  );
-}
-
-/** MOTION, starting DELAY seconds later. */
-function later(motion: Motion, delay: number): Motion {
-  return delay <= 0 || motion.type === "instant" ? motion : { ...motion, delay: (motion.delay ?? 0) + delay };
-}
 
 /**
  * One part of the panel. The parts fade in as the card comes, each a moment
@@ -91,7 +49,7 @@ function later(motion: Motion, delay: number): Motion {
  */
 function Part({ order, children, ...box }: { order: number; children: ReactNode } & BoxProps) {
   const look = useLook();
-  const arrive = useMemo(() => later(look.motion.contentFade, 0.02 * order), [order, look]);
+  const arrive = useMemo(() => after(look.motion.contentFade, 0.02 * order), [order, look]);
   return (
     <Box
       flexDirection="column"
@@ -200,25 +158,29 @@ function Tile({ icon, label, detail, on, onPress, onMore }: TileProps) {
 function SectionHead({ children, more, onMore }: { children: string; more?: string; onMore?: () => void }) {
   const look = useLook();
   return (
-    <Box flexDirection="row" alignItems="center" flexShrink={0}>
-      <SectionLabel>{children}</SectionLabel>
-      <Box flexGrow={1} />
-      {more !== undefined &&
-        (onMore ? (
-          <Pressable onPress={onMore} focusable hitSlop={6} style={{ cursor: "pointer", marginBottom: look.space.sm }}>
-            {({ hovered, focusVisible }) => (
-              // A text link of a card: the quiet label ink, full ink under the pointer (the lead's colour roles).
-              <Label role="caption" tone={hovered || focusVisible ? "bright" : "dim"} weight={600}>
-                {more.toUpperCase()}
-              </Label>
-            )}
-          </Pressable>
-        ) : (
-          <Label role="caption" tone="dim" marginBottom={look.space.sm}>
-            {more}
-          </Label>
-        ))}
-    </Box>
+    <SectionHeader
+      trailing={
+        more !== undefined ? (
+          onMore ? (
+            <Pressable onPress={onMore} focusable hitSlop={6} style={{ cursor: "pointer" }}>
+              {({ hovered, focusVisible }) => (
+                // A text link of a card: the quiet label ink, full ink under the pointer (the lead's colour roles).
+                <Label role="caption" tone={hovered || focusVisible ? "bright" : "dim"} weight={600}>
+                  {more.toUpperCase()}
+                </Label>
+              )}
+            </Pressable>
+          ) : (
+            <Label role="caption" tone="dim">
+              {more}
+            </Label>
+          )
+        ) : undefined
+      }
+      marginBottom={look.space.sm}
+    >
+      {children}
+    </SectionHeader>
   );
 }
 
@@ -238,19 +200,14 @@ function Playing({ media }: { media: MediaInfo }) {
             {media.artist || media.identity}
           </Label>
         </Box>
-        <Box flexDirection="row" gap={look.space.sm} flexShrink={0} opacity={1}>
-          <IconButton icon="previous" off={!media.canPrevious} onPress={() => media.canPrevious && mediaCommand("Previous", media.player)} />
-          <IconButton icon={media.playing ? "pause" : "play"} onPress={() => mediaCommand("PlayPause", media.player)} />
-          <IconButton icon="next" off={!media.canNext} onPress={() => media.canNext && mediaCommand("Next", media.player)} />
+        <Box flexDirection="row" gap={look.space.sm} flexShrink={0}>
+          <IconButton icon="previous" tone={!media.canPrevious ? "dim" : "text"} focusable onPress={() => media.canPrevious && mediaCommand("Previous", media.player)} />
+          <IconButton icon={media.playing ? "pause" : "play"} focusable onPress={() => mediaCommand("PlayPause", media.player)} />
+          <IconButton icon="next" tone={!media.canNext ? "dim" : "text"} focusable onPress={() => media.canNext && mediaCommand("Next", media.player)} />
         </Box>
       </Box>
     </>
   );
-}
-
-/** A clip on one line: its first line with text, its spaces run together. */
-function preview(text: string): string {
-  return (text.split("\n").find((line) => line.trim() !== "") ?? "").trim().replace(/\s+/g, " ");
 }
 
 /** How many of the last things copied the panel lists. */
@@ -303,7 +260,7 @@ function Clips({ history, copy }: { history: readonly string[]; copy: (text: str
               <>
                 <Icon icon={copied === text ? "check" : "clipboard"} tone={copied === text ? "green" : "dim"} flexShrink={0} />
                 <Label tone="text" flexGrow={1} flexShrink={1} flexBasis={0}>
-                  {preview(text)}
+                  {oneLine(text)}
                 </Label>
                 <Box opacity={copied === text || hovered ? 1 : 0} transition={{ opacity: look.motion.quick }} flexShrink={0}>
                   <Label role="small" tone={copied === text ? "green" : "dim"} flexShrink={0}>
@@ -433,13 +390,7 @@ function Meter({ label, value, readings }: { label: string; value: string; readi
 
 /** Bytes a second as a person reads them: "1.2 MB/s", in a slot that keeps its width. */
 function rate(bytes: number): string {
-  const text = bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MB/s` : `${Math.round(bytes / 1024)} kB/s`;
-  return text.padStart(9);
-}
-
-function ago(at: number, now: number): string {
-  const minutes = Math.floor((now - at) / 60000);
-  return minutes < 1 ? "now" : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h`;
+  return `${formatBytes(bytes)}/s`.padStart(9);
 }
 
 /**
@@ -482,7 +433,7 @@ function Past({ notice, now, fresh, onForget }: { notice: PastNotice; now: numbe
             <Box flexDirection="row" alignItems="center" gap={look.space.md} flexShrink={0}>
               {fresh && <Rect width={dot} height={dot} radius={dot / 2} fill={color.current} interactive={false} transition={{ fill: look.motion.theme }} />}
               <Label role="small" tone="dim">
-                {ago(notice.at, now)}
+                {ago(notice.at, now) || "now"}
               </Label>
             </Box>
           )}
@@ -568,8 +519,8 @@ function History({ history, quiet, now, slack }: { history: readonly PastNotice[
               flexDirection="column"
               // One that comes fades in once the rows under it have made its room, as they glide down.
               initial={fresh ? { opacity: 0 } : undefined}
-              exit={{ opacity: 0, transition: later(look.motion.notifyOut, clearing ? index * step : 0) }}
-              transition={{ default: look.motion.notifyOut, opacity: later(look.motion.notifyIn, fresh ? 0.08 : 0) }}
+              exit={{ opacity: 0, transition: after(look.motion.notifyOut, clearing ? index * step : 0) }}
+              transition={{ default: look.motion.notifyOut, opacity: after(look.motion.notifyIn, fresh ? 0.08 : 0) }}
             >
               <Past notice={notice} now={now} fresh={fresh} onForget={() => session.forget(notice.id)} />
             </Box>
@@ -613,7 +564,7 @@ function SoundPart() {
     <Part order={2}>
       <Divider />
       {/* The display's brightness shares the section where there is one: its title says so. */}
-      <SectionHead more="Devices" onMore={() => openPopup(session, look, "audio")}>
+      <SectionHead more="Devices" onMore={() => openPanel(session, "audio")}>
         {brightness ? "Sound & display" : "Sound"}
       </SectionHead>
       {volume ? (
@@ -627,8 +578,8 @@ function SoundPart() {
           <Box width={look.size.control} height={look.size.control} flexShrink={0} alignItems="center" justifyContent="center">
             <Icon icon="sun" tone="dim" />
           </Box>
-          <LevelSlider value={brightness.percent / 100} onChange={(level) => setDisplayBrightness(Math.round(level * 100))} />
-          <Label tone="bright" width={measureMonospace("4000 K", look.type.body) + 1} align="end">
+          <Slider value={brightness.percent / 100} onChange={(level) => setDisplayBrightness(Math.round(level * 100))} />
+          <Label tone="bright" width={measureMonospace("100%", look.type.body) + 1} align="end">
             {`${brightness.percent}%`}
           </Label>
         </Box>
@@ -650,7 +601,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
   const network = useNetwork();
   const bluetooth = useBluetooth();
   const media = useMedia();
-  const clipboard = useClipboard();
+  const clipboard = useClipHistory();
   const { recording } = useCapture();
   const history = useNoticeHistory();
   const { night, quiet, output } = session;
@@ -714,6 +665,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
             </Box>
             <IconButton
               icon="lock"
+              focusable
               onPress={() => {
                 session.close();
                 lockSession();
@@ -729,7 +681,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
                 detail={!wifi ? "No adapter" : !wifi.enabled ? "Off" : wifi.level > 0 ? "Connected" : "On"}
                 on={Boolean(wifi?.enabled)}
                 onPress={() => wifi && void setWifiEnabled(!wifi.enabled)}
-                onMore={() => openPopup(session, look, "network")}
+                onMore={() => openPanel(session, "network")}
               />
               <Tile
                 icon={bluetooth.status === "on" ? (connected ? "bluetoothConnected" : "bluetooth") : "bluetoothOff"}
@@ -739,7 +691,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
                 onPress={() => {
                   if (bluetooth.status === "on" || bluetooth.status === "off") void setBluetoothPower(bluetooth.status === "off");
                 }}
-                onMore={() => openPopup(session, look, "bluetooth")}
+                onMore={() => openPanel(session, "bluetooth")}
               />
             </Box>
             <Box flexDirection="row" gap={gap}>
@@ -764,7 +716,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
               <Box width={look.size.control} height={look.size.control} flexShrink={0} alignItems="center" justifyContent="center">
                 <Icon icon="moon" tone="dim" />
               </Box>
-              <LevelSlider value={night.warmth} onChange={(value) => session.setNight({ on: true, warmth: Math.round(value * 20) / 20 })} />
+              <Slider value={night.warmth} onChange={(value) => session.setNight({ on: true, warmth: Math.round(value * 20) / 20 })} />
               <Label tone="bright" width={measureMonospace("4000 K", look.type.body) + 1} align="end">
                 {`${Math.round(nightKelvin(night) / 50) * 50} K`}
               </Label>
@@ -783,15 +735,15 @@ function Panel({ usage, cpu, memory }: PanelProps) {
             <TimerPart />
           </Part>
 
-          {clipboard.history.length > 0 && (
+          {clipboard.clips.length > 0 && (
             <Part key="clipboard" order={4}>
-              <Clips history={clipboard.history} copy={clipboard.copy} />
+              <Clips history={clipboard.clips} copy={clipboard.copy} />
             </Part>
           )}
 
           <Part order={4}>
             <Divider />
-            <SectionLabel>System</SectionLabel>
+            <SectionHeader>System</SectionHeader>
             <Box flexDirection="row" gap={look.space.xl}>
               <Meter label="Processor" value={usage ? `${Math.round(usage.cpu)}%` : "…"} readings={cpu} />
               <Meter label="Memory" value={usage ? `${usage.memoryUsed.toFixed(1)} GiB` : "…"} readings={memory} />

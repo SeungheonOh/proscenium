@@ -33,8 +33,9 @@ export function launchOrFocus(meta: MetaContextValue, pattern: string, start: ()
   start();
 }
 
-interface AppKey {
+export interface AppKey {
   keys: string;
+  label: string;
   /** The window pattern, as Omarchy's binding gives it. */
   pattern: string;
   start: () => void;
@@ -42,8 +43,9 @@ interface AppKey {
   can: () => boolean;
 }
 
-const webApp = (keys: string, name: string, url: string): AppKey => ({
+const webApp = (keys: string, label: string, name: string, url: string): AppKey => ({
   keys,
+  label,
   pattern: name,
   start: () => run(`omarchy-launch-webapp '${url}'`),
   can: () => hasCommand("omarchy-launch-webapp"),
@@ -51,16 +53,22 @@ const webApp = (keys: string, name: string, url: string): AppKey => ({
 
 const appKeys: readonly AppKey[] = [
   // { tui = "cliamp", focus = true }: omarchy-launch-or-focus-tui, its window named org.omarchy.cliamp.
-  { keys: "Super+Shift+Alt+M", pattern: "org\\.omarchy\\.cliamp", start: () => run("omarchy-launch-tui cliamp"), can: () => hasCommand("omarchy-launch-tui") && onPath("cliamp") },
-  { keys: "Super+Shift+O", pattern: "^obsidian$", start: () => launch(["obsidian"]), can: () => onPath("obsidian") },
-  webApp("Super+Shift+Alt+G", "WhatsApp", "https://web.whatsapp.com/"),
-  webApp("Super+Shift+Ctrl+G", "Google Messages", "https://messages.google.com/web/conversations"),
-  webApp("Super+Shift+P", "Google Photos", "https://photos.google.com/"),
-  webApp("Super+Shift+S", "Google Maps", "https://maps.google.com/"),
+  {
+    keys: "Super+Shift+Alt+M",
+    label: "cliamp, the music player; brought forward if open",
+    pattern: "org\\.omarchy\\.cliamp",
+    start: () => run("omarchy-launch-tui cliamp"),
+    can: () => hasCommand("omarchy-launch-tui") && onPath("cliamp"),
+  },
+  { keys: "Super+Shift+O", label: "Obsidian; brought forward if open", pattern: "^obsidian$", start: () => launch(["obsidian"]), can: () => onPath("obsidian") },
+  webApp("Super+Shift+Alt+G", "WhatsApp; brought forward if open", "WhatsApp", "https://web.whatsapp.com/"),
+  webApp("Super+Shift+Ctrl+G", "Google Messages; brought forward if open", "Google Messages", "https://messages.google.com/web/conversations"),
+  webApp("Super+Shift+P", "Google Photos; brought forward if open", "Google Photos", "https://photos.google.com/"),
+  webApp("Super+Shift+S", "Google Maps; brought forward if open", "Google Maps", "https://maps.google.com/"),
 ];
 
 /** Which of them can start on this machine: asked once, as Omarchy's config is read once. */
-const usable = appKeys.filter((each) => each.can());
+export const usableAppKeys = appKeys.filter((each) => each.can());
 
 export function AppKeys() {
   const meta = useMeta();
@@ -68,7 +76,7 @@ export function AppKeys() {
   if (locked) return null;
   return (
     <>
-      {usable.map((each) => (
+      {usableAppKeys.map((each) => (
         <Shortcut key={each.keys} keys={each.keys} onPress={() => launchOrFocus(meta, each.pattern, each.start)} />
       ))}
     </>

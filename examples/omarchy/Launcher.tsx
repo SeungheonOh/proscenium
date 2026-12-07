@@ -13,12 +13,12 @@ import {
   hasAbout,
   installed as installedProgram,
   nextTheme,
-  openPopup,
   previewRest,
   showAbout,
   surfaceGone,
   takeScreenshot,
 } from "./launcher/actions.js";
+import { openPanel } from "./popups/Popups.js";
 import { calculate, plainNumber, shownNumber } from "./launcher/calc.js";
 import { useDeskActions, type DeskActions } from "./launcher/desk.js";
 import { fold, score } from "./launcher/fuzzy.js";
@@ -176,39 +176,46 @@ const commands: readonly Command[] = [
     },
   },
   {
+    id: "agents",
+    label: "Agents",
+    icon: "agents",
+    keywords: ["ai", "claude", "codex", "gemini", "harness", "usage"],
+    run: (session) => openPanel(session, "agents"),
+  },
+  {
     id: "audio",
     label: "Audio",
     icon: "volumeHigh",
     keywords: ["sound", "volume", "speakers", "microphone"],
-    run: (session, look) => openPopup(session, look, "audio"),
+    run: (session) => openPanel(session, "audio"),
   },
   {
     id: "network",
     label: "Wi-Fi",
     icon: "wifi4",
     keywords: ["wifi", "network", "internet", "ethernet"],
-    run: (session, look) => openPopup(session, look, "network"),
+    run: (session) => openPanel(session, "network"),
   },
   {
     id: "bluetooth",
     label: "Bluetooth",
     icon: "bluetooth",
     keywords: ["devices", "headphones"],
-    run: (session, look) => openPopup(session, look, "bluetooth"),
+    run: (session) => openPanel(session, "bluetooth"),
   },
   {
     id: "calendar",
     label: "Calendar",
     icon: "calendar",
     keywords: ["date", "clock", "month", "week"],
-    run: (session, look) => openPopup(session, look, "clock"),
+    run: (session) => openPanel(session, "clock"),
   },
   {
     id: "remote",
     label: "Remote",
     icon: "remote",
     keywords: ["devices", "viewers", "phone", "attach", "address"],
-    run: (session, look) => openPopup(session, look, "remote"),
+    run: (session) => openPanel(session, "remote"),
   },
   ...(hasAbout
     ? [
@@ -518,7 +525,7 @@ function Backgrounds() {
     [list],
   );
   const renderRow = useCallback(
-    (path: string, selected: boolean) => <ListRow icon={"\u{f03e}"} label={`${backgroundName(path)}${path === chosen.current ? " ✓" : ""}`} selected={selected} />,
+    (path: string, selected: boolean) => <ListRow icon={glyph.image} label={`${backgroundName(path)}${path === chosen.current ? " ✓" : ""}`} selected={selected} />,
     [],
   );
   return (

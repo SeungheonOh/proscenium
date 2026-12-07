@@ -6,9 +6,9 @@
  * what the selected row's keys do.
  */
 
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { Box, Text } from "proscenium";
-import { bindings, type Binding } from "./Keys.js";
+import { useBindings, type Binding } from "./Keys.js";
 import { metrics, OverlayLayer, Presence, useInkMotion } from "./launcher/Overlay.js";
 import { Picker } from "./launcher/Picker.js";
 import { useSession, useSurfaceIs } from "./session.js";
@@ -38,32 +38,20 @@ function chord(keys: string): string {
     .join(" / ");
 }
 
-/** Maximum chord width in characters before truncating in the keybinding column. */
-const maxChordChars = Math.min(35, Math.max(...bindings.map((binding) => chord(binding.keys).length)));
-
 interface HotkeyEntry {
   binding: Binding;
   chordText: string;
   searchText: string;
 }
 
-const entries: readonly HotkeyEntry[] = bindings.map((binding) => {
-  const chordText = chord(binding.keys);
-  return {
-    binding,
-    chordText,
-    searchText: `${chordText} → ${binding.label}`.toLowerCase(),
-  };
-});
-
 const entryKey = (entry: HotkeyEntry) => `${entry.binding.keys}:${entry.binding.label}`;
 
-function HotkeyRow({ entry, selected }: { entry: HotkeyEntry; selected: boolean }) {
+function HotkeyRow({ entry, selected, chordWidth }: { entry: HotkeyEntry; selected: boolean; chordWidth: number }) {
   const look = useLook();
   const ink = useInkMotion();
   const m = metrics(look);
   const tone = rowInk(look, { selected });
-  const chordColWidth = Math.min(measureMonospace("W".repeat(maxChordChars), look.type.heading), look.px(290));
+  const chordColWidth = Math.min(chordWidth, look.px(290));
   return (
     <Box
       flexDirection="row"
@@ -111,15 +99,34 @@ function HotkeyRow({ entry, selected }: { entry: HotkeyEntry; selected: boolean 
   );
 }
 
-const renderEntry = (entry: HotkeyEntry, selected: boolean) => <HotkeyRow entry={entry} selected={selected} />;
-
 function HotkeysCard() {
   const session = useSession();
+  const look = useLook();
+  const bindings = useBindings();
+  const entries = useMemo<readonly HotkeyEntry[]>(
+    () =>
+      bindings.map((binding) => {
+        const chordText = chord(binding.keys);
+        return { binding, chordText, searchText: `${chordText} → ${binding.label}`.toLowerCase() };
+      }),
+    [bindings],
+  );
+  const chordWidth = useMemo(() => {
+    const maxChars = Math.min(35, Math.max(0, ...entries.map((entry) => entry.chordText.length)));
+    return measureMonospace("W".repeat(maxChars), look.type.heading);
+  }, [entries, look.type.heading]);
+  const renderEntry = useCallback(
+    (entry: HotkeyEntry, selected: boolean) => <HotkeyRow entry={entry} selected={selected} chordWidth={chordWidth} />,
+    [chordWidth],
+  );
   // A plain substring of the row, as Omarchy filters it.
-  const itemsFor = useCallback((query: string) => {
-    const wanted = query.trim().toLowerCase();
-    return wanted === "" ? entries : entries.filter((entry) => entry.searchText.includes(wanted));
-  }, []);
+  const itemsFor = useCallback(
+    (query: string) => {
+      const wanted = query.trim().toLowerCase();
+      return wanted === "" ? entries : entries.filter((entry) => entry.searchText.includes(wanted));
+    },
+    [entries],
+  );
   return (
     <Picker
       placeholder="Keybindings…"

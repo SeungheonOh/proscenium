@@ -298,7 +298,8 @@ content (a window's surfaces, a page, an image, text) comes from
 
 A `window` node shows a client window and configures it to its declared size;
 while its size animates, a frame keeps its own scale, held by its top left
-corner and cut by the box, and a frame of a new size arriving on the way fades
+corner and cut by the box (its corners rounded by `radius`; its popups are not
+cut), and a frame of a new size arriving on the way fades
 in over the previous frame until the box arrives. At rest a frame of another
 size than the box (a client still drawing the size it was given) is stretched
 to the box. `frameFit` (`frame-fit`) chooses otherwise: `stretch` stretches it

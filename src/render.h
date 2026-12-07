@@ -133,6 +133,8 @@ bool render_shader_ready(const struct render_shader *shader);
  * of its own (KHR_parallel_shader_compile) while frames go on, so its first use need not
  * wait as long, if at all. On the renderer's thread. */
 void render_shader_start(struct renderer *renderer, struct render_shader *shader);
+/* Whether the driver builds programs on threads of its own; fixed once RENDERER is made. */
+bool render_parallel_compile(const struct renderer *renderer);
 
 /* What became of the shader a draw asked for. */
 struct render_report {
@@ -155,9 +157,11 @@ struct render_texture_draw {
     struct box box;
     /* Texture coordinates of the box's top-left, top-right, bottom-left and bottom-right. */
     const double *uv;
-    /* Only MASK's corners are rounded, by RADIUS (0 for none): popups outside it are untouched. */
+    /* Only MASK's corners are rounded, by RADIUS (0 for none): popups outside it are untouched;
+     * with CLIP, nothing outside it is drawn either. */
     struct box mask;
     double radius, opacity;
+    bool clip;
 };
 
 /*

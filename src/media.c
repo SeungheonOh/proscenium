@@ -1562,6 +1562,12 @@ bool media_image_current(const struct media_image *image) {
     return image->registered;
 }
 
+bool media_image_live(struct media *media, uint64_t serial) {
+    VEC_FOR(&media->images, struct media_image *, slot)
+        if ((*slot)->serial == serial) return true;
+    return false;
+}
+
 bool media_image_loaded(const struct media_image *image) {
     return image->width > 0;
 }

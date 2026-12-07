@@ -108,6 +108,8 @@ void content_image_drawn(struct media_image *image, struct box quad, const doubl
                          double scale);
 /* Whether IMAGE has pixels to draw now; released ones decode again. */
 bool content_image_shown(struct server *server, struct media_image *image);
+/* Names the texture IMAGE's slot last took whole, 0 for none: a frame drawing it hashes it. */
+uint64_t content_image_version(struct server *server, const struct media_image *image);
 /* Whether NODE's image has a raster to draw, in SLOT, with what it needs in UPLOADS. */
 bool content_image_prepare(struct server *server, struct node *node, struct vec *uploads,
                            uint64_t *slot);

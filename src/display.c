@@ -107,6 +107,8 @@ struct item {
             struct mat3 transform;
             struct box box, mask;
             double radius, opacity;
+            /* Cut by MASK, not only rounded at its corners. */
+            bool clip;
             double uv[8];
             /* For a snapshot, whose surface is gone: its texture, and the buffer its window
              * holds for it. */
@@ -749,20 +751,30 @@ static struct mat3 content_transform(struct wlr_box bounds, double width, double
 static struct item *emit_surface(struct emit *e, struct node *node, struct window *window,
                                  const struct surface_draw *draw, struct mat3 t,
                                  struct mat3 content, double width, double height, double radius,
-                                 double opacity, const struct filter *filter, int part, int index) {
+                                 double opacity, const struct filter *filter, int part, int index,
+                                 bool clip) {
     double local_x, local_y;
     mat3_apply(content, draw->x, draw->y, &local_x, &local_y);
     struct box box = {local_x, local_y, draw->width * content.a, draw->height * content.d};
+    struct box mask = {0, 0, width, height}, drawn = box;
+    /* Cut by the box, it draws, and damages, only within it. */
+    if (clip && !box_intersect(box, mask, &drawn)) return NULL;
     struct item *item =
-        emit_item(e, node->id, part, index, mat3_box_bounds(t, box, 1), ITEM_SURFACE);
+        emit_item(e, node->id, part, index, mat3_box_bounds(t, drawn, 1), ITEM_SURFACE);
     if (!item) return NULL;
     item->surface.transform = t;
     item->surface.box = box;
-    item->surface.mask = (struct box){0, 0, width, height};
+    item->surface.mask = mask;
+    item->surface.clip = clip;
     item->surface.radius = radius;
     item->surface.opacity = opacity;
     surface_uv(draw, item->surface.uv);
     item->signature = signature_of(e, &item->surface, sizeof item->surface);
+    /* A surface of a new size in the same box, as a client's frame catching up with a box at
+     * rest, is drawn anew whole: its damage, in its new size, reaches only part of the box
+     * the old one was stretched over. */
+    int size[2] = {draw->width, draw->height};
+    item->signature = hash_bytes(item->signature, size, sizeof size);
     filter_item(e, item, node, filter);
     item->surface.texture = draw->texture;
     item->surface.buffer = draw->buffer;
@@ -856,7 +868,7 @@ static void emit_window(struct emit *e, struct node *node, struct mat3 t, double
                  : content_transform(window->fade_bounds, width, height);
         VEC_FOR(&window->fade, struct surface_draw, draw)
             emit_surface(e, node, window, draw, t, before, width, height, radius, under, filter,
-                         16, index++);
+                         16, index++, held && !draw->popup);
     }
     struct wlr_box bounds = window_bounds(window);
     struct mat3 content = held ? content_transform(bounds, bounds.width, bounds.height)
@@ -868,7 +880,7 @@ static void emit_window(struct emit *e, struct node *node, struct mat3 t, double
         box_union_wlr(&content_bounds,
                       &(struct wlr_box){draw->x, draw->y, draw->width, draw->height});
         struct item *item = emit_surface(e, node, window, draw, t, content, width, height, radius,
-                                         opacity * fade, filter, 6, index++);
+                                         opacity * fade, filter, 6, index++, held && !draw->popup);
         if (item) shown++;
     }
     if (shown && live) {
@@ -993,9 +1005,9 @@ static void emit_image(struct emit *e, struct node *node, struct mat3 t, double 
             item->image.opacity = opacity;
             item->signature = signature_of(e, &item->image, sizeof item->image);
             item->signature = hash_bytes(item->signature, &image->serial, sizeof image->serial);
-            /* A vector image rasterized again, larger, draws anew. */
-            item->signature =
-                hash_bytes(item->signature, &image->generation, sizeof image->generation);
+            /* An image decoded again, larger, draws anew once its texture is whole. */
+            uint64_t version = content_image_version(e->server, image);
+            item->signature = hash_bytes(item->signature, &version, sizeof version);
             set_node(item, node);
             filter_item(e, item, node, filter);
         }
@@ -2157,11 +2169,8 @@ static void run_shader_start(void *data) {
     render_shader_start(start->renderer, start->shader);
 }
 
-void display_prepare_shader(struct server *server, struct shader *shader) {
-    if (shader->program) return;
-    shader->program = render_shader_create(shader);
-    /* Its build starts now, behind what the renderer has to do already, not at first use. */
-    if (!server->renderer) return;
+static void start_build(struct server *server, struct shader *shader) {
+    shader->build_started = true;
     if (server->render_thread) {
         struct shader_start *start = xcalloc(1, sizeof *start);
         *start = (struct shader_start){server->renderer, shader->program};
@@ -2169,6 +2178,47 @@ void display_prepare_shader(struct server *server, struct shader *shader) {
     } else if (server_gl_current(server)) {
         render_shader_start(server->renderer, shader->program);
     }
+}
+
+/* How often a driver without parallel builds is offered the next one while nothing moves. */
+#define SHADER_START_MS 50
+
+/* One defined shader not yet built, built now if no output shows motion: on the renderer's
+ * thread, a build waits for the driver, 1 to 40 ms, so frames go first. */
+static int start_next_build(void *data) {
+    struct server *server = data;
+    struct output *output;
+    bool moving = false;
+    wl_list_for_each(output, &server->outputs, link) moving |= display_animating(output);
+    bool left = false;
+    VEC_FOR(&server->shaders.list, struct shader *, slot) {
+        struct shader *shader = *slot;
+        if (!shader->program || shader->build_started) continue;
+        if (moving || left) {
+            left = true;
+            break;
+        }
+        start_build(server, shader);
+        left = true;
+    }
+    if (left) wl_event_source_timer_update(server->shader_start_timer, SHADER_START_MS);
+    return 0;
+}
+
+void display_prepare_shader(struct server *server, struct shader *shader) {
+    if (shader->program) return;
+    shader->program = render_shader_create(shader);
+    if (!server->renderer) return;
+    /* Its build starts now, behind what the renderer has to do already, not at first use;
+     * where the driver would build it right there, while nothing moves. A first use before
+     * then builds it as ever. */
+    if (render_parallel_compile(server->renderer)) {
+        start_build(server, shader);
+        return;
+    }
+    if (!server->shader_start_timer)
+        server->shader_start_timer = wl_event_loop_add_timer(server->loop, start_next_build, server);
+    wl_event_source_timer_update(server->shader_start_timer, SHADER_START_MS);
 }
 
 /* What the renderer draws RECORDED of SET with, into OUT; NULL without a shader or its
@@ -2412,6 +2462,7 @@ static void draw_item(struct display_frame *frame, int set, int index) {
         struct render_texture_draw texture = {
             item->surface.transform, item->surface.box,    uv,
             item->surface.mask,      item->surface.radius, item->surface.opacity,
+            item->surface.clip,
         };
         if (render_draw_surface(renderer, &draw->surface, &texture, shading, item->key, &found))
             draw->presented = true;

@@ -75,6 +75,7 @@ static const char texture_prelude[] =
     "uniform float u_has_alpha;\n"
     "uniform vec4 u_mask;\n"
     "uniform float u_mask_radius;\n"
+    "uniform float u_mask_clip;\n"
     "uniform float pixel;\n"
     "uniform vec2 u_filter_x;\n"
     "uniform vec2 u_filter_y;\n"
@@ -115,7 +116,8 @@ static const char texture_main[] =
     "  float coverage = 1.0;\n"
     "  vec2 half_size = u_mask.zw * 0.5;\n"
     "  vec2 point = v_local - u_mask.xy - half_size;\n"
-    "  if (u_mask_radius > 0.0 && abs(point.x) <= half_size.x && abs(point.y) <= half_size.y) {\n"
+    "  if (u_mask_clip > 0.5 ||\n"
+    "      (u_mask_radius > 0.0 && abs(point.x) <= half_size.x && abs(point.y) <= half_size.y)) {\n"
     "    float corner = min(u_mask_radius, min(half_size.x, half_size.y));\n"
     "    coverage = clamp(0.5 - stage_box_distance(point, half_size, corner) / pixel, 0.0, 1.0);\n"
     "  }\n"
@@ -361,6 +363,7 @@ enum uniform {
     U_HAS_ALPHA,
     U_MASK,
     U_MASK_RADIUS,
+    U_MASK_CLIP,
     U_FILTER_X,
     U_FILTER_Y,
     U_TAPS,
@@ -401,6 +404,7 @@ static const char *const uniform_names[UNIFORM_COUNT] = {
     [U_HAS_ALPHA] = "u_has_alpha",
     [U_MASK] = "u_mask",
     [U_MASK_RADIUS] = "u_mask_radius",
+    [U_MASK_CLIP] = "u_mask_clip",
     [U_FILTER_X] = "u_filter_x",
     [U_FILTER_Y] = "u_filter_y",
     [U_TAPS] = "u_taps",
@@ -1062,6 +1066,10 @@ static struct shaded *first_use(struct renderer *renderer, const struct shader *
     return built;
 }
 
+bool render_parallel_compile(const struct renderer *renderer) {
+    return renderer->parallel_compile;
+}
+
 void render_shader_start(struct renderer *renderer, struct render_shader *owner) {
     if (owner->programs[0]) return;
     owner->batched = batch_layout_for(renderer, owner->shader, &owner->layout);
@@ -1166,10 +1174,15 @@ struct renderer *render_create(void) {
             ? (PFNGLMAXSHADERCOMPILERTHREADSKHRPROC)eglGetProcAddress(
                   "glMaxShaderCompilerThreadsKHR")
             : NULL;
-    if (compiler_threads) {
+    /* PROSCENIUM_PARALLEL_COMPILE=0 does without, as drivers lacking it do, for testing. */
+    const char *parallel = getenv("PROSCENIUM_PARALLEL_COMPILE");
+    if (compiler_threads && !(parallel && !strcmp(parallel, "0"))) {
         compiler_threads(0xffffffff);
         renderer->parallel_compile = true;
     }
+    wlr_log(WLR_INFO, "Shader programs build %s",
+            renderer->parallel_compile ? "on the driver's threads, from their definition"
+                                       : "while nothing moves, or at first use");
     glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &renderer->max_attributes);
     glGetIntegerv(GL_MAX_VARYING_VECTORS, &renderer->max_varyings);
 
@@ -1942,6 +1955,7 @@ static bool draw_texture(struct renderer *renderer, const struct render_texture 
     set_1f(p, U_HAS_ALPHA, texture->has_alpha ? 1 : 0);
     set_4f(p, U_MASK, draw->mask.x, draw->mask.y, draw->mask.width, draw->mask.height);
     set_1f(p, U_MASK_RADIUS, draw->radius);
+    set_1f(p, U_MASK_CLIP, draw->clip ? 1 : 0);
     set_1f(p, U_PIXEL, 1 / scale);
     if (filtered) set_shading(filtered, filter, 1 / scale);
     glBindTexture(target, name);

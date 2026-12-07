@@ -88,8 +88,10 @@ struct shader {
      * (for a filter, to change anything); none for always. */
     int gate_count;
     int gates[SHADER_CONDITIONS_MAX];
-    /* The renderer's program, made on first use. */
+    /* The renderer's program, made as the shader is defined; whether its build was started
+     * ahead of first use (display_prepare_shader). */
     void *program;
+    bool build_started;
 };
 
 struct shaders {

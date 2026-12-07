@@ -49,6 +49,8 @@ struct surface_draw {
     /* A single opaque rectangle the client declared, in surface coordinates. */
     bool opaque_box_valid;
     struct wlr_box opaque_box;
+    /* A popup's, or a surface of one: drawn past the window's box. */
+    bool popup;
 };
 
 enum window_type {
@@ -119,9 +121,10 @@ struct window {
     struct wl_event_source *fade_tick;
     /* A commit of its surface whose buffer wlroots would upload whole, held back until a
      * frame has just started drawing (wlr_surface_lock_pending's sequence; 0 for none), in
-     * server.held_commits while it waits. */
+     * server.held_commits while it waits, since HELD_AT (now_seconds). */
     uint32_t held_commit;
     struct wl_list held_link;
+    double held_at;
 
     /* xdg toplevels'; X11 windows listen through their xsurface. */
     struct wl_listener map, unmap, commit, destroy, request_move, request_resize, request_maximize,
@@ -268,13 +271,16 @@ struct server {
 
     struct wl_list outputs;   /* struct output */
     struct wl_list windows;   /* struct window */
-    /* Windows with a commit held back, oldest first; the timer lets one go when no frame
-     * comes to. */
+    /* Windows with a commit held back, oldest first (struct window.held_link); the timer
+     * lets them go when no frame comes to. */
     struct wl_list held_commits;
+    struct wl_event_source *held_timer;
     /* Large rasters going up a slice a frame (content.c). */
     struct wl_list slicing;
-    struct wl_event_source *slice_timer; /* struct window.held_link */
-    struct wl_event_source *held_timer;
+    struct wl_event_source *slice_timer;
+    /* Starts shader builds one at a time while nothing moves, on drivers that cannot build
+     * them on threads of their own (display.c). */
+    struct wl_event_source *shader_start_timer;
     struct wl_list keyboards; /* struct keyboard */
     struct wl_list xsurfaces; /* struct xsurface */
     struct wl_list pages;     /* struct stage_page */

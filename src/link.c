@@ -60,6 +60,8 @@ struct link {
     int fd;
     struct wl_event_source *source;
     struct director *director;
+    /* Directors accepted so far: the current one's number. */
+    uint64_t serial;
 };
 
 static void flush_director(struct director *director);
@@ -76,6 +78,11 @@ static bool link_ready(struct link *link) {
 
 bool link_connected(struct server *server) {
     return link_ready(server->link);
+}
+
+uint64_t link_director_serial(struct server *server) {
+    struct link *link = server->link;
+    return link && link->director ? link->serial : 0;
 }
 
 bool link_scene_active(struct link *link) {
@@ -1000,6 +1007,7 @@ static int accept_director(int fd, uint32_t mask, void *data) {
     director->source =
         wl_event_loop_add_fd(link->server->loop, socket, WL_EVENT_READABLE, director_io, director);
     link->director = director;
+    link->serial++;
     return 0;
 }
 

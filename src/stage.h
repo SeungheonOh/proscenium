@@ -123,7 +123,13 @@ void remote_peers_describe(struct server *server, struct json_writer *writer);
 bool remote_has_viewers(struct server *server);
 
 /* capture.c */
+/* Take the screenshot the director asked for as ID, answering with `captured` once it is
+ * written; answers go in the order asked. */
 void capture_for_director(struct server *server, int64_t id, const struct capture_source *source);
+/* OUTPUT goes: screenshots of it still drawing finish first. */
+void capture_output_removed(struct server *server, struct output *output);
+/* Screenshots on their way are dropped, their files with them. */
+void capture_finish(struct server *server);
 /* WIDTH x HEIGHT scaled down, keeping its aspect, to fit LIMIT_WIDTH x LIMIT_HEIGHT. */
 void fit_size(int width, int height, int limit_width, int limit_height, int *out_width,
               int *out_height);

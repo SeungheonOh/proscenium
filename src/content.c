@@ -20,9 +20,15 @@
 
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <drm_fourcc.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+#include <wlr/render/gles2.h>
+#include <wlr/render/interface.h>
+#include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/util/log.h>
 
@@ -1199,4 +1205,408 @@ void content_finish(struct server *server) {
     if (server->media_source) wl_event_source_remove(server->media_source);
     if (server->media) media_destroy(server->media);
     server->media = NULL;
+}
+
+/*
+ * Client textures. wlroots puts a shared-memory buffer into a texture as its commit is
+ * applied, on the main thread; for a large one that takes milliseconds, and many more
+ * while the render thread draws, as the two wait on the driver for each other. So a
+ * window's large buffers get textures of a renderer of proscenium's own, standing in
+ * for wlroots' as the compositor's: the commit copies the pixels (what the client
+ * damaged, or all) into memory of its own on the main thread, which takes no driver
+ * lock, the buffer goes back to the client as before, and a job puts them in the
+ * texture where the renderer draws, after the frames built before the commit and
+ * before those built after it. Other buffers, and all without a render thread, go to
+ * wlroots' renderer as before. Only buffers a window shows are taken: wlroots draws a
+ * cursor surface's texture itself, with its own renderer.
+ */
+
+/* Smaller buffers upload in well under a millisecond: wlroots' renderer keeps them. */
+#define CLIENT_TEXTURE_PIXELS (512 * 512)
+/* Copies kept for the next upload, so its memory is not faulted in again, and their bytes. */
+#define STAGING_KEPT 4
+#define STAGING_BYTES ((size_t)64 << 20)
+/* Bytes of copies queued past which buffers go up as wlroots puts them again: a client
+ * committing faster than the render thread uploads does not queue memory without end,
+ * nor delay every frame behind its uploads. About seven 1920x1200 windows. */
+#define QUEUED_BYTES ((size_t)64 << 20)
+
+struct staging {
+    uint8_t *bytes;
+    size_t capacity;
+};
+
+struct client_textures {
+    struct wlr_renderer base;
+    struct server *server;
+    struct wlr_renderer *wrapped;
+    /* Buffers to take (struct client_mark). */
+    struct wl_list marks;
+    struct vec staging; /* struct staging */
+    /* Uploads and deletions queued, which hold this; going, when textures go at once. */
+    int queued;
+    size_t queued_bytes;
+    bool closing;
+};
+
+struct client_mark {
+    struct wlr_buffer *buffer;
+    struct wl_listener destroy;
+    struct wl_list link;
+};
+
+struct client_texture {
+    struct wlr_texture base;
+    struct client_textures *owner;
+    GLenum format;
+    bool has_alpha;
+    /* Where the renderer draws only: the texture, 0 until the first upload put it there. */
+    GLuint name;
+    /* Let go: uploads still queued for it have nothing to do. */
+    atomic_bool gone;
+};
+
+struct client_upload {
+    struct client_texture *texture;
+    struct staging pixels;
+    /* The rows copied: all of the texture's for its first upload. */
+    int x, y, width, height;
+};
+
+static const struct wlr_texture_impl client_texture_impl;
+
+static bool client_format(uint32_t drm, GLenum *format, bool *has_alpha) {
+    switch (drm) {
+    case DRM_FORMAT_ARGB8888: *format = GL_BGRA_EXT, *has_alpha = true; return true;
+    case DRM_FORMAT_XRGB8888: *format = GL_BGRA_EXT, *has_alpha = false; return true;
+    case DRM_FORMAT_ABGR8888: *format = GL_RGBA, *has_alpha = true; return true;
+    case DRM_FORMAT_XBGR8888: *format = GL_RGBA, *has_alpha = false; return true;
+    default: return false;
+    }
+}
+
+static struct staging take_staging(struct client_textures *owner, size_t size) {
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < owner->staging.length; i++) {
+        struct staging *kept = vec_at(&owner->staging, i);
+        if (kept->capacity >= size &&
+            (best == SIZE_MAX ||
+             kept->capacity < ((struct staging *)vec_at(&owner->staging, best))->capacity))
+            best = i;
+    }
+    if (best != SIZE_MAX) {
+        struct staging found = *(struct staging *)vec_at(&owner->staging, best);
+        vec_remove(&owner->staging, best);
+        return found;
+    }
+    return (struct staging){xmalloc(size), size};
+}
+
+static void return_staging(struct client_textures *owner, struct staging staging) {
+    size_t bytes = staging.capacity;
+    VEC_FOR(&owner->staging, struct staging, kept) bytes += kept->capacity;
+    if (owner->staging.length < STAGING_KEPT && bytes <= STAGING_BYTES) {
+        *(struct staging *)vec_push(&owner->staging) = staging;
+        return;
+    }
+    free(staging.bytes);
+}
+
+static void upload_job(void *data) {
+    struct client_upload *upload = data;
+    struct client_texture *texture = upload->texture;
+    /* A client committing faster than uploads go replaced it: no frame will draw it. */
+    if (atomic_load(&texture->gone)) return;
+    double started = trace_motion() ? now_seconds() : 0;
+    bool whole = upload->width == (int)texture->base.width &&
+                 upload->height == (int)texture->base.height;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    if (!texture->name) {
+        glGenTextures(1, &texture->name);
+        if (!texture->name) return;
+        glBindTexture(GL_TEXTURE_2D, texture->name);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        /* GLES requires the internal format to match the pixel format. */
+        glTexImage2D(GL_TEXTURE_2D, 0, (GLint)texture->format, (GLsizei)texture->base.width,
+                     (GLsizei)texture->base.height, 0, texture->format, GL_UNSIGNED_BYTE,
+                     whole ? upload->pixels.bytes : NULL);
+    } else {
+        glBindTexture(GL_TEXTURE_2D, texture->name);
+        whole = false;
+    }
+    if (!whole)
+        glTexSubImage2D(GL_TEXTURE_2D, 0, upload->x, upload->y, upload->width, upload->height,
+                        texture->format, GL_UNSIGNED_BYTE, upload->pixels.bytes);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: client texture %ux%u put in place %dx%d in %.2fms at=%.4f",
+                texture->base.width, texture->base.height, upload->width, upload->height,
+                (now_seconds() - started) * 1e3, now_seconds());
+}
+
+
+static void upload_done(void *data) {
+    struct client_upload *upload = data;
+    struct client_textures *owner = upload->texture->owner;
+    owner->queued_bytes -= (size_t)upload->width * upload->height * 4;
+    return_staging(owner, upload->pixels);
+    owner->queued--;
+    free(upload);
+}
+
+/* Copy BOX of the buffer's pixels at DATA, STRIDE bytes a row, for TEXTURE, and queue
+ * putting them in place where the renderer draws. */
+static void queue_upload(struct client_texture *texture, const uint8_t *data, size_t stride,
+                         struct wlr_box box) {
+    struct client_textures *owner = texture->owner;
+    struct client_upload *upload = xcalloc(1, sizeof *upload);
+    *upload = (struct client_upload){texture, {0}, box.x, box.y, box.width, box.height};
+    size_t row = (size_t)box.width * 4;
+    upload->pixels = take_staging(owner, row * (size_t)box.height);
+    double started = trace_motion() ? now_seconds() : 0;
+    const uint8_t *from = data + (size_t)box.y * stride + (size_t)box.x * 4;
+    if (stride == row) {
+        memcpy(upload->pixels.bytes, from, row * (size_t)box.height);
+    } else {
+        for (int y = 0; y < box.height; y++)
+            memcpy(upload->pixels.bytes + row * (size_t)y, from + stride * (size_t)y, row);
+    }
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: client texture %ux%u copied %dx%d in %.2fms at=%.4f",
+                texture->base.width, texture->base.height, box.width, box.height,
+                (now_seconds() - started) * 1e3, now_seconds());
+    owner->queued++;
+    owner->queued_bytes += row * (size_t)box.height;
+    render_thread_queue(owner->server->render_thread, upload_job, upload_done, upload);
+}
+
+static bool client_texture_update(struct wlr_texture *wlr_texture, struct wlr_buffer *buffer,
+                                  const pixman_region32_t *damage) {
+    struct client_texture *texture = wl_container_of(wlr_texture, texture, base);
+    struct client_textures *owner = texture->owner;
+    if (!owner->server->render_thread || owner->queued_bytes > QUEUED_BYTES) return false;
+    void *data;
+    uint32_t drm;
+    size_t stride;
+    if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ, &data, &drm,
+                                          &stride))
+        return false;
+    GLenum format;
+    bool has_alpha;
+    bool same = client_format(drm, &format, &has_alpha) && format == texture->format &&
+                has_alpha == texture->has_alpha;
+    const pixman_box32_t *extents = pixman_region32_extents(damage);
+    struct wlr_box box = {extents->x1, extents->y1, extents->x2 - extents->x1,
+                          extents->y2 - extents->y1};
+    if (same && box.width > 0 && box.height > 0) queue_upload(texture, data, stride, box);
+    wlr_buffer_end_data_ptr_access(buffer);
+    return same;
+}
+
+static void delete_job(void *data) {
+    struct client_texture *texture = data;
+    if (texture->name) glDeleteTextures(1, &texture->name);
+}
+
+static void delete_done(void *data) {
+    struct client_texture *texture = data;
+    texture->owner->queued--;
+    free(texture);
+}
+
+static void client_texture_destroy(struct wlr_texture *wlr_texture) {
+    struct client_texture *texture = wl_container_of(wlr_texture, texture, base);
+    struct client_textures *owner = texture->owner;
+    struct server *server = owner->server;
+    /* Frames that drew it are done, as they held its buffer, and none queued after it will. */
+    atomic_store(&texture->gone, true);
+    /* After the uploads and frames queued before it. */
+    if (server->render_thread && !owner->closing) {
+        owner->queued++;
+        render_thread_queue(server->render_thread, delete_job, delete_done, texture);
+        return;
+    }
+    if (server->render_thread) server_render(server, delete_job, texture);
+    free(texture);
+}
+
+static const struct wlr_texture_impl client_texture_impl = {
+    .update_from_buffer = client_texture_update,
+    .destroy = client_texture_destroy,
+};
+
+static struct client_mark *find_mark(struct client_textures *owner, struct wlr_buffer *buffer) {
+    struct client_mark *mark;
+    wl_list_for_each(mark, &owner->marks, link)
+        if (mark->buffer == buffer) return mark;
+    return NULL;
+}
+
+static void drop_mark(struct client_mark *mark) {
+    wl_list_remove(&mark->destroy.link);
+    wl_list_remove(&mark->link);
+    free(mark);
+}
+
+static void mark_buffer_destroyed(struct wl_listener *listener, void *data) {
+    struct client_mark *mark = wl_container_of(listener, mark, destroy);
+    drop_mark(mark);
+}
+
+static struct client_texture *client_texture_create(struct client_textures *owner,
+                                                    struct wlr_buffer *buffer) {
+    void *data;
+    uint32_t drm;
+    size_t stride;
+    if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ, &data, &drm,
+                                          &stride))
+        return NULL;
+    GLenum format;
+    bool has_alpha;
+    struct client_texture *texture = NULL;
+    if (client_format(drm, &format, &has_alpha)) {
+        texture = xcalloc(1, sizeof *texture);
+        wlr_texture_init(&texture->base, &owner->base, &client_texture_impl,
+                         (uint32_t)buffer->width, (uint32_t)buffer->height);
+        texture->owner = owner;
+        texture->format = format;
+        texture->has_alpha = has_alpha;
+        queue_upload(texture, data, stride, (struct wlr_box){0, 0, buffer->width, buffer->height});
+    }
+    wlr_buffer_end_data_ptr_access(buffer);
+    return texture;
+}
+
+static struct wlr_texture *client_texture_from_buffer(struct wlr_renderer *renderer,
+                                                      struct wlr_buffer *buffer) {
+    struct client_textures *owner = wl_container_of(renderer, owner, base);
+    struct client_mark *mark = find_mark(owner, buffer);
+    if (mark) {
+        drop_mark(mark);
+        struct client_texture *texture =
+            owner->server->render_thread ? client_texture_create(owner, buffer) : NULL;
+        if (texture) return &texture->base;
+    }
+    return wlr_texture_from_buffer(owner->wrapped, buffer);
+}
+
+static const struct wlr_drm_format_set *client_texture_formats(struct wlr_renderer *renderer,
+                                                              uint32_t buffer_caps) {
+    struct client_textures *owner = wl_container_of(renderer, owner, base);
+    return wlr_renderer_get_texture_formats(owner->wrapped, buffer_caps);
+}
+
+static int client_drm_fd(struct wlr_renderer *renderer) {
+    struct client_textures *owner = wl_container_of(renderer, owner, base);
+    return wlr_renderer_get_drm_fd(owner->wrapped);
+}
+
+static struct wlr_render_pass *client_begin_pass(struct wlr_renderer *renderer,
+                                                 struct wlr_buffer *buffer,
+                                                 const struct wlr_buffer_pass_options *options) {
+    struct client_textures *owner = wl_container_of(renderer, owner, base);
+    return wlr_renderer_begin_buffer_pass(owner->wrapped, buffer, options);
+}
+
+static void client_renderer_destroy(struct wlr_renderer *renderer) {
+    struct client_textures *owner = wl_container_of(renderer, owner, base);
+    while (!wl_list_empty(&owner->marks)) {
+        struct client_mark *mark = wl_container_of(owner->marks.next, mark, link);
+        drop_mark(mark);
+    }
+    VEC_FOR(&owner->staging, struct staging, kept) free(kept->bytes);
+    vec_finish(&owner->staging);
+    free(owner);
+}
+
+static const struct wlr_renderer_impl client_renderer_impl = {
+    .get_texture_formats = client_texture_formats,
+    .destroy = client_renderer_destroy,
+    .get_drm_fd = client_drm_fd,
+    .texture_from_buffer = client_texture_from_buffer,
+    .begin_buffer_pass = client_begin_pass,
+};
+
+struct wlr_renderer *client_textures_create(struct server *server) {
+    struct client_textures *owner = xcalloc(1, sizeof *owner);
+    wlr_renderer_init(&owner->base, &client_renderer_impl,
+                      server->wlr_renderer->render_buffer_caps);
+    owner->server = server;
+    owner->wrapped = server->wlr_renderer;
+    wl_list_init(&owner->marks);
+    vec_init(&owner->staging, sizeof(struct staging));
+    server->client_textures = owner;
+    return &owner->base;
+}
+
+void client_textures_finish(struct server *server) {
+    struct client_textures *owner = server->client_textures;
+    if (!owner) return;
+    /* Uploads and deletions still queued hold it: they finish first. */
+    if (owner->queued && server->render_thread) {
+        server_render(server, nothing, NULL);
+        render_thread_dispatch(server->render_thread);
+    }
+    server->client_textures = NULL;
+    /* The surfaces' textures of it go with it, as wlroots' go with wlroots' renderer. */
+    owner->closing = true;
+    wlr_renderer_destroy(&owner->base);
+}
+
+/* PROSCENIUM_CLIENT_UPLOADS=main, for testing: every client buffer goes up as wlroots puts
+ * it, on the main thread. */
+static bool uploads_where_drawn(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *setting = getenv("PROSCENIUM_CLIENT_UPLOADS");
+        on = !setting || strcmp(setting, "main");
+        if (!on)
+            wlr_log(WLR_INFO,
+                    "client buffers go up on the main thread (PROSCENIUM_CLIENT_UPLOADS)");
+    }
+    return on;
+}
+
+bool content_mark_client_buffer(struct server *server, struct wlr_buffer *buffer) {
+    struct client_textures *owner = server->client_textures;
+    if (!uploads_where_drawn()) return false;
+    struct wlr_shm_attributes shm;
+    if (!owner || !server->render_thread || !buffer || !wlr_buffer_get_shm(buffer, &shm) ||
+        (int64_t)buffer->width * buffer->height < CLIENT_TEXTURE_PIXELS ||
+        owner->queued_bytes > QUEUED_BYTES)
+        return false;
+    GLenum format;
+    bool has_alpha;
+    if (!client_format(shm.format, &format, &has_alpha)) return false;
+    if (!find_mark(owner, buffer)) {
+        struct client_mark *mark = xcalloc(1, sizeof *mark);
+        mark->buffer = buffer;
+        mark->destroy.notify = mark_buffer_destroyed;
+        wl_signal_add(&buffer->events.destroy, &mark->destroy);
+        wl_list_insert(&owner->marks, &mark->link);
+    }
+    return true;
+}
+
+void client_texture_attribs(struct wlr_texture *texture, struct render_texture *out) {
+    if (texture->impl == &client_texture_impl) {
+        struct client_texture *client = wl_container_of(texture, client, base);
+        *out = (struct render_texture){GL_TEXTURE_2D, 0, (int)texture->width,
+                                       (int)texture->height, client->has_alpha};
+        return;
+    }
+    struct wlr_gles2_texture_attribs attribs;
+    wlr_gles2_texture_get_attribs(texture, &attribs);
+    *out = (struct render_texture){attribs.target, attribs.tex, (int)texture->width,
+                                   (int)texture->height, attribs.has_alpha};
+}
+
+GLuint client_texture_name(const void *source) {
+    const struct wlr_texture *texture = source;
+    if (!texture || texture->impl != &client_texture_impl) return 0;
+    const struct client_texture *client = wl_container_of(texture, client, base);
+    return client->name;
 }

@@ -1,5 +1,11 @@
 #include "gl.h"
 
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 #include <wlr/util/log.h>
 
 #include "util.h"
@@ -108,4 +114,89 @@ void gl_read_pixels(int x, int y, int width, int height, void *pixels) {
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+}
+
+bool gl_readback_supported(void) {
+    static int major = -1;
+    if (major < 0) {
+        const char *version = (const char *)glGetString(GL_VERSION);
+        if (!version) return false;
+        if (sscanf(version, "OpenGL ES %d", &major) != 1) major = 0;
+    }
+    return major >= 3;
+}
+
+/* A sync file signalled once the commands so far are done, or -1 where EGL makes none. */
+static int native_fence(void) {
+    static PFNEGLCREATESYNCKHRPROC create;
+    static PFNEGLDESTROYSYNCKHRPROC destroy;
+    static PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_fd;
+    static int usable = -1;
+    EGLDisplay display = eglGetCurrentDisplay();
+    if (usable < 0) {
+        const char *extensions = display ? eglQueryString(display, EGL_EXTENSIONS) : NULL;
+        usable = extensions && strstr(extensions, "EGL_ANDROID_native_fence_sync") &&
+                 strstr(extensions, "EGL_KHR_fence_sync");
+        if (usable) {
+            create = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+            destroy = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+            dup_fd = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress(
+                "eglDupNativeFenceFDANDROID");
+            usable = create && destroy && dup_fd;
+        }
+    }
+    if (!usable || display == EGL_NO_DISPLAY) return -1;
+    EGLSyncKHR sync = create(display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+    if (sync == EGL_NO_SYNC_KHR) return -1;
+    /* The fence's file exists once its commands reach the GPU. */
+    glFlush();
+    int fd = dup_fd(display, sync);
+    destroy(display, sync);
+    return fd == EGL_NO_NATIVE_FENCE_FD_ANDROID ? -1 : fd;
+}
+
+bool gl_readback_start(struct gl_readback *readback, int x, int y, int width, int height) {
+    *readback = (struct gl_readback){.fd = -1, .size = (size_t)width * height * 4};
+    glGenBuffers(1, &readback->buffer);
+    if (!readback->buffer) return false;
+    GLint alignment = 4;
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, readback->buffer);
+    glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)readback->size, NULL, GL_STREAM_READ);
+    glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    readback->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    readback->fd = native_fence();
+    glFlush();
+    if (readback->fence) return true;
+    gl_readback_release(readback);
+    return false;
+}
+
+const void *gl_readback_map(struct gl_readback *readback) {
+    if (readback->mapped) return readback->mapped;
+    if (!readback->fence) return NULL;
+    /* At most a second: pixels that take longer are not coming. */
+    GLenum status =
+        glClientWaitSync(readback->fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000);
+    if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) return NULL;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, readback->buffer);
+    readback->mapped =
+        glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)readback->size, GL_MAP_READ_BIT);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    return readback->mapped;
+}
+
+void gl_readback_release(struct gl_readback *readback) {
+    if (readback->mapped) {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, readback->buffer);
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
+    if (readback->fence) glDeleteSync(readback->fence);
+    if (readback->buffer) glDeleteBuffers(1, &readback->buffer);
+    if (readback->fd >= 0) close(readback->fd);
+    *readback = (struct gl_readback){.fd = -1};
 }

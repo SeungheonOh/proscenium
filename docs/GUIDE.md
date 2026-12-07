@@ -1028,6 +1028,24 @@ committed.
   the output, then runs its shader over that area.
   What it contains is diffed, damaged and culled as usual; a non-local effect is
   repaired like a backdrop reader, whole.
+- Offscreen targets (effects', blur's) are pooled and go two seconds after their
+  last use, but the largest effect target of each role outside other effects and
+  the blur chains stay at rest for five minutes unused, within 48 MB, and serve
+  every effect they fit: the first use of a new output-sized target costs the
+  driver several milliseconds in the frame starting an effect, and on a desktop
+  effects come seconds apart. They go sooner when an output goes or changes size.
+- A window's large shared-memory buffers (512 × 512 and up) go up where frames
+  draw, between them and in their order: the commit only copies the pixels the
+  client changed into memory of the compositor's own, which takes no driver
+  lock, and the client gets its buffer back at once, as before. An upload on
+  the main thread waits on the driver while a frame draws, and slows the frame
+  in turn. Past 64 MB of copies queued, and without a render thread, buffers go
+  up on the main thread at commit, a large one held back while it would make a
+  frame late.
+- A screenshot never holds the compositor's loop: what it shows is taken when
+  asked, drawn between frames where frames draw, read back into a pixel buffer
+  behind a fence, and written to its file on a thread of its own (GLES 3;
+  without it, read back while the loop waits).
 - Text is laid out once per change and rasterized per output at the scale it is
   seen; while a zoom is under way rasters step in half octaves, and the first
   still frame renders them exactly. Pango lays text out at its logical size and
@@ -1222,13 +1240,17 @@ refused, to exercise the paths after a failed commit, and
 no program, `PROSCENIUM_SLOW_SLICES=MS` makes each slice of a sliced picture
 take MS longer where it is put in place, so slices queue up behind the main
 thread, and `PROSCENIUM_SLOW_DRAWS=N,MS` makes every Nth frame take MS longer to
-draw, as a frame meeting a driver's slow path does. A frame that differs from
+draw, as a frame meeting a driver's slow path does; `PROSCENIUM_CLIENT_UPLOADS=main`
+puts every client buffer in its texture on the main thread at commit, and
+`PROSCENIUM_HOLD_COMMITS=0` never holds a commit back for it. A frame that differs from
 its full redraw is logged with the box the difference lies in and what the frame
 repaired; `PROSCENIUM_CHECK_DUMP=DIR` also writes both, around the difference,
 to DIR as portable pixmaps. To find where a frame went late, `PROSCENIUM_FRAME_LOG=1` logs each frame's
 cost and how long after the frame before it started; `PROSCENIUM_TRACE_ANIM=1`
 adds when input, director commits, configures, resized client commits and
-frames happen, on one clock, with what each frame sampled; with it the SDK logs
+frames happen, on one clock, with what each frame sampled, the offscreen
+targets made, woken from rest and freed, and each screenshot's way (drawn, read,
+written, answered); with it the SDK logs
 when the director reads each event, has run its handlers, renders and sends its
 ops, so one input can be followed hop by hop to the frame that shows it
 (the input's own time, when it went to the director, when its ops were read and

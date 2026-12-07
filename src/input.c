@@ -2672,6 +2672,9 @@ static void handle_button(struct wl_listener *listener, void *data) {
     struct wlr_pointer_button_event *event = data;
     stop_touch_fling(input_of(server));
     bool pressed = event->state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: button %u %s at=%.4f (event %u ms)", event->button,
+                pressed ? "pressed" : "released", now_seconds(), event->time_msec);
     if (pressed) input_activity(server);
     else input_release_activity(server);
     input_of(server)->key_hidden = false;

@@ -117,6 +117,11 @@ struct window {
      * how long it takes, in seconds (0 for none), and the timer that keeps frames coming. */
     double fade_start, fade_duration;
     struct wl_event_source *fade_tick;
+    /* A commit of its surface whose buffer wlroots would upload whole, held back until a
+     * frame has just started drawing (wlr_surface_lock_pending's sequence; 0 for none), in
+     * server.held_commits while it waits. */
+    uint32_t held_commit;
+    struct wl_list held_link;
 
     /* xdg toplevels'; X11 windows listen through their xsurface. */
     struct wl_listener map, unmap, commit, destroy, request_move, request_resize, request_maximize,
@@ -263,6 +268,10 @@ struct server {
 
     struct wl_list outputs;   /* struct output */
     struct wl_list windows;   /* struct window */
+    /* Windows with a commit held back, oldest first; the timer lets one go when no frame
+     * comes to. */
+    struct wl_list held_commits; /* struct window.held_link */
+    struct wl_event_source *held_timer;
     struct wl_list keyboards; /* struct keyboard */
     struct wl_list xsurfaces; /* struct xsurface */
     struct wl_list pages;     /* struct stage_page */
@@ -355,6 +364,8 @@ void window_release_snapshot(struct window *window);
 /* A surface of WINDOW is about to apply a commit, or to go: its frame is held when the
  * commit replaces it with one of a new size mid-resize, or withdraws it before an exit. */
 void window_client_commit(struct window *window, struct wlr_surface *surface);
+/* A frame has just started drawing: a held commit may be applied now. */
+void windows_frame_started(struct server *server);
 void window_surface_destroying(struct window *window);
 /* How far WINDOW's crossfade has come, 0..1; 1 when none runs. */
 double window_fade_progress(struct window *window);

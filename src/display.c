@@ -833,9 +833,14 @@ static void emit_window(struct emit *e, struct node *node, struct mat3 t, double
      * top left corner and cut by the box, as it would be were the edge dragged: what it
      * shows stays where it is while the edge passes over it. Fitted to the box instead,
      * the frame from before the resize and the new one would lie over each other at two
-     * scales until the box arrives. A box at rest, and a mirror, show the frame fitted. */
-    bool held = live && !mirror &&
-                (node_moving(node, PROP_WIDTH) || node_moving(node, PROP_HEIGHT));
+     * scales until the box arrives. A box at rest, and a mirror, show the frame fitted,
+     * unless the node's frameFit says otherwise: "anchor" holds a frame of another size so
+     * at rest too, as while an edge is dragged faster than the client follows, and
+     * "stretch" fits it always. */
+    int fit = node_choice(node, PROP_FRAME_FIT);
+    bool held = live && !mirror && fit != FRAME_FIT_STRETCH &&
+                (fit == FRAME_FIT_ANCHOR || node_moving(node, PROP_WIDTH) ||
+                 node_moving(node, PROP_HEIGHT));
     int index = 0;
     if (fade < 1) {
         /* Under an opaque frame the old one stays whole, so nothing behind shows through

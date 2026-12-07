@@ -8,12 +8,14 @@
  * can show it after the client unmapped or left.
  */
 #define _GNU_SOURCE
+#include <inttypes.h>
 #include <math.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/edges.h>
+#include <wlr/util/log.h>
 #include <wlr/xwayland.h>
 
 #include "display.h"
@@ -33,6 +35,7 @@ struct window *window_create(struct server *server, enum window_type type) {
     vec_init(&window->snapshot, sizeof(struct surface_draw));
     vec_init(&window->fade, sizeof(struct surface_draw));
     strbuf_init(&window->report);
+    wl_list_init(&window->held_link);
     wl_list_insert(server->windows.prev, &window->link);
     idmap_put(&server->windows_by_id, (int64_t)window->id, window);
     return window;
@@ -187,6 +190,7 @@ static void clear_nodes(struct window *window) {
 
 void window_unref(struct window *window) {
     if (--window->references > 0) return;
+    wl_list_remove(&window->held_link);
     window_release_snapshot(window);
     release_fade(window);
     clear_nodes(window);
@@ -374,10 +378,87 @@ static void hold_frame(struct window *window) {
     vec_finish(&surfaces);
 }
 
+/*
+ * Whole uploads. wlroots copies a shared-memory buffer into a texture as its commit is applied,
+ * on the main thread: only what the client damaged when the texture can be updated in place,
+ * but all of it for a buffer of a new size, or while the texture is still held (a frame drawing
+ * it, a kept frame). For a large window that takes 5 to 25 ms, and a commit applied just before
+ * a frame was due made that frame late, or several frames when windows resized together, as
+ * every tile does when one comes or goes. Such a commit is held back (wlr_surface_lock_pending)
+ * and applied just after the next frame started drawing, one per frame, where the loop has the
+ * most of a refresh before it is needed again; or a refresh later when no frame comes.
+ */
+
+/* Buffers smaller than this upload in well under a millisecond and are applied at once. */
+#define WHOLE_UPLOAD_PIXELS (512 * 512)
+/* How long a held commit waits for a frame to start: a refresh. */
+#define HELD_MS 16
+
+/* Whether wlroots will upload NEXT whole: a large shared-memory buffer the texture shown cannot
+ * take in place (wlr_client_buffer_apply_damage; proscenium uses no wlr_scene, whose locks it
+ * would not count). */
+static bool uploads_whole(struct wlr_surface *surface, struct wlr_buffer *next) {
+    struct wlr_shm_attributes shm;
+    if (!wlr_buffer_get_shm(next, &shm)) return false;
+    if ((int64_t)next->width * next->height < WHOLE_UPLOAD_PIXELS) return false;
+    struct wlr_client_buffer *current = surface->buffer;
+    return !current || !current->texture || next->width != current->base.width ||
+           next->height != current->base.height ||
+           current->base.n_locks > 1;
+}
+
+static void release_held(struct window *window) {
+    wl_list_remove(&window->held_link);
+    wl_list_init(&window->held_link);
+    uint32_t seq = window->held_commit;
+    window->held_commit = 0;
+    if (seq && window->surface) {
+        if (trace_motion())
+            wlr_log(WLR_INFO, "trace: window %" PRIu64 " commit applied at=%.4f", window->id,
+                    now_seconds());
+        wlr_surface_unlock_cached(window->surface, seq);
+    }
+}
+
+static int held_due(void *data) {
+    windows_frame_started(data);
+    return 0;
+}
+
+void windows_frame_started(struct server *server) {
+    if (wl_list_empty(&server->held_commits)) return;
+    /* Shown windows first: one no output shows can wait for a frame of its own. */
+    struct window *window, *chosen = NULL;
+    wl_list_for_each(window, &server->held_commits, held_link) {
+        if (window->outputs) {
+            chosen = window;
+            break;
+        }
+    }
+    if (!chosen) chosen = wl_container_of(server->held_commits.next, chosen, held_link);
+    release_held(chosen);
+    if (!wl_list_empty(&server->held_commits))
+        wl_event_source_timer_update(server->held_timer, HELD_MS);
+}
+
+static void hold_commit(struct window *window, struct wlr_surface *surface) {
+    struct server *server = window->server;
+    window->held_commit = wlr_surface_lock_pending(surface);
+    wl_list_insert(server->held_commits.prev, &window->held_link);
+    if (!server->held_timer) server->held_timer = wl_event_loop_add_timer(server->loop, held_due, server);
+    wl_event_source_timer_update(server->held_timer, HELD_MS);
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: window %" PRIu64 " commit held at=%.4f", window->id,
+                now_seconds());
+}
+
 void window_client_commit(struct window *window, struct wlr_surface *surface) {
     if (!window_presentable(window) || !(surface->pending.committed & WLR_SURFACE_STATE_BUFFER))
         return;
     struct wlr_buffer *next = surface->pending.buffer;
+    /* Later commits queue behind a held one by themselves. */
+    if (next && surface == window->surface && !window->held_commit && uploads_whole(surface, next))
+        hold_commit(window, surface);
     if (!next) {
         /* Withdrawn: an exit may show the last frame. */
         if (surface == window->surface && window_exits(window)) hold_frame(window);
@@ -387,11 +468,19 @@ void window_client_commit(struct window *window, struct wlr_surface *surface) {
     struct node *node = first_node(window);
     bool resized = next->width != surface->current.buffer_width ||
                    next->height != surface->current.buffer_height;
+    if (resized && trace_motion())
+        wlr_log(WLR_INFO, "trace: window %" PRIu64 " commits %dx%d (was %dx%d) at=%.4f", window->id,
+                next->width, next->height, surface->current.buffer_width,
+                surface->current.buffer_height, now_seconds());
     if (resized && node && (node_moving(node, PROP_WIDTH) || node_moving(node, PROP_HEIGHT)))
         hold_frame(window);
 }
 
 void window_surface_destroying(struct window *window) {
+    /* wlroots drops what it held with the surface. */
+    window->held_commit = 0;
+    wl_list_remove(&window->held_link);
+    wl_list_init(&window->held_link);
     if (window_exits(window)) hold_frame(window);
 }
 
@@ -545,6 +634,9 @@ static int client_extent(double value) {
 }
 
 static void send_size(struct window *window, int width, int height) {
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: window %" PRIu64 " configured %dx%d at=%.4f", window->id, width,
+                height, now_seconds());
     if (window->type == WINDOW_XDG) {
         wlr_xdg_toplevel_set_size(window->toplevel, width, height);
     } else {
@@ -710,6 +802,8 @@ void window_unmapped(struct window *window) {
 
 void window_destroyed(struct window *window) {
     struct server *server = window->server;
+    /* The surface may outlive its role: it is not left held. */
+    if (window->held_commit) release_held(window);
     /* Even unmapped, the director may have focused it. */
     window->mapped = false;
     window_gone(window);

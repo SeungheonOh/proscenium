@@ -547,12 +547,19 @@ test("ops leave out what a compositor without the feature would reject", () => {
                    { key: "F9" }, "a whileLocked shortcut runs as any other where there is no lock");
   assert.deepEqual(session["supported"]([{ op: "create", id: 6, type: "image", props: { src: "/a.svg", preload: true } }])[0].props,
                    { src: "/a.svg" }, "preload is left out where pictures cannot be kept");
+  assert.deepEqual(session["supported"]([{ op: "set", id: 7, props: { width: 300, frameFit: "anchor" } }])[0].props,
+                   { width: 300 }, "a frame fit is left out where frames are fitted as ever");
   assert.deepEqual(old[0].props, { window: 3, exit: { opacity: 0 } });
   assert.deepEqual(old[1].props, { resizable: true });
   assert.equal(old[2], ops[2]);
   assert.equal(ops[0].props.resizeBorder, 8, "the ops themselves stay whole, for a later compositor");
   session.store.apply({ ...welcome, features: ["resize-border", "exit-transition", "session-lock", "image-preload", "scroll-settings"] });
+  const fitted = [{ op: "set", id: 7, props: { frameFit: "anchor" } }];
+  assert.deepEqual(session["supported"](fitted)[0].props, {}, "frame-fit has a feature of its own");
+  session.store.apply({ ...welcome, features: ["resize-border", "exit-transition", "session-lock", "image-preload", "scroll-settings",
+                                               "frame-fit"] });
   assert.equal(session["supported"](ops), ops);
+  assert.equal(session["supported"](fitted), fitted);
   session.stop();
 });
 

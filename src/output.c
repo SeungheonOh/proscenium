@@ -946,6 +946,7 @@ static void render_frame(struct output *output) {
         (struct output_frame){frame, buffer, started, 0, false, time};
     if (again) output_request_frame(output);
     display_draw(frame, frame_finished, output);
+    windows_frame_started(server);
 }
 
 static void handle_present(struct wl_listener *listener, void *data) {

@@ -41,6 +41,12 @@ static inline bool trace_motion(void) {
     return on;
 }
 
+/* PROSCENIUM_TRACE_STALLS=MS, for measuring: a thread marks its spells of work, and those of
+ * MS or longer are logged with stack samples taken through them (main.c). */
+enum stall_thread_kind { STALL_MAIN, STALL_RENDER, STALL_THREADS };
+void stall_begin(enum stall_thread_kind kind);
+void stall_end(enum stall_thread_kind kind, const char *what);
+
 /* Allocation that cannot fail: a compositor out of memory has no way forward. */
 void *xmalloc(size_t size);
 void *xcalloc(size_t count, size_t size);

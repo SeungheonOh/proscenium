@@ -320,6 +320,16 @@ export interface WindowProps extends ShapeProps, MotionProps, ShaderProps, Eleme
    */
   scrollTouchpad?: number;
   scrollMouse?: number;
+  /**
+   * How a frame the client drew at another size than the box shows, until it
+   * draws one that fits: "auto" holds it at its own scale by its top left
+   * corner, cut by the box, while the box's size animates, and stretches it to
+   * the box otherwise; "stretch" always stretches it; "anchor" always holds it,
+   * so a client slow to follow an edge dragged by hand is cut or leaves the box
+   * uncovered at the edge, showing what lies under the window, rather than
+   * drawn out of shape. Compositors without "frame-fit" use "auto".
+   */
+  frameFit?: "auto" | "stretch" | "anchor";
   onDragStart?: (event: StageDragEvent) => void;
   onDrag?: (event: StageDragEvent) => void;
   onDragEnd?: (event: StageDragEvent) => void;
@@ -746,7 +756,7 @@ const fields: Record<HostType, Record<string, Writer>> = {
     fullscreen: flag("fullscreen"), maximized: flag("maximized"),
     tiled: flag("tiled"), focusable: flag("focusable"), interactive: flag("interactive"),
     movable: flag("movable"), scrollAxis, resizeBorder: number("resizeBorder"),
-    scrollTouchpad: number("scrollTouchpad"), scrollMouse: number("scrollMouse"),
+    scrollTouchpad: number("scrollTouchpad"), scrollMouse: number("scrollMouse"), frameFit: text("frameFit"),
     resizable: (value: boolean | "request", out) => {
       if (value === "request") out.resizeRequest = true;
       else out.resizable = Boolean(value);

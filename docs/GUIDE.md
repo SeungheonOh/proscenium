@@ -251,8 +251,12 @@ compositor animates it at the display's refresh rate with a spring or tween from
 the node's `transition`. Retargeting starts from the displayed value and keeps
 velocity, so interrupted moves stay continuous. Settled channels schedule
 nothing. A window is configured once with its target size, not on every frame;
-its content is stretched to the animated box in between, and a frame of the new
-size crossfades in over the previous one as the box gets there.
+its content keeps its own scale in the animated box in between, held by its top
+left corner, and a frame of the new size crossfades in over the previous one as
+the box gets there. A Window's `frameFit` chooses how a frame of another size
+shows: `"auto"` as just said, and stretched to a box at rest; `"stretch"`
+always stretched; `"anchor"` always held, which suits a box whose edge the
+pointer drags faster than the client follows.
 
 A world may still render every frame itself, as a simulation does. An update
 that changes only plain props (positions, sizes, opacity, transforms, colors,
@@ -1061,6 +1065,15 @@ committed.
   `PROSCENIUM_FLIP_SETTLE` sets that wait in microseconds (1000 by default,
   0 for none, a quarter refresh at most); raise it when the journal still shows
   `commit failed … try 1 … N ms after the last flip` with N just above it.
+- wlroots copies a client's shared-memory buffer into a texture as the commit
+  is applied, on the main thread: only the damage when the texture can be
+  updated in place, but all of it for a new size or while a frame still holds
+  the texture, 5 to 25 ms for a large window. Such a commit is held back
+  (`wlr_surface_lock_pending`) and applied just after the next frame starts
+  drawing, one a frame, where the loop has most of a refresh before it is
+  needed again, or a refresh later when no frame comes; windows shown first.
+  So when every tile resizes at once, as one opens or leaves, the copies are
+  spread over frames instead of stopping them for tens of milliseconds.
 - An item a pass reached that drew nothing (a surface without a texture, a
   raster gone, an effect without its target) is repainted in the next frames,
   then every half second while it stays as it is, and logged; however many
@@ -1154,7 +1167,20 @@ the frames that differ; such frames are drawn while the main thread waits, and
 instead. `PROSCENIUM_FAIL_COMMITS=N,K` takes K commits in a row of every N as
 refused, to exercise the paths after a failed commit, and
 `PROSCENIUM_FAIL_DRAWS=N` skips the paints whose key N divides, as if they had
-no program. [`tests/headless.sh`](../tests/headless.sh) puts these
+no program. To find where a frame went late, `PROSCENIUM_FRAME_LOG=1` logs each frame's
+cost and how long after the frame before it started; `PROSCENIUM_TRACE_ANIM=1`
+adds when input, director commits, configures, resized client commits and
+frames happen, on one clock, with what each frame sampled;
+`PROSCENIUM_TRACE_STALLS=MS` logs every turn of the main loop and every render
+thread job that kept its thread busy MS or longer, with where the thread was
+every 2 ms of it (stack samples by frame records, as `module+offset`, which
+`addr2line -f -e build/meson/proscenium` resolves; proscenium's own frames chain
+only when it is built with `-fno-omit-frame-pointer`); and
+`PROSCENIUM_TRACE_DIRECTOR=MS`, read by the SDK, logs each time the director's
+event loop was held up MS or longer with what it was handling, and each
+commit's layout or sending that took as long, on the compositor's clock. All
+are off unless set, and cost nothing then.
+[`tests/headless.sh`](../tests/headless.sh) puts these
 together on a private session bus and scratch directories:
 `tests/headless.sh examples/hypr.tsx tests/hypr.drive` types into terminals,
 moves and resizes a window, switches workspaces and opens the launcher, then

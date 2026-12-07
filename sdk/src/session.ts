@@ -14,6 +14,7 @@ import type { InjectedPointer, Op, ServerMessage, TextQuery, TextQueryResult, Wi
 import { type Motion, wireMotion } from "./motion.js";
 import { parseChord, resolveAsset } from "./props.js";
 import { Store, type Rectangle } from "./store.js";
+import { traceNote, traceThreshold } from "./trace.js";
 
 export interface CameraMove {
   x?: number;
@@ -409,7 +410,8 @@ export class Session {
     const lock = this.store.hasFeature("session-lock");
     const preload = this.store.hasFeature("image-preload");
     const scroll = this.store.hasFeature("scroll-settings");
-    if (border && exitTransition && lock && preload && scroll) return ops;
+    const frameFit = this.store.hasFeature("frame-fit");
+    if (border && exitTransition && lock && preload && scroll && frameFit) return ops;
     return ops.map((op) => {
       if (op.op !== "create" && op.op !== "set") return op;
       const props = op.props;
@@ -419,7 +421,8 @@ export class Session {
       const stripLock = !lock && "whileLocked" in props;
       const stripPreload = !preload && "preload" in props;
       const stripScroll = !scroll && ("scrollTouchpad" in props || "scrollMouse" in props);
-      if (!stripBorder && !stripExit && !stripLock && !stripPreload && !stripScroll) return op;
+      const stripFit = !frameFit && "frameFit" in props;
+      if (!stripBorder && !stripExit && !stripLock && !stripPreload && !stripScroll && !stripFit) return op;
       const next: WireProps = { ...props };
       if (stripBorder) {
         delete next.resizeBorder;
@@ -431,6 +434,7 @@ export class Session {
         delete next.scrollTouchpad;
         delete next.scrollMouse;
       }
+      if (stripFit) delete next.frameFit;
       if (stripExit) {
         const { transition: _, ...rest } = exit!;
         next.exit = rest as WireValue;
@@ -521,6 +525,7 @@ export class Session {
   }
 
   private receive(message: ServerMessage): void {
+    if (traceThreshold) traceNote(message.type === "event" ? `${message.name} event` : message.type);
     try {
       switch (message.type) {
         case "event":

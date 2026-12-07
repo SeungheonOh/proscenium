@@ -309,7 +309,7 @@ static void send_welcome(struct director *director) {
         "resize-border", "exit-transition", "set-input",    "idle",
         "warp-window",   "window-pid",      "key-codes",    "session-lock",
         "send-keys",     "idle-inhibit",    "output-power", "image-preload",
-        "scroll-settings",
+        "scroll-settings", "frame-fit",
     };
     json_key(w, "features");
     json_array_begin(w);

@@ -3,16 +3,20 @@
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <getopt.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <EGL/egl.h>
 #include <wlr/backend.h>
@@ -230,6 +234,9 @@ static void spawn_director(struct server *server, const struct options *options)
     free(script);
 }
 
+/* Set with wl_display_terminate, for the loop stalls are traced in. */
+static bool stopping;
+
 static int handle_signal(int signal, void *data) {
     struct server *server = data;
     if (signal == SIGUSR1) {
@@ -246,12 +253,14 @@ static int handle_signal(int signal, void *data) {
         if (setup_pid > 0 && waitpid(setup_pid, &status, WNOHANG) == setup_pid) setup_pid = 0;
         return 0;
     }
+    stopping = true;
     wl_display_terminate(server->wl_display);
     return 0;
 }
 
 static int stop_after(void *data) {
     struct server *server = data;
+    stopping = true;
     wl_display_terminate(server->wl_display);
     return 0;
 }
@@ -376,6 +385,7 @@ static bool server_start(struct server *server, const struct options *options) {
     /* Teardown walks these whatever fails below. */
     wl_list_init(&server->outputs);
     wl_list_init(&server->windows);
+    wl_list_init(&server->held_commits);
     wl_list_init(&server->keyboards);
     wl_list_init(&server->xsurfaces);
     wl_list_init(&server->pages);
@@ -538,6 +548,170 @@ static void server_finish(struct server *server) {
     wl_display_destroy(server->wl_display);
 }
 
+/*
+ * PROSCENIUM_TRACE_STALLS=MS, for measuring: the main loop's turns, and the render thread's
+ * jobs, that keep their thread busy MS or longer are logged, with where the thread was every
+ * 2 ms of them. A watchdog thread interrupts a busy thread to sample its stack; the samples
+ * are logged as module+offset, which `addr2line -f -e build/meson/proscenium` turns into
+ * functions and lines.
+ */
+
+#define STALL_SAMPLES 48
+#define STALL_DEPTH 24
+#define STALL_PERIOD 2000000
+
+struct stall_thread {
+    pthread_t thread;
+    /* Its stack, which a frame walk stays inside. */
+    uintptr_t stack_low, stack_high;
+    _Atomic int64_t busy_since;
+    _Atomic int count;
+    void *frames[STALL_SAMPLES][STALL_DEPTH];
+    int depth[STALL_SAMPLES];
+    int64_t at[STALL_SAMPLES];
+};
+
+static struct {
+    int64_t threshold;
+    struct stall_thread threads[STALL_THREADS];
+    _Atomic bool known[STALL_THREADS];
+} stalls;
+
+static __thread struct stall_thread *stall_self;
+
+/* Where the interrupted thread is, by its frame records: the unwinder backtrace() uses is not
+ * safe in a signal handler (it crashes or deadlocks in the dynamic linker), and the system's
+ * libraries keep frame pointers. */
+static void stall_sample(int signal, siginfo_t *info, void *context) {
+    struct stall_thread *thread = stall_self;
+    if (!thread) return;
+    int slot = atomic_load(&thread->count);
+    if (slot >= STALL_SAMPLES) return;
+    thread->at[slot] = now_nanoseconds();
+    const mcontext_t *machine = &((ucontext_t *)context)->uc_mcontext;
+    int depth = 0;
+    uintptr_t frame = 0;
+#if defined(__aarch64__)
+    thread->frames[slot][depth++] = (void *)(machine->pc + 1);
+    thread->frames[slot][depth++] = (void *)machine->regs[30];
+    frame = machine->regs[29];
+#elif defined(__x86_64__)
+    thread->frames[slot][depth++] = (void *)(machine->gregs[REG_RIP] + 1);
+    frame = machine->gregs[REG_RBP];
+#endif
+    while (depth < STALL_DEPTH && frame >= thread->stack_low &&
+           frame + 2 * sizeof(uintptr_t) <= thread->stack_high && !(frame & 7)) {
+        uintptr_t *record = (uintptr_t *)frame;
+        if (!record[1]) break;
+        thread->frames[slot][depth++] = (void *)record[1];
+        /* Frames lie further up the stack each time; anything else ends the walk. */
+        if (record[0] <= frame) break;
+        frame = record[0];
+    }
+    thread->depth[slot] = depth;
+    atomic_store(&thread->count, slot + 1);
+}
+
+static void *stall_watch(void *data) {
+    for (;;) {
+        struct timespec period = {0, STALL_PERIOD};
+        nanosleep(&period, NULL);
+        for (int i = 0; i < STALL_THREADS; i++) {
+            if (!atomic_load(&stalls.known[i])) continue;
+            int64_t since = atomic_load(&stalls.threads[i].busy_since);
+            if (since && now_nanoseconds() - since >= STALL_PERIOD)
+                pthread_kill(stalls.threads[i].thread, SIGPROF);
+        }
+    }
+    return NULL;
+}
+
+static bool stalls_start(void) {
+    const char *setting = getenv("PROSCENIUM_TRACE_STALLS");
+    if (!setting || atoi(setting) <= 0) return false;
+    stalls.threshold = (int64_t)atoi(setting) * 1000000;
+    struct sigaction action = {.sa_sigaction = stall_sample, .sa_flags = SA_RESTART | SA_SIGINFO};
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGPROF, &action, NULL);
+    pthread_t watch;
+    if (pthread_create(&watch, NULL, stall_watch, NULL) != 0) return false;
+    pthread_detach(watch);
+    wlr_log(WLR_INFO, "tracing stalls of %d ms or more", atoi(setting));
+    return true;
+}
+
+void stall_begin(enum stall_thread_kind kind) {
+    if (!stalls.threshold) return;
+    struct stall_thread *thread = &stalls.threads[kind];
+    if (!atomic_load(&stalls.known[kind])) {
+        thread->thread = pthread_self();
+        pthread_attr_t attributes;
+        if (pthread_getattr_np(thread->thread, &attributes) == 0) {
+            void *low;
+            size_t size;
+            pthread_attr_getstack(&attributes, &low, &size);
+            thread->stack_low = (uintptr_t)low;
+            thread->stack_high = (uintptr_t)low + size;
+            pthread_attr_destroy(&attributes);
+        }
+        stall_self = thread;
+        /* Threads that block every signal take this one, to be sampled. */
+        sigset_t profile;
+        sigemptyset(&profile);
+        sigaddset(&profile, SIGPROF);
+        pthread_sigmask(SIG_UNBLOCK, &profile, NULL);
+        atomic_store(&stalls.known[kind], true);
+    }
+    atomic_store(&thread->count, 0);
+    atomic_store(&thread->busy_since, now_nanoseconds());
+}
+
+void stall_end(enum stall_thread_kind kind, const char *what) {
+    if (!stalls.threshold) return;
+    struct stall_thread *thread = &stalls.threads[kind];
+    int64_t began = atomic_exchange(&thread->busy_since, 0);
+    int64_t busy = now_nanoseconds() - began;
+    if (!began || busy < stalls.threshold) return;
+    int count = atomic_load(&thread->count);
+    wlr_log(WLR_INFO, "trace: stall %.1f ms in %s at=%.4f, %d samples", busy / 1e6, what,
+            began / 1e9, count);
+    for (int i = 0; i < count; i++) {
+        char line[1024];
+        int length = snprintf(line, sizeof line, "trace: stall sample +%.1fms",
+                              (thread->at[i] - began) / 1e6);
+        for (int j = 0; j < thread->depth[i] && length < (int)sizeof line - 64; j++) {
+            Dl_info info;
+            const char *module = "?";
+            uintptr_t offset = (uintptr_t)thread->frames[i][j];
+            if (dladdr(thread->frames[i][j], &info) && info.dli_fname) {
+                module = strrchr(info.dli_fname, '/') ? strrchr(info.dli_fname, '/') + 1
+                                                       : info.dli_fname;
+                offset -= (uintptr_t)info.dli_fbase;
+            }
+            length += snprintf(line + length, sizeof line - length, " %s+0x%zx", module,
+                               (size_t)offset - 1);
+        }
+        wlr_log(WLR_INFO, "%s", line);
+    }
+}
+
+/* wl_display_run, timing each turn's work apart from its wait. */
+static void run_traced(struct server *server) {
+    struct wl_event_loop *loop = server->loop;
+    struct pollfd poll_fd = {wl_event_loop_get_fd(loop), POLLIN, 0};
+    while (!stopping) {
+        stall_begin(STALL_MAIN);
+        wl_event_loop_dispatch_idle(loop);
+        wl_display_flush_clients(server->wl_display);
+        stall_end(STALL_MAIN, "the main loop");
+        if (stopping) break;
+        poll(&poll_fd, 1, -1);
+        stall_begin(STALL_MAIN);
+        wl_event_loop_dispatch(loop, 0);
+        stall_end(STALL_MAIN, "the main loop");
+    }
+}
+
 int main(int argc, char **argv) {
     struct options options;
     if (!parse_options(argc, argv, &options)) {
@@ -582,7 +756,8 @@ int main(int argc, char **argv) {
     printf("\n");
     fflush(stdout);
 
-    wl_display_run(server.wl_display);
+    if (stalls_start()) run_traced(&server);
+    else wl_display_run(server.wl_display);
 
     if (director_pid > 0) kill(director_pid, SIGTERM);
     if (deadline) wl_event_source_remove(deadline);

@@ -279,7 +279,7 @@ other. The SDK's `<Rect>` and `<Box>` are sent as `group`.
 | `text` | transform, `width`, `text`, `markup`, `font`, `fontSize`, `fontWeight`, `italic`, `color`, `align`, `lineHeight`, `maxLines`, `draggable`, `interactive`, `cursor` |
 | `image` | transform, box, `src`, `fit`, `draggable`, `interactive`, `cursor`, `preload` |
 | `web` | transform, box, `src`, `data`, `revision`, `focusable`, `interactive`, `autoFocus`, `frameTag`, `cursor` |
-| `window` | transform, box, `window`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`, `movable`, `resizable`, `resizeRequest`, `resizeBorder`, `scrollTouchpad`, `scrollMouse` |
+| `window` | transform, box, `window`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`, `movable`, `resizable`, `resizeRequest`, `resizeBorder`, `scrollTouchpad`, `scrollMouse`, `frameFit` |
 | `mirror` | transform, box, `window` |
 | `background` | `x`, `y`, `transform`, `opacity`, `visible`, `backface`, `pan`, `cursor` |
 | `camera` | `output`, `x`, `y`, `zoom`, `rotation`, `minZoom`, `maxZoom` |
@@ -297,9 +297,14 @@ content (a window's surfaces, a page, an image, text) comes from
 [shaders](#shaders).
 
 A `window` node shows a client window and configures it to its declared size;
-while its size animates, its content is stretched to the box, and a frame of a
-new size arriving on the way fades in over the previous frame, stretched
-likewise, until the box arrives. A `mirror` draws the same window once more,
+while its size animates, a frame keeps its own scale, held by its top left
+corner and cut by the box, and a frame of a new size arriving on the way fades
+in over the previous frame until the box arrives. At rest a frame of another
+size than the box (a client still drawing the size it was given) is stretched
+to the box. `frameFit` (`frame-fit`) chooses otherwise: `stretch` stretches it
+while the size animates too, `anchor` holds it at its own scale at rest too, so
+a slow client under an edge dragged by hand is cut, or leaves what lies under
+the window showing at the edge, instead of being drawn out of shape. A `mirror` draws the same window once more,
 live, in its own box (the window's size without one): it takes no input,
 configures nothing and does not count as presenting the window, though its
 outputs receive the window's frames.
@@ -430,6 +435,7 @@ declare targets for cameras the compositor owns.
 | `cursor` | choice: `none`, `default`, `pointer`, `text`, `crosshair`, `move`, `grab`, `grabbing`, `not-allowed`, `help`, `wait`, `progress`, `zoom-in`, `zoom-out`, `ew-resize`, `ns-resize`, `nwse-resize`, `nesw-resize` | inherited | |
 | `window` | id | — | |
 | `fullscreen`, `maximized`, `tiled`, `movable`, `resizable` | boolean | false | |
+| `frameFit` (window) | choice: `auto`, `stretch`, `anchor`: how a frame of another size than the box shows until the client draws one that fits; see `window` above (`frame-fit`) | `auto` | |
 | `resizeRequest` (window) | boolean: native resizes of the window become `resize*` events only, and move nothing | false | |
 | `resizeBorder` (window) | number: the width, in the window's units, of the band around its box that resizes it on a left press | 0 | |
 | `scrollTouchpad`, `scrollMouse` (window) | positive number: the factor scrolling by fingers, or by anything else, that the window gets is scaled by, in place of `set-input`'s (`scroll-settings`) | — | |
@@ -667,6 +673,7 @@ A compositor without the list has none of them. So far:
 | `output-power` | The `output-power` message, and `power` in outputs |
 | `image-preload` | Image prop `preload` |
 | `scroll-settings` | `touchpad` and `mouse` in `set-input`; window props `scrollTouchpad` and `scrollMouse` |
+| `frame-fit` | Window prop `frameFit` |
 
 The SDK leaves out what the compositor connected to lacks, deciding as it
 writes each commit and replay, so a reconnect to another compositor is judged

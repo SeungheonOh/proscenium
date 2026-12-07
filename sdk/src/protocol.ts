@@ -35,7 +35,8 @@ export type Feature =
   | "idle-inhibit" // `idle-inhibit`
   | "output-power" // `output-power`, and outputs' `power`
   | "image-preload" // image nodes' `preload`
-  | "scroll-settings"; // `set-input`'s `touchpad` and `mouse`, windows' `scrollTouchpad` and `scrollMouse`
+  | "scroll-settings" // `set-input`'s `touchpad` and `mouse`, windows' `scrollTouchpad` and `scrollMouse`
+  | "frame-fit"; // windows' `frameFit`
 
 
 /** FNV-1a: a short, stable id for some wire content. */

@@ -11,6 +11,7 @@ static const char *const GESTURES[] = {"swipe", "pinch", "hold", NULL};
 static const char *const ACTIONS[] = {"none", "move", "resize", "pan", "zoom", NULL};
 static const char *const ALIGNS[] = {"start", "center", "end", NULL};
 static const char *const FITS[] = {"fill", "contain", "cover", NULL};
+static const char *const FRAME_FITS[] = {"auto", "stretch", "anchor", NULL};
 static const char *const SCROLL_AXES[] = {"none", "vertical", "horizontal", "both", NULL};
 static const char *const CURSORS[CURSOR_COUNT + 1] = {
     "none",      "default",     "pointer",     "text",        "crosshair", "move",    "grab",
@@ -126,6 +127,7 @@ const struct prop_spec PROP_SPECS[PROP_COUNT] = {
     [PROP_PRELOAD] = {"preload", TYPE_BOOLEAN, BOOLEAN(false)},
     [PROP_SCROLL_TOUCHPAD] = {"scrollTouchpad", TYPE_NUMBER},
     [PROP_SCROLL_MOUSE] = {"scrollMouse", TYPE_NUMBER},
+    [PROP_FRAME_FIT] = {"frameFit", TYPE_CHOICE, CHOICE(FRAME_FIT_AUTO, FRAME_FITS)},
 };
 
 #define TRANSFORM_PROPS                                                                            \
@@ -159,7 +161,7 @@ static const struct kind_row KINDS[KIND_COUNT] = {
                      {TRANSFORM_PROPS, BOX_PROPS, PROP_WINDOW, PROP_FULLSCREEN, PROP_MAXIMIZED,
                       PROP_TILED, PROP_FOCUSABLE, PROP_INTERACTIVE, PROP_MOVABLE, PROP_RESIZABLE,
                       PROP_RESIZE_REQUEST, PROP_RESIZE_BORDER, PROP_SCROLL_AXIS,
-                      PROP_SCROLL_TOUCHPAD, PROP_SCROLL_MOUSE, END}},
+                      PROP_SCROLL_TOUCHPAD, PROP_SCROLL_MOUSE, PROP_FRAME_FIT, END}},
     [KIND_BACKGROUND] = {"background",
                          {PROP_X, PROP_Y, PROP_TRANSFORM, PROP_OPACITY, PROP_VISIBLE, PROP_BACKFACE,
                           PROP_PAN, PROP_CURSOR, END}},

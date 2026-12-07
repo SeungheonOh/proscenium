@@ -91,7 +91,9 @@ static void *thread_main(void *argument) {
             thread->wait_sync(thread->display, job->fence, 0);
             thread->destroy_sync(thread->display, job->fence);
         }
+        stall_begin(STALL_RENDER);
         job->run(job->data);
+        stall_end(STALL_RENDER, "a render thread job");
         pthread_mutex_lock(&thread->lock);
         thread->running = false;
         if (job->waited) {

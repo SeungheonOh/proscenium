@@ -30,6 +30,7 @@ import { boxProps, htmlKind, imageProps, isBlock, rootTextStyle, sameTextStyle, 
   textElementProps, textStyle, type TextStyle } from "./html.js";
 import type { Op, WireEvent, WireProps } from "./protocol.js";
 import { shaderOps } from "./shader.js";
+import { traceStep } from "./trace.js";
 
 export interface Instance extends StageElement {
   readonly id: number;
@@ -286,7 +287,7 @@ export class Container {
     this.committed = true;
     for (const text of this.texts) this.refresh(text);
     this.texts.clear();
-    this.layout();
+    traceStep("layout", () => this.layout());
     if (this.flushQueued) return;
     this.flushQueued = true;
     queueMicrotask(() => {
@@ -319,7 +320,8 @@ export class Container {
       const defines = shaderOps(ops, this.sentShaders);
       // Until the receiver takes this, what follows merges into one commit: a
       // node changed in several sends one set, with its latest values.
-      if (this.send(defines.length > 0 ? [...defines, ...ops] : ops) === false) this.waiting = true;
+      const sent = traceStep(`sending ${ops.length} ops`, () => this.send(defines.length > 0 ? [...defines, ...ops] : ops));
+      if (sent === false) this.waiting = true;
     }
   }
 

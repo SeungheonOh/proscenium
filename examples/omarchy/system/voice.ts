@@ -417,17 +417,13 @@ function connectGeminiLive(): void {
           if (gen !== runtime.sessionGen) return;
           stopWorkerDismissTimer();
           voiceStore.update({ worker: snap });
-          runtime.workerDismissTimer = setTimeout(() => {
-            if (gen !== runtime.sessionGen) return;
-            const cur = voiceStore.get().worker;
-            if (cur && cur.id === snap.id && !cur.running) {
-              voiceStore.update({ worker: null });
-            }
-          }, 7000);
           if (snap.status === "cancelled" || runtime.ws?.readyState !== WebSocket.OPEN) return;
+          const full = snap.output || "Completed with no text output.";
           const summary =
             snap.status === "done"
-              ? snap.output || "Completed with no text output."
+              ? full.length > 1500
+                ? full.slice(-1500)
+                : full
               : `Error: ${snap.error || snap.output || "Task failed."}`;
           sendJson({
             clientContent: {
@@ -774,22 +770,39 @@ if (demoEnv) {
       startSyntheticDemoWave("listening");
       voiceStore.update({
         userTranscript: "Open Chrome, go to YouTube, and play an Omarchy video.",
-        assistantTranscript: "On it — I'm finding an Omarchy video and opening it in Chrome.",
+        assistantTranscript: "Found an Omarchy walkthrough video and opened it in Chrome.",
         worker: {
           id: 1,
           goal: "Open Google Chrome, go to YouTube, and play an Omarchy video",
-          step: "Opening URL",
+          model: "GPT-6 Luna · Fast",
+          step: "Completed",
+          reasoning: "",
           steps: [
             { id: 1, label: "Searching web", detail: "Omarchy youtube video", state: "done", at: now - 8000 },
-            { id: 2, label: "Managing windows", detail: "list", state: "done", at: now - 5000 },
-            { id: 3, label: "Opening URL", detail: "youtube.com/watch?v=oXJIPs3X55o chrome", state: "active", at: now - 2000 },
+            {
+              id: 2,
+              label: "Managing windows",
+              detail: "list",
+              output: "2 windows: foot (ws 1), Google Chrome (ws 2)",
+              state: "done",
+              at: now - 5000,
+            },
+            {
+              id: 3,
+              label: "Opening URL",
+              detail: "youtube.com/watch?v=oXJIPs3X55o chrome",
+              output: "Focused Google Chrome (ws 2) and navigated to youtube.com/watch?v=oXJIPs3X55o",
+              state: "done",
+              at: now - 2000,
+            },
           ],
-          running: true,
-          status: "running",
-          output: "",
+          running: false,
+          status: "done",
+          output:
+            "Opened \"Omarchy Linux Setup & Workflow Tour\" in Google Chrome on workspace 2.\n\nPlayback started automatically after focusing the existing browser window.",
           error: null,
           startedAt: now - 9000,
-          finishedAt: null,
+          finishedAt: now - 1000,
         },
       });
     } else if (demoEnv === "listening" || demoEnv === "thinking" || demoEnv === "speaking" || demoEnv === "acting" || demoEnv === "demo") {

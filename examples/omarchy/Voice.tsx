@@ -10,10 +10,12 @@ import { spawn } from "node:child_process";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Box,
+  copyData,
   instant,
   Rect,
   scale,
   Screen,
+  Text,
   translate,
   tween,
   useKeyboardGrab,
@@ -25,6 +27,7 @@ import { Pressable } from "proscenium/ui";
 import { useMeta } from "../meta/MetaProvider.js";
 import { useCanvas } from "./Canvas.js";
 import { useWorkspaces } from "./Desk.js";
+import { PanelScroll } from "./popups/parts.js";
 import { useSession } from "./session.js";
 import { alpha, mouseButton, useLook, type Look } from "./style.js";
 import {
@@ -494,8 +497,9 @@ function formatElapsed(ms: number): string {
 }
 
 /**
- * Native Omarchy bottom-right live progress panel showing the autonomous background
- * worker's goal, live step timeline, commands/URLs, elapsed time, and final answer.
+ * Native Omarchy bottom-right live output & progress viewer showing the autonomous
+ * background worker's model, goal, live step timeline with command outputs, elapsed
+ * time, copy action, expand/collapse controls, and full scrollable final response.
  */
 function AgentActivityCard({
   worker,
@@ -509,7 +513,10 @@ function AgentActivityCard({
   const look = useLook();
   const { color } = look;
   const [collapsed, setCollapsed] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setNow(Date.now());
@@ -518,11 +525,31 @@ function AgentActivityCard({
     return () => clearInterval(id);
   }, [worker.id, worker.running]);
 
+  useEffect(() => {
+    setCopied(false);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, [worker.id]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
   const margin = look.size.edgeMargin;
-  const cardWidth = Math.min(look.px(344), Math.max(look.px(240), outputWidth - 2 * margin));
+  const targetWidth = expanded ? look.px(540) : look.px(368);
+  const minWidth = expanded ? look.px(320) : look.px(260);
+  const cardWidth = Math.min(targetWidth, Math.max(minWidth, outputWidth - 2 * margin));
   const pad = look.px(12);
   const borderWidth = cardBorderWidth("popup");
   const innerWidth = cardInnerSize(look, "popup", cardWidth, 0, pad).width;
+  const scrollMaxHeight = expanded
+    ? Math.min(look.px(500), Math.max(look.px(260), Math.round(outputHeight * 0.7)))
+    : Math.min(look.px(300), Math.max(look.px(160), Math.round(outputHeight * 0.42)));
 
   const statusTone =
     worker.status === "error"
@@ -543,7 +570,20 @@ function AgentActivityCard({
           : "Cancelled";
 
   const elapsed = formatElapsed((worker.finishedAt ?? now) - worker.startedAt);
-  const shownSteps = worker.steps.slice(-5);
+  const hasOutput = worker.output !== "" || worker.error !== null;
+  const outputBody = worker.error ?? worker.output;
+
+  const copyOutput = () => {
+    const text = [worker.error, worker.output].filter(Boolean).join("\n\n").trim();
+    if (!text) return;
+    void copyData("text/plain;charset=utf-8", new TextEncoder().encode(text));
+    setCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1600);
+  };
 
   return (
     <Box
@@ -574,9 +614,10 @@ function AgentActivityCard({
           fill: look.motion.theme,
         }}
         onPointerDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
       >
-        {/* Header: status dot + Agent title + status + timer + collapse/close */}
-        <Box width={innerWidth} flexDirection="row" alignItems="center" gap={look.space.sm}>
+        {/* Header: status dot + Agent title + status + timer + copy/expand/collapse/close */}
+        <Box width={innerWidth} flexDirection="row" alignItems="center" gap={look.space.xs}>
           <Rect
             width={look.px(7)}
             height={look.px(7)}
@@ -592,9 +633,28 @@ function AgentActivityCard({
             {statusWord}
           </Label>
           <Box flexGrow={1} />
-          <Label role="caption" tone="dim">
+          <Label role="caption" tone="dim" marginRight={look.px(2)}>
             {elapsed}
           </Label>
+          {hasOutput && (
+            <IconButton
+              icon={copied ? "check" : "copy"}
+              variant="ghost"
+              size="sm"
+              tone={copied ? "accent" : "text"}
+              onPress={copyOutput}
+            />
+          )}
+          <IconButton
+            icon="window"
+            variant="ghost"
+            size="sm"
+            active={expanded}
+            onPress={() => {
+              setCollapsed(false);
+              setExpanded((v) => !v);
+            }}
+          />
           <IconButton
             icon={collapsed ? "chevronUp" : "chevronDown"}
             variant="ghost"
@@ -612,52 +672,149 @@ function AgentActivityCard({
 
         {!collapsed && (
           <>
-            <Label role="small" tone="bright" weight={500} maxLines={2} width={innerWidth}>
-              {worker.goal}
-            </Label>
-
-            {shownSteps.length > 0 && (
-              <>
-                <Divider margin={look.px(2)} />
-                <Box width={innerWidth} flexDirection="column" gap={look.px(5)}>
-                  {shownSteps.map((step) => {
-                    const icon = step.state === "done" ? "check" : step.state === "error" ? "alert" : "bolt";
-                    const iconColor = step.state === "done" ? color.green : step.state === "error" ? color.red : color.accent;
-                    return (
-                      <Box key={step.id} width={innerWidth} flexDirection="row" alignItems="flex-start" gap={look.space.sm}>
-                        <Box paddingTop={look.px(2)} flexShrink={0}>
-                          <Icon icon={icon} size={11} color={iconColor} />
-                        </Box>
-                        <Box width={Math.max(80, innerWidth - look.px(15) - look.space.sm)} flexDirection="column">
-                          <Label
-                            role="caption"
-                            tone={step.state === "active" ? "bright" : "dim"}
-                            weight={step.state === "active" ? 600 : 400}
-                            maxLines={1}
-                            width="100%"
-                          >
-                            {step.label}
-                          </Label>
-                          {step.detail !== "" && (
-                            <Label role="caption" tone="faint" maxLines={1} width="100%">
-                              {step.detail}
-                            </Label>
-                          )}
-                        </Box>
-                      </Box>
-                    );
-                  })}
-                </Box>
-              </>
+            {worker.model !== "" && (
+              <Label role="caption" tone="faint" width={innerWidth} maxLines={1}>
+                {worker.model}
+              </Label>
             )}
 
-            {!worker.running && (worker.error || worker.output) && (
-              <>
-                <Divider margin={look.px(2)} />
-                <Label role="small" tone={worker.error ? "red" : "bright"} maxLines={3} width={innerWidth}>
-                  {worker.error ?? worker.output}
-                </Label>
-              </>
+            {expanded ? (
+              <Text font={look.font} size={look.type.small} weight={500} color={color.bright} width={innerWidth}>
+                {worker.goal}
+              </Text>
+            ) : (
+              <Label role="small" tone="bright" weight={500} maxLines={2} width={innerWidth}>
+                {worker.goal}
+              </Label>
+            )}
+
+            {(hasOutput || worker.steps.length > 0 || (worker.running && worker.reasoning !== "")) && (
+              <PanelScroll maxHeight={scrollMaxHeight}>
+                <Box width={innerWidth} flexDirection="column" gap={look.space.xs}>
+                  {hasOutput && (
+                    <Box
+                      width={innerWidth}
+                      padding={look.px(9)}
+                      radius={innerRadius(look)}
+                      fill={alpha(worker.error ? color.red : color.text, worker.error ? 0.1 : 0.05)}
+                      border={{
+                        width: 1,
+                        color: alpha(worker.error ? color.red : color.accent, worker.error ? 0.35 : 0.16),
+                      }}
+                      flexDirection="column"
+                      gap={look.px(4)}
+                    >
+                      <Box width={innerWidth - look.px(18)} flexDirection="row" alignItems="center">
+                        <Label role="caption" tone={worker.error ? "red" : "accent"} weight={600}>
+                          {worker.error ? "Error" : "Output"}
+                        </Label>
+                        <Box flexGrow={1} />
+                        {worker.running && (
+                          <Label role="caption" tone="faint">
+                            Live
+                          </Label>
+                        )}
+                      </Box>
+                      <Text
+                        font={look.font}
+                        size={look.type.small}
+                        color={worker.error ? color.red : color.bright}
+                        width={Math.max(80, innerWidth - look.px(18))}
+                      >
+                        {outputBody}
+                      </Text>
+                      {worker.error && worker.output !== "" && worker.output !== worker.error && (
+                        <Text
+                          font={look.font}
+                          size={look.type.small}
+                          color={color.text}
+                          width={Math.max(80, innerWidth - look.px(18))}
+                        >
+                          {worker.output}
+                        </Text>
+                      )}
+                    </Box>
+                  )}
+
+                  {worker.steps.length > 0 && (
+                    <>
+                      <Divider margin={look.px(3)} />
+                      <Label role="caption" tone="faint" width={innerWidth}>
+                        {`Activity (${worker.steps.length})`}
+                      </Label>
+                      <Box width={innerWidth} flexDirection="column" gap={look.px(5)}>
+                        {worker.steps.map((step) => {
+                          const icon = step.state === "done" ? "check" : step.state === "error" ? "alert" : "bolt";
+                          const iconColor =
+                            step.state === "done" ? color.green : step.state === "error" ? color.red : color.accent;
+                          const bodyWidth = Math.max(80, innerWidth - look.px(15) - look.space.sm);
+                          return (
+                            <Box
+                              key={step.id}
+                              width={innerWidth}
+                              flexDirection="row"
+                              alignItems="flex-start"
+                              gap={look.space.sm}
+                            >
+                              <Box paddingTop={look.px(2)} flexShrink={0}>
+                                <Icon icon={icon} size={11} color={iconColor} />
+                              </Box>
+                              <Box width={bodyWidth} flexDirection="column" gap={look.px(2)}>
+                                <Label
+                                  role="caption"
+                                  tone={step.state === "active" ? "bright" : "dim"}
+                                  weight={step.state === "active" ? 600 : 400}
+                                  maxLines={1}
+                                  width={bodyWidth}
+                                >
+                                  {step.label}
+                                </Label>
+                                {step.detail !== "" && (
+                                  <Label role="caption" tone="faint" maxLines={1} width={bodyWidth}>
+                                    {step.detail}
+                                  </Label>
+                                )}
+                                {step.output !== undefined && step.output !== "" && (
+                                  <Box
+                                    width={bodyWidth}
+                                    paddingX={look.px(6)}
+                                    paddingY={look.px(3)}
+                                    radius={look.px(4)}
+                                    fill={alpha(color.text, 0.035)}
+                                  >
+                                    <Label
+                                      role="caption"
+                                      tone="faint"
+                                      maxLines={expanded ? 6 : 2}
+                                      width={Math.max(60, bodyWidth - look.px(12))}
+                                    >
+                                      {step.output}
+                                    </Label>
+                                  </Box>
+                                )}
+                              </Box>
+                            </Box>
+                          );
+                        })}
+                      </Box>
+                    </>
+                  )}
+
+                  {worker.running && worker.steps.length === 0 && worker.output === "" && worker.reasoning !== "" && (
+                    <Box
+                      width={innerWidth}
+                      paddingX={look.px(6)}
+                      paddingY={look.px(4)}
+                      radius={look.px(4)}
+                      fill={alpha(color.text, 0.03)}
+                    >
+                      <Label role="caption" tone="faint" maxLines={3} width={Math.max(80, innerWidth - look.px(12))}>
+                        {worker.reasoning}
+                      </Label>
+                    </Box>
+                  )}
+                </Box>
+              </PanelScroll>
             )}
           </>
         )}

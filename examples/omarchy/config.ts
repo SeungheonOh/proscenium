@@ -122,6 +122,13 @@ export const config = {
    * taps to click, clicks right with two fingers and middle with three, and
    * scrolls at 0.4. Natural scrolling is on, as ~/.config/hypr/input.lua turns
    * it on over Omarchy's off. Saved while the world runs, they apply at once.
+   * Scrolling is set per device, as Hyprland's input { touchpad { } } and
+   * input { } are: `touchpad` and `mouse` each give naturalScroll and
+   * scrollFactor. Omarchy sets only the touchpad's (input.lua:95-97, natural
+   * off and 0.4; the user's input.lua:77 turns natural on), so a mouse keeps
+   * Hyprland's own, wheel turned as it is and factor 1. The flat naturalScroll
+   * and scrollFactor are the touchpad's too, for a compositor that cannot set
+   * them apart, where a mouse then keeps its defaults.
    * The keyboard's layout and options (Caps Lock as Control) are the
    * session's XKB_DEFAULT_LAYOUT and XKB_DEFAULT_OPTIONS.
    */
@@ -132,6 +139,8 @@ export const config = {
     hideCursorOnKey: true,
     naturalScroll: true,
     scrollFactor: 0.4,
+    touchpad: { naturalScroll: true, scrollFactor: 0.4 },
+    mouse: { naturalScroll: false, scrollFactor: 1 },
     tapToClick: true,
     clickfinger: true,
   },

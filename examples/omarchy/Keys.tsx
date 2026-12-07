@@ -16,7 +16,7 @@ import { config } from "./config.js";
 import { toggleBar } from "./Bar.js";
 import { useCanvas } from "./Canvas.js";
 import { captureText, pickColor, shoot, toggleCapture } from "./Capture.js";
-import { useWorkspaces } from "./Desk.js";
+import { lowerWindow, useWorkspaces } from "./Desk.js";
 import { cancelGrouping, useMarking } from "./Grouping.js";
 import { layoutGlyphs, nextLayout, stripOf, useSetLayout, type Layout } from "./layouts.js";
 import { nextBackground, pickBackground } from "./backgrounds.js";
@@ -489,6 +489,12 @@ export function Keys() {
     focus(next);
   }
 
+  /** Alt+Shift+Tab as Omarchy binds it: the window left goes to the bottom (alter_zorder bottom), then the previous one. */
+  function cycleBack() {
+    if (focused !== null) lowerWindow(focused);
+    cycleWindows(-1);
+  }
+
   /** Ctrl+Alt+Delete: every window asked to close, and back to workspace 1. */
   function closeAll() {
     for (const id of windows.keys()) close(id);
@@ -724,7 +730,7 @@ export function Keys() {
       <Shortcut keys="Super+Alt+Home" onPress={windowKey(onFocused(saveWidth))} />
       <Shortcut keys="Super+Home" onPress={windowKey(onFocused(restoreWidth))} />
       <Shortcut keys="Alt+Tab" onPress={windowKey(() => cycleWindows(1))} />
-      <Shortcut keys="Alt+Shift+Tab" onPress={windowKey(() => cycleWindows(-1))} />
+      <Shortcut keys="Alt+Shift+Tab" onPress={windowKey(cycleBack)} />
       {resizeSteps.map(({ modifier, px }) => [
         <Shortcut key={`wider-${px}`} keys={`Super+${modifier}code:20`} onPress={windowKey(onFocused((window) => resizeBy(window, -px, 0)))} />,
         <Shortcut key={`narrower-${px}`} keys={`Super+${modifier}code:21`} onPress={windowKey(onFocused((window) => resizeBy(window, px, 0)))} />,

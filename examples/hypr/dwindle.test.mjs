@@ -31,6 +31,9 @@ async function load(file) {
       name: "no-sdk",
       setup(build) {
         build.onResolve({ filter: /^proscenium$/ }, () => ({ path: "proscenium", namespace: "stub" }));
+        // A file imported for its path (`?url`), as the Omarchy world's rules reach: a path is all it gives.
+        build.onResolve({ filter: /\?url$/ }, (args) => ({ path: args.path, namespace: "url" }));
+        build.onLoad({ filter: /.*/, namespace: "url" }, (args) => ({ contents: `export default ${JSON.stringify(args.path)};`, loader: "js" }));
         // Every name it exports, each a function giving nothing.
         build.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
           contents: "const none = () => ({});\n" + sdkNames.map((name) => `export const ${name} = none;`).join("\n"),
@@ -342,4 +345,17 @@ test("the floating mode floats each tile where it is, takes new windows centered
   state = hyprReducer(state, { type: "setLayout", workspace: 1, layout: "dwindle", area, gaps });
   assert.deepEqual(Object.keys(state.floating), []);
   assert.deepEqual(dwindle.leaves(state.trees[1]).sort(), [1, 2, 3]);
+});
+
+test("Omarchy's scroll rules: terminals by class, TUIs launched from them by their first title", async () => {
+  const { resolveRules } = await load("../omarchy/rules.ts");
+  assert.equal(resolveRules({ appId: "foot", title: "~" }).scrollTouchpad, 1.5);
+  assert.equal(resolveRules({ appId: "kitty", title: "~" }).scrollTouchpad, 1.5);
+  assert.equal(resolveRules({ appId: "com.mitchellh.ghostty", title: "~" }).scrollTouchpad, 0.2);
+  assert.equal(resolveRules({ appId: "firefox", title: "foot" }).scrollTouchpad, undefined);
+  // A TUI under its own app id matches by the title it first showed, not the one it shows later.
+  assert.equal(resolveRules({ id: 7, appId: "org.omarchy.btop", title: "Ghostty" }).scrollTouchpad, 0.2);
+  assert.equal(resolveRules({ id: 7, appId: "org.omarchy.btop", title: "btop" }).scrollTouchpad, 0.2);
+  assert.equal(resolveRules({ id: 8, appId: "org.omarchy.btop", title: "btop" }).scrollTouchpad, undefined);
+  assert.equal(resolveRules({ id: 9, appId: "TUI.float", title: "foot" }).scrollTouchpad, 1.5);
 });

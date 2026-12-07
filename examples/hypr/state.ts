@@ -188,12 +188,16 @@ function withLayout(state: HyprState, workspace: number, layout: Layout, placing
         ? dwindle.withGaps(masterNodes(tiled, root, state.master?.[workspace]), root, gaps)
         : dwindle.layout(state.trees[workspace] ?? null, root, gaps);
     const boxes = Object.fromEntries(tiled.map((id) => [id, placed.get(id) ?? centered(root)]));
-    return tidy({ ...next, floating: { ...state.floating, ...boxes }, lastFloating: { ...state.lastFloating, ...boxes } }, placing);
+    // Where each floated before is still remembered: the mode's boxes are only where the tiles were.
+    return tidy({ ...next, floating: { ...state.floating, ...boxes } }, placing);
   }
   if (from !== "floating") return next;
   // Pinned windows stay over every workspace; the rest tile, in their order.
-  const floating = omit(state.floating, (id) => members.includes(id) && !state.pinned.includes(id));
-  return tidy({ ...next, floating }, placing);
+  const tiling = (id: number) => members.includes(id) && !state.pinned.includes(id);
+  const floating = omit(state.floating, tiling);
+  // Each remembers where it floated in the mode, for the next time it floats.
+  const kept = Object.fromEntries(Object.entries(state.floating).filter(([id]) => tiling(Number(id))));
+  return tidy({ ...next, floating, lastFloating: { ...state.lastFloating, ...kept } }, placing);
 }
 
 /**

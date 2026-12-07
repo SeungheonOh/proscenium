@@ -52,7 +52,7 @@ import { useSession } from "./session.js";
 import { chosenEffects, effectSpeed, shaderError, windowEffects } from "./effects.js";
 import { workspaceGoing } from "./shaders.js";
 import { alpha, useLook } from "./style.js";
-import { canvasFades, Changes, unsettledFor, useChange, type Going } from "./Transitions.js";
+import { canvasFades, Changes, unsettledFor, useChange, workspaceMotion, type Going } from "./Transitions.js";
 import { useLocked } from "./Lock.js";
 import { Dividers, lineAt, linesOf, tileMinimum, type Line } from "./Resize.js";
 
@@ -692,6 +692,22 @@ interface Gesture {
   floating?: { window: number; start: Rectangle; edges: number };
 }
 
+/**
+ * Hyprland's stacking of windows that overlap: the one focused is raised over the rest and stays there; Alt+Shift+Tab
+ * lowers the one it leaves to the bottom (Omarchy's `alter_zorder bottom`). Higher draws later.
+ */
+const stackRank = new Map<number, number>();
+let stackTop = 0;
+let stackBottom = 0;
+
+/** WINDOW put under every other window it overlaps. */
+export function lowerWindow(window: number) {
+  stackRank.set(window, --stackBottom);
+}
+
+/** Where each window was last drawn in its workspace, in the workspace's own terms: where it is on the screen. */
+const shownInRoom = new Map<number, Rectangle>();
+
 /** Where the lines' handles go among a workspace's windows, whose ids are all above it. */
 const linesSlot = -1;
 
@@ -712,6 +728,11 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   const dragStart = useRef({ x: 0, y: 0 });
   const grab = useRef({ x: 0, y: 0 });
   const view = useRef(0);
+  /**
+   * After a column's edge is dragged the strip stays where the drag left it, an empty end and all, so nothing
+   * moves under the pointer on letting go, nor as focus follows the mouse after: until the columns change.
+   */
+  const keptView = useRef<string | null>(null);
   const lastIndex = useRef(0);
   const locked = useLocked();
   // An older compositor has no resizes by request: floating windows then resize natively, and tiles by their lines only.
@@ -740,7 +761,14 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   let scroll: ReturnType<typeof scrollLayout> | null = null;
   if (world.kind === "niri") {
     // While a line is dragged the strip holds still under it; let go of, it shows the active column again.
-    if (drag?.kind !== "resize") view.current = followView(scrollLayout(strip, area, env, 0), view.current);
+    if (drag?.kind !== "resize") {
+      const laid = scrollLayout(strip, area, env, 0);
+      const key = strip?.columns.map((column) => column.tiles.map((tile) => tile.window).join("+")).join() ?? "";
+      if (keptView.current === "held") keptView.current = key;
+      // Kept, the view still brings the active column into sight, but is not pulled back over an empty end.
+      view.current = followView(keptView.current === key ? { ...laid, total: Infinity } : laid, view.current);
+      if (keptView.current !== key) keptView.current = null;
+    }
     scroll = scrollLayout(strip, area, env, view.current);
     stripViews.set(room, { view: view.current, total: scroll.total, span: scroll.span });
   } else stripViews.delete(room);
@@ -758,9 +786,17 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   const cameFrom = new Map<number, Rectangle>();
   for (const id of members) {
     const was = shownBoxes.get(id);
-    if (was && !arrived.current.has(id)) cameFrom.set(id, { ...was, x: was.x - origin.x, y: was.y - origin.y });
+    if (!was || arrived.current.has(id)) continue;
+    // Where the camera flies, it starts where it was in the world, and travels with the camera. Where the screen
+    // changes in place (fade, none), it starts where it was on the screen, and eases from there into its tile.
+    const onScreen = shownInRoom.get(id);
+    if (workspaceMotion() !== "slide" && onScreen) cameFrom.set(id, onScreen);
+    else cameFrom.set(id, { ...was, x: was.x - origin.x, y: was.y - origin.y });
   }
-  for (const [id, box] of boxes) shownBoxes.set(id, { ...box, x: origin.x + box.x, y: origin.y + box.y });
+  for (const [id, box] of boxes) {
+    shownBoxes.set(id, { ...box, x: origin.x + box.x, y: origin.y + box.y });
+    shownInRoom.set(id, box);
+  }
   // A window minimized from here goes on being drawn a moment, going down into the dock.
   const ghosts = useRef(new Map<number, { box: Rectangle; until: number }>());
   const lastBoxes = useRef(new Map<number, Rectangle>());
@@ -813,6 +849,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
     gesture.current = null;
     pointerHeld = false;
     if (g && !cancel) for (const action of g.actions) act(room, action);
+    if (g && !cancel && g.lines && g.base.kind === "niri") keptView.current = "held";
     setDrag(null);
   }
   const along = (line: Line, x: number, y: number) => (line.axis === "x" ? x : y);
@@ -941,15 +978,21 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
   // On screen, a closed window passes the keyboard to the next one, as Hyprland does.
   const tiledOrder = world.kind === "hypr" ? workspaceWindows(world.state, hyprWorkspace, present) : [];
   const orderKey = tiledOrder.join();
+  const lastFocused = useRef<number | null>(null);
   useEffect(() => {
     if (!entered || session.surface || world.kind !== "hypr") return;
     if (focused !== null) {
       const index = tiledOrder.indexOf(focused);
       if (index >= 0) lastIndex.current = index;
+      lastFocused.current = focused;
       return;
     }
-    const next = fullscreen ?? tiledOrder[Math.min(lastIndex.current, tiledOrder.length - 1)];
-    if (next !== undefined) focus(next);
+    // A window that is closing lets go of the keyboard a moment before it goes: it is not given it back, or the
+    // keyboard would be sent to a window gone by the time it gets there.
+    const open = tiledOrder.filter((id) => id !== lastFocused.current);
+    const next = fullscreen !== lastFocused.current ? fullscreen : null;
+    const chosen = next ?? (tiledOrder[lastIndex.current] === lastFocused.current ? open[Math.min(lastIndex.current, open.length - 1)] : tiledOrder[Math.min(lastIndex.current, tiledOrder.length - 1)]);
+    if (chosen !== undefined) focus(chosen);
   }, [focused, orderKey, entered, session.surface]);
 
   // The order follows the keyboard a moment late: a closed window loses the keyboard just before it goes,
@@ -959,6 +1002,12 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
     const timer = setTimeout(() => setRaised(focused), 150);
     return () => clearTimeout(timer);
   }, [focused]);
+  // Raised once as it takes the keyboard, and kept there; lowered, it stays down until it is raised again.
+  const lastRaised = useRef<number | null>(null);
+  if (raised !== lastRaised.current) {
+    lastRaised.current = raised;
+    if (raised !== null) stackRank.set(raised, ++stackTop);
+  }
   if (world.kind === "deck") return null;
 
   // Lowest first: tiles, the maximized one, floating windows, the fullscreen one, and windows popped out over all.
@@ -969,7 +1018,7 @@ const Room = memo(function Room({ room, shown, fading, live, going, held }: Room
       Number(a === fullscreen) - Number(b === fullscreen) ||
       Number(isFloating(a)) - Number(isFloating(b)) ||
       Number(a === maximized) - Number(b === maximized) ||
-      Number(a === raised) - Number(b === raised) ||
+      (stackRank.get(a) ?? 0) - (stackRank.get(b) ?? 0) ||
       Number(a === lifted) - Number(b === lifted),
   );
 

@@ -21,6 +21,7 @@ import {
   type BluetoothDevice,
 } from "../system/bluetooth.js";
 import type { Outcome } from "../system/exec.js";
+import { useRotatingPhrase } from "../system/store.js";
 import {
   ActionButton,
   faint,
@@ -126,17 +127,12 @@ export function BluetoothPopup() {
   const bluetooth = useBluetooth(live);
   const on = bluetooth.status === "on";
   const present = on || bluetooth.status === "off";
-  const [phrase, setPhrase] = useState(0);
+  const activePhrase = useRotatingPhrase(phrases, on && live, phraseSeconds * 1000);
 
   // Scans for as long as it is open and the radio is on, as Omarchy's does.
   useEffect(() => {
     keepScanning(on && live);
     return () => keepScanning(false);
-  }, [on, live]);
-  useEffect(() => {
-    if (!on || !live) return;
-    const timer = setInterval(() => setPhrase((index) => index + 1), phraseSeconds * 1000);
-    return () => clearInterval(timer);
   }, [on, live]);
 
   async function power(next: boolean) {
@@ -192,7 +188,7 @@ export function BluetoothPopup() {
     }
   }
 
-  const status = !present ? "No adapter" : !on ? "Turned off" : phrases[phrase % phrases.length]!;
+  const status = !present ? "No adapter" : !on ? "Turned off" : activePhrase;
   const empty =
     bluetooth.status === "unavailable"
       ? "The Bluetooth service is not running."
@@ -208,7 +204,7 @@ export function BluetoothPopup() {
         iconOff={!on}
         title="Bluetooth"
         status={bluetooth.ready ? status : ""}
-        statusKey={on ? phrase : status}
+        statusKey={on ? activePhrase : status}
         trailing={
           present ? (
             <PanelSwitch value={on} onChange={(next) => void power(next)} cursor={cursor.keyboard && cursor.at === "header"} onHover={() => cursor.set("header")} />

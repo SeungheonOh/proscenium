@@ -12,16 +12,13 @@
  */
 
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { type BoxProps, type Motion, useRemote } from "proscenium";
 import {
   Box,
   Rect,
   scale,
   Screen,
   Text,
-  translate,
-  tween,
-  useRemote,
-  type Motion,
   type StageKeyEvent,
   type StagePointerEvent,
 } from "proscenium";
@@ -29,26 +26,11 @@ import { FocusScope, Pressable, TextField, useFocusable, type TextFieldHandle } 
 import { config } from "../config.js";
 import { restPointer } from "../Desk.js";
 import { useSession } from "../session.js";
-import { alpha, easeExit, easeOut, scrimBlur, useLook, type Look } from "../style.js";
-import { inkBox, mathAxis } from "../system/glyphs.js";
-import { Card, type CardVariant } from "../ui.js";
+import { alpha, easeOut, mouseButton, scrimBlur, useLook, type Look } from "../style.js";
+import { Card, cardBorderWidth, Icon, innerRadius, rowFill, type CardVariant, type GlyphName } from "../ui.js";
 
 /** Omarchy's Style.easeOut, Hyprland's easeOutQuint: what every overlay eases on (style.ts). */
 export { easeOut };
-
-/**
- * How the keyboard overlays move: they arrive in 180 ms and leave in 120,
- * which never holds up what comes next; the card's height follows its list in
- * 200 ms (Ui/KeyboardPanel.qml), and the selection glides between rows fast
- * enough to keep up with a held key.
- */
-export const overlayMotion = {
-  enter: tween(0.18, easeOut),
-  leave: tween(0.14, easeExit),
-  resize: tween(0.2, easeOut),
-  glide: tween(0.14, easeOut),
-  scroll: tween(0.2, easeOut),
-} as const;
 
 /**
  * Omarchy's sizes for a keyboard overlay, at font size 12 (Menu.qml:136-148):
@@ -102,10 +84,10 @@ export function metrics(look: Look): Metrics {
   };
 }
 
-/** The height a card's padding and search line add to its list. */
-export function cardChrome(look: Look): number {
+/** The height a card's border, padding and search line add to its list. */
+export function cardChrome(look: Look, variant: CardVariant = "menu"): number {
   const m = metrics(look);
-  return 2 * m.pad + m.header + m.headerGap;
+  return 2 * (m.pad + cardBorderWidth(variant)) + m.header + m.headerGap;
 }
 
 /** The placeholder's ink, and an empty state's: the text color, faded as Omarchy fades it. */
@@ -144,12 +126,11 @@ export function useLeaving(): boolean {
  * pointer are the desktop's again in the very frame the overlay starts to go.
  */
 export function Presence({ open, children }: { open: boolean; children: ReactNode }) {
-  const [shown, setShown] = useState(open);
-  if (open && !shown) setShown(true);
+  const [mounted, setMounted] = useState(open);
   useLayoutEffect(() => {
-    if (!open && shown) setShown(false);
-  }, [open, shown]);
-  if (!shown) return null;
+    setMounted(open);
+  }, [open]);
+  if (!open && !mounted) return null;
   return <LeavingContext.Provider value={!open}>{children}</LeavingContext.Provider>;
 }
 
@@ -325,7 +306,7 @@ export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "men
         y={frame.y}
         width={frame.width}
         height={frame.height}
-        padding={m.pad}
+        padding={m.pad + cardBorderWidth(variant)}
         clip
         opacity={asked ? 0 : 1}
         transform={asked ? away : shown}
@@ -333,7 +314,7 @@ export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "men
         exit={{ opacity: 0, transform: away, transition: motion.popupOut }}
         interactive={!leaving && !asked}
         transition={{
-          default: overlayMotion.resize,
+          default: motion.resize,
           opacity: back,
           transform: back,
           fill: motion.theme,
@@ -341,7 +322,7 @@ export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "men
         }}
         onPointerDown={(event: StagePointerEvent) => {
           event.stopPropagation();
-          if (event.button === 273) onSecondaryPress?.();
+          if (event.button === mouseButton.right) onSecondaryPress?.();
         }}
       >
         {children}
@@ -427,26 +408,9 @@ interface FieldProps {
   onClose: () => void;
 }
 
-/** The back arrow's square: Omarchy's 23-pixel action button, odd so the arrow has as much room each side. */
+/** The back arrow's square: odd so the arrow has as much room each side. */
 function backSlot(look: Look): number {
   return look.px(22) | 1;
-}
-
-/** The height of the search field's line: its text's size at the kit's body line height, as the field rounds it. */
-function fieldLine(look: Look): number {
-  return Math.round(look.type.heading * 1.5);
-}
-
-/**
- * How far the back arrow moves to sit on the search line's middle: its ink centred on the font's mathematical axis
- * (where a minus sits, between the x-height and the capitals), and across its square, whole pixels.
- */
-function backNudge(look: Look) {
-  const size = look.type.heading;
-  const box = inkBox("←");
-  if (!box) return translate(0, 0);
-  const across = Math.round(((box.advance - box.right - box.left) / 2) * size);
-  return translate(across, Math.round(((box.top + box.bottom) / 2 - mathAxis) * size));
 }
 
 /**
@@ -503,26 +467,29 @@ export function Field({ value, onChange, placeholder, onKey, onTab, onBack, trai
   return (
     <Box height={m.header} flexDirection="row" alignItems="center" gap={space.sm} flexShrink={0}>
       {onBack && (
-        // Omarchy's back button: the arrow in a small square of its own (PanelActionButton), so the caret keeps its
-        // distance; the arrow's ink centred in it, on the line's middle rather than where the font draws it, high.
-        <Pressable onPress={onBack} hitSlop={space.md} style={{ flexShrink: 0, width: backSlot(look), height: m.header, alignItems: "center", justifyContent: "center" }}>
+        <Pressable
+          onPress={onBack}
+          hitSlop={space.md}
+          style={({ hovered, pressed }) => ({
+            flexShrink: 0,
+            width: backSlot(look),
+            height: backSlot(look),
+            alignItems: "center",
+            justifyContent: "center",
+            radius: innerRadius(look),
+            fill: rowFill(look, { hovered, pressed }),
+            cursor: "pointer",
+            transform: scale(pressed ? 0.96 : 1),
+            transition: { default: look.motion.control, transform: look.motion.press },
+          })}
+        >
           {({ hovered }) => (
-            // The arrow at the top of a strip as tall as the field's line (the kit's body, 1.5), as the field sets its
-            // text, so both stand on one baseline: a single line's own box is only the font's height, and centred on
-            // its own it lands a pixel and a half lower.
-            <Box width={backSlot(look)} height={fieldLine(look)}>
-              <Text
-                font={look.font}
-                size={look.type.heading}
-                width={backSlot(look)}
-                align="center"
-                color={hovered ? color.current : color.dim}
-                transform={backNudge(look)}
-                transition={{ color: look.motion.quick }}
-              >
-                ←
-              </Text>
-            </Box>
+            <Icon
+              icon="arrowLeft"
+              size={14}
+              slot={backSlot(look)}
+              color={hovered ? color.current : color.dim}
+            />
           )}
         </Pressable>
       )}
@@ -561,19 +528,42 @@ export function Field({ value, onChange, placeholder, onKey, onTab, onBack, trai
  * What a list shows with no rows (Menu.qml:1927-1951): Omarchy's 󰈉 in the
  * accent over a line of text, centred in HEIGHT.
  */
-export function EmptyState({ text, width, height, glyph = "󰈉" }: { text: string; width: number; height: number; glyph?: string }) {
+export function EmptyState({
+  text,
+  width,
+  height,
+  icon,
+  glyph,
+  initial,
+  transition,
+}: {
+  text: string;
+  width: number;
+  height: number;
+  icon?: GlyphName;
+  glyph?: string;
+  initial?: BoxProps["initial"];
+  transition?: BoxProps["transition"];
+}) {
   const look = useLook();
   return (
-    <Box width={width} height={height} flexShrink={0} flexDirection="column" alignItems="center" justifyContent="center" gap={look.px(8)}>
-      <Text
-        font={look.font}
-        size={look.type.displayLarge}
+    <Box
+      width={width}
+      height={height}
+      flexShrink={0}
+      flexDirection="column"
+      alignItems="center"
+      justifyContent="center"
+      gap={look.px(8)}
+      initial={initial}
+      transition={transition}
+    >
+      <Icon
+        icon={icon}
+        char={icon ? undefined : (glyph ?? "󰈉")}
+        size={24}
         color={look.color.current}
-        maxLines={1}
-        transition={{ color: look.motion.theme }}
-      >
-        {glyph}
-      </Text>
+      />
       <Text
         font={look.font}
         size={look.type.title}

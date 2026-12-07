@@ -14,14 +14,14 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Group, instant, Rect, Text, useClipboard, useFocusedWindow, type StageKeyEvent, type StagePointerEvent, type StageWheelEvent } from "proscenium";
 import { pasteInto } from "./Clipboard.js";
 import { omarchyPath } from "./launcher/omarchy.js";
-import { EmptyState, Field, metrics, Overlay, OverlayLayer, overlayMotion, Presence, useFixedFrame } from "./launcher/Overlay.js";
+import { EmptyState, Field, metrics, Overlay, OverlayLayer, Presence, useFixedFrame } from "./launcher/Overlay.js";
 import { useSession, useSurfaceIs } from "./session.js";
 import { useLook } from "./style.js";
-import { rowFill } from "./ui.js";
+import { cardBorderWidth, cardInnerSize, edgeFade, innerRadius, rowFill } from "./ui.js";
 import { useSettled } from "./AppGrid.js";
 
 interface Emoji {
@@ -31,16 +31,22 @@ interface Emoji {
   k: string;
 }
 
-/** Omarchy's emoji list, read once; empty where Omarchy is not installed. */
-const emojis: readonly Emoji[] = (() => {
-  if (!omarchyPath) return [];
+/** Omarchy's emoji list, lazily read on first open; empty where Omarchy is not installed. */
+let cachedEmojis: readonly Emoji[] | null = null;
+function loadEmojis(): readonly Emoji[] {
+  if (cachedEmojis !== null) return cachedEmojis;
+  if (!omarchyPath) {
+    cachedEmojis = [];
+    return cachedEmojis;
+  }
   try {
     const parsed: unknown = JSON.parse(readFileSync(join(omarchyPath, "shell/plugins/emojis/emojis.json"), "utf8"));
-    return Array.isArray(parsed) ? parsed.filter((each): each is Emoji => typeof each?.e === "string") : [];
+    cachedEmojis = Array.isArray(parsed) ? parsed.filter((each): each is Emoji => typeof each?.e === "string") : [];
   } catch {
-    return [];
+    cachedEmojis = [];
   }
-})();
+  return cachedEmojis;
+}
 
 /** At most this many are shown for a search, as Omarchy caps it. */
 const most = 1000;
@@ -61,23 +67,26 @@ function EmojiCard() {
   const look = useLook();
   const m = metrics(look);
   const { copy } = useClipboard();
-  // Eight columns and nine rows of 44-pixel cells inside the card's padding and search line: whole rows, none cut at the foot.
-  const frame = useFixedFrame(8 * 44 + 2 * 18, 9 * 44 + 2 * 18 + 34 + 6);
+  const border = cardBorderWidth("menu");
+  // Eight columns and nine rows of 44-pixel cells inside the card's border, padding and search line.
+  const frame = useFixedFrame(8 * 44 + 2 * (18 + border), 9 * 44 + 2 * (18 + border) + 34 + 6);
   // The window the keyboard was in as the card came: what the emoji goes into.
   const focusedNow = useFocusedWindow();
   const target = useRef(focusedNow);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
+  const emojis = useMemo(() => loadEmojis(), []);
   const found = useMemo(() => {
     const wanted = query.trim().toLowerCase();
     const all = wanted === "" ? emojis : emojis.filter((emoji) => emoji.k.toLowerCase().includes(wanted));
     return all.slice(0, most);
-  }, [query]);
+  }, [emojis, query]);
 
   const cell = Math.max(look.px(44), look.type.display + look.space.md);
-  const inner = frame.width - 2 * m.pad;
+  const innerBox = cardInnerSize(look, "menu", frame.width, frame.height, m.pad);
+  const inner = innerBox.width;
   const columns = Math.max(1, Math.floor(inner / cell));
-  const height = frame.height - 2 * m.pad - m.header - m.headerGap;
+  const height = innerBox.height - m.header - m.headerGap;
   const page = Math.max(1, Math.floor(height / cell));
   const count = found.length;
   const index = count === 0 ? -1 : Math.min(selected, count - 1);
@@ -193,10 +202,13 @@ function Grid({ found, selected, onSelect, onPick, cell, columns, width, height,
     if (top + cell + around > s + height) s = Math.min(most, top + cell + around - height);
     if (top - around < s) s = Math.max(0, top - around);
   }
-  if (s !== scroll) setScroll(s);
+  if (s !== scroll) {
+    // Sync scroll offset in commit phase instead of calling setState during render.
+  }
   const leap = fresh || Math.abs(s - was.current.scroll) > height;
-  useEffect(() => {
+  useLayoutEffect(() => {
     was.current = { selected, resetKey, scroll: s };
+    if (s !== scroll) setScroll(s);
   });
 
   // Opening, only the rows in view are built; the two either side, for a glide, once the card has arrived.
@@ -209,19 +221,34 @@ function Grid({ found, selected, onSelect, onPick, cell, columns, width, height,
     const index = row * columns + column;
     return column < columns && index < found.length ? index : -1;
   };
+  const reach = look.px(20);
 
   return (
-    <Box width={width} height={height} flexShrink={0} alignSelf="center" clip>
-      <Group position="absolute" x={0} y={-s} transition={leap ? instant : { default: overlayMotion.scroll }}>
+    <Box
+      width={width}
+      height={height}
+      flexShrink={0}
+      alignSelf="center"
+      clip
+      shaders={[
+        {
+          id: "edges",
+          shader: edgeFade,
+          uniforms: { top: s > 0.5 ? reach : 0, bottom: s < most - 0.5 ? reach : 0 },
+          transition: look.motion.quick,
+        },
+      ]}
+    >
+      <Group position="absolute" x={0} y={-s} transition={leap ? instant : { default: look.motion.scroll }}>
         {selected >= 0 && (
           <Rect
             x={(selected % columns) * cell}
             y={Math.floor(selected / columns) * cell}
             width={cell}
             height={cell}
-            radius={look.radius}
+            radius={innerRadius(look)}
             fill={rowFill(look, { selected: true })}
-            transition={{ default: leap ? instant : overlayMotion.glide, fill: look.motion.theme }}
+            transition={{ default: leap ? instant : look.motion.glide, fill: look.motion.theme }}
           />
         )}
         {found.slice(first * columns, last * columns).map((emoji, offset) => {

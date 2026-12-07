@@ -3,7 +3,7 @@
  * from it and the hotkeys list (Super+K) shows it, so the list cannot lie.
  */
 
-import { memo, useEffect, useMemo, useRef } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -180,6 +180,7 @@ export function Keys() {
   // floats them as they come (MetaProvider's rules).
   const floated = useRef(new Set<number>());
   useEffect(() => {
+    for (const id of floated.current) if (!windows.has(id)) floated.current.delete(id);
     for (const [id, info] of windows) {
       const room = state.roomOf[id];
       if (floated.current.has(id) || room === undefined) continue;
@@ -613,8 +614,11 @@ export function Keys() {
     "Super+Print": () => pickColor(session),
     "Super+Ctrl+Print": () => captureText(session),
   };
-  runners.clear();
-  for (const [keys, action] of Object.entries(plainActions)) runners.set(keys, action);
+  useLayoutEffect(() => {
+    runners.clear();
+    for (const [keys, action] of Object.entries(plainActions)) runners.set(keys, action);
+  });
+  useEffect(() => () => runners.clear(), []);
 
   // What each binding does, by its keys (and the gestures' by their names), as of this render. The bindings
   // themselves (KeyTable) are drawn again only when which of them exist changes: their handlers stay the same

@@ -7,11 +7,13 @@
  */
 
 import { useCallback } from "react";
+import { Box, Text } from "proscenium";
 import { bindings, type Binding } from "./Keys.js";
-import { OverlayLayer, Presence } from "./launcher/Overlay.js";
+import { metrics, OverlayLayer, Presence, useInkMotion } from "./launcher/Overlay.js";
 import { Picker } from "./launcher/Picker.js";
-import { ListRow } from "./launcher/Row.js";
 import { useSession, useSurfaceIs } from "./session.js";
+import { measureMonospace, useLook } from "./style.js";
+import { rowInk } from "./ui.js";
 
 export function Hotkeys() {
   const open = useSurfaceIs((surface) => surface?.kind === "hotkeys");
@@ -36,34 +38,87 @@ function chord(keys: string): string {
     .join(" / ");
 }
 
-/** The column the keys are padded to, as Omarchy pads them: never wider than 35. */
-const column = Math.min(35, Math.max(...bindings.map((binding) => chord(binding.keys).length)));
+/** Maximum chord width in characters before truncating in the keybinding column. */
+const maxChordChars = Math.min(35, Math.max(...bindings.map((binding) => chord(binding.keys).length)));
 
-interface Record {
+interface HotkeyEntry {
   binding: Binding;
-  text: string;
+  chordText: string;
+  searchText: string;
 }
 
-const records: readonly Record[] = bindings.map((binding) => ({
-  binding,
-  text: `${chord(binding.keys).padEnd(column)} → ${binding.label}`,
-}));
+const entries: readonly HotkeyEntry[] = bindings.map((binding) => {
+  const chordText = chord(binding.keys);
+  return {
+    binding,
+    chordText,
+    searchText: `${chordText} → ${binding.label}`.toLowerCase(),
+  };
+});
 
-const recordKey = (record: Record) => `${record.binding.keys}:${record.binding.label}`;
-const renderRecord = (record: Record, selected: boolean) => <ListRow label={record.text} selected={selected} />;
+const entryKey = (entry: HotkeyEntry) => `${entry.binding.keys}:${entry.binding.label}`;
 
-/** What a binding does, where Keys.tsx gives it as something to run. */
-function runOf(binding: Binding): (() => void) | undefined {
-  const run = (binding as { run?: unknown }).run;
-  return typeof run === "function" ? (run as () => void) : undefined;
+function HotkeyRow({ entry, selected }: { entry: HotkeyEntry; selected: boolean }) {
+  const look = useLook();
+  const ink = useInkMotion();
+  const m = metrics(look);
+  const tone = rowInk(look, { selected });
+  const chordColWidth = Math.min(measureMonospace("W".repeat(maxChordChars), look.type.heading), look.px(290));
+  return (
+    <Box
+      flexDirection="row"
+      alignItems="center"
+      width="100%"
+      paddingX={m.textInset}
+      gap={look.space.md}
+    >
+      <Text
+        font={look.font}
+        size={look.type.heading}
+        weight={500}
+        color={tone}
+        width={chordColWidth}
+        maxLines={1}
+        flexShrink={0}
+        transition={{ color: ink }}
+      >
+        {entry.chordText}
+      </Text>
+      <Text
+        font={look.font}
+        size={look.type.heading}
+        color={selected ? tone : look.color.dim}
+        maxLines={1}
+        flexShrink={0}
+        transition={{ color: ink }}
+      >
+        →
+      </Text>
+      <Text
+        font={look.font}
+        size={look.type.heading}
+        weight={500}
+        color={tone}
+        maxLines={1}
+        flexGrow={1}
+        flexShrink={1}
+        flexBasis={0}
+        transition={{ color: ink }}
+      >
+        {entry.binding.label}
+      </Text>
+    </Box>
+  );
 }
+
+const renderEntry = (entry: HotkeyEntry, selected: boolean) => <HotkeyRow entry={entry} selected={selected} />;
 
 function HotkeysCard() {
   const session = useSession();
   // A plain substring of the row, as Omarchy filters it.
   const itemsFor = useCallback((query: string) => {
     const wanted = query.trim().toLowerCase();
-    return wanted === "" ? records : records.filter((record) => record.text.toLowerCase().includes(wanted));
+    return wanted === "" ? entries : entries.filter((entry) => entry.searchText.includes(wanted));
   }, []);
   return (
     <Picker
@@ -71,11 +126,11 @@ function HotkeysCard() {
       width={800}
       maxHeight={500}
       itemsFor={itemsFor}
-      keyOf={recordKey}
-      renderRow={renderRecord}
-      onActivate={(record) => {
+      keyOf={entryKey}
+      renderRow={renderEntry}
+      onActivate={(entry) => {
         session.close();
-        runOf(record.binding)?.();
+        entry.binding.run?.();
       }}
       empty={(query) => `No matches for “${query.trim()}”`}
     />

@@ -67,7 +67,7 @@ export function takeScreenshot(session: SessionValue): void {
  */
 export function openPopup(session: SessionValue, look: Look, id: PopupId): void {
   const { width } = session.output;
-  const anchor = id === "clock" ? width / 2 : width - look.px(config.gapsOut) - look.size.popupWidth / 2;
+  const anchor = id === "clock" ? width / 2 : width - look.px(config.gapsOut) - look.size.panelWidth / 2;
   session.open({ kind: "popup", id, anchor });
 }
 

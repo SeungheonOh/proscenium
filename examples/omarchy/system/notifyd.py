@@ -64,6 +64,7 @@ CAPABILITIES = ["actions", "body", "body-markup", "icon-static", "persistence"]
 # A sender's strings are bounded before they cross: nobody reads a megabyte body.
 MAX_TEXT = 4096
 MAX_ACTIONS = 12
+MAX_PENDING = 1 << 20
 
 args = sys.argv[1:]
 
@@ -147,8 +148,24 @@ def local_path(value):
     """A file the sender named, as a path; a theme icon name stays a name."""
     value = text(value)
     if value.startswith("file://"):
-        value = GLib.filename_from_uri(value)[0]
+        try:
+            value = GLib.filename_from_uri(value)[0]
+        except GLib.Error:
+            return ""
     return value
+
+
+def cleanup_images(number):
+    """Remove temporary PNGs created for notification NUMBER."""
+    if not os.path.isdir(images):
+        return
+    prefix = "%d-" % number
+    for name in os.listdir(images):
+        if name.startswith(prefix):
+            try:
+                os.unlink(os.path.join(images, name))
+            except OSError:
+                pass
 
 
 def notify(app, replaces, icon, summary, body, actions, hints, timeout):
@@ -162,6 +179,7 @@ def notify(app, replaces, icon, summary, body, actions, hints, timeout):
         replaces = tags[tag]
     if replaces:
         number = replaces
+        cleanup_images(number)
     else:
         number = next_id
         next_id += 1
@@ -257,7 +275,13 @@ def on_input(fd, condition):
         quit_cleanly(True)
         return False
     pending += chunk
+    if b"\n" not in pending:
+        if len(pending) > MAX_PENDING:
+            pending = b""
+        return True
     *lines, pending = pending.split(b"\n")
+    if len(pending) > MAX_PENDING:
+        pending = b""
     for line in lines:
         handle(line)
     return True
@@ -268,18 +292,20 @@ def handle(line):
         message = json.loads(line)
     except ValueError:
         return
+    if not isinstance(message, dict):
+        return
     kind = message.get("t")
-    number = int(message.get("id", 0))
+    try:
+        number = int(message.get("id", 0))
+        reason = int(message.get("reason", 4))
+    except (TypeError, ValueError):
+        return
     if kind == "closed" and number in live:
         live.discard(number)
-        reason = int(message.get("reason", 4))
+        for key in [k for k, v in tags.items() if v == number]:
+            tags.pop(key, None)
         emit("NotificationClosed", "(uu)", (number, reason if 1 <= reason <= 4 else 4))
-        for name in os.listdir(images) if os.path.isdir(images) else []:
-            if name.startswith("%d-" % number):
-                try:
-                    os.unlink(os.path.join(images, name))
-                except OSError:
-                    pass
+        cleanup_images(number)
     elif kind == "action" and number in live:
         emit("ActionInvoked", "(us)", (number, str(message.get("key", ""))))
 

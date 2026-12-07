@@ -10,13 +10,13 @@
 import { useSyncExternalStore } from "react";
 import { Background, type StagePointerEvent } from "proscenium";
 import { pickBackground } from "./backgrounds.js";
-import { useSession } from "./session.js";
+import { currentSurface, useSession } from "./session.js";
 import { groundDot, groundGap, groundLight } from "./shaders.js";
-import { alpha, mix, useLook, type Look } from "./style.js";
+import { alpha, darker, mouseButton, useLook, type Look } from "./style.js";
 
 /** The ground's color. */
 export function canvasGround(look: Look): string {
-  return look.palette.mode === "dark" ? look.palette.darkerBackground : mix(look.color.background, "#000000", 0.08);
+  return look.palette.mode === "dark" ? look.palette.darkerBackground : darker(look.color.background, 1.08);
 }
 
 /** The last ring sent through the ground: where from, on the canvas, how long it waits, and which one it is. */
@@ -46,9 +46,6 @@ interface GroundProps {
   onPointerDown?: (event: StagePointerEvent) => void;
 }
 
-/** Linux's code for the right button. */
-const rightButton = 273;
-
 export function Ground({ canvas, onPointerDown }: GroundProps) {
   const look = useLook();
   const session = useSession();
@@ -58,9 +55,8 @@ export function Ground({ canvas, onPointerDown }: GroundProps) {
       fill={canvasGround(look)}
       grid={{ kind: "dots", color: alpha(look.color.text, canvas ? 0.26 : 0.14), spacing: groundGap, size: groundDot }}
       shaders={[groundLight(look, canvas, [ring.x, ring.y])]}
-      // The ring: its reach played once from nothing to all the way out, slowing a little as it goes.
       animate={
-        ring.count > 0
+        !look.reduced && ring.count > 0
           ? { shaders: { life: { wave: [0, 1] } }, duration: pulseTime, delay: ring.delay, ease: [0.3, 0.5, 0.45, 1], key: ring.count }
           : null
       }
@@ -69,8 +65,8 @@ export function Ground({ canvas, onPointerDown }: GroundProps) {
       onPointerDown={(event) => {
         if (canvas) onPointerDown?.(event);
         // On a workspace's empty desktop, as on Omarchy's: a double press picks a background, a double right press a theme.
-        else if (event.clickCount === 2 && !session.surface) {
-          if (event.button === rightButton) session.open({ kind: "launcher", mode: "themes" });
+        else if (event.clickCount === 2 && !currentSurface()) {
+          if (event.button === mouseButton.right) session.open({ kind: "launcher", mode: "themes" });
           else pickBackground(session);
         }
       }}

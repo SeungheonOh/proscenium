@@ -44,6 +44,7 @@ function lingering<T>(feed: (source: Source<T>) => () => void, linger: number): 
         stop = feed(source);
       }, 0);
     return () => {
+      if (stopping) clearTimeout(stopping);
       stopping = setTimeout(() => {
         stopping = null;
         if (starting) clearTimeout(starting);
@@ -82,16 +83,21 @@ const graceMilliseconds = 2000;
  * nothing to read.
  */
 export function useKept<T>(name: string, value: T | null): T | null {
-  const [, expire] = useState(false);
+  const [expired, setExpired] = useState(() => Date.now() - loaded >= graceMilliseconds);
   useEffect(() => {
-    const timer = setTimeout(() => expire(true), Math.max(0, loaded + graceMilliseconds - Date.now()));
+    if (expired) return;
+    const remaining = loaded + graceMilliseconds - Date.now();
+    if (remaining <= 0) {
+      setExpired(true);
+      return;
+    }
+    const timer = setTimeout(() => setExpired(true), remaining);
     return () => clearTimeout(timer);
-  }, []);
-  if (value !== null) {
-    known.set(name, value);
-    return value;
-  }
-  if (Date.now() - loaded < graceMilliseconds) return (known.get(name) as T | undefined) ?? null;
-  known.delete(name);
-  return null;
+  }, [expired]);
+  useEffect(() => {
+    if (value !== null) known.set(name, value);
+    else if (expired) known.delete(name);
+  }, [name, value, expired]);
+  if (value !== null) return value;
+  return expired ? null : ((known.get(name) as T | undefined) ?? null);
 }

@@ -20,7 +20,8 @@ import { useLocked } from "./Lock.js";
 export function launchOrFocus(meta: MetaContextValue, pattern: string, start: () => void): void {
   let matches: RegExp;
   try {
-    matches = new RegExp(`\\b${pattern}\\b`, "i");
+    const anchored = pattern.startsWith("^") || pattern.endsWith("$");
+    matches = new RegExp(anchored ? pattern : `\\b${pattern}\\b`, "i");
   } catch {
     return;
   }
@@ -50,7 +51,7 @@ const webApp = (keys: string, name: string, url: string): AppKey => ({
 
 const appKeys: readonly AppKey[] = [
   // { tui = "cliamp", focus = true }: omarchy-launch-or-focus-tui, its window named org.omarchy.cliamp.
-  { keys: "Super+Shift+Alt+M", pattern: "org.omarchy.cliamp", start: () => run("omarchy-launch-tui cliamp"), can: () => hasCommand("omarchy-launch-tui") && onPath("cliamp") },
+  { keys: "Super+Shift+Alt+M", pattern: "org\\.omarchy\\.cliamp", start: () => run("omarchy-launch-tui cliamp"), can: () => hasCommand("omarchy-launch-tui") && onPath("cliamp") },
   { keys: "Super+Shift+O", pattern: "^obsidian$", start: () => launch(["obsidian"]), can: () => onPath("obsidian") },
   webApp("Super+Shift+Alt+G", "WhatsApp", "https://web.whatsapp.com/"),
   webApp("Super+Shift+Ctrl+G", "Google Messages", "https://messages.google.com/web/conversations"),

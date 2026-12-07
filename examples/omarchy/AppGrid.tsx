@@ -16,14 +16,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, Group, Image, instant, Preload, Rect, Text, type StageKeyEvent, type StagePointerEvent, type StageWheelEvent } from "proscenium";
 import { largeIconFile } from "../lib/system/applications.js";
-import { launchApp, MenuCard, menuHeight, menuWidth } from "./DesktopDock.js";
+import { launchApp } from "./DesktopDock.js";
 import { refreshVersions, searchApps, useVersions } from "./dockModel.js";
 import { useInstalled, useRememberLaunch, type Application } from "./Launcher.js";
-import { Field, isModifier, Overlay, OverlayLayer, overlayMotion, Presence, useEscape, useInkMotion, useLeaving } from "./launcher/Overlay.js";
+import { Field, isModifier, Overlay, OverlayLayer, Presence, useEscape, useInkMotion, useLeaving } from "./launcher/Overlay.js";
 import { Held } from "./launcher/Picker.js";
 import { useSession, useSurfaceIs } from "./session.js";
-import { alpha, useLook, type Look } from "./style.js";
-import { Icon, rowFill, rowInk } from "./ui.js";
+import { alpha, measureMonospace, mouseButton, useLook, type Look } from "./style.js";
+import { cardBorderWidth, ContextMenu, contextMenuHeight, edgeFade, Icon, innerRadius, rowFill, rowInk } from "./ui.js";
 
 /** The grid's sizes, after AppGrid.qml:31-52 at font size 12. */
 interface GridMetrics {
@@ -68,10 +68,10 @@ function gridMetrics(look: Look): GridMetrics {
     line,
     captionLine,
     // The font is monospaced: a letter advances six tenths of its size.
-    letters: Math.max(1, Math.floor(labelWidth / (look.type.body * 0.6))),
+    letters: Math.max(1, Math.floor(labelWidth / Math.max(1, measureMonospace("W", look.type.body)))),
     columns: 7,
     rows: 4,
-    border: Math.max(1, look.px(2)),
+    border: cardBorderWidth("launcher"),
     pad: look.size.panelPad,
     header: Math.max(look.px(36), look.type.heading + look.size.controlPadY * 2),
     headerGap: look.space.xl,
@@ -315,8 +315,14 @@ function Grid() {
         },
       ]
     : [];
-  const menuWide = Math.max(look.px(160) + (look.space.sm + 1) * 2, menuWidth(look, menuRows.map((row) => row.label)));
+  const menuWide = Math.max(
+    look.px(160) + (look.space.sm + 1) * 2,
+    Math.max(0, ...menuRows.map((row) => measureMonospace(row.label, look.type.title))) +
+      2 * look.size.controlPadX +
+      2 * (look.space.sm + 1),
+  );
   const gaps = look.space.xs;
+  const reach = look.px(20);
 
   // Rows near those in view: a glide of a page has the next one drawn as it comes. Opening, only the rows in
   // view (and the one under them) are built, so the card's first frame is not held up by rows nobody sees yet;
@@ -327,7 +333,7 @@ function Grid() {
   const shown = apps.slice(first, last);
   const ink = useInkMotion();
   const selectedApp = apps[index];
-  const glide = jump ? instant : overlayMotion.glide;
+  const glide = jump ? instant : look.motion.glide;
 
   return (
     <Overlay
@@ -336,10 +342,10 @@ function Grid() {
       onClose={session.close}
       over={
         menu && (
-          <MenuCard
+          <ContextMenu
             key={menu.app.id}
             x={Math.min(menu.x, output.width - menuWide - gaps)}
-            y={Math.min(menu.y, output.height - menuHeight(look, menuRows.length) - gaps)}
+            y={Math.min(menu.y, output.height - contextMenuHeight(look, menuRows.length) - gaps)}
             width={menuWide}
             rows={menuRows}
             origin={0}
@@ -355,7 +361,7 @@ function Grid() {
           height={m.header}
           flexShrink={0}
           paddingX={look.size.controlPadX}
-          radius={look.radius}
+          radius={innerRadius(look)}
           fill={alpha(look.color.text, 0.06)}
           justifyContent="center"
           transition={{ fill: look.motion.theme }}
@@ -363,7 +369,21 @@ function Grid() {
           <Field value={query} onChange={type} placeholder="Search apps…" onKey={key} onTab={(by) => select(index + by)} onClose={session.close} />
         </Box>
         <Box height={m.headerGap} flexShrink={0} />
-        <Group width={gridWidth} height={gridHeight} clip onWheel={onWheel}>
+        <Box
+          width={gridWidth}
+          height={gridHeight}
+          flexShrink={0}
+          clip
+          onWheel={onWheel}
+          shaders={[
+            {
+              id: "edges",
+              shader: edgeFade,
+              uniforms: { top: top > 0 ? reach : 0, bottom: top < maxTop ? reach : 0 },
+              transition: look.motion.quick,
+            },
+          ]}
+        >
           {apps.length === 0 ? (
             <Box width={gridWidth} height={gridHeight} alignItems="center" justifyContent="center">
               <Text font={look.font} size={look.type.title} color={look.color.dim} maxLines={1} transition={{ color: look.motion.theme }}>
@@ -371,7 +391,7 @@ function Grid() {
               </Text>
             </Box>
           ) : (
-            <Group x={0} y={-top * m.cellHeight} transition={{ y: jump ? instant : overlayMotion.scroll }}>
+            <Group x={0} y={-top * m.cellHeight} transition={{ y: jump ? instant : look.motion.scroll }}>
               {/* The selection: the wash every list's selected row takes, over the whole cell, gliding between cells. */}
               {selectedApp && (
                 <Rect
@@ -379,7 +399,7 @@ function Grid() {
                   y={Math.floor(index / columns) * m.cellHeight + m.gutter}
                   width={m.cellWidth - m.gutter * 2}
                   height={m.cellHeight - m.gutter * 2}
-                  radius={look.radius}
+                  radius={innerRadius(look)}
                   fill={rowFill(look, { selected: true })}
                   interactive={false}
                   transition={{ default: glide, fill: look.motion.theme }}
@@ -401,7 +421,7 @@ function Grid() {
                     }}
                     onPress={(event) => {
                       setSelected(at);
-                      if (event.button === 273) setMenu({ app, x: event.screenX, y: event.screenY });
+                      if (event.button === mouseButton.right) setMenu({ app, x: event.screenX, y: event.screenY });
                       else if (menu) setMenu(null);
                       else open(app);
                     }}
@@ -410,7 +430,7 @@ function Grid() {
               })}
             </Group>
           )}
-        </Group>
+        </Box>
       </Box>
       {!leaving && <Held sources={held} size={m.icon} />}
     </Overlay>

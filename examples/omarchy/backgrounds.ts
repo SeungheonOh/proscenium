@@ -27,7 +27,7 @@ import { homedir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { filterShader, tween } from "proscenium";
 import logoPath from "./assets/logo.svg?url";
-import type { SessionValue } from "./session.js";
+import { currentSurface, type SessionValue } from "./session.js";
 
 /** What a background can be, of what Omarchy takes: the pictures. */
 const pictures = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"]);
@@ -129,7 +129,8 @@ export function nextBackground(session: SessionValue, step = 1): void {
  * Again, it goes. A theme with none says so, as nextBackground does.
  */
 export function pickBackground(session: SessionValue): void {
-  if (session.surface?.kind === "launcher" && session.surface.mode === "backgrounds") return session.close();
+  const surface = currentSurface();
+  if (surface?.kind === "launcher" && surface.mode === "backgrounds") return session.close();
   if (backgroundsOf(session.theme.id).length === 0) return nextBackground(session);
   session.open({ kind: "launcher", mode: "backgrounds" });
 }

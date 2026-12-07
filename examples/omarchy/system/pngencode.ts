@@ -73,7 +73,7 @@ function shrink(width, height, pixels, longest) {
       }
       const n = (bottom - top) * (right - left);
       const to = (y * w + x) * 4;
-      out[to] = r / n; out[to + 1] = g / n; out[to + 2] = b / n; out[to + 3] = a / n;
+      out[to] = Math.round(r / n); out[to + 1] = Math.round(g / n); out[to + 2] = Math.round(b / n); out[to + 3] = Math.round(a / n);
     }
   }
   return { width: w, height: h, pixels: out };
@@ -129,11 +129,13 @@ function encoder(which: "small" | "whole"): Encoder {
     else waiting.reject?.(new Error(message.message));
   });
   // A worker that dies takes its pictures with it: they fail, and the next picture starts a new one.
-  worker.on("error", (error: Error) => {
+  const failAll = (error: Error) => {
     for (const waiting of state.pending.values()) waiting.reject?.(error);
     state.pending.clear();
     if (workers[which] === state) workers[which] = null;
-  });
+  };
+  worker.on("error", failAll);
+  worker.on("exit", (code: number) => failAll(new Error(`png worker exited (${code})`)));
   workers[which] = state;
   return state;
 }
@@ -146,8 +148,11 @@ encoder("whole");
  * so first. SHOT's pixels go to the worker and are gone from it after.
  */
 export function encodeShot(shot: Screenshot, thumb?: { longest: number; onThumb: (png: Uint8Array) => void }): Promise<Uint8Array> {
-  const id = ++workers.serial;
   const { width, height, pixels } = shot;
+  if (width <= 0 || height <= 0 || pixels.byteLength < width * height * 4) {
+    return Promise.reject(new Error("invalid screenshot buffer"));
+  }
+  const id = ++workers.serial;
   if (thumb) {
     const small = encoder("small");
     // A copy of its own: a Node Buffer's slice() is a view of the same memory, which moving the picture's would take away.

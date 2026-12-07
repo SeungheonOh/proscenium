@@ -9,7 +9,7 @@
  */
 
 import { useContext, useEffect, useState } from "react";
-import { Box, Rect, scale, Text, tween } from "proscenium";
+import { Box, Rect, scale, Text } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useBattery, type BatteryInfo } from "../../lib/system/battery.js";
 import {
@@ -22,10 +22,11 @@ import {
   type BatteryReport,
   type PowerProfileInfo,
 } from "../../lib/system/power.js";
-import { alpha, faint, useLook } from "../style.js";
+import { Expand } from "../Reveal.js";
+import { faint, measureMonospace, useLook } from "../style.js";
 import { fixtures } from "../system/fixtures.js";
-import { advance } from "../system/glyphs.js";
-import { Label } from "../ui.js";
+import { useRotatingPhrase } from "../system/store.js";
+import { cardInnerSize, innerRadius, Label } from "../ui.js";
 import {
   batteryGlyphs,
   chargingGlyphs,
@@ -138,12 +139,16 @@ function useSamplePower(): PowerState {
 }
 
 function useRealPower(): PowerState {
+  const live = useContext(PanelLive);
   const battery = useBattery();
   // Kept, hidden, after it closes: the report is read only while it is open.
-  const report = useBatteryReport(useContext(PanelLive));
+  const report = useBatteryReport(live);
   const profile = usePowerProfile();
-  // Read when the panel opens; an hour's record changes once an hour.
-  const [history] = useState(() => readBatteryHistory());
+  // Read on mount and refreshed when opened; an hour's record changes once an hour.
+  const [history, setHistory] = useState(() => readBatteryHistory());
+  useEffect(() => {
+    if (live) setHistory(readBatteryHistory());
+  }, [live]);
   return { battery, report, profile, history, setProfile: choosePowerProfile, setLimit: (mode) => void setChargeLimit(mode) };
 }
 
@@ -159,18 +164,18 @@ function ChargeBar({ fraction, charging, limit }: { fraction: number; charging: 
   const tick = Math.max(2, look.px(2));
   return (
     <Box height={height} flexShrink={0} onLayout={(box) => setWidth(box.width)}>
-      <Rect position="absolute" x={0} y={(height - track) / 2} width={width} height={track} radius={track / 2} fill={color.divider} />
+      <Rect position="absolute" x={0} y={Math.floor((height - track) / 2)} width={width} height={track} radius={track / 2} fill={color.divider} transition={{ fill: look.motion.theme }} />
       <Rect
         position="absolute"
         x={0}
-        y={(height - track) / 2}
+        y={Math.floor((height - track) / 2)}
         width={Math.max(track, Math.round(width * fraction))}
         height={track}
         radius={track / 2}
         fill={color.text}
         opacity={width > 0 ? 1 : 0}
-        transition={{ width: tween(0.32, [0.33, 1, 0.68, 1]), fill: look.motion.theme }}
-        animate={charging ? { opacity: [1, 0.55, 1], duration: 1.9, iterations: Infinity, ease: "ease-in-out" } : undefined}
+        transition={{ width: look.reduced ? look.motion.instant : look.motion.resize, fill: look.motion.theme }}
+        animate={charging && !look.reduced ? { opacity: [1, 0.55, 1], duration: 1.9, iterations: Infinity, ease: "ease-in-out" } : undefined}
       />
       {limit !== null && (
         <Rect
@@ -183,7 +188,7 @@ function ChargeBar({ fraction, charging, limit }: { fraction: number; charging: 
           fill={color.text}
           opacity={0.65}
           initial={{ opacity: 0 }}
-          transition={{ opacity: tween(0.16, "ease-out") }}
+          transition={{ opacity: look.motion.control, fill: look.motion.theme }}
         />
       )}
     </Box>
@@ -256,11 +261,12 @@ function ProfileButton({ name, width, active, cursor, onHover, onPress }: Profil
   // it, and then a smaller size, down to three quarters, before anything is cut off.
   const icon = Math.round(look.px(14) * 1.25);
   const gap = look.space.sm;
-  const textWidth = (size: number) => Math.ceil([...profile.label].length * size * advance);
+  const textWidth = (size: number) => measureMonospace(profile.label, size);
+  const charAdvance = Math.max(1, measureMonospace("W", 12) / 12);
   const room = (pad: number) => width - 2 - 2 * pad - icon - gap;
   const full = look.size.controlPadX;
   const pad = textWidth(look.type.small) <= room(full) ? full : Math.round(full / 2);
-  const fit = Math.floor((room(pad) / ([...profile.label].length * advance)) * 2) / 2;
+  const fit = Math.floor((room(pad) / (Math.max(1, [...profile.label].length) * charAdvance)) * 2) / 2;
   const size = Math.max(Math.round(look.type.small * 0.75), Math.min(look.type.small, fit));
   return (
     <Pressable
@@ -279,9 +285,17 @@ function ProfileButton({ name, width, active, cursor, onHover, onPress }: Profil
           justifyContent: "center",
           gap,
           paddingX: pad,
-          radius: look.radius,
-          fill: pressed ? color.fillPressed : hot ? color.fillHover : active ? color.fillSelected : color.fill,
-          border: { width: 1, color: hot ? color.lineHover : active ? alpha(color.text, 0) : color.line },
+          radius: innerRadius(look),
+          fill: pressed
+            ? color.fillPressed
+            : active && hot
+              ? color.fillActiveHover
+              : active
+                ? color.fillSelected
+                : hot
+                  ? color.fillHover
+                  : color.fill,
+          border: { width: 1, color: hot ? color.lineHover : active ? color.fillSelected : color.line },
           transform: scale(pressed ? 0.97 : 1),
           cursor: "pointer",
           transition: { default: look.motion.control, transform: look.motion.press },
@@ -299,9 +313,7 @@ function ProfileButton({ name, width, active, cursor, onHover, onPress }: Profil
 function Profiles({ profile, cursor, setProfile }: { profile: PowerProfileInfo | null; cursor: PanelCursor; setProfile: (name: string) => void }) {
   const look = useLook();
   const count = profile?.available.length ?? 1;
-  // Equal widths, in whole pixels, known before layout so nothing moves on the first frame:
-  // the card's room inside its padding and border, less the gaps, shared out.
-  const row = look.size.panelWidth - 2 * look.size.popupPad - 4;
+  const row = cardInnerSize(look, "popup", look.size.panelWidth, 0, look.size.popupPad).width;
   const width = Math.floor((row - look.space.md * (count - 1)) / count);
   return (
     <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
@@ -331,7 +343,6 @@ export function PowerPopup() {
   const look = useLook();
   const { battery, report, profile, history, setProfile, setLimit } = usePower();
   const live = useContext(PanelLive);
-  const [phrase, setPhrase] = useState(0);
 
   const percent = battery?.percent ?? 0;
   const fraction = Math.min(Math.max(percent / 100, 0), 1);
@@ -344,11 +355,7 @@ export function PowerPopup() {
   const charging = Boolean(battery && battery.charging && !full && !holding);
   const discharging = Boolean(battery && !battery.pluggedIn);
   const phrases = charging ? chargingPhrases : discharging ? dischargingPhrases : null;
-  useEffect(() => {
-    if (!phrases || !live) return;
-    const timer = setInterval(() => setPhrase((index) => index + 1), phraseSeconds * 1000);
-    return () => clearInterval(timer);
-  }, [Boolean(phrases), live]);
+  const activePhrase = useRotatingPhrase(phrases ?? chargingPhrases, Boolean(phrases) && live, phraseSeconds * 1000);
 
   const profileNames = profile?.available ?? [];
   const targets: CursorTarget[] = [
@@ -377,7 +384,7 @@ export function PowerPopup() {
     : full
       ? "Fully charged"
       : phrases
-        ? phrases[phrase % phrases.length]!
+        ? activePhrase
         : "Charging";
   const limitEnd = Number(report?.limit_end);
   const limitMark = limitState === "on" && report?.limit_mode !== "firmware" && limitEnd > 0 && limitEnd < 100 ? limitEnd / 100 : null;
@@ -388,7 +395,7 @@ export function PowerPopup() {
         icon={icon}
         title="Battery"
         status={status}
-        statusKey={phrases ? phrase : status}
+        statusKey={phrases ? activePhrase : status}
         trailing={
           <Text font={look.font} size={look.type.displayLarge} weight={700} color={look.color.text} maxLines={1} transition={{ color: look.motion.theme }}>
             {report?.percentage ?? `${percent}%`}
@@ -436,15 +443,8 @@ export function PowerPopup() {
                 cursor={cursor.keyboard && cursor.at === "limit"}
                 onHover={() => cursor.set("limit")}
               />
-              {/* The one-time top-up slides in under the limit while the limit is on. */}
-              <Box
-                flexDirection="column"
-                flexShrink={0}
-                height={limitOn ? look.size.toggleHeight : 0}
-                opacity={limitOn ? 1 : 0}
-                clip
-                transition={{ height: tween(0.14, [0.23, 1, 0.32, 1]), opacity: tween(0.14, [0.33, 1, 0.68, 1]) }}
-              >
+              {/* The one-time top-up expands smoothly under the limit while the limit is on. */}
+              <Expand open={limitOn} axis="y" size={look.size.toggleHeight} motion={look.motion.resize}>
                 <SaverLine
                   label="Top up to 100% once"
                   italic
@@ -453,7 +453,7 @@ export function PowerPopup() {
                   cursor={cursor.keyboard && cursor.at === "topup"}
                   onHover={() => cursor.set("topup")}
                 />
-              </Box>
+              </Expand>
             </Box>
           </Box>
         </>

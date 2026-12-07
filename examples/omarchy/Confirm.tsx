@@ -13,7 +13,7 @@ import { Box, Rect, scale, Text, type StageKeyEvent } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useEscape, useLeaving, type OverlayFrame } from "./launcher/Overlay.js";
 import { alpha, useLook } from "./style.js";
-import { Card, rowInk } from "./ui.js";
+import { Card, cardBorderWidth, cardInnerSize, innerRadius, rowInk } from "./ui.js";
 
 export interface Question {
   message: string;
@@ -125,14 +125,21 @@ function Dialog({ frame, question, choice, onChoose, onAnswer }: DialogProps) {
       <Card
         variant="menu"
         width={width}
-        padding={pad}
+        padding={pad + cardBorderWidth("menu")}
         transform={shown}
         initial={{ opacity: 0, transform: away }}
         exit={{ opacity: 0, transform: away, transition: motion.popupOut }}
         transition={{ default: come, fill: motion.theme, border: motion.theme }}
         onPointerDown={(event) => event.stopPropagation()}
       >
-        <Text font={look.font} size={look.type.title} color={color.text} width={width - 2 * pad} maxLines={4}>
+        <Text
+          font={look.font}
+          size={look.type.title}
+          color={color.text}
+          width={cardInnerSize(look, "menu", width, 0, pad).width}
+          maxLines={4}
+          transition={{ color: motion.theme }}
+        >
           {question.message}
         </Text>
         <Box height={look.px(20)} flexShrink={0} />
@@ -182,7 +189,7 @@ function Choice({ label, selected, destructive, onHover, onPress }: ChoiceProps)
         height: look.size.control,
         alignItems: "center",
         justifyContent: "center",
-        radius: look.radius,
+        radius: innerRadius(look),
         fill: pressed ? color.fillPressed : selected ? color.fillHover : color.fill,
         border: { width: 1, color: selected ? ink : color.line },
         cursor: "pointer",
@@ -190,7 +197,7 @@ function Choice({ label, selected, destructive, onHover, onPress }: ChoiceProps)
         transition: { default: look.motion.control, transform: look.motion.press },
       })}
     >
-      <Text font={look.font} size={look.type.body} color={ink} transition={{ color: look.motion.quick }}>
+      <Text font={look.font} size={look.type.body} color={ink} transition={{ color: look.motion.theme }}>
         {label}
       </Text>
     </Pressable>

@@ -9,7 +9,7 @@
 
 import { useContext } from "react";
 import { Box } from "proscenium";
-import { alpha, useLook } from "../style.js";
+import { alpha, measureMonospace, useLook } from "../style.js";
 import {
   anyAudible,
   defaults,
@@ -20,7 +20,7 @@ import {
   useAudioGraph,
   type AudioNode,
 } from "../system/audio.js";
-import { Icon, Label, Slider, type GlyphName } from "../ui.js";
+import { cardInnerSize, Icon, innerRadius, Label, Slider, type GlyphName } from "../ui.js";
 import {
   faint,
   Note,
@@ -84,7 +84,7 @@ function LevelStrip({ node, cursor, onHover }: { node: AudioNode; cursor: boolea
       flexDirection="row"
       alignItems="center"
       paddingX={look.space.md}
-      radius={look.radius}
+      radius={innerRadius(look)}
       fill={cursor ? color.fillHover : alpha(color.text, 0)}
       onPointerEnter={onHover}
       transition={{ default: look.motion.control }}
@@ -124,8 +124,8 @@ function StreamRow({ stream, cursor, onHover }: { stream: AudioNode; cursor: boo
       flexDirection="column"
       gap={look.space.xxs}
       paddingX={look.space.md}
-      paddingY={look.space.xl / 2}
-      radius={look.radius}
+      paddingY={Math.floor(look.space.xl / 2)}
+      radius={innerRadius(look)}
       fill={cursor ? color.fillHover : alpha(color.text, 0)}
       onPointerEnter={onHover}
       transition={{ default: look.motion.control }}
@@ -142,7 +142,13 @@ function StreamRow({ stream, cursor, onHover }: { stream: AudioNode; cursor: boo
         </Box>
         <Label flexShrink={1}>{stream.detail ? `${stream.label} · ${stream.detail}` : stream.label}</Label>
         <Box flexGrow={1} />
-        <Label role="caption" weight={700} color={stream.muted ? color.quiet : faint(look, 1.5)} width={look.px(36)} align="end">
+        <Label
+          role="caption"
+          weight={700}
+          color={stream.muted ? color.quiet : faint(look, 1.5)}
+          width={measureMonospace("150%", look.type.caption) + 1}
+          align="end"
+        >
           {percent(stream.volume)}
         </Label>
       </Box>
@@ -194,7 +200,7 @@ export function AudioPopup() {
   });
 
   // The card's room, less its padding and border, as Omarchy's caps the audio panel at 560.
-  const room = look.px(560) - 2 * look.size.popupPad - 4;
+  const room = cardInnerSize(look, "popup", look.size.panelWidth, look.px(560), look.size.popupPad).height;
   return (
     <PanelScroll maxHeight={room}>
       <Box flexDirection="column" gap={look.space.xxxl}>

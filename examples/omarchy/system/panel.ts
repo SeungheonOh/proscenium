@@ -40,6 +40,13 @@ export function panelShown(key: string, isUp: boolean): void {
   changed();
 }
 
+/** Drop all stored layout and visibility state for an unmounted panel card KEY. */
+export function forgetPanel(key: string): void {
+  up.delete(key);
+  laid.delete(key);
+  changed();
+}
+
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => void listeners.delete(listener);

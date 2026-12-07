@@ -118,8 +118,7 @@ function Chip({ timer }: { timer: Timer }) {
         cursor: "pointer",
         // A chip of the bar's own: its background, a hairline, and the controls' washes over them.
         fill: pressed ? mix(color.background, color.text, 0.22) : hovered ? mix(color.background, color.text, 0.08) : alpha(color.background, 0.55),
-        // A chip is a card: the 2-pixel edge of every card.
-        border: { width: 2, color: hovered || pressed ? color.lineHover : alpha(color.text, 0.3) },
+        border: { width: look.size.barChipBorder, color: hovered || pressed ? color.lineHover : alpha(color.text, 0.3) },
         transform: [translate(0, 0), scale(pressed ? 0.97 : 1)],
         // It comes down out of the bar's top edge, and goes back up into it.
         initial: { opacity: 0, transform: [translate(0, -look.px(8)), scale(1)] },

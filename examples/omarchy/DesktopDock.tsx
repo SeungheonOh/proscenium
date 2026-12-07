@@ -28,7 +28,6 @@ import {
   scale,
   Screen,
   Shortcut,
-  Text,
   tween,
   useFeature,
   type Motion,
@@ -61,11 +60,11 @@ import { fullscreenOf, layoutOf, stripOf, useSetLayout, type Layout } from "./la
 import { useLocked } from "./Lock.js";
 import { SurfaceWatch, useSession, type Surface } from "./session.js";
 import { frosted } from "./shaders.js";
-import { alpha, easeOut, useLook, type Look } from "./style.js";
+import { alpha, easeOut, measureMonospace, mouseButton, useLook, type Look } from "./style.js";
 import { openTerminal } from "./terminal.js";
 import { unsettledFor, useChange, workspaceMotion } from "./Transitions.js";
 import type { Palette } from "./themes.js";
-import { Card, cardBorder, Icon, rowFill, rowInk } from "./ui.js";
+import { cardBorder, ContextMenu, contextMenuHeight, Icon, type ContextMenuRowSpec } from "./ui.js";
 
 /** Omarchy's OutCubic, which the dock's hover and slide ease on. */
 const outCubic: [number, number, number, number] = [0.33, 1, 0.68, 1];
@@ -115,7 +114,7 @@ export function dockMetrics(look: Look): DockMetrics {
     cell: slot + look.space.xs,
     shelfInset: inset - look.space.sm,
     shelfPast: look.space.xxs,
-    shelfRadius: Math.round(slot * 0.2),
+    shelfRadius: look.radius === 0 ? 0 : Math.round(slot * 0.2),
   };
 }
 
@@ -439,8 +438,8 @@ function Dock() {
                 image={iconOf(byId.get(item.key))}
                 lifted={drag?.index === index}
                 minimized={item.windows.some((window) => window.minimized)}
-                // While a drag is on, the others step aside in 150 ms; the dragged one follows the pointer.
-                motion={drag?.index === index ? instant : tween(0.15, easeOut)}
+                // While a drag is on, the others step aside quickly; the dragged one follows the pointer.
+                motion={drag?.index === index || look.reduced ? instant : look.motion.layout}
                 launching={launches[item.key] !== undefined && !look.reduced}
                 onPress={(button) => {
                   closeMenu();
@@ -541,7 +540,7 @@ function Shelf({ on, width, cut }: { on: boolean; width: number; cut: boolean })
       shaders={shaders}
       opacity={on ? 1 : 0}
       interactive={false}
-      transition={{ default: look.motion.window, opacity: cut ? instant : look.motion.popupIn, fill: look.motion.theme }}
+      transition={{ default: look.motion.window, opacity: cut || look.reduced ? instant : look.motion.popupIn, fill: look.motion.theme }}
     />
   );
 }
@@ -572,11 +571,11 @@ function useSlotPointer({ onPress, onMenu, onDrag }: SlotPointer) {
     onPointerLeave: () => setHovered(false),
     onPointerDown: (event: StagePointerEvent) => {
       event.stopPropagation();
-      press.current = { x: event.screenX, button: event.button ?? 272, dragging: false };
+      press.current = { x: event.screenX, button: event.button ?? mouseButton.left, dragging: false };
     },
     onPointerMove: (event: StagePointerEvent) => {
       const held = press.current;
-      if (!held || held.button !== 272 || !onDrag) return;
+      if (!held || held.button !== mouseButton.left || !onDrag) return;
       const offset = event.screenX - held.x;
       if (!held.dragging && Math.abs(offset) < threshold) return;
       held.dragging = true;
@@ -590,8 +589,8 @@ function useSlotPointer({ onPress, onMenu, onDrag }: SlotPointer) {
       // Let go off the slot, it is no click.
       const m = dockMetrics(look);
       if (event.localX < 0 || event.localY < 0 || event.localX > m.slot || event.localY > m.cell) return;
-      if (held.button === 273) onMenu();
-      else if (held.button === 274) onPress("middle");
+      if (held.button === mouseButton.right) onMenu();
+      else if (held.button === mouseButton.middle) onPress("middle");
       else onPress("left");
     },
   };
@@ -688,7 +687,7 @@ function MinimizedMark({ on }: { on: boolean }) {
       transform={scale(on ? 1 : 0.5)}
       interactive={false}
       transition={{
-        default: on ? tween(0.18, easeOut, { delay: minimizeLanding }) : look.motion.mark,
+        default: look.reduced ? instant : on ? tween(0.18, easeOut, { delay: minimizeLanding }) : look.motion.mark,
         fill: look.motion.theme,
       }}
     />
@@ -736,114 +735,16 @@ function AppsSlot({ onPress, onMenu, lifted }: { onPress: () => void; onMenu: ()
 
 // ---------------------------------------------------------------- menus
 
-/** The rows of a dock menu: Omarchy's PopupMenuRow, 28 tall, the label 10 in, a mark at the end. */
-export interface MenuRowSpec {
-  label: string;
-  /** "✓" on the choice in effect; "›" on a row that opens a submenu. */
-  mark?: "check" | "submenu";
-  highlighted?: boolean;
-  onPress: () => void;
-  onHover?: () => void;
-}
-
-/** A dock menu's width for ROWS: the widest row's label with room for its mark, and at least 140. */
-export function menuWidth(look: Look, labels: readonly string[]): number {
-  // The font is monospaced: a letter advances six tenths of its size.
-  const widest = Math.max(...labels.map((label) => Math.ceil(label.length * look.type.body * 0.6)));
-  const row = widest + look.size.controlPadX * 3 + look.type.body;
-  return Math.max(look.px(140), row) + menuInset(look) * 2;
-}
-
-export function menuHeight(look: Look, rows: number): number {
-  return rows * look.size.row + menuInset(look) * 2;
-}
-
 /** From a dock menu's outer edge to its rows: the card's 2-pixel line and a little room inside it. */
 function menuInset(look: Look): number {
   return cardBorder(look, "popup").width + look.space.sm;
 }
 
-/**
- * A small menu card over the dock (Omarchy's BorderSurface): the 2-pixel edge
- * of every card, 4 of padding inside it. It pops from the dock as a bar panel
- * does, 0.97 to 1 on the card's entrance, and leaves faster than it came.
- */
-export function MenuCard({ x, y, width, rows, origin = 1 }: { x: number; y: number; width: number; rows: readonly MenuRowSpec[]; origin?: number }) {
-  const look = useLook();
-  return (
-    <Card
-      variant="popup"
-      x={x}
-      y={y}
-      width={width}
-      height={menuHeight(look, rows.length)}
-      padding={look.space.sm}
-      border={cardBorder(look, "popup")}
-      transform={scale(1)}
-      originX={0.5}
-      originY={origin}
-      initial={{ opacity: 0, transform: scale(0.97) }}
-      exit={{ opacity: 0, transform: scale(0.97), transition: look.motion.popupOut }}
-      transition={{ default: look.motion.popupIn, fill: look.motion.theme, border: look.motion.theme }}
-      onPointerDown={(event: StagePointerEvent) => event.stopPropagation()}
-    >
-      {rows.map((row) => (
-        <MenuRow key={row.label} {...row} />
-      ))}
-    </Card>
-  );
-}
-
-/** A menu's row in the shell's one selection language (ui.tsx): the wash under the pointer, held darker, the open submenu's row in the accent. */
-function MenuRow({ label, mark, highlighted = false, onPress, onHover }: MenuRowSpec) {
-  const look = useLook();
-  const [hovered, setHovered] = useState(false);
-  const [pressed, setPressed] = useState(false);
-  const state = { selected: highlighted, hovered, pressed };
-  return (
-    <Box
-      height={look.size.row}
-      flexShrink={0}
-      flexDirection="row"
-      alignItems="center"
-      paddingX={look.size.controlPadX}
-      radius={look.radius}
-      fill={rowFill(look, state)}
-      transform={scale(pressed ? 0.97 : 1)}
-      cursor="pointer"
-      transition={{ fill: look.motion.quick, transform: look.motion.press }}
-      onPointerEnter={() => {
-        setHovered(true);
-        onHover?.();
-      }}
-      onPointerLeave={() => {
-        setHovered(false);
-        setPressed(false);
-      }}
-      onPointerDown={() => setPressed(true)}
-      onPointerUp={(event: StagePointerEvent) => {
-        setPressed(false);
-        const box = event.currentTarget.layout;
-        if (box && event.localX >= 0 && event.localY >= 0 && event.localX <= box.width && event.localY <= box.height) onPress();
-      }}
-    >
-      <Text font={look.font} size={look.type.body} color={rowInk(look, state)} maxLines={1} flexShrink={1} interactive={false} transition={{ color: look.motion.quick }}>
-        {label}
-      </Text>
-      <Box flexGrow={1} />
-      {mark && (
-        <Text
-          font={look.font}
-          size={look.type.body}
-          color={mark === "check" ? look.color.accent : look.color.text}
-          interactive={false}
-          transition={{ color: look.motion.theme }}
-        >
-          {mark === "check" ? "✓" : "›"}
-        </Text>
-      )}
-    </Box>
-  );
+/** A dock menu's width for LABELS: the widest row's label with room for its mark, and at least 140. */
+function menuWidth(look: Look, labels: readonly string[]): number {
+  const widest = Math.max(0, ...labels.map((label) => measureMonospace(label, look.type.body)));
+  const row = widest + look.size.controlPadX * 3 + look.type.body;
+  return Math.max(look.px(140), row) + menuInset(look) * 2;
 }
 
 /** Where a menu WIDTH wide goes, centred on CENTER above BOTTOM, kept on the screen. */
@@ -867,7 +768,7 @@ function AppMenu({ center, bottom, item, hasEntry, onNewWindow, onPin, onQuit }:
   const look = useLook();
   const { output } = useSession();
   const running = item.windows.length > 0;
-  const rows: MenuRowSpec[] = [
+  const rows: ContextMenuRowSpec[] = [
     ...(hasEntry && running ? [{ label: "New Window", onPress: onNewWindow }] : []),
     ...(hasEntry ? [{ label: item.pinned ? "Remove from Dock" : "Keep in Dock", onPress: onPin }] : []),
     ...(running ? [{ label: "Quit", onPress: onQuit }] : []),
@@ -877,8 +778,8 @@ function AppMenu({ center, bottom, item, hasEntry, onNewWindow, onPin, onQuit }:
     look,
     rows.map((row) => row.label),
   );
-  const height = menuHeight(look, rows.length);
-  return <MenuCard x={placeMenu(look, output.width, center, width)} y={bottom - height} width={width} rows={rows} />;
+  const height = contextMenuHeight(look, rows.length);
+  return <ContextMenu x={placeMenu(look, output.width, center, width)} y={bottom - height} width={width} rows={rows} />;
 }
 
 const layoutChoices: readonly [Layout, string][] = [
@@ -911,12 +812,6 @@ interface SettingsMenuProps {
   onBackground: (background: DockBackground) => void;
 }
 
-/**
- * The apps button's menu: the workspace's layout, when the dock is out, and
- * its shelf, each opening its choices beside it, on hover as a menu bar's do
- * or on a press. The submenu overlaps the menu by its edge, so the two share
- * one line.
- */
 function SettingsMenu(props: SettingsMenuProps) {
   const look = useLook();
   const { output } = useSession();
@@ -926,14 +821,14 @@ function SettingsMenu(props: SettingsMenuProps) {
     ["background", "Background"],
   ];
   if (props.layout !== null) sections.unshift(["layout", "Layout"]);
-  const rows: MenuRowSpec[] = sections.map(([id, label]) => ({
+  const rows: ContextMenuRowSpec[] = sections.map(([id, label]) => ({
     label,
     mark: "submenu",
     highlighted: submenu === id,
     onPress: () => onSubmenu(id),
     onHover: () => onSubmenu(id),
   }));
-  const choices: Record<Exclude<Submenu, "">, MenuRowSpec[]> = {
+  const choices: Record<Exclude<Submenu, "">, ContextMenuRowSpec[]> = {
     layout: layoutChoices.map(([value, label]) => ({ label, mark: props.layout === value ? "check" : undefined, onPress: () => props.onLayout(value) })),
     visibility: visibilityChoices.map(([value, label]) => ({
       label,
@@ -946,7 +841,6 @@ function SettingsMenu(props: SettingsMenuProps) {
       onPress: () => props.onBackground(value),
     })),
   };
-  // Every submenu is as wide as the widest choice of any, so none changes width as another opens.
   const all = Object.values(choices).flat();
   const width = menuWidth(
     look,
@@ -956,24 +850,23 @@ function SettingsMenu(props: SettingsMenuProps) {
     look,
     all.map((row) => row.label),
   );
-  const height = menuHeight(look, rows.length);
+  const height = contextMenuHeight(look, rows.length);
   const x = placeMenu(look, output.width, props.center, width);
   const y = props.bottom - height;
   const open = submenu ? choices[submenu] : null;
   const at = sections.findIndex(([id]) => id === submenu);
   let sub: ReactNode = null;
   if (open) {
-    const subHeight = menuHeight(look, open.length);
-    // It overlaps the menu by its line, so the two share one 2-pixel edge rather than drawing two side by side.
+    const subHeight = contextMenuHeight(look, open.length);
     const line = cardBorder(look, "popup").width;
     const after = x + width - line;
     const subX = after + subWidth <= output.width - look.space.xs ? after : x - subWidth + line;
     const subY = Math.min(props.bottom - subHeight, y + at * look.size.row);
-    sub = <MenuCard key={submenu} x={subX} y={subY} width={subWidth} rows={open} origin={0} />;
+    sub = <ContextMenu key={submenu} x={subX} y={subY} width={subWidth} rows={open} origin={0} />;
   }
   return (
     <>
-      <MenuCard x={x} y={y} width={width} rows={rows} />
+      <ContextMenu x={x} y={y} width={width} rows={rows} />
       {sub}
     </>
   );

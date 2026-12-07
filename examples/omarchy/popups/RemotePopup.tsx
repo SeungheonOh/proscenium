@@ -4,13 +4,13 @@
  * copies it.
  */
 
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useContext, useEffect, useMemo, useState } from "react";
 import { Box, useClipboard, usePeers, type RemotePosture } from "proscenium";
 import { useSession } from "../session.js";
-import { useLook, type Look } from "../style.js";
+import { measureMonospace, useLook, type Look } from "../style.js";
 import { remoteAccess, type RemoteAddress } from "../system/remote.js";
-import { type GlyphName } from "../ui.js";
-import { faint, Note, PanelHeader, PanelRow, SectionHeader, Separator, usePanelCursor, type PanelCursor } from "./parts.js";
+import { cardBorderWidth, type GlyphName } from "../ui.js";
+import { faint, Note, panelGap, PanelHeader, PanelLive, PanelRow, SectionHeader, Separator, usePanelCursor, type PanelCursor } from "./parts.js";
 
 interface Viewer {
   id: number;
@@ -90,17 +90,27 @@ export function remoteWidth(look: Look): number {
     widestRead.at = Date.now();
   }
   const widest = widestRead.widest;
-  return Math.max(look.size.panelWidth, Math.ceil((widest + 6) * look.type.body * 0.6) + 2 * look.size.popupPad + 3 * look.space.xl + look.px(16));
+  return Math.max(
+    look.size.panelWidth,
+    measureMonospace("W".repeat(widest + 6), look.type.body) +
+      2 * (look.size.popupPad + cardBorderWidth("popup")) +
+      3 * look.space.xl +
+      look.px(16),
+  );
 }
 
 export function RemotePopup() {
   const look = useLook();
+  const live = useContext(PanelLive);
   const { output } = useSession();
   const viewers = useViewers();
   // Read when the panel opens: the machine's addresses change with its networks.
-  const access = useMemo(remoteAccess, []);
+  const [access, setAccess] = useState(remoteAccess);
+  useEffect(() => {
+    if (live) setAccess(remoteAccess());
+  }, [live]);
   // A phone's screen holds the address alone.
-  const roomy = remoteWidth(look) <= output.width - 4 * look.px(10);
+  const roomy = remoteWidth(look) <= output.width - 2 * panelGap(look);
   const { copy } = useClipboard();
   // The address last copied, which says so for a moment.
   const [copied, setCopied] = useState<string | null>(null);

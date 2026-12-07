@@ -7,24 +7,34 @@
  * puts them in the card that drops from the bar.
  */
 
-import { Children, createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Box, effectShader, Group, Rect, scale, Text, translate, tween, useOutputs, type StageKeyEvent } from "proscenium";
+import { Children, createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Box, Group, type StageKeyEvent } from "proscenium";
 import { Pressable, ScrollView, type ScrollViewHandle } from "proscenium/ui";
-import { config } from "../config.js";
 import type { PopupId } from "../session.js";
-import { alpha, contentFade, easeOut, faint, morphMotion, useLook, type Look } from "../style.js";
-import { advance, inkShift } from "../system/glyphs.js";
-import { batteryGlyphs, chargingGlyphs, glyph, Icon, Label, rowFill, Slider, Toggle, type GlyphName, type TextRole } from "../ui.js";
+import { contentFade, faint, morphMotion, mouseButton, revealAfter, useLook, type Look } from "../style.js";
+import { advance } from "../system/glyphs.js";
+import {
+  batteryGlyphs,
+  chargingGlyphs,
+  Divider,
+  Icon,
+  IconButton as SharedIconButton,
+  innerRadius,
+  Label,
+  rowFill,
+  SectionHeader as SharedSectionHeader,
+  Slider,
+  Toggle,
+  useEdgeFade,
+  type GlyphName,
+  type TextRole,
+} from "../ui.js";
 
 /** Between the bar and a panel, and between a panel and the screen's sides: the edge margin every card keeps. */
 export function panelGap(look: Look): number {
   return look.size.edgeMargin;
 }
 
-/** The bar's tooltips keep this far from the bar and the screen's sides. */
-export function popupInset(look: Look): number {
-  return 2 * look.px(config.gapsOut);
-}
 /** Screens narrower than this (a phone) give a panel their whole width. */
 export const narrowScreen = 520;
 
@@ -55,26 +65,7 @@ export function prebuildPanels(): void {
   panelPrebuild.all?.();
 }
 
-/** Glyphs the panels use, now all in the shell's own list (ui.tsx): kept so older names still resolve. */
-export const panelGlyphs = {
-  closeCircle: glyph.closeCircle,
-  eyeOff: glyph.eyeOff,
-  qrcode: glyph.qrcode,
-  speedometer: glyph.speedometer,
-  wifiLimited: glyph.wifiLimited,
-  ethernetLimited: glyph.ethernetLimited,
-  wifiDisconnected: glyph.wifiDisconnected,
-  leaf: glyph.leaf,
-  gauge: glyph.gauge,
-  plug: glyph.plug,
-  alert: glyph.alert,
-  web: glyph.web,
-  batteryFull: glyph.batteryFull,
-  batteryFullCharging: glyph.batteryFullCharging,
-} as const;
-
-/** A glyph by name: the shell's own, or one of the panels'. */
-export type PanelGlyph = GlyphName | keyof typeof panelGlyphs;
+export type PanelGlyph = GlyphName;
 
 /** Battery glyphs by tenths, plain and charging: now in ui.tsx. */
 export { batteryGlyphs, chargingGlyphs };
@@ -88,28 +79,18 @@ interface PanelIconProps {
   marginLeft?: number;
 }
 
-/** One icon, centered on its ink as the shell's Icon is, from either glyph list or given as a character. */
+/** One icon, centered on its ink via shared Icon primitive. */
 export function PanelIcon({ icon, size = 14, color, opacity, marginLeft }: PanelIconProps) {
   const look = useLook();
-  const device = useOutputs()[0]?.scale ?? 1;
-  const pixels = look.px(size);
-  const char = typeof icon === "object" ? icon.char : icon in panelGlyphs ? panelGlyphs[icon as keyof typeof panelGlyphs] : glyph[icon as GlyphName];
-  const shift = Math.round(inkShift(char) * pixels * device) / device;
   return (
-    <Text
-      font={look.font}
-      size={pixels}
-      width={Math.round(pixels * 1.25)}
-      align="center"
+    <Icon
+      icon={typeof icon === "object" ? undefined : icon}
+      char={typeof icon === "object" ? icon.char : undefined}
+      size={size}
       color={color ?? look.color.text}
       opacity={opacity}
       marginLeft={marginLeft}
-      maxLines={1}
-      transform={translate(shift, 0)}
-      transition={{ color: look.motion.theme, opacity: look.motion.control }}
-    >
-      {char}
-    </Text>
+    />
   );
 }
 
@@ -266,59 +247,24 @@ export function PanelSwitch({ value, onChange, cursor, onHover }: { value: boole
  * the audio panel at 560).
  */
 export function PanelScroll({ maxHeight, children }: { maxHeight: number; children: ReactNode }) {
+  const look = useLook();
   // Measured in the commit that lays it out, so the first frame already has its height.
   const [height, setHeight] = useState(0);
   const view = Math.min(height, maxHeight);
   const edges = useEdgeFade(height, view);
   return (
-    <ScrollView height={view} flexShrink={0} onScroll={edges.onScroll} shaders={edges.shaders}>
+    <ScrollView
+      height={view}
+      flexShrink={0}
+      onScroll={edges.onScroll}
+      shaders={edges.shaders}
+      transition={{ height: look.motion.resize }}
+    >
       <Box flexDirection="column" flexShrink={0} onLayout={(box) => setHeight(box.height)}>
         {children}
       </Box>
     </ScrollView>
   );
-}
-
-/**
- * A list's content fading out over REACH pixels at an edge it is cut at, so a list that scrolls shows there is more
- * that way: TOP while scrolled down, BOTTOM while there is more below. Content is premultiplied, so the whole of it,
- * ink and fills, fades alike, onto the card's glass.
- */
-const edgeFade = effectShader({
-  uniforms: { top: 1, bottom: 1 },
-  reads: { local: true },
-  gate: ["top", "bottom"],
-  source: `vec4 effect(vec2 position) {
-  float above = top > 0.0 ? smoothstep(0.0, top, position.y) : 1.0;
-  float below = bottom > 0.0 ? smoothstep(0.0, bottom, size.y - position.y) : 1.0;
-  return content(position) * above * below;
-}`,
-});
-
-/**
- * The edge fade of a scroll view CONTENT tall shown VIEW tall: its shader use, and the scroll handler that tells it
- * which edges have more beyond them. Nothing is drawn offscreen while it all fits (the gate).
- */
-function useEdgeFade(content: number, view: number) {
-  const look = useLook();
-  const [offset, setOffset] = useState(0);
-  const most = Math.max(0, content - view);
-  const reach = look.px(20);
-  // Only whether an edge has more beyond it renders again, not every step of a scroll.
-  const [above, below] = [Math.min(offset, most) > 0.5, Math.min(offset, most) < most - 0.5];
-  return {
-    onScroll: (at: number) => {
-      if (at > 0.5 !== above || at < most - 0.5 !== below) setOffset(at);
-    },
-    shaders: [
-      {
-        id: "edges",
-        shader: edgeFade,
-        uniforms: { top: above ? reach : 0, bottom: below ? reach : 0 },
-        transition: look.motion.quick,
-      },
-    ],
-  };
 }
 
 /** Text whose letters stand LETTERS pixels apart (Omarchy's letter-spacing on its small-caps labels). */
@@ -396,7 +342,7 @@ export function PanelHeader({ icon, iconOff = false, iconTone, title, status, st
           {title}
         </Label>
         {status !== undefined && (
-          <Box key={statusKey} flexDirection="row" initial={statusKey === undefined ? undefined : { opacity: 0 }} transition={{ opacity: tween(0.2, easeOut) }}>
+          <Box key={statusKey} flexDirection="row" initial={statusKey === undefined ? undefined : { opacity: 0 }} transition={{ opacity: look.motion.control }}>
             <Caps spacing={1.2} color={statusTone}>
               {status}
             </Caps>
@@ -414,22 +360,26 @@ export function PanelHeader({ icon, iconOff = false, iconTone, title, status, st
 
 /** The 1-pixel rule between a panel's sections. */
 export function Separator() {
-  const look = useLook();
-  return <Rect height={1} flexShrink={0} fill={look.color.divider} transition={{ fill: look.motion.theme }} />;
+  return <Divider />;
 }
 
 /** A section's title in small capitals, with a value (a level's percent) at its right end. */
 export function SectionHeader({ title, value, valueOff = false }: { title: string; value?: string; valueOff?: boolean }) {
   const look = useLook();
   return (
-    <Box flexDirection="row" alignItems="center" flexShrink={0} paddingTop={Math.ceil(look.type.caption * 0.15)}>
-      <Caps>{title}</Caps>
-      <Box flexGrow={1} />
-      {value !== undefined && (
-        <Box marginRight={look.space.md}>
-          <Caps color={valueOff ? look.color.quiet : undefined}>{value}</Caps>
-        </Box>
-      )}
+    <Box paddingTop={Math.ceil(look.type.caption * 0.15)} flexShrink={0}>
+      <SharedSectionHeader
+        marginBottom={0}
+        trailing={
+          value !== undefined ? (
+            <Box marginRight={look.space.md}>
+              <Caps color={valueOff ? look.color.quiet : undefined}>{value}</Caps>
+            </Box>
+          ) : undefined
+        }
+      >
+        <Caps>{title}</Caps>
+      </SharedSectionHeader>
     </Box>
   );
 }
@@ -446,19 +396,28 @@ export function Note({ children, tone }: { children: string; tone?: string }) {
 
 /** Text that breathes while something is under way: "Connecting…". */
 export function Pending({ children }: { children: string }) {
+  const look = useLook();
   return (
-    <Label role="caption" animate={{ opacity: [1, 0.4, 1], duration: 1.2, iterations: Infinity, ease: "ease-in-out" }}>
+    <Label
+      role="caption"
+      animate={look.reduced ? undefined : { opacity: [1, 0.4, 1], duration: 1.2, iterations: Infinity, ease: "ease-in-out" }}
+    >
       {children}
     </Label>
   );
 }
 
-/**
- * A row's fill for its state: the wash every list in the shell gives the row the cursor is on, and the held one's
- * (ui.tsx's rowFill), with no ring; the row in use keeps the selected wash.
- */
 function rowPaint(look: Look, { cursor, current, pressed }: { cursor: boolean; current: boolean; pressed: boolean }) {
-  return { fill: !cursor && !pressed && current ? look.color.fillSelected : rowFill(look, { hovered: cursor, pressed }) };
+  const fill = pressed
+    ? look.color.fillPressed
+    : current && cursor
+      ? look.color.fillActiveHover
+      : current
+        ? look.color.fillSelected
+        : cursor
+          ? look.color.fillHover
+          : rowFill(look, {});
+  return { fill };
 }
 
 interface PanelRowProps {
@@ -531,7 +490,7 @@ export function PanelRow({
       alignItems="center"
       gap={gap}
       paddingX={padX}
-      radius={look.radius}
+      radius={innerRadius(look)}
       {...rowPaint(look, { cursor, current, pressed: held && active })}
       opacity={disabled ? 0.45 : 1}
       transition={{ default: look.motion.control, opacity: look.motion.control }}
@@ -566,8 +525,8 @@ export function PanelRow({
         onPointerEnter={() => live && onHover?.()}
         onPointerDown={(event) => {
           if (!active) return;
-          if (event.button === rightButton) onSecondaryPress?.();
-          else if ((event.button ?? leftButton) === leftButton && onPress) setHeld(true);
+          if (event.button === mouseButton.right) onSecondaryPress?.();
+          else if ((event.button ?? mouseButton.left) === mouseButton.left && onPress) setHeld(true);
         }}
         onPointerUp={(event) => {
           if (!held) return;
@@ -575,14 +534,12 @@ export function PanelRow({
           const box = event.currentTarget.layout;
           if (box && event.localX >= 0 && event.localY >= 0 && event.localX <= box.width && event.localY <= box.height) onPress?.();
         }}
+        onPointerLeave={() => setHeld(false)}
       />
       {trailing}
     </Box>
   );
 }
-
-const leftButton = 272;
-const rightButton = 273;
 
 interface ActionButtonProps {
   icon: PanelGlyph;
@@ -599,36 +556,28 @@ interface ActionButtonProps {
   iconSize?: number;
 }
 
-/** A small square icon button at a row's end or in a header (Omarchy's PanelActionButton, 23 pixels). */
+/** A small square icon button at a row's end or in a header, backed by shared IconButton. */
 export function ActionButton({ icon, onPress, danger = false, color, cursor = false, disabled = false, onHover, iconSize = 14 }: ActionButtonProps) {
   const look = useLook();
   const live = useContext(PanelLive);
-  const ink = danger ? look.color.red : look.color.text;
-  // Odd, so an icon an odd number of pixels wide has as much room on each side.
-  const side = Math.round(Math.max(look.px(22), look.px(iconSize) + 2 * look.space.sm)) | 1;
+  const hotColor = danger ? look.color.red : look.color.text;
+  const [hovered, setHovered] = useState(false);
   return (
-    <Pressable
-      onPress={live && !disabled ? onPress : undefined}
-      onHoverChange={(hovered) => live && onHover?.(hovered)}
+    <SharedIconButton
+      icon={icon}
+      iconSizePx={iconSize}
+      size="sm"
+      variant="ghost"
+      danger={danger}
+      active={cursor}
       disabled={!live || disabled}
-      focusable={false}
-      style={({ hovered, pressed }) => ({
-        width: side,
-        height: side,
-        flexShrink: 0,
-        alignItems: "center",
-        justifyContent: "center",
-        radius: look.radius,
-        fill: alpha(ink, pressed ? 0.22 : hovered || cursor ? 0.08 : 0),
-        border: { width: 1, color: alpha(ink, hovered || cursor ? 0.25 : 0) },
-        transform: scale(pressed ? 0.97 : 1),
-        opacity: disabled ? 0.45 : 1,
-        cursor: disabled ? "default" : "pointer",
-        transition: { default: look.motion.control, transform: look.motion.press },
-      })}
-    >
-      {({ hovered }) => <PanelIcon icon={icon} size={iconSize} color={hovered || cursor ? ink : (color ?? ink)} />}
-    </Pressable>
+      color={hovered || cursor ? hotColor : (color ?? hotColor)}
+      onPress={live && !disabled ? onPress : undefined}
+      onHoverChange={(isHovered) => {
+        setHovered(isHovered);
+        if (live) onHover?.(isHovered);
+      }}
+    />
   );
 }
 
@@ -672,8 +621,13 @@ function folded(items: { height: number }[], tops: number[], content: number, ma
  */
 export function PanelList({ items, gap, maxHeight, cursor, keys = false, children }: PanelListProps) {
   const look = useLook();
+  const live = useContext(PanelLive);
   const scroller = useRef<ScrollViewHandle>(null);
   const offset = useRef(0);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+  }, []);
   const tops: number[] = [];
   let content = 0;
   for (const item of items) {
@@ -705,7 +659,8 @@ export function PanelList({ items, gap, maxHeight, cursor, keys = false, childre
       const edge = keys ? tops.find((at) => at >= least) : undefined;
       scroller.current?.scrollTo(edge !== undefined && edge <= from ? edge : least);
     }
-  }, [index, content, height]);
+  }, [index, content, height, gap, keys, scrolls, tops, items]);
+  const reveal = revealAfter(look, look.motion.resize, 0.35);
   return (
     <ScrollView
       ref={scroller}
@@ -716,11 +671,17 @@ export function PanelList({ items, gap, maxHeight, cursor, keys = false, childre
         edges.onScroll(at);
       }}
       shaders={edges.shaders}
+      transition={{ height: look.motion.resize }}
       contentStyle={{ flexDirection: "column", gap }}
     >
-      {/* An item that grows (a password asked for) or goes moves those below it along with the card's height. */}
+      {/* An item that grows or arrives fades smoothly behind the growing list frame. */}
       {Children.map(children, (child) => (
-        <Box flexDirection="column" flexShrink={0} transition={{ y: look.motion.resize }}>
+        <Box
+          flexDirection="column"
+          flexShrink={0}
+          initial={mounted.current && live ? { opacity: 0 } : undefined}
+          transition={{ y: look.motion.resize, opacity: reveal }}
+        >
           {child}
         </Box>
       ))}
@@ -772,30 +733,9 @@ interface IconButtonProps {
   off?: boolean;
 }
 
-/** A square control holding one icon: a 4% wash with a hairline, as Omarchy's buttons. */
+/** A square control holding one icon: delegates to shared IconButton. */
 export function IconButton({ icon, onPress, off = false }: IconButtonProps) {
-  const look = useLook();
-  const { color, size } = look;
-  return (
-    <Pressable
-      onPress={onPress}
-      focusable
-      style={({ hovered, pressed, focusVisible }) => ({
-        width: size.control,
-        height: size.control,
-        flexShrink: 0,
-        alignItems: "center",
-        justifyContent: "center",
-        radius: look.radius,
-        fill: pressed ? color.fillPressed : hovered || focusVisible ? color.fillHover : color.fill,
-        border: { width: 1, color: hovered || focusVisible ? color.lineHover : color.line },
-        transform: scale(pressed ? 0.97 : 1),
-        transition: { default: look.motion.control, transform: look.motion.press },
-      })}
-    >
-      <Icon icon={icon} tone={off ? "dim" : "text"} />
-    </Pressable>
-  );
+  return <SharedIconButton icon={icon} onPress={onPress} tone={off ? "dim" : "text"} focusable />;
 }
 
 interface LevelSliderProps {

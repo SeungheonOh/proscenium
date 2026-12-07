@@ -210,10 +210,13 @@ export function resize(tree: DwindleNode | null, window: number, dx: number, dy:
   const apply = (outer: Found | null, inner: Found | null, delta: number, axis: "x" | "y") => {
     if (!outer || delta === 0) return;
     const size = axis === "x" ? "width" : "height";
-    ratios.set(outer.node, clampRatio(outer.node.ratio + (delta * 2) / boxes.get(outer.node)![size]));
+    const outerSize = boxes.get(outer.node)![size];
+    if (outerSize <= 0) return;
+    ratios.set(outer.node, clampRatio(outer.node.ratio + (delta * 2) / outerSize));
     if (!inner) return;
     const original = boxes.get(inner.child)![size];
     const parent = along().get(inner.node)![size];
+    if (parent <= 0) return;
     const ratio = inner.node.a === inner.child ? ((original - delta) / parent) * 2 : 2 - ((original + delta) / parent) * 2;
     ratios.set(inner.node, clampRatio(ratio));
   };
@@ -312,6 +315,7 @@ export function dividerAt(tree: DwindleNode | null, window: number, edge: Edge, 
 /** TREE with NODE's line at POSITION, as far as DIVIDER (its bounds) lets it. */
 function placeLine(tree: DwindleNode, node: DwindleNode & { kind: "split" }, divider: Divider, position: number): DwindleNode {
   const [start, span] = divider.stacked ? [divider.box.y, divider.box.height] : [divider.box.x, divider.box.width];
+  if (span <= 0) return tree;
   const at = Math.min(Math.max(position, divider.min), divider.max);
   const ratio = clampRatio(((at - start) / span) * 2);
   return ratio === node.ratio ? tree : withRatios(tree, new Map([[node, ratio]]));
@@ -436,5 +440,12 @@ export function isTree(value: unknown): value is DwindleNode {
   if (!value || typeof value !== "object") return false;
   const node = value as Record<string, unknown>;
   if (node.kind === "leaf") return typeof node.window === "number" || typeof node.window === "string";
-  return node.kind === "split" && typeof node.ratio === "number" && isTree(node.a) && isTree(node.b);
+  return (
+    node.kind === "split" &&
+    typeof node.stacked === "boolean" &&
+    typeof node.ratio === "number" &&
+    Number.isFinite(node.ratio) &&
+    isTree(node.a) &&
+    isTree(node.b)
+  );
 }

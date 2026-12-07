@@ -39,10 +39,9 @@ import { config } from "./config.js";
 import { gridSpot } from "./Desk.js";
 import { useLocked } from "./Lock.js";
 import { useSession, useSurfaceIs } from "./session.js";
-import { alpha, useLook, type Look } from "./style.js";
-import { advance } from "./system/glyphs.js";
+import { alpha, measureMonospace, useLook, type Look } from "./style.js";
 import { openTerminal } from "./terminal.js";
-import { Button, Card, Label } from "./ui.js";
+import { Button, Card, cardBorderWidth, Label } from "./ui.js";
 
 /** Where every window last showed, in the world: a window sent elsewhere starts from there. */
 export const shownBoxes = new Map<number, Rectangle>();
@@ -157,10 +156,11 @@ function onScreen(box: Rectangle, camera: CameraInfo, size: { width: number; hei
 
 /** The strip's sizes: its buttons are as wide as their words, so it is placed by its middle before it is laid out. */
 function stripMeasures(look: Look, offer: Offer) {
-  const pad = look.size.popupPad;
-  const gap = look.space.md;
+  const pad = look.size.toolbarPad;
+  const gap = look.size.toolbarGap;
+  const border = cardBorderWidth("popup");
   // A little over the words' own width: a label a hair short of its words is cut.
-  const text = (words: string) => Math.ceil(words.length * advance * look.type.body) + look.px(6);
+  const text = (words: string) => measureMonospace(words, look.type.body) + look.px(6);
   const button = (words: string) => 2 * look.size.controlPadX + Math.round(look.px(14) * 1.25) + look.space.md + text(words);
   const widths = { copy: button("Copy"), claude: button("Send to Claude"), tiles: button("Tiles"), scroll: button("Scroll") };
   // One window alone is no group: the offer is for two and more.
@@ -168,8 +168,7 @@ function stripMeasures(look: Look, offer: Offer) {
   const grouping = group ? text(group) + gap + widths.tiles + gap + widths.scroll : 0;
   const picture = offer.region ? widths.copy + gap + widths.claude : 0;
   const rule = picture && grouping ? 2 * gap + 1 : 0;
-  // A popup's border is 2 wide.
-  return { pad, gap, widths, group, groupWidth: group ? text(group) : 0, width: picture + rule + grouping + 2 * (pad + 2), height: look.size.control + 2 * (pad + 2) };
+  return { pad, border, gap, widths, group, groupWidth: group ? text(group) : 0, width: picture + rule + grouping + 2 * (pad + border), height: look.size.control + 2 * (pad + border) };
 }
 
 /** The box being drawn on the canvas, the selection it leaves and the strip offered with it; and Super+drag out there. */
@@ -372,7 +371,15 @@ export function GroupSelection() {
       {output && <Frame output={output.name} box={band ?? shown?.region ?? null} settled={!band} hidden={taking} />}
       {/* The shutter: what was sent lights up for a moment. */}
       {flash && (
-        <Rect key={`flash:${flash.serial}`} {...flash.box} fill="#ffffff" opacity={0} initial={{ opacity: 0.6 }} transition={{ opacity: tween(0.16, "ease-out") }} interactive={false} />
+        <Rect
+          key={`flash:${flash.serial}`}
+          {...flash.box}
+          fill={look.color.bright}
+          opacity={0}
+          initial={look.reduced ? undefined : { opacity: 0.6 }}
+          transition={{ opacity: look.reduced ? instant : tween(0.16, "ease-out") }}
+          interactive={false}
+        />
       )}
       <Screen>
         {output && (
@@ -436,7 +443,7 @@ function Strip({ output, offer, hidden, onCopy, onClaude, onGroup }: StripProps)
   const camera = useCamera(output);
   const about = offer && (offer.region ?? union(offer.windows.map((id) => canvas.boxes.get(id)).filter((box) => box !== undefined)));
   if (!offer || !about || !camera) return null;
-  const { pad, gap, widths, group, groupWidth, width, height } = stripMeasures(look, offer);
+  const { pad, border, gap, widths, group, groupWidth, width, height } = stripMeasures(look, offer);
   // Nothing to offer: one window, moved out of the box that marked it.
   if (!offer.region && !group) return null;
   const seen = onScreen(about, camera, screen);
@@ -457,7 +464,7 @@ function Strip({ output, offer, hidden, onCopy, onClaude, onGroup }: StripProps)
       flexDirection="row"
       alignItems="center"
       gap={gap}
-      padding={pad}
+      padding={pad + border}
       opacity={hidden ? 0 : 1}
       initial={gone}
       exit={gone}

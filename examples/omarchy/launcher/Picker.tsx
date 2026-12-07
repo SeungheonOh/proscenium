@@ -5,10 +5,11 @@
  * the first keystroke its top edge stays where it is.
  */
 
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Box, Image, Preload, useFeature, type StageKeyEvent } from "proscenium";
 import { useSession } from "../session.js";
-import { useLook } from "../style.js";
+import { revealAfter, useLook } from "../style.js";
+import { cardInnerSize } from "../ui.js";
 import {
   cardChrome,
   EmptyState,
@@ -108,18 +109,28 @@ export function Picker<T>({
   const { frame, list, freeze } = useListFrame(width, cardChrome(look), (available) =>
     items.length === 0 ? emptyHeight(look) : foldHeight(layout, Math.min(available, capped), m),
   );
-  const inner = frame.width - 2 * m.pad;
+  const { width: inner } = cardInnerSize(look, "menu", frame.width, frame.height, m.pad);
 
   // Every image the unfiltered list draws, read from the moment the card opens:
   // whatever a search then brings up has its icon ready, and none pops in.
-  const held = useRef<Set<string> | null>(null);
-  if (imageOf && held.current === null) held.current = new Set(itemsFor("").flatMap((item) => imageOf(item) ?? []));
-  if (imageOf && held.current) {
-    for (const item of [...items.slice(0, 24), ...items.slice(-12)]) {
-      const source = imageOf(item);
-      if (source !== null) held.current.add(source);
-    }
-  }
+  const [held, setHeld] = useState<string[]>(() =>
+    imageOf ? [...new Set(itemsFor("").flatMap((item) => imageOf(item) ?? []))] : [],
+  );
+  useEffect(() => {
+    if (!imageOf) return;
+    setHeld((prev) => {
+      const seen = new Set(prev);
+      let added = false;
+      for (const item of [...items.slice(0, 24), ...items.slice(-12)]) {
+        const source = imageOf(item);
+        if (source !== null && !seen.has(source)) {
+          seen.add(source);
+          added = true;
+        }
+      }
+      return added ? [...seen] : prev;
+    });
+  }, [imageOf, items]);
 
   const choose = (next: number, among: readonly T[] = items) => {
     setSelected(next);
@@ -161,26 +172,40 @@ export function Picker<T>({
         trailing={trailing}
       />
       <Box height={m.headerGap} flexShrink={0} />
-      {items.length > 0 ? (
-        <PickList
-          items={items}
-          keyOf={keyOf}
-          renderRow={renderRow}
-          layout={layout}
-          selected={index}
-          onSelect={choose}
-          onActivate={(at) => {
-            const item = items[at];
-            if (item !== undefined) onActivate(item);
-          }}
-          width={inner}
-          height={list}
-          resetKey={query}
-        />
-      ) : (
-        <EmptyState text={empty(query)} width={inner} height={list} />
-      )}
-      {imageOf && held.current && <Held sources={[...held.current]} size={look.type.iconLarge} />}
+      <Box
+        width={inner}
+        height={list}
+        flexShrink={0}
+        clip
+        transition={{ width: look.motion.resize, height: look.motion.resize }}
+      >
+        {items.length > 0 ? (
+          <PickList
+            items={items}
+            keyOf={keyOf}
+            renderRow={renderRow}
+            layout={layout}
+            selected={index}
+            onSelect={choose}
+            onActivate={(at) => {
+              const item = items[at];
+              if (item !== undefined) onActivate(item);
+            }}
+            width={inner}
+            height={list}
+            resetKey={query}
+          />
+        ) : (
+          <EmptyState
+            text={empty(query)}
+            width={inner}
+            height={list}
+            initial={{ opacity: 0 }}
+            transition={{ opacity: revealAfter(look, look.motion.resize, 0.35) }}
+          />
+        )}
+      </Box>
+      {imageOf && held.length > 0 && <Held sources={held} size={look.type.iconLarge} />}
     </Overlay>
   );
 }

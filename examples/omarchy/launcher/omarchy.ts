@@ -37,6 +37,10 @@ function environment(): NodeJS.ProcessEnv {
   return { ...process.env, OMARCHY_PATH: omarchyPath, PATH: `${join(omarchyPath, "bin")}:${process.env.PATH ?? ""}` };
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 /** Runs the shell COMMAND (Omarchy's commands by name) in the background, as a menu entry does. */
 export function run(command: string): void {
   if (!omarchyPath) return;
@@ -51,15 +55,18 @@ export function run(command: string): void {
 export function runInTerminal(session: SessionValue, command: string, title: string): void {
   session.close();
   if (!omarchyPath) return;
-  const path = `export OMARCHY_PATH='${omarchyPath}' PATH='${join(omarchyPath, "bin")}':"$PATH"`;
+  const path = `export OMARCHY_PATH=${shellQuote(omarchyPath)} PATH=${shellQuote(join(omarchyPath, "bin"))}:"$PATH"`;
   openTerminal(session.theme, { run: `${path}; ${command}`, hold: true, floating: true, title });
 }
 
 /** Opens URL as a web app, as Omarchy's Learn entries do. */
 export function openWebApp(session: SessionValue, url: string): void {
   session.close();
-  if (hasCommand("omarchy-launch-webapp")) run(`omarchy-launch-webapp '${url}'`);
-  else launch(["xdg-open", url]);
+  if (omarchyPath && hasCommand("omarchy-launch-webapp")) {
+    launch(["env", `OMARCHY_PATH=${omarchyPath}`, `PATH=${join(omarchyPath, "bin")}:${process.env.PATH ?? ""}`, "omarchy-launch-webapp", url]);
+  } else {
+    launch(["xdg-open", url]);
+  }
 }
 
 /** Answers to conditions asked before, by their command. */

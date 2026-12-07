@@ -20,6 +20,7 @@ import {
   remember as rememberNotice,
   setQuiet as quietNotices,
   subscribeNotices,
+  useQuiet as useNoticeQuiet,
   type Notice,
   type NoticeInput,
   type PastNotice,
@@ -107,21 +108,17 @@ export interface SessionValue {
   setTheme: (id: string) => void;
   /** Shows a theme without choosing it, while a picker's choice moves; null goes back to the chosen one. */
   previewTheme: (id: string | null) => void;
-  surface: Surface | null;
   open: (surface: Surface) => void;
   /** Closes the open surface. */
   close: () => void;
   /** Opens SURFACE, or closes it if it is the one open. */
   toggle: (surface: Surface) => void;
-  notices: readonly Notice[];
   /**
    * Shows a notification for Omarchy's time (8 s; 5 s at urgency 0, until dismissed at 2). ALWAYS shows it
    * through do not disturb: what the user asked to be told.
    */
   notify: (notice: NoticeInput, always?: boolean) => void;
   dismiss: (id: number) => void;
-  /** The notifications there have been, the newest first: the shell's own and applications'. */
-  history: readonly PastNotice[];
   /** Puts NOTICE in the history without showing it: for what the shell has already shown its own way. */
   remember: (notice: NoticeInput) => void;
   /** Takes one notification out of the history. */
@@ -173,46 +170,24 @@ export function useSurfaceIs<T>(select: (surface: Surface | null) => T): T {
   return useSyncExternalStore(subscribeSurface, () => select(openSurface));
 }
 
-/** The session's values kept out of its context value, as the surface is: each with its store. */
-const tracked = {
-  surface: { subscribe: subscribeSurface, read: readSurface },
-  // A notification changes these; only the cards and the control center show them.
-  notices: { subscribe: subscribeNotices, read: currentNotices },
-  history: { subscribe: subscribeNotices, read: currentHistory },
-} as const;
-type Tracked = keyof typeof tracked;
+/** Active toast notifications currently shown on screen. */
+export function useNotices(): readonly Notice[] {
+  return useSyncExternalStore(subscribeNotices, currentNotices);
+}
 
-/**
- * The session. Its `surface`, `notices` and `history` are read through their stores: a component that reads one while
- * it is drawn is drawn again when it changes, one that does not (most of them, which only open and close) is not.
- * Read in a handler or an effect, they are the latest and draw nothing again.
- */
+/** Notification history, newest first. */
+export function useHistory(): readonly PastNotice[] {
+  return useSyncExternalStore(subscribeNotices, currentHistory);
+}
+
+/** Whether do-not-disturb mode is enabled. */
+export const useQuiet = useNoticeQuiet;
+
+/** The shell session context without render-time property tracking traps. */
 export function useSession(): SessionValue {
   const value = useContext(SessionContext);
   if (!value) throw new Error("useSession must be used inside <Session>.");
-  const reads = useRef(new Set<Tracked>());
-  // Between this hook and the component's commit it is being drawn; reads after that are a handler's or an effect's.
-  const drawing = useRef(true);
-  drawing.current = true;
-  useLayoutEffect(() => {
-    drawing.current = false;
-  });
-  useSyncExternalStore(subscribeSurface, () => (reads.current.has("surface") ? openSurface : null));
-  useSyncExternalStore(subscribeNotices, () => (reads.current.has("notices") ? currentNotices() : null));
-  useSyncExternalStore(subscribeNotices, () => (reads.current.has("history") ? currentHistory() : null));
-  return useMemo(() => {
-    const session = { ...value };
-    for (const key of Object.keys(tracked) as Tracked[]) {
-      Object.defineProperty(session, key, {
-        enumerable: true,
-        get: () => {
-          if (drawing.current) reads.current.add(key);
-          return tracked[key].read();
-        },
-      });
-    }
-    return session;
-  }, [value]);
+  return value;
 }
 
 /** The open surface now, without drawing anything again when it changes: for handlers and effects. */
@@ -263,7 +238,7 @@ export function Session({ children }: { children: ReactNode }) {
   // A phone or a folded tablet is driving: fingers need larger targets.
   const touch = remote.viewers > 0 && remote.posture !== "desktop";
   // config's values are read when the look is made, so a saved config.ts (a new module) remakes it.
-  const look = useMemo(() => makeLook(theme, touch), [theme, touch, config]);
+  const look = useMemo(() => makeLook(theme, touch, output?.scale ?? 1), [theme, touch, output?.scale, config]);
 
   const notify = useCallback((notice: NoticeInput, always = false) => void showNotice(notice, { always }), []);
 
@@ -277,15 +252,11 @@ export function Session({ children }: { children: ReactNode }) {
               setChosen(id);
             },
             previewTheme: setPreview,
-            surface: openSurface,
             open: setOpenSurface,
             close: () => setOpenSurface(null),
             toggle: (next) => setOpenSurface(sameSurface(openSurface, next) ? null : next),
-            // Read through their stores (useSession).
-            notices: [],
             notify,
             dismiss: dismissNotice,
-            history: [],
             remember: rememberNotice,
             forget: forgetNotice,
             clearHistory,

@@ -14,17 +14,17 @@
  * it again at once carries on from where it is instead of starting over.
  */
 
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useState } from "react";
-import { Box, Rect, scale, Screen, tween, useKeyboardGrab, type StageKeyEvent } from "proscenium";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Box, Rect, scale, Screen, useKeyboardGrab, type StageKeyEvent } from "proscenium";
 import { useSession, useSurfaceIs, type PopupId, type SessionValue } from "../session.js";
-import { panelShown, reportPanel } from "../system/panel.js";
-import { alpha, easeOut, useLook, type Look } from "../style.js";
-import { Card } from "../ui.js";
+import { forgetPanel, panelShown, reportPanel } from "../system/panel.js";
+import { alpha, revealAfter, useLook, type Look } from "../style.js";
+import { Card, cardBorderWidth, cardInnerSize } from "../ui.js";
 import { AudioPopup } from "./AudioPopup.js";
 import { BluetoothPopup } from "./BluetoothPopup.js";
 import { ClockPopup } from "./ClockPopup.js";
 import { NetworkPopup } from "./NetworkPopup.js";
-import { morphMotion, narrowScreen, panelAnchors, panelGap, panelPrebuild, panelSection, PanelLive, popupKey, sectionPanels } from "./parts.js";
+import { narrowScreen, panelAnchors, panelGap, panelPrebuild, panelSection, PanelLive, popupKey, sectionPanels } from "./parts.js";
 import { PowerPopup } from "./PowerPopup.js";
 import { RemotePopup, remoteWidth } from "./RemotePopup.js";
 
@@ -91,13 +91,15 @@ const SectionCard = memo(function SectionCard({ placed, live, built }: { placed:
   const look = useLook();
   const { close, output } = useSession();
   // The card is hidden once it has faded, and until it is first opened.
-  const [hidden, setHidden] = useState(true);
-  if (live && hidden) setHidden(false);
-  // Where the card is while it is up, for the notifications, which drop below it (system/panel.ts). Its box is its
-  // layout's, where it settles, whatever its pop or glide shows; it is withdrawn on the first frame of its going.
+  const [hidden, setHidden] = useState(!live);
+  const shown = live || !hidden;
+  useLayoutEffect(() => {
+    if (live && hidden) setHidden(false);
+  }, [live, hidden]);
+  // Where the card is while it is up, for the notifications, which drop below it (system/panel.ts).
   const key = useId();
   useLayoutEffect(() => panelShown(key, live), [live]);
-  useEffect(() => () => panelShown(key, false), []);
+  useEffect(() => () => forgetPanel(key), [key]);
   useEffect(() => {
     if (live || hidden) return;
     const timer = setTimeout(() => setHidden(true), lingerMilliseconds);
@@ -107,10 +109,13 @@ const SectionCard = memo(function SectionCard({ placed, live, built }: { placed:
   const [fading, setFading] = useState<PopupId | null>(null);
   const [lastFrom, setLastFrom] = useState<PopupId | null>(null);
   const from = placed?.from ?? null;
-  if (from !== lastFrom) {
-    setLastFrom(from);
-    setFading(from);
-  }
+  const fadingNow = from !== lastFrom ? from : fading;
+  useLayoutEffect(() => {
+    if (from !== lastFrom) {
+      setLastFrom(from);
+      setFading(from);
+    }
+  }, [from, lastFrom]);
   useEffect(() => {
     if (!fading) return;
     const timer = setTimeout(() => setFading(null), lingerMilliseconds);
@@ -118,24 +123,28 @@ const SectionCard = memo(function SectionCard({ placed, live, built }: { placed:
   }, [fading]);
 
   const gap = panelGap(look);
+  const border = cardBorderWidth("popup");
   const id = placed?.id ?? built[0]!;
   const width = Math.min(panelWidth(id, look), output.width - 2 * gap);
   const anchor = placed?.anchor ?? output.width / 2;
   const fullWidth = output.width < narrowScreen;
   const x = fullWidth ? gap : Math.round(Math.min(Math.max(anchor - width / 2, gap), output.width - width - gap));
-  // A snap is for the card's coming only: once it has come (a task later, so the two never go in one commit), what
-  // changes its size, a list arriving, glides.
+  // A snap is for the card's coming only: once it has come, resizing glides.
   const [landed, setLanded] = useState<Placed | null>(null);
   useEffect(() => {
-    if (!live) return setLanded(null);
+    if (!live) {
+      setLanded(null);
+      return;
+    }
     const timer = setTimeout(() => setLanded(placed), 0);
     return () => clearTimeout(timer);
   }, [live, placed]);
   const snap = placed?.snap === true && landed !== placed;
   const pop = live ? look.motion.popupIn : look.motion.popupOut;
-  const glide = snap ? look.motion.instant : morphMotion;
-  const arrive = look.reduced ? look.motion.instant : tween(0.14, easeOut, { delay: 0.07 });
-  const inner = (panel: PopupId) => Math.min(panelWidth(panel, look), output.width - 2 * gap) - 2 * look.size.popupPad - 4;
+  const glide = snap ? look.motion.instant : look.motion.morph;
+  const arrive = revealAfter(look, look.motion.morph, 0.42);
+  const inner = (panel: PopupId) =>
+    cardInnerSize(look, "popup", Math.min(panelWidth(panel, look), output.width - 2 * gap), 0, look.size.popupPad).width;
   return (
     <>
       {/* Everything under the bar: a press outside the panel closes it, and goes no further. */}
@@ -151,11 +160,12 @@ const SectionCard = memo(function SectionCard({ placed, live, built }: { placed:
       )}
       <Card
         variant="popup"
-        visible={!hidden}
+        visible={shown}
         x={x}
         y={look.barHeight + gap}
         width={width}
         maxHeight={output.height - look.barHeight - 2 * gap}
+        padding={look.size.popupPad + border}
         clip
         // It grows from its item's x on its top edge, as Omarchy's.
         originX={Math.min(Math.max((anchor - x) / width, 0), 1)}
@@ -178,7 +188,7 @@ const SectionCard = memo(function SectionCard({ placed, live, built }: { placed:
         {built.map((panel) => {
           const Panel = panels[panel];
           const current = panel === id && placed !== null;
-          const outgoing = panel === fading && !current;
+          const outgoing = panel === fadingNow && !current;
           return (
             <PanelLive.Provider key={panel} value={live && current}>
               <Box
@@ -186,13 +196,11 @@ const SectionCard = memo(function SectionCard({ placed, live, built }: { placed:
                 flexShrink={0}
                 // The panel shown sizes the card; the others lie over it, hidden, out of its layout.
                 position={current ? "relative" : "absolute"}
-                x={current ? undefined : look.size.popupPad}
-                y={current ? undefined : look.size.popupPad}
+                x={current ? undefined : look.size.popupPad + border}
+                y={current ? undefined : look.size.popupPad + border}
                 width={current ? undefined : inner(panel)}
                 visible={current || outgoing}
                 opacity={current ? 1 : 0}
-                // In a switch, the old panel's text is gone (contentOut, 80 ms) before the new one's starts to show, so
-                // the two are never read at once; the new one is in well before the card lands.
                 transition={{ opacity: snap ? look.motion.instant : current ? arrive : look.motion.contentOut }}
               >
                 <Panel />
@@ -215,33 +223,58 @@ export function Popups() {
   const [built, setBuilt] = useState<PopupId[]>([]);
   // Whether each section's card is on screen, for whether a panel taking it over glides or snaps.
   const [onScreen, setOnScreen] = useState<Record<Section, boolean>>({ right: false, center: false });
+  const sectionTimers = useRef<Partial<Record<Section, ReturnType<typeof setTimeout>>>>({});
 
-  if (open) {
-    const section = panelSection(open.id);
-    const was = placed[section];
-    if (!was || was.id !== open.id || was.anchor !== open.anchor) {
-      const takeOver = was !== null && was.id !== open.id && onScreen[section];
-      setPlaced({ ...placed, [section]: { id: open.id, anchor: open.anchor, from: takeOver ? was.id : null, snap: !onScreen[section] } });
-    }
-    if (!built.includes(open.id)) setBuilt([...built, open.id]);
-  }
   const liveSection = open ? panelSection(open.id) : null;
+  const openSection = liveSection;
+  const openPlaced = useMemo(() => {
+    if (!open || !openSection) return placed;
+    const was = placed[openSection];
+    if (was && was.id === open.id && was.anchor === open.anchor) return placed;
+    const takeOver = was !== null && was.id !== open.id && onScreen[openSection];
+    return {
+      ...placed,
+      [openSection]: { id: open.id, anchor: open.anchor, from: takeOver ? was.id : null, snap: !onScreen[openSection] },
+    };
+  }, [open, openSection, placed, onScreen]);
+  const currentBuilt = useMemo(
+    () => (open && !built.includes(open.id) ? [...built, open.id] : built),
+    [open, built],
+  );
+
+  useLayoutEffect(() => {
+    if (openPlaced !== placed) setPlaced(openPlaced);
+    if (currentBuilt !== built) setBuilt(currentBuilt);
+  }, [openPlaced, placed, currentBuilt, built]);
+
   // A card counts as on screen while open and through its fade, so a panel opened then takes it over gliding.
   useEffect(() => {
     for (const section of sections) {
       const live = section === liveSection;
-      if (live && !onScreen[section]) setOnScreen((now) => ({ ...now, [section]: true }));
-      if (!live && onScreen[section]) {
-        const timer = setTimeout(() => setOnScreen((now) => ({ ...now, [section]: false })), lingerMilliseconds);
-        return () => clearTimeout(timer);
+      if (live) {
+        if (sectionTimers.current[section]) {
+          clearTimeout(sectionTimers.current[section]);
+          delete sectionTimers.current[section];
+        }
+        if (!onScreen[section]) setOnScreen((now) => ({ ...now, [section]: true }));
+      } else if (onScreen[section] && !sectionTimers.current[section]) {
+        sectionTimers.current[section] = setTimeout(() => {
+          delete sectionTimers.current[section];
+          setOnScreen((now) => ({ ...now, [section]: false }));
+        }, lingerMilliseconds);
       }
     }
   }, [liveSection, onScreen]);
 
+  useEffect(
+    () => () => {
+      for (const timer of Object.values(sectionTimers.current)) clearTimeout(timer);
+    },
+    [],
+  );
+
   // The rest are built hidden: one at a time once startup is over, or all at once when the pointer comes to the bar.
   useEffect(() => {
-    // The same array when they are all built already: a new one would draw every panel again each time the pointer
-    // comes to the bar.
     const add = (ids: PopupId[]) =>
       setBuilt((now) => {
         const fresh = ids.filter((id) => !now.includes(id));
@@ -258,8 +291,8 @@ export function Popups() {
 
   // Each section's panels, the same array while nothing is added, so a section's card is not drawn again for nothing.
   const builtBySection = useMemo(
-    () => Object.fromEntries(sections.map((section) => [section, built.filter((id) => panelSection(id) === section)])) as Record<Section, PopupId[]>,
-    [built],
+    () => Object.fromEntries(sections.map((section) => [section, currentBuilt.filter((id) => panelSection(id) === section)])) as Record<Section, PopupId[]>,
+    [currentBuilt],
   );
 
   useKeyboardGrab(
@@ -286,7 +319,7 @@ export function Popups() {
       {sections.map((section) => {
         const own = builtBySection[section];
         if (own.length === 0) return null;
-        return <SectionCard key={section} placed={placed[section]} live={section === liveSection} built={own} />;
+        return <SectionCard key={section} placed={openPlaced[section]} live={section === liveSection} built={own} />;
       })}
     </Screen>
   );

@@ -19,7 +19,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, hasFeature, launch, Rect, sendKeys, Shortcut, Text, useClipboard, useFeature, useFocusedWindow, usePersistentState, type StageKeyEvent } from "proscenium";
 import { useMeta } from "../meta/MetaProvider.js";
-import { Pressable, ScrollView } from "proscenium/ui";
+import { ScrollView } from "proscenium/ui";
 import { useConfirm } from "./Confirm.js";
 import {
   EmptyState,
@@ -38,7 +38,7 @@ import { useLocked } from "./Lock.js";
 import { resolveRules } from "./rules.js";
 import { useSession, useSurfaceIs } from "./session.js";
 import { useLook } from "./style.js";
-import { rowFill, rowInk } from "./ui.js";
+import { Button, cardInnerSize, IconButton, rowInk, useEdgeFade } from "./ui.js";
 
 /** How many entries the history keeps. */
 const kept = 100;
@@ -182,8 +182,9 @@ function ClipboardCard() {
   const index = shown.length === 0 ? -1 : Math.min(selected, shown.length - 1);
   const current = index >= 0 ? shown[index]! : null;
 
-  const inner = frame.width - 2 * m.pad;
-  const body = frame.height - 2 * m.pad - m.header - m.headerGap;
+  const innerBox = cardInnerSize(look, "menu", frame.width, frame.height, m.pad);
+  const inner = innerBox.width;
+  const body = innerBox.height - m.header - m.headerGap;
   const half = Math.floor(inner / 2);
   const listWidth = half - m.pad;
   const rows = useMemo(() => layoutRows(shown.map(() => m.row), -1, { ...m, gap: look.px(4) }), [shown, m.row]);
@@ -253,7 +254,11 @@ function ClipboardCard() {
         onKey={key}
         onClose={session.close}
         onTab={(by) => !confirm.tab() && shown.length > 0 && setSelected(movedBy({ kind: "move", by }, Math.max(0, index), shown.length)!)}
-        trailing={clips.length > 0 && <HeaderButton glyph="󰆴" onPress={askClear} danger />}
+        trailing={
+          clips.length > 0 && (
+            <IconButton icon="trash" size="sm" iconSizePx={16} variant="ghost" danger onPress={askClear} />
+          )
+        }
       />
       <Box height={m.headerGap} flexShrink={0} />
       {shown.length === 0 ? (
@@ -322,7 +327,10 @@ interface PreviewProps {
 function Preview({ text, width, height, onCopy, onOpen }: PreviewProps) {
   const look = useLook();
   const m = metrics(look);
-  const actions = look.px(26);
+  const actions = look.size.control;
+  const scrollHeight = Math.max(0, height - actions - m.headerGap);
+  const [textHeight, setTextHeight] = useState(0);
+  const fade = useEdgeFade(textHeight, scrollHeight);
   return (
     <Box width={width} height={height} flexShrink={0}>
       <Rect
@@ -334,72 +342,33 @@ function Preview({ text, width, height, onCopy, onOpen }: PreviewProps) {
         fill={look.color.hairline}
         transition={{ fill: look.motion.theme }}
       />
-      <ScrollView key={text} position="absolute" x={m.pad} y={0} width={width - m.pad} height={height - actions - m.headerGap} bounces={look.touch}>
-        <Text font={look.font} size={look.type.title} color={look.color.text} width={width - m.pad - look.px(8)} lineHeight={Math.round(look.type.title * 1.4) / look.type.title}>
+      <ScrollView
+        key={text}
+        position="absolute"
+        x={m.pad}
+        y={0}
+        width={width - m.pad}
+        height={scrollHeight}
+        bounces={look.touch}
+        onScroll={fade.onScroll}
+        shaders={fade.shaders}
+      >
+        <Text
+          font={look.font}
+          size={look.type.title}
+          color={look.color.text}
+          width={width - m.pad - look.px(8)}
+          lineHeight={Math.round(look.type.title * 1.4) / look.type.title}
+          onLayout={(box) => box.height !== textHeight && setTextHeight(box.height)}
+          transition={{ color: look.motion.theme }}
+        >
           {text}
         </Text>
       </ScrollView>
       <Box position="absolute" x={0} y={height - actions} width={width} height={actions} flexDirection="row" justifyContent="flex-end" gap={look.space.sm}>
-        <Action glyph="󰆏" label="Copy" onPress={onCopy} />
-        {onOpen && <Action glyph="󰏌" label="Open" onPress={onOpen} />}
+        <Button icon="copy" label="Copy" onPress={onCopy} />
+        {onOpen && <Button icon="link" label="Open" onPress={onOpen} />}
       </Box>
     </Box>
-  );
-}
-
-/** A small action under the preview: a glyph and a word at 11 pixels. */
-function Action({ glyph, label, onPress }: { glyph: string; label: string; onPress: () => void }) {
-  const look = useLook();
-  const { color } = look;
-  return (
-    <Pressable
-      onPress={onPress}
-      style={({ hovered, pressed }) => ({
-        height: look.px(26),
-        flexDirection: "row",
-        alignItems: "center",
-        gap: look.space.md,
-        paddingX: look.size.controlPadX,
-        radius: look.radius,
-        fill: rowFill(look, { hovered, pressed }),
-        cursor: "pointer",
-        transition: { default: look.motion.quick },
-      })}
-    >
-      {({ hovered }) => (
-        <>
-          <Text font={look.font} size={look.type.small} color={hovered ? color.current : color.dim}>
-            {glyph}
-          </Text>
-          <Text font={look.font} size={look.type.small} color={hovered ? color.current : color.dim}>
-            {label}
-          </Text>
-        </>
-      )}
-    </Pressable>
-  );
-}
-
-/** A glyph button at the search line's end, as Omarchy's PanelActionButton: 0.55, red under the pointer when it destroys. */
-export function HeaderButton({ glyph, onPress, danger = false }: { glyph: string; onPress: () => void; danger?: boolean }) {
-  const look = useLook();
-  const m = metrics(look);
-  const { color } = look;
-  return (
-    <Pressable
-      onPress={onPress}
-      style={{ width: m.header, height: m.header, alignItems: "center", justifyContent: "center", flexShrink: 0, cursor: "pointer" }}
-    >
-      {({ hovered }) => (
-        <Text
-          font={look.font}
-          size={look.type.heading}
-          color={hovered ? (danger ? color.urgent : color.current) : color.dim}
-          transition={{ color: look.motion.quick }}
-        >
-          {glyph}
-        </Text>
-      )}
-    </Pressable>
   );
 }

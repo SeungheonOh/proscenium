@@ -87,10 +87,11 @@ function PointerFollows() {
     if (!warp) return;
     const target = focused;
     // After the commit that moved the windows went out, so the compositor knows where the window is headed.
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       restPointer();
       warpPointer(target);
     }, 0);
+    return () => clearTimeout(timer);
   }, [focused, activeRoom, boxKey, warps, locked, canvas.on]);
 
   return null;

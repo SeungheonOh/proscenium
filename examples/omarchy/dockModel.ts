@@ -56,17 +56,25 @@ export function dockSlotOf(window: number): ScreenBox | null {
   return dockSlots(window);
 }
 
-/** Until when (performance.now()) a tucked dock comes out of its own accord: a window is going into it or coming out. */
-let peekUntil = 0;
+/** Whether a tucked dock is temporarily peeking out, and when that peek ends. */
+let peekState = { active: false, until: 0 };
+let peekTimer: ReturnType<typeof setTimeout> | null = null;
 const peekListeners = new Set<() => void>();
 
 /** Brings a tucked dock out for MS milliseconds, from now: it then tucks again of itself. */
 export function peekDock(ms: number): void {
-  peekUntil = Math.max(peekUntil, performance.now() + ms);
+  const until = Math.max(peekState.until, performance.now() + ms);
+  peekState = { active: true, until };
+  if (peekTimer) clearTimeout(peekTimer);
+  peekTimer = setTimeout(() => {
+    peekTimer = null;
+    if (performance.now() >= peekState.until) {
+      peekState = { active: false, until: 0 };
+      for (const listener of peekListeners) listener();
+    }
+  }, Math.max(0, until - performance.now()) + 1);
+  peekTimer.unref?.();
   for (const listener of peekListeners) listener();
-  setTimeout(() => {
-    for (const listener of peekListeners) listener();
-  }, ms + 1);
 }
 
 /** Whether the dock is out of its own accord just now (peekDock). */
@@ -76,7 +84,7 @@ export function useDockPeek(): boolean {
       peekListeners.add(listener);
       return () => peekListeners.delete(listener);
     },
-    () => performance.now() < peekUntil,
+    () => peekState.active,
   );
 }
 

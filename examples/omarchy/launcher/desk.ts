@@ -7,7 +7,7 @@
 import { useMeta } from "../../meta/MetaProvider.js";
 import { useWorkspaces } from "../Desk.js";
 import { useSetLayout, type Layout } from "../layouts.js";
-import { useSession } from "../session.js";
+import { currentSurface, useSession } from "../session.js";
 
 export interface DeskActions {
   /** How the workspace with the keyboard arranges its windows; null with none. */
@@ -33,7 +33,7 @@ export function useDeskActions(): DeskActions {
     cycleLayout: workspaces.cycleLayout,
     togglePaper() {
       // The paper lies on the canvas: from a workspace, go out to it first.
-      if (session.surface?.kind !== "paper" && !workspaces.canvas) workspaces.toggleCanvas();
+      if (currentSurface()?.kind !== "paper" && !workspaces.canvas) workspaces.toggleCanvas();
       session.toggle({ kind: "paper" });
     },
   };

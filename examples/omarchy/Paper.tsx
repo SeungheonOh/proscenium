@@ -22,18 +22,17 @@ import {
   type ReactNode,
   useSyncExternalStore,
 } from "react";
-import { Box, Group, instant, Rect, Screen, translate, usePersistentState, useRemote, type Rectangle } from "proscenium";
+import { Box, Group, instant, Rect, scale, Screen, translate, usePersistentState, useRemote, type Rectangle } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { PaperLayer, PaperProvider, usePaper } from "../canvas/paper/Paper.js";
 import type { PaperDocument } from "../canvas/paper/document.js";
 import type { SceneElement, Tool } from "../canvas/paper/wire.js";
 import { useWorkspaces } from "./Desk.js";
 import { useSelectionShot } from "./Grouping.js";
-import { useSession, useSurfaceIs } from "./session.js";
-import { alpha, useLook, type Look } from "./style.js";
+import { currentSurface, useSession, useSurfaceIs } from "./session.js";
+import { measureMonospace, useLook, type Look } from "./style.js";
 import { themeById, type Palette } from "./themes.js";
-import { advance } from "./system/glyphs.js";
-import { Button, Card, type GlyphName } from "./ui.js";
+import { Button, Card, cardBorderWidth, innerRadius, type GlyphName } from "./ui.js";
 
 /** The theme's colors a drawing is inked in, by role. */
 const inks = ["text", "red", "yellow", "green", "blue", "magenta"] as const;
@@ -202,7 +201,7 @@ function LeaveWithCanvas() {
   const session = useSession();
   const was = useRef(canvas);
   useEffect(() => {
-    if (was.current && !canvas && session.surface?.kind === "paper") session.close();
+    if (was.current && !canvas && currentSurface()?.kind === "paper") session.close();
     was.current = canvas;
   }, [canvas]);
   return null;
@@ -236,13 +235,12 @@ export function PaperGround({ children }: { children: ReactNode }) {
 /** Sizes of the toolbar's parts. */
 function measures(look: Look) {
   const control = look.size.control;
-  const gap = look.space.sm;
+  const gap = look.size.toolbarGap;
   const rule = look.space.md;
-  const pad = look.space.md;
-  const border = 2;
-  const doneWidth = Math.ceil(
-    2 * look.size.controlPadX + Math.round(look.px(14) * 1.25) + look.space.md + 4 * advance * look.type.body,
-  );
+  const pad = look.size.toolbarPad;
+  const border = cardBorderWidth("menu");
+  const doneWidth =
+    2 * look.size.controlPadX + Math.round(look.px(14) * 1.25) + look.space.md + measureMonospace("Done", look.type.body);
   return { control, gap, rule, pad, border, doneWidth };
 }
 
@@ -331,7 +329,7 @@ function Toolbar() {
   const [strokes, setStrokes] = useState(0);
   useEffect(() => setStrokes((count) => count + 1), [elements]);
   const chosenWeight = (weights as readonly number[]).includes(weight) ? weight : weights[0];
-  const { control, gap, rule, pad } = measures(look);
+  const { control, gap, rule, pad, border } = measures(look);
 
   const { rows, height, edge, dock } = toolbarLayout(look, output.width, remote.keyboardHeight);
   const away = { opacity: 0, transform: translate(0, look.px(8)) };
@@ -382,7 +380,7 @@ function Toolbar() {
       exit={away}
       transition={{ default: look.motion.popup, opacity: shot ? instant : look.motion.popup }}
     >
-      <Card padding={pad} gap={gap}>
+      <Card padding={pad + border} gap={gap}>
         {rows.map((row) => (
           <Box key={`${row.join()}:${strokes}`} flexDirection="row" alignItems="center" gap={gap}>
             {row.map((group, index) => (
@@ -412,11 +410,23 @@ function Swatch({ selected, onPress, children }: { selected: boolean; onPress: (
         height: look.size.control,
         alignItems: "center",
         justifyContent: "center",
-        radius: look.radius,
-        fill: pressed ? color.fillPressed : selected ? color.fillSelected : hovered ? color.fillHover : color.fill,
-        border: { width: 1, color: selected ? color.line : hovered ? color.lineHover : alpha(color.text, 0.25) },
+        radius: innerRadius(look),
+        fill: pressed
+          ? color.fillPressed
+          : selected && hovered
+            ? color.fillActiveHover
+            : selected
+              ? color.fillSelected
+              : hovered
+                ? color.fillHover
+                : color.fill,
+        border: {
+          width: 1,
+          color: hovered ? color.lineHover : selected ? color.fillSelected : color.line,
+        },
+        transform: scale(pressed ? 0.97 : 1),
         cursor: "pointer",
-        transition: { default: look.motion.quick },
+        transition: { default: look.motion.control, transform: look.motion.press },
       })}
     >
       {children}

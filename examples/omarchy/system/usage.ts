@@ -107,7 +107,9 @@ const usage = new Source<Usage | null>(null, (source) => {
   };
 });
 
-/** Processor and memory use, measured while something reads it; null until the first reading. */
-export function useUsage(): Usage | null {
-  return useSyncExternalStore(usage.subscribe, usage.read);
+const noop = () => () => {};
+
+/** Processor and memory use, measured while active and subscribed; null until the first reading. */
+export function useUsage(active = true): Usage | null {
+  return useSyncExternalStore(active ? usage.subscribe : noop, active ? usage.read : () => null);
 }

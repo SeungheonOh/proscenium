@@ -12,9 +12,11 @@
 import { useContext, useEffect, useState } from "react";
 import { Box, launch, useClipboard } from "proscenium";
 import { TextField } from "proscenium/ui";
+import { Expand } from "../Reveal.js";
 import { useEscape } from "../launcher/Overlay.js";
 import { useSession } from "../session.js";
 import { useLook } from "../style.js";
+import { useRotatingPhrase } from "../system/store.js";
 import {
   connectWifi,
   disconnectWifi,
@@ -28,7 +30,7 @@ import {
   type Traffic,
   type WifiList,
 } from "../system/network.js";
-import { Label, type GlyphName } from "../ui.js";
+import { Icon, innerRadius, type GlyphName } from "../ui.js";
 import {
   ActionButton,
   faint,
@@ -116,10 +118,6 @@ function Password({ wrong: refused, onJoin, onCancel }: { wrong: boolean; onJoin
       paddingX={look.space.xl}
       paddingTop={look.space.sm}
       paddingBottom={look.size.rowGap}
-      initial={{ opacity: 0 }}
-      // Put away (Escape, ✕, a join), it leaves as a popup does rather than in one frame.
-      exit={{ opacity: 0, transition: look.motion.popupOut }}
-      transition={{ opacity: look.motion.popupIn }}
     >
       <Box flexGrow={1} flexShrink={1} flexBasis={0} marginRight={look.space.md}>
         <TextField
@@ -135,8 +133,8 @@ function Password({ wrong: refused, onJoin, onCancel }: { wrong: boolean; onJoin
           style={({ focused }) => ({
             height: look.size.control,
             paddingX: look.size.controlGap,
-            paddingY: (look.size.control - Math.round(look.type.body * 1.5)) / 2,
-            radius: look.radius,
+            paddingY: Math.floor((look.size.control - Math.round(look.type.body * 1.5)) / 2),
+            radius: innerRadius(look),
             fill: color.fill,
             border: { width: 1, color: wrong ? color.urgent : focused ? color.lineHover : color.line },
           })}
@@ -213,15 +211,15 @@ function NetworkRow({ point, list, portal, cursor, asking, onPress, onForget, on
                   onPress={onForget}
                 />
               ) : (
-                <Label role="subtitle" color={faint(look, 1.4)}>
-                  {"\u{f033e}"}
-                </Label>
+                <Icon icon="lock" size={12} color={faint(look, 1.4)} />
               )}
             </Box>
           )
         }
       />
-      {asking && <Password wrong={list.failed?.ssid === point.ssid && list.failed.reason === "Wrong password"} onJoin={onJoin} onCancel={onCancel} />}
+      <Expand open={asking} axis="y" size={promptHeight(look)} motion={look.motion.resize}>
+        <Password wrong={list.failed?.ssid === point.ssid && list.failed.reason === "Wrong password"} onJoin={onJoin} onCancel={onCancel} />
+      </Expand>
     </Box>
   );
 }
@@ -281,14 +279,9 @@ export function NetworkPopup() {
   const restricted = link !== null && (portal || network.connectivity === "limited");
   // Kept, hidden, after it closes: it pings and scans only while open.
   const traffic = useTraffic(live ? (link?.device ?? null) : null);
-  const [phrase, setPhrase] = useState(0);
+  const activePhrase = useRotatingPhrase(phrases, Boolean(link) && live, phraseSeconds * 1000);
   // The network whose password is being asked for, by name.
   const [asking, setAsking] = useState<string | null>(null);
-  useEffect(() => {
-    if (!link || !live) return;
-    const timer = setInterval(() => setPhrase((index) => index + 1), phraseSeconds * 1000);
-    return () => clearInterval(timer);
-  }, [Boolean(link), live]);
   // A password half typed is put away when the panel closes.
   useEffect(() => {
     if (!live) setAsking(null);
@@ -353,7 +346,7 @@ export function NetworkPopup() {
             ? ""
             : "Limited internet access"
           : link
-            ? phrases[phrase % phrases.length]!
+            ? activePhrase
             : "Not connected";
   const icon: PanelGlyph = link
     ? link.kind === "ethernet"
@@ -416,7 +409,7 @@ export function NetworkPopup() {
         title={title}
         status={status}
         statusTone={restricted ? color.red : undefined}
-        statusKey={link && !restricted ? phrase : status}
+        statusKey={link && !restricted ? activePhrase : status}
         trailing={
           adapter ? (
             <PanelSwitch value={adapter.enabled} onChange={(on) => void wifi(on)} cursor={cursor.keyboard && cursor.at === "header"} onHover={() => cursor.set("header")} />

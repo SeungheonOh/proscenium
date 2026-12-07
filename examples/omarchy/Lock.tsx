@@ -34,7 +34,7 @@
  * is the shell's lock, as strong as the shell.
  */
 
-import { Component, memo, useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { accessSync, constants, existsSync, statSync } from "node:fs";
@@ -64,7 +64,7 @@ import { useSession, useSurfaceIs } from "./session.js";
 import { lockArrive, lockGlyphs, lockLeave, lockSeconds, lockVeil, unlockSeconds } from "./shaders.js";
 import { alpha, useLook } from "./style.js";
 import pamHelper from "./system/pamcheck.py?url";
-import { Label } from "./ui.js";
+import { cardBorderWidth, Label } from "./ui.js";
 
 /** PAM's helper that checks a password of the account that runs it. */
 const helper = "/usr/sbin/unix_chkpwd";
@@ -462,8 +462,7 @@ interface FaceProps extends VeilProps {
   refusals: number;
 }
 
-/** Omarchy's field, in its own fixed pixels: its size, its edge, and how far its text keeps from the edge. */
-const field = { width: 381, height: 67, edge: 3, inset: 18 } as const;
+const fieldBase = { width: 381, height: 67, inset: 18 } as const;
 
 /**
  * A head shaking no, as Omarchy's field does: to −14 in 45 ms easing out, then
@@ -512,8 +511,11 @@ const dot = { size: 12, pitch: 24 } as const;
 function Face({ output, leaving, arrives, count, checking, refused, refusals }: FaceProps) {
   const look = useLook();
   const { color, motion } = look;
-  const width = Math.min(field.width, output.width - 2 * look.px(20));
-  const inner = width - 2 * (field.edge + field.inset);
+  const borderEdge = cardBorderWidth("menu");
+  const fieldHeight = look.px(fieldBase.height);
+  const fieldInset = look.px(fieldBase.inset);
+  const width = Math.min(look.px(fieldBase.width), output.width - 2 * look.px(20));
+  const inner = width - 2 * (borderEdge + fieldInset);
   // A long password's dots shrink to stay in the field, as Omarchy's do.
   const fits = Math.min(1, inner / Math.max(1, count * dot.pitch));
   // Whole pixels, so every dot lands on the grid and none is drawn soft.
@@ -523,7 +525,17 @@ function Face({ output, leaving, arrives, count, checking, refused, refusals }: 
   const words = checking ? "Checking…" : refused ? `Authentication failed (${refusals})` : "Enter Password";
   const tone = checking ? color.text : refused ? color.red : color.dim;
   const left = Math.round((output.width - width) / 2);
-  const top = Math.round((output.height - field.height) / 2);
+  const top = Math.round((output.height - fieldHeight) / 2);
+  const glyphUniforms = useMemo(() => ({ gone: leaving ? 1 : 0 }), [leaving]);
+  const shakeAnimate = useMemo(
+    () => (!look.reduced && refusals > 0 ? { ...shake, composite: "add" as const, key: refusals } : undefined),
+    [look.reduced, refusals],
+  );
+  const dotStyle = useMemo(
+    () => ({ default: motion.quick, fill: motion.theme }),
+    [motion.quick, motion.theme],
+  );
+  const dotInitial = useMemo(() => (look.reduced ? undefined : { opacity: 0 }), [look.reduced]);
   return (
     <Box
       x={0}
@@ -531,15 +543,19 @@ function Face({ output, leaving, arrives, count, checking, refused, refusals }: 
       width={output.width}
       height={output.height}
       interactive={false}
-      shaders={[
-        {
-          id: "glyphs",
-          shader: lockGlyphs,
-          uniforms: { gone: leaving ? 1 : 0 },
-          transition: leaving ? lockLeave : lockArrive,
-        },
-      ]}
-      initial={arrives ? { shaders: { glyphs: { gone: 1 } } } : undefined}
+      shaders={
+        look.reduced
+          ? undefined
+          : [
+              {
+                id: "glyphs",
+                shader: lockGlyphs,
+                uniforms: glyphUniforms,
+                transition: leaving ? lockLeave : lockArrive,
+              },
+            ]
+      }
+      initial={arrives && !look.reduced ? { shaders: { glyphs: { gone: 1 } } } : undefined}
     >
       <Box position="absolute" x={0} y={0} width={output.width} height={top - look.px(34)} flexDirection="column" alignItems="center" justifyContent="flex-end" interactive={false}>
         <Clock />
@@ -549,17 +565,17 @@ function Face({ output, leaving, arrives, count, checking, refused, refusals }: 
         x={left}
         y={top}
         width={width}
-        height={field.height}
-        paddingX={field.edge + field.inset}
+        height={fieldHeight}
+        paddingX={borderEdge + fieldInset}
         flexDirection="row"
         alignItems="center"
         justifyContent="center"
         radius={look.radius}
         fill={alpha(color.background, 0.8)}
-        border={{ width: field.edge, color: refused ? color.red : color.activeBorder }}
+        border={{ width: borderEdge, color: refused ? color.red : color.activeBorder }}
         clip
         interactive={false}
-        animate={refusals > 0 ? { ...shake, composite: "add", key: refusals } : undefined}
+        animate={shakeAnimate}
         transition={{ default: motion.quick, fill: motion.theme, border: refused ? motion.quick : motion.theme }}
       >
         {count === 0 ? (
@@ -567,12 +583,13 @@ function Face({ output, leaving, arrives, count, checking, refused, refusals }: 
             key={words}
             font={look.font}
             size={text}
+            weight={400}
             italic={refused && !checking}
             color={tone}
             maxLines={1}
             width={inner}
             align="center"
-            initial={{ opacity: 0 }}
+            initial={dotInitial}
             transition={{ default: motion.quick, color: motion.theme }}
           >
             {words}
@@ -589,8 +606,8 @@ function Face({ output, leaving, arrives, count, checking, refused, refusals }: 
                 fill={color.text}
                 flexShrink={0}
                 interactive={false}
-                initial={{ opacity: 0 }}
-                transition={{ default: motion.quick, fill: motion.theme }}
+                initial={dotInitial}
+                transition={dotStyle}
               />
             ))}
             <Rect key="caret" width={2} height={look.px(24)} marginLeft={look.px(4)} fill={color.text} flexShrink={0} interactive={false} transition={{ fill: motion.theme }} />

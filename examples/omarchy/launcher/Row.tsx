@@ -10,7 +10,7 @@
 import { Box, Image, Text, translate } from "proscenium";
 import { useLook } from "../style.js";
 import { inkShift } from "../system/glyphs.js";
-import { metrics, overlayMotion, useInkMotion } from "./Overlay.js";
+import { metrics, useInkMotion } from "./Overlay.js";
 
 export interface RowProps {
   /** A glyph of the shell's font, or of Omarchy's mark font with ICON_FONT. */
@@ -36,7 +36,7 @@ export interface RowProps {
 export function SlotGlyph({ glyph, font, size, slot, color }: { glyph: string; font?: string; size: number; slot: number; color: string }) {
   const look = useLook();
   const ink = useInkMotion();
-  const shift = font ? 0 : Math.round(inkShift(glyph) * size);
+  const shift = font ? 0 : Math.round(inkShift(glyph) * size * look.scale) / look.scale;
   return (
     <Text
       font={font ?? look.font}
@@ -77,7 +77,7 @@ export function ListRow({ icon, iconFont, image, label, detail, selected, submen
                   fit="contain"
                   // Its slot is held while it loads; it fades in rather than popping.
                   initial={{ opacity: 0 }}
-                  transition={{ opacity: overlayMotion.enter }}
+                  transition={{ opacity: look.motion.popupIn }}
                 />
               )}
             </Box>

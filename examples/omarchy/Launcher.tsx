@@ -6,7 +6,7 @@
  * (Super+Ctrl+Shift+Space). The clipboard's history is Clipboard.tsx.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { Box, Preload, Rect, Text, useClipboard, usePersistentState } from "proscenium";
 import { iconFile, launchApplication, useApplications, type ApplicationInfo } from "../lib/system/applications.js";
 import {
@@ -29,6 +29,7 @@ import { backgroundsOf } from "./backgrounds.js";
 import { config } from "./config.js";
 import { useSession, useSurfaceIs, type SessionValue } from "./session.js";
 import { useLook, type Look } from "./style.js";
+import { measureMonospace } from "./style.js";
 import { openTerminal } from "./terminal.js";
 import { themes, type Palette } from "./themes.js";
 import { glyph, innerRadius, type GlyphName } from "./ui.js";
@@ -37,7 +38,6 @@ export function Launcher() {
   const mode = useSurfaceIs((surface) => (surface?.kind === "launcher" ? surface.mode : null));
   return (
     <OverlayLayer>
-      <Warmup />
       <ListIcons />
       <Presence open={mode === "apps"}>
         <Applications key="apps" />
@@ -77,24 +77,6 @@ function useRecent(): [readonly string[], (id: string) => void] {
 /** Notes an application as launched, for the launcher's order: the menu launches them too. */
 export function useRememberLaunch(): (id: string) => void {
   return useRecent()[1];
-}
-
-/**
- * Reads the applications and finds their icons once when the shell starts, then
- * lets go: the first launcher opens with its list ready, and nothing is watched
- * while no launcher is open.
- */
-function Warmup() {
-  const [warm, setWarm] = useState(false);
-  return warm ? null : <Warming onDone={() => setWarm(true)} />;
-}
-
-function Warming({ onDone }: { onDone: () => void }) {
-  const installed = useInstalled();
-  useEffect(() => {
-    if (installed.length > 0) onDone();
-  }, [installed]);
-  return null;
 }
 
 /**
@@ -398,8 +380,7 @@ function stripOf(theme: Palette): string[] {
  */
 function chipWidth(look: Look, inner: number): number {
   const m = metrics(look);
-  // The font is monospaced: a letter advances six tenths of its size.
-  const name = Math.ceil((longestThemeName + 2) * look.type.heading * 0.6);
+  const name = measureMonospace("W".repeat(longestThemeName + 2), look.type.heading);
   const taken = m.iconInset + m.iconSlot + m.labelGap + name + m.labelGap + m.trailInset + 2;
   const colors = stripOf(themes[0]!).length;
   return Math.max(look.px(3), Math.min(look.px(12), Math.floor((inner - taken) / colors)));

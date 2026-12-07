@@ -322,12 +322,16 @@ export function hyprReducer(saved: HyprState, action: HyprAction): HyprState {
       const b = treeOf(state, second);
       if (a && b && a.workspace === b.workspace) return withTree({ ...state, order }, a.workspace, dwindle.swap(a.tree, first, second));
       if (!a || !b) return { ...state, order };
-      // On two workspaces, each takes the other's place there.
-      const across = (tree: DwindleNode | null, from: number, to: number) => dwindle.swap(dwindle.insert(tree, to, from, state.area ?? fallbackArea), from, to);
-      let next = { ...state, order, workspaces: { ...state.workspaces, [first]: b.workspace, [second]: a.workspace } };
-      next = withTree(next, a.workspace, dwindle.remove(across(a.tree, first, second), first));
-      next = withTree(next, b.workspace, dwindle.remove(across(b.tree, second, first), second));
-      return next;
+      let next: HyprState = { ...state, order, workspaces: { ...state.workspaces, [first]: b.workspace, [second]: a.workspace } };
+      if (dwindle.contains(a.tree, first) && dwindle.contains(b.tree, second)) {
+        // On two workspaces, each takes the other's place there.
+        const across = (tree: DwindleNode | null, from: number, to: number) =>
+          dwindle.swap(dwindle.insert(tree, to, from, state.area ?? fallbackArea), from, to);
+        next = withTree(next, a.workspace, dwindle.remove(across(a.tree, first, second), first));
+        next = withTree(next, b.workspace, dwindle.remove(across(b.tree, second, first), second));
+        return next;
+      }
+      return tidy(next);
     }
 
     case "float": {
@@ -356,7 +360,16 @@ export function hyprReducer(saved: HyprState, action: HyprAction): HyprState {
         return tidy({ ...state, pinned: rest, floating: omit(state.floating, (id) => id === action.window) }, action);
       }
       const floating = { ...state.floating, [action.window]: action.box };
-      return tidy({ ...state, pinned: [...rest, action.window], floating, fullscreen: state.fullscreen === action.window ? null : state.fullscreen }, action);
+      return tidy(
+        {
+          ...state,
+          pinned: [...rest, action.window],
+          floating,
+          fullscreen: state.fullscreen === action.window ? null : state.fullscreen,
+          maximized: state.maximized === action.window ? null : state.maximized,
+        },
+        action,
+      );
     }
 
     case "toggleLayout": {

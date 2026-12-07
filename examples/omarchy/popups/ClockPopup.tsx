@@ -8,12 +8,12 @@
  */
 
 import { useContext, useEffect, useMemo, useState } from "react";
-import { Box, Rect, Text, translate, tween, usePersistentState } from "proscenium";
+import { Box, Rect, Text, translate, usePersistentState } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useTime } from "../../lib/system/clock.js";
 import { useSession } from "../session.js";
-import { alpha, easeOut, useLook } from "../style.js";
-import { Label } from "../ui.js";
+import { alpha, useLook } from "../style.js";
+import { cardInnerSize, innerRadius, Label, ProgressBar } from "../ui.js";
 import { monthGrid, monthNames, sameDay, weekdaysFrom, type WeekStart } from "./calendar.js";
 import { ActionButton, Caps, PanelLive, faint, narrowScreen, panelGap, PanelIcon, usePopupKeys } from "./parts.js";
 
@@ -41,19 +41,16 @@ function YearBar({ year, now, width }: { year: number; now: Date; width: number 
           {String(year)}
         </Caps>
       </Box>
-      <Box width={inner} height={track} flexShrink={0}>
-        <Rect position="absolute" x={0} y={0} width={inner} height={track} radius={track / 2} fill={color.divider} />
-        <Rect
-          position="absolute"
-          x={0}
-          y={0}
-          width={Math.max(progress > 0 ? track : 0, Math.round(inner * progress))}
-          height={track}
-          radius={track / 2}
-          fill={color.text}
-          transition={{ width: tween(0.16, easeOut), fill: look.motion.theme }}
-        />
-      </Box>
+      <ProgressBar
+        value={progress}
+        max={1}
+        width={inner}
+        height={track}
+        fillColor={color.text}
+        trackColor={color.divider}
+        radius={track / 2}
+        motion={look.reduced ? look.motion.instant : look.motion.control}
+      />
       <Label role="small" width={label} align="end">
         {`${Math.floor(progress * 100)}%`}
       </Label>
@@ -82,7 +79,10 @@ export function ClockPopup() {
   // Kept after it closes, it opens again on today's month.
   const live = useContext(PanelLive);
   useEffect(() => {
-    if (!live) setShown(today);
+    if (!live) {
+      setNext(null);
+      setShown(today);
+    }
   }, [live]);
   const weeks = useMemo(() => monthGrid(shown.year, shown.month, weekStart), [shown.year, shown.month, weekStart]);
   const names = weekdaysFrom(weekStart);
@@ -116,7 +116,10 @@ export function ClockPopup() {
   const weekColumn = look.px(32);
   const gutter = look.px(14);
   const cellGap = look.px(2);
-  const room = output.width < narrowScreen ? output.width - 2 * panelGap(look) - 2 * size.popupPad - 4 : Infinity;
+  const room =
+    output.width < narrowScreen
+      ? cardInnerSize(look, "popup", output.width - 2 * panelGap(look), 0, size.popupPad).width
+      : Infinity;
   const cell = Math.min(look.px(52), Math.floor((room - weekColumn - gutter - 6 * cellGap) / 7));
   const cellHeight = look.px(34);
   const days = 7 * cell + 6 * cellGap;
@@ -161,7 +164,7 @@ export function ClockPopup() {
               height: headerHeight,
               alignItems: "center",
               justifyContent: "center",
-              radius: look.radius,
+              radius: innerRadius(look),
               fill: hovered ? color.fillHover : alpha(color.text, 0),
               cursor: "pointer",
               transition: { default: look.motion.control },
@@ -211,7 +214,7 @@ export function ClockPopup() {
                         height={cellHeight}
                         alignItems="center"
                         justifyContent="center"
-                        radius={look.radius}
+                        radius={innerRadius(look)}
                         border={isToday ? { width: 1, color: color.foregroundBorder } : undefined}
                       >
                         <Label color={ink} weight={isToday ? 700 : 400}>

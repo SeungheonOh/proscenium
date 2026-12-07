@@ -91,7 +91,7 @@ const table: Entry[] = [
   { class: "xdg-desktop-portal-gtk", tag: "+floating-window" },
   {
     class: "(sublime_text|DesktopEditors|org.gnome.Nautilus)",
-    title: "^(Open.*Files?|Open [F|f]older.*|Save.*Files?|Save.*As|Save|All Files|.*wants to [open|save].*|[C|c]hoose.*)",
+    title: "^(Open.*Files?|Open [Ff]older.*|Save.*Files?|Save.*As|Save|All Files|.*wants to (?:open|save).*|[Cc]hoose.*)",
     tag: "+floating-window",
   },
   { class: "org.omarchy.about", float: true, center: true, size: fixed(920, 480) },
@@ -169,6 +169,13 @@ function initialTitleOf(info: Pick<WindowInfo, "appId" | "title"> & { id?: numbe
     initialTitles.set(info.id, title);
   }
   return title;
+}
+
+/** Drop cached initial titles for windows that are no longer open. */
+export function pruneInitialTitles(present: ReadonlySet<number>): void {
+  for (const id of initialTitles.keys()) {
+    if (!present.has(id)) initialTitles.delete(id);
+  }
 }
 
 const patterns = new Map<string, RegExp>();

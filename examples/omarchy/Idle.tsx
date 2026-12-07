@@ -49,6 +49,7 @@ interface IdleStore {
   child: ChildProcess | null;
   users: number;
   stop: NodeJS.Timeout | null;
+  retry: NodeJS.Timeout | null;
   hooked: boolean;
 }
 
@@ -61,6 +62,7 @@ const store = ((globalThis as { omarchyIdle?: IdleStore }).omarchyIdle ??= {
   child: null,
   users: 0,
   stop: null,
+  retry: null,
   hooked: false,
 });
 
@@ -116,6 +118,10 @@ export function idleWorks(): boolean {
 
 /** Starts screensaver.py, which serves the inhibits; it exits by itself when its input closes. */
 function startHelper(): void {
+  if (store.retry) {
+    clearTimeout(store.retry);
+    store.retry = null;
+  }
   if (store.child || !existsSync(helper)) return;
   let child: ChildProcess;
   try {
@@ -144,7 +150,13 @@ function startHelper(): void {
       changed();
     }
     // As Omarchy's service: started again in 5 s, unless there is no session bus (78) or no one wants it.
-    if (code !== 78) setTimeout(() => store.users > 0 && startHelper(), 5000);
+    if (code !== 78 && store.users > 0) {
+      if (store.retry) clearTimeout(store.retry);
+      store.retry = setTimeout(() => {
+        store.retry = null;
+        if (store.users > 0) startHelper();
+      }, 5000);
+    }
   });
 }
 
@@ -178,6 +190,10 @@ function attach(): () => void {
     store.stop = setTimeout(() => {
       store.stop = null;
       if (store.users > 0) return;
+      if (store.retry) {
+        clearTimeout(store.retry);
+        store.retry = null;
+      }
       store.watcher?.close();
       store.watcher = null;
       const child = store.child;

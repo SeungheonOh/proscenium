@@ -21,16 +21,16 @@ import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
 import { stopRecording, useCapture } from "./Capture.js";
 import { openPopup } from "./launcher/actions.js";
 import { lockSession } from "./Lock.js";
-import { IconButton, LevelRow, LevelSlider, volumeGlyph } from "./popups/parts.js";
-import { nightKelvin, nightTint, useSession, useSurfaceIs, type PastNotice } from "./session.js";
-import { alpha, iconSize, useLook } from "./style.js";
+import { Expand } from "./Reveal.js";
+import { IconButton, LevelRow, LevelSlider, PanelScroll, volumeGlyph } from "./popups/parts.js";
+import { nightKelvin, nightTint, useHistory as useNoticeHistory, useSession, useSurfaceIs, type PastNotice } from "./session.js";
+import { alpha, iconSize, measureMonospace, useLook } from "./style.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
 import { setDisplayBrightness, setOutputMuted, setOutputVolume, useDisplayBrightness, useOutputVolume } from "./system/levels.js";
 import { setWifiEnabled, useNetwork } from "./system/network.js";
 import { useUsage } from "./system/usage.js";
-import { advance } from "./system/glyphs.js";
 import { extendTimer, remaining, startTimer, stopTimer, useSeconds, useTimer } from "./Timer.js";
-import { Button, Card, Divider, Icon, innerRadius, Label, SectionLabel, type GlyphName } from "./ui.js";
+import { Button, Card, cardBorderWidth, Divider, Icon, innerRadius, Label, ProgressBar, SectionLabel, type GlyphName } from "./ui.js";
 
 /** The panel's width, at font size 12. */
 const panelWidth = 360;
@@ -60,10 +60,11 @@ const dateFormat = new Intl.DateTimeFormat("en-GB", { weekday: "long", day: "num
 /** The night light, over everything the shell draws: mounted last. */
 export function NightLight() {
   const { night, output } = useSession();
+  const look = useLook();
   const { bare } = useCapture();
   // Lifted for a picture and put back as it was, at once; changed by hand, it eases.
   const lifted = useRef(false);
-  const jump = bare || lifted.current;
+  const jump = bare || lifted.current || look.reduced;
   lifted.current = bare;
   const amount = bare || !night.on ? 0 : 1;
   // Its color keeps to the slider's last while it goes off, so it fades out rather than changing on the way.
@@ -147,6 +148,7 @@ function Tile({ icon, label, detail, on, onPress, onMore }: TileProps) {
         focusable
         style={({ hovered, pressed, focusVisible }) => ({
           flexGrow: 1,
+          flexShrink: 1,
           flexBasis: 0,
           flexDirection: "row",
           alignItems: "center",
@@ -155,11 +157,12 @@ function Tile({ icon, label, detail, on, onPress, onMore }: TileProps) {
           paddingRight: onMore ? look.space.sm : look.space.xl,
           cursor: "pointer",
           fill: wash(hovered || focusVisible, pressed),
-          transition: { default: look.motion.control },
+          transform: scale(pressed ? 0.97 : 1),
+          transition: { default: look.motion.control, transform: look.motion.press },
         })}
       >
         <Icon icon={icon} size={iconSize.body} color={ink} flexShrink={0} transition={turn} />
-        <Box flexDirection="column" flexShrink={1}>
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} flexBasis={0}>
           <Label weight={600} color={on ? color.background : color.bright} transition={turn}>
             {label}
           </Label>
@@ -181,7 +184,8 @@ function Tile({ icon, label, detail, on, onPress, onMore }: TileProps) {
               justifyContent: "center",
               cursor: "pointer",
               fill: wash(hovered || focusVisible, pressed),
-              transition: { default: look.motion.control },
+              transform: scale(pressed ? 0.97 : 1),
+              transition: { default: look.motion.control, transform: look.motion.press },
             })}
           >
             <Icon icon="chevronRight" size={iconSize.body} color={on ? alpha(color.background, 0.8) : color.dim} transition={turn} />
@@ -273,7 +277,7 @@ function Clips({ history, copy }: { history: readonly string[]; copy: (text: str
       <SectionHead more="History" onMore={() => session.open({ kind: "launcher", mode: "clipboard" })}>
         Clipboard
       </SectionHead>
-      <Box flexDirection="column" marginLeft={-look.space.lg} marginRight={-look.space.lg}>
+      <Box flexDirection="column">
         {history.slice(0, clipsShown).map((text) => (
           <Pressable
             key={text}
@@ -301,11 +305,11 @@ function Clips({ history, copy }: { history: readonly string[]; copy: (text: str
                 <Label tone="text" flexGrow={1} flexShrink={1} flexBasis={0}>
                   {preview(text)}
                 </Label>
-                {(copied === text || hovered) && (
+                <Box opacity={copied === text || hovered ? 1 : 0} transition={{ opacity: look.motion.quick }} flexShrink={0}>
                   <Label role="small" tone={copied === text ? "green" : "dim"} flexShrink={0}>
                     {copied === text ? "Copied" : "Copy"}
                   </Label>
-                )}
+                </Box>
               </>
             )}
           </Pressable>
@@ -335,11 +339,19 @@ function TimerPart() {
       <SectionHead more={timer ? `until ${clockFormat.format(timer.endsAt)}` : undefined}>Timer</SectionHead>
       {timer ? (
         <Box key="running" height={look.size.control} flexDirection="row" alignItems="center" gap={look.size.controlGap} initial={{ opacity: 0 }} transition={{ opacity: look.motion.popup }}>
-          <Label role="heading" tone="bright" weight={600} flexShrink={0} width={Math.ceil(remaining(timer, now).length * look.type.heading * advance) + 1}>
+          <Label role="heading" tone="bright" weight={600} flexShrink={0} width={measureMonospace(remaining(timer, now), look.type.heading) + 1}>
             {remaining(timer, now)}
           </Label>
-          <Box flexGrow={1} flexBasis={0} minWidth={0} height={look.px(4)} radius={look.radius} fill={look.color.fillSelected} clip>
-            <Rect width={`${left * 100}%`} height={look.px(4)} fill={look.color.value} transition={{ fill: look.motion.theme }} />
+          <Box flexGrow={1} flexBasis={0} minWidth={0}>
+            <ProgressBar
+              value={left}
+              max={1}
+              width="100%"
+              height={look.px(4)}
+              fillColor={look.color.value}
+              trackColor={look.color.fillSelected}
+              radius={look.radius}
+            />
           </Box>
           <IconButton icon="plus" onPress={() => extendTimer(session, 1)} />
           <IconButton icon="close" onPress={stopTimer} />
@@ -358,22 +370,21 @@ function TimerPart() {
 /** How many readings a meter's graph holds. */
 const samples = 40;
 
-/** Readings of VALUE as they come, the newest last; kept whether or not SHOWN, drawn anew only while it is. */
+/** Readings of VALUE sampled once per second while SHOWN is true. */
 function useHistory(value: number | undefined, shown: boolean): readonly number[] {
   const kept = useRef<number[]>([]);
-  const last = useRef({ value, shown });
-  last.current = { value, shown };
+  const last = useRef(value);
+  last.current = value;
   const [, redraw] = useState(0);
-  // One reading a second, whether or not it changed: the graph moves in even time.
   useEffect(() => {
+    if (!shown) return;
     const timer = setInterval(() => {
-      const { value, shown } = last.current;
-      if (value === undefined) return;
-      kept.current = [...kept.current.slice(1 - samples), value];
-      if (shown) redraw((count) => count + 1);
+      if (last.current === undefined) return;
+      kept.current = [...kept.current.slice(1 - samples), last.current];
+      redraw((count) => count + 1);
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [shown]);
   return kept.current;
 }
 
@@ -545,8 +556,6 @@ function History({ history, quiet, now, slack }: { history: readonly PastNotice[
         flexDirection="column"
         flexShrink={1}
         minHeight={holding}
-        marginLeft={-look.space.lg}
-        marginRight={-look.space.lg}
         onLayout={(box) => setLaid(box.height)}
       >
         {shown.map((notice, index) => {
@@ -619,7 +628,7 @@ function SoundPart() {
             <Icon icon="sun" tone="dim" />
           </Box>
           <LevelSlider value={brightness.percent / 100} onChange={(level) => setDisplayBrightness(Math.round(level * 100))} />
-          <Label tone="bright" width={Math.ceil("Muted".length * look.type.body * advance) + 1} align="end">
+          <Label tone="bright" width={measureMonospace("4000 K", look.type.body) + 1} align="end">
             {`${brightness.percent}%`}
           </Label>
         </Box>
@@ -643,7 +652,8 @@ function Panel({ usage, cpu, memory }: PanelProps) {
   const media = useMedia();
   const clipboard = useClipboard();
   const { recording } = useCapture();
-  const { night, quiet, history, output } = session;
+  const history = useNoticeHistory();
+  const { night, quiet, output } = session;
   useKeyboardGrab((event: StageKeyEvent) => {
     if (!event.pressed) return;
     if (event.key === "Escape" || (event.key.toLowerCase() === "n" && event.modifiers.includes("logo"))) session.close();
@@ -661,12 +671,11 @@ function Panel({ usage, cpu, memory }: PanelProps) {
   const gap = look.space.lg;
   const warmRow = look.size.row + gap;
   const tallest = output.height - look.barHeight - 2 * inset;
+  const cardPad = look.size.popupPad + cardBorderWidth("popup");
   const [laidHeight, setLaidHeight] = useState(tallest);
 
   return (
     <>
-      {/* A press anywhere else puts it away. The desktop is not dimmed: it hangs from the bar as the bar's panels do, and
-          they leave the desktop as it is. */}
       <Rect
         key="outside"
         y={look.barHeight}
@@ -681,6 +690,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
         x={output.width - width - inset}
         y={look.barHeight + inset}
         width={width}
+        padding={cardPad}
         // As tall as what it holds, up to the screen's own height.
         maxHeight={tallest}
         onLayout={(box) => setLaidHeight(box.height)}
@@ -694,123 +704,134 @@ function Panel({ usage, cpu, memory }: PanelProps) {
         onPointerDown={() => {}}
         transition={{ default: look.motion.layout, opacity: look.motion.popupIn, transform: look.motion.popupIn, fill: look.motion.theme, border: look.motion.theme }}
       >
-        <Part order={0} flexDirection="row" alignItems="center">
-          <Box flexDirection="column" flexGrow={1}>
-            <Label role="display" tone="bright" weight={600}>
-              {clockFormat.format(now)}
-            </Label>
-            <Label tone="dim">{dateFormat.format(now)}</Label>
-          </Box>
-          <IconButton
-            icon="lock"
-            onPress={() => {
-              session.close();
-              lockSession();
-            }}
-          />
-        </Part>
-
-        <Part order={1} gap={gap} marginTop={look.space.xxl}>
-          <Box flexDirection="row" gap={gap}>
-            <Tile
-              icon={wifi?.enabled ? "wifi4" : "wifiOff"}
-              label="Wi-Fi"
-              detail={!wifi ? "No adapter" : !wifi.enabled ? "Off" : wifi.level > 0 ? "Connected" : "On"}
-              on={Boolean(wifi?.enabled)}
-              onPress={() => wifi && void setWifiEnabled(!wifi.enabled)}
-              onMore={() => openPopup(session, look, "network")}
-            />
-            <Tile
-              icon={bluetooth.status === "on" ? (connected ? "bluetoothConnected" : "bluetooth") : "bluetoothOff"}
-              label="Bluetooth"
-              detail={bluetooth.status === "on" ? (connected ? `${connected} connected` : "On") : bluetooth.status === "off" ? "Off" : "None"}
-              on={bluetooth.status === "on"}
+        <PanelScroll maxHeight={Math.max(look.px(120), tallest - 2 * cardPad)}>
+          <Part order={0} flexDirection="row" alignItems="center">
+            <Box flexDirection="column" flexGrow={1}>
+              <Label role="display" tone="bright" weight={600}>
+                {clockFormat.format(now)}
+              </Label>
+              <Label tone="dim">{dateFormat.format(now)}</Label>
+            </Box>
+            <IconButton
+              icon="lock"
               onPress={() => {
-                if (bluetooth.status === "on" || bluetooth.status === "off") void setBluetoothPower(bluetooth.status === "off");
+                session.close();
+                lockSession();
               }}
-              onMore={() => openPopup(session, look, "bluetooth")}
             />
-          </Box>
-          <Box flexDirection="row" gap={gap}>
-            <Tile icon="moon" label="Night light" detail={night.on ? "On" : "Off"} on={night.on} onPress={() => session.setNight({ ...night, on: !night.on })} />
-            <Tile icon={quiet ? "bellOff" : "bell"} label="Do not disturb" detail={quiet ? "On" : "Off"} on={quiet} onPress={() => session.setQuiet(!quiet)} />
-          </Box>
-          <Box flexDirection="row" gap={gap}>
-            <Tile icon="camera" label="Picture" detail="Area or window" on={false} onPress={() => session.open({ kind: "capture", mode: "picture" })} />
-            <Tile
-              icon="circle"
-              label={recording ? "Stop" : "Record"}
-              detail={recording ? "Recording" : "Area or window"}
-              on={recording !== null}
-              onPress={() => (recording ? void stopRecording(session) : session.open({ kind: "capture", mode: "recording" }))}
-            />
-          </Box>
-        </Part>
-
-        {/* The night light's warmth: the row opens under the tiles while it is on. */}
-        <Box flexShrink={0} height={night.on ? warmRow : 0} opacity={night.on ? 1 : 0} clip transition={{ default: look.motion.layout, opacity: look.motion.popup }}>
-          <Box height={look.size.row} marginTop={gap} flexDirection="row" alignItems="center" gap={look.size.controlGap} flexShrink={0}>
-            <Box width={look.size.control} height={look.size.control} flexShrink={0} alignItems="center" justifyContent="center">
-              <Icon icon="moon" tone="dim" />
-            </Box>
-            <LevelSlider value={night.warmth} onChange={(value) => session.setNight({ on: true, warmth: Math.round(value * 20) / 20 })} />
-            <Label tone="bright" width={Math.ceil("4000 K".length * look.type.body * advance) + 1} align="end">
-              {`${Math.round(nightKelvin(night) / 50) * 50} K`}
-            </Label>
-          </Box>
-        </Box>
-
-        <SoundPart />
-
-        {media && (
-          <Part key="playing" order={3}>
-            <Playing media={media} />
           </Part>
-        )}
 
-        <Part order={3}>
-          <TimerPart />
-        </Part>
-
-        {clipboard.history.length > 0 && (
-          <Part key="clipboard" order={4}>
-            <Clips history={clipboard.history} copy={clipboard.copy} />
-          </Part>
-        )}
-
-        <Part order={4}>
-          <Divider />
-          <SectionLabel>System</SectionLabel>
-          <Box flexDirection="row" gap={look.space.xl}>
-            <Meter label="Processor" value={usage ? `${Math.round(usage.cpu)}%` : "…"} readings={cpu} />
-            <Meter label="Memory" value={usage ? `${usage.memoryUsed.toFixed(1)} GiB` : "…"} readings={memory} />
-          </Box>
-          <Box height={look.px(22)} marginTop={look.space.md} flexDirection="row" alignItems="center" gap={look.space.xl}>
-            <Label role="small" tone="dim" width={look.px(52)}>
-              Disk
-            </Label>
-            <Box flexGrow={1} height={look.px(4)} radius={look.radius} fill={look.color.fillSelected} clip>
-              <Rect width={`${usage && usage.diskTotal > 0 ? (100 * usage.diskUsed) / usage.diskTotal : 0}%`} height={look.px(4)} fill={look.color.value} transition={{ default: look.motion.layout, fill: look.motion.theme }} />
+          <Part order={1} gap={gap} marginTop={look.space.xxl}>
+            <Box flexDirection="row" gap={gap}>
+              <Tile
+                icon={wifi?.enabled ? "wifi4" : "wifiOff"}
+                label="Wi-Fi"
+                detail={!wifi ? "No adapter" : !wifi.enabled ? "Off" : wifi.level > 0 ? "Connected" : "On"}
+                on={Boolean(wifi?.enabled)}
+                onPress={() => wifi && void setWifiEnabled(!wifi.enabled)}
+                onMore={() => openPopup(session, look, "network")}
+              />
+              <Tile
+                icon={bluetooth.status === "on" ? (connected ? "bluetoothConnected" : "bluetooth") : "bluetoothOff"}
+                label="Bluetooth"
+                detail={bluetooth.status === "on" ? (connected ? `${connected} connected` : "On") : bluetooth.status === "off" ? "Off" : "None"}
+                on={bluetooth.status === "on"}
+                onPress={() => {
+                  if (bluetooth.status === "on" || bluetooth.status === "off") void setBluetoothPower(bluetooth.status === "off");
+                }}
+                onMore={() => openPopup(session, look, "bluetooth")}
+              />
             </Box>
-            <Label role="small" tone="bright">
-              {usage && usage.diskTotal > 0 ? `${usage.diskUsed} of ${usage.diskTotal} GiB` : "…"}
-            </Label>
-          </Box>
-          <Box height={look.px(22)} flexDirection="row" alignItems="center" gap={look.space.xl}>
-            <Label role="small" tone="dim" width={look.px(52)}>
-              Network
-            </Label>
-            <Box flexGrow={1} />
-            <Label role="small" tone="bright">
-              {usage ? `↓${rate(usage.down)}  ↑${rate(usage.up)}` : "…"}
-            </Label>
-          </Box>
-        </Part>
+            <Box flexDirection="row" gap={gap}>
+              <Tile icon="moon" label="Night light" detail={night.on ? "On" : "Off"} on={night.on} onPress={() => session.setNight({ ...night, on: !night.on })} />
+              <Tile icon={quiet ? "bellOff" : "bell"} label="Do not disturb" detail={quiet ? "On" : "Off"} on={quiet} onPress={() => session.setQuiet(!quiet)} />
+            </Box>
+            <Box flexDirection="row" gap={gap}>
+              <Tile icon="camera" label="Picture" detail="Area or window" on={false} onPress={() => session.open({ kind: "capture", mode: "picture" })} />
+              <Tile
+                icon="circle"
+                label={recording ? "Stop" : "Record"}
+                detail={recording ? "Recording" : "Area or window"}
+                on={recording !== null}
+                onPress={() => (recording ? void stopRecording(session) : session.open({ kind: "capture", mode: "recording" }))}
+              />
+            </Box>
+          </Part>
 
-        <Part order={5} flexShrink={1}>
-          <Divider />
-          <History history={history} quiet={quiet} now={now.getTime()} slack={tallest - laidHeight} />
-        </Part>
+          {/* The night light's warmth expands smoothly under the tiles while it is on. */}
+          <Expand open={night.on} axis="y" size={warmRow} motion={look.motion.layout}>
+            <Box height={look.size.row} marginTop={gap} flexDirection="row" alignItems="center" gap={look.size.controlGap} flexShrink={0}>
+              <Box width={look.size.control} height={look.size.control} flexShrink={0} alignItems="center" justifyContent="center">
+                <Icon icon="moon" tone="dim" />
+              </Box>
+              <LevelSlider value={night.warmth} onChange={(value) => session.setNight({ on: true, warmth: Math.round(value * 20) / 20 })} />
+              <Label tone="bright" width={measureMonospace("4000 K", look.type.body) + 1} align="end">
+                {`${Math.round(nightKelvin(night) / 50) * 50} K`}
+              </Label>
+            </Box>
+          </Expand>
+
+          <SoundPart />
+
+          {media && (
+            <Part key="playing" order={3}>
+              <Playing media={media} />
+            </Part>
+          )}
+
+          <Part order={3}>
+            <TimerPart />
+          </Part>
+
+          {clipboard.history.length > 0 && (
+            <Part key="clipboard" order={4}>
+              <Clips history={clipboard.history} copy={clipboard.copy} />
+            </Part>
+          )}
+
+          <Part order={4}>
+            <Divider />
+            <SectionLabel>System</SectionLabel>
+            <Box flexDirection="row" gap={look.space.xl}>
+              <Meter label="Processor" value={usage ? `${Math.round(usage.cpu)}%` : "…"} readings={cpu} />
+              <Meter label="Memory" value={usage ? `${usage.memoryUsed.toFixed(1)} GiB` : "…"} readings={memory} />
+            </Box>
+            <Box height={look.px(22)} marginTop={look.space.md} flexDirection="row" alignItems="center" gap={look.space.xl}>
+              <Label role="small" tone="dim" width={look.px(52)}>
+                Disk
+              </Label>
+              <Box flexGrow={1} flexBasis={0} minWidth={0}>
+                <ProgressBar
+                  value={usage ? usage.diskUsed : 0}
+                  max={usage && usage.diskTotal > 0 ? usage.diskTotal : 1}
+                  width="100%"
+                  height={look.px(4)}
+                  fillColor={look.color.value}
+                  trackColor={look.color.fillSelected}
+                  radius={look.radius}
+                  motion={look.motion.layout}
+                />
+              </Box>
+              <Label role="small" tone="bright">
+                {usage && usage.diskTotal > 0 ? `${usage.diskUsed} of ${usage.diskTotal} GiB` : "…"}
+              </Label>
+            </Box>
+            <Box height={look.px(22)} flexDirection="row" alignItems="center" gap={look.space.xl}>
+              <Label role="small" tone="dim" width={look.px(52)}>
+                Network
+              </Label>
+              <Box flexGrow={1} />
+              <Label role="small" tone="bright">
+                {usage ? `↓${rate(usage.down)}  ↑${rate(usage.up)}` : "…"}
+              </Label>
+            </Box>
+          </Part>
+
+          <Part order={5} flexShrink={1}>
+            <Divider />
+            <History history={history} quiet={quiet} now={now.getTime()} slack={tallest - laidHeight} />
+          </Part>
+        </PanelScroll>
       </Card>
     </>
   );
@@ -818,8 +839,7 @@ function Panel({ usage, cpu, memory }: PanelProps) {
 
 export function Center() {
   const shown = useSurfaceIs((surface) => surface?.kind === "center");
-  // The meters' readings are kept while the panel is away, so it opens with their last minute drawn.
-  const usage = useUsage();
+  const usage = useUsage(shown);
   const cpu = useHistory(usage ? usage.cpu / 100 : undefined, shown);
   const memory = useHistory(usage ? usage.memoryUsed / usage.memoryTotal : undefined, shown);
   return <Screen>{shown && <Panel usage={usage} cpu={cpu} memory={memory} />}</Screen>;

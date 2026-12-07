@@ -9,10 +9,11 @@
  * and a finger scroll.
  */
 
-import { memo, useEffect, useRef, useState, type ReactNode } from "react";
-import { Box, Group, instant, Rect, type StagePointerEvent, type StageWheelEvent } from "proscenium";
-import { useLook } from "../style.js";
-import { metrics, overlayMotion, useInkMotion, useLeaving, type Metrics } from "./Overlay.js";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Box, Group, instant, Rect, type Motion, type StagePointerEvent, type StageWheelEvent } from "proscenium";
+import { mouseButton, revealAfter, useLook } from "../style.js";
+import { innerRadius } from "../ui.js";
+import { metrics, useInkMotion, useLeaving, type Metrics } from "./Overlay.js";
 
 /** Where each row of a list starts, where the hairline goes (-1 for none), and how tall it all is. */
 export interface ListLayout {
@@ -87,10 +88,13 @@ interface SlotProps<T> {
   height: number;
   /** How much of it shows: rows cut at an edge fade. */
   opacity: number;
+  /** Fade newly expanded below-fold rows behind the growing container edge. */
+  delayedReveal: boolean;
+  opacityMotion: Motion;
   renderRow: (item: T, selected: boolean) => ReactNode;
 }
 
-function Slot<T>({ item, selected, y, width, height, opacity, renderRow }: SlotProps<T>) {
+function Slot<T>({ item, selected, y, width, height, opacity, delayedReveal, opacityMotion, renderRow }: SlotProps<T>) {
   return (
     <Box
       x={0}
@@ -100,7 +104,8 @@ function Slot<T>({ item, selected, y, width, height, opacity, renderRow }: SlotP
       flexDirection="row"
       alignItems="center"
       opacity={opacity}
-      transition={{ default: instant, opacity: overlayMotion.scroll }}
+      initial={delayedReveal ? { opacity: 0 } : undefined}
+      transition={{ default: instant, opacity: opacityMotion }}
     >
       {renderRow(item, selected)}
     </Box>
@@ -156,12 +161,14 @@ export function PickList<T>({
   else if (selected !== was.current.selected || count !== was.current.count || height !== was.current.height) {
     s = reveal(layout, selected, s, height, m);
   }
-  if (s !== scroll) setScroll(s);
   // A leap does not glide past rows that are not there.
   const leap = fresh || Math.abs(s - was.current.scroll) > height;
   const hop = fresh || leap;
-  useEffect(() => {
+  const expanding = !fresh && height > was.current.height;
+  const prevHeight = was.current.height;
+  useLayoutEffect(() => {
     was.current = { selected, resetKey, count, height, scroll: s };
+    if (s !== scroll) setScroll(s);
   });
 
   const [pressed, setPressed] = useState<number | null>(null);
@@ -226,10 +233,11 @@ export function PickList<T>({
     return 1;
   };
 
-  const glide = leaving ? instant : overlayMotion.glide;
+  const glide = leaving ? instant : look.motion.glide;
+  const expandReveal = revealAfter(look, look.motion.resize, 0.35);
   return (
-    <Box width={width} height={height} flexShrink={0} clip transition={{ default: overlayMotion.resize }}>
-      <Group position="absolute" x={0} y={-s} transition={hop ? instant : { default: overlayMotion.scroll }}>
+    <Box width={width} height={height} flexShrink={0} clip transition={{ default: look.motion.resize }}>
+      <Group position="absolute" x={0} y={-s} transition={hop ? instant : { default: look.motion.scroll }}>
         {layout.divider >= 0 && (
           <Rect
             x={look.px(4)}
@@ -246,25 +254,30 @@ export function PickList<T>({
             y={layout.tops[selected]!}
             width={width}
             height={layout.heights[selected]!}
-            radius={look.radius}
+            radius={innerRadius(look)}
             fill={pressed === selected ? color.fillPressed : color.fillHover}
             transition={{ default: hop ? instant : glide, width: instant, fill: ink }}
           />
         )}
-        {items.map((item, index) =>
-          near(index) ? (
+        {items.map((item, index) => {
+          if (!near(index)) return null;
+          const top = layout.tops[index]!;
+          const delayedReveal = expanding && top - s >= prevHeight - 1;
+          return (
             <MemoSlot
               key={keyOf(item)}
               item={item}
               selected={index === selected}
-              y={layout.tops[index]!}
+              y={top}
               width={width}
               height={layout.heights[index]!}
               opacity={fade(index)}
+              delayedReveal={delayedReveal}
+              opacityMotion={delayedReveal ? expandReveal : look.motion.scroll}
               renderRow={renderRow}
             />
-          ) : null,
-        )}
+          );
+        })}
       </Group>
       {count > 0 && !inert && !leaving && (
         <Group
@@ -282,13 +295,13 @@ export function PickList<T>({
             if (index !== selected) onSelect(index);
           }}
           onPointerDown={(event: StagePointerEvent) => {
-            if (event.button === 273) {
+            if (event.button === mouseButton.right) {
               if (!onSecondaryPress) return;
               event.stopPropagation();
               onSecondaryPress();
               return;
             }
-            if (event.button !== undefined && event.button !== 272) return;
+            if (event.button !== undefined && event.button !== mouseButton.left) return;
             const index = indexAt(event);
             if (index !== selected) onSelect(index);
             setPressed(index);
@@ -299,6 +312,7 @@ export function PickList<T>({
             const inside = event.localX >= 0 && event.localX <= width && event.localY >= 0 && event.localY <= height;
             if (inside && indexAt(event) === pressed) onActivate(pressed);
           }}
+          onPointerLeave={() => setPressed(null)}
           onWheel={onWheel}
         />
       )}

@@ -16,11 +16,11 @@
  */
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Box, Rect, Screen, Shortcut, Text, instant, scale, useOutputs, type Motion } from "proscenium";
+import { Box, Screen, Shortcut, Text, instant, scale, type Motion } from "proscenium";
 import type { Level } from "../components/LevelIndicator.js";
 import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
 import { useSession } from "./session.js";
-import { alpha, faint, useLook, type Look } from "./style.js";
+import { alpha, faint, measureMonospace, revealAfter, useLook, type Look } from "./style.js";
 import {
   stepBrightness,
   stepKeyboard,
@@ -30,8 +30,8 @@ import {
   useOutputVolume,
   type LevelReading,
 } from "./system/levels.js";
-import { advance, inkShift, inkTop, inkWidth, placed } from "./system/glyphs.js";
-import { Card } from "./ui.js";
+import { inkShift, inkTop, inkWidth, placed } from "./system/glyphs.js";
+import { Card, cardBorderWidth, ProgressBar } from "./ui.js";
 
 /** Omarchy's OSD glyphs (OsdModel.js iconFor). */
 const marks = {
@@ -127,7 +127,7 @@ function useMeasures() {
   const look = useLook();
   const iconSize = look.type.displayLarge;
   return {
-    edge: 2,
+    edge: cardBorderWidth("popup"),
     pad: look.px(16),
     gap: look.px(16),
     // A glyph beside words reads airier than it measures: the words take two thirds of the gap.
@@ -137,7 +137,7 @@ function useMeasures() {
     barWidth: look.px(142),
     barHeight: Math.max(look.px(6), look.space.sm),
     // As wide as "Muted", the longest it says, so the card does not move between 9%, 100% and muted.
-    valueSlot: Math.ceil(5 * look.type.title * advance) + 1,
+    valueSlot: measureMonospace("Muted", look.type.title) + 1,
     textSize: look.type.title,
   };
 }
@@ -161,11 +161,10 @@ function useLive(): Shown | null {
  */
 function Mark({ mark, slot, m }: { mark: string; slot: number; m: Measures }) {
   const look = useLook();
-  const outputScale = useOutputs()[0]?.scale ?? 1;
   const cell = Math.round(m.iconSize * 1.25);
   const trim = (cell - slot) / 2;
-  const shift = Math.round(inkShift(mark) * m.iconSize * outputScale) / outputScale;
-  const { marginTop, transform } = placed(inkTop(m.iconSize, m.iconSize, outputScale), shift);
+  const shift = Math.round(inkShift(mark) * m.iconSize * look.scale) / look.scale;
+  const { marginTop, transform } = placed(inkTop(m.iconSize, m.iconSize, look.scale), shift);
   return (
     <Box width={slot} height={m.iconSize} flexShrink={0}>
       <Text
@@ -191,11 +190,12 @@ function Mark({ mark, slot, m }: { mark: string; slot: number; m: Measures }) {
 }
 
 /** What the card holds, and how wide that is: WORDS, a message's width as it is set, where it has been measured. */
-function contentOf(shown: Shown, m: Measures, words: number | undefined) {
+function contentOf(shown: Shown, m: Measures, words: number | undefined, screenWidth: number, look: Look) {
   if ("percent" in shown) return { width: m.levelSlot + m.gap + m.barWidth + m.gap + m.valueSlot, slot: m.levelSlot };
   const slot = Math.ceil(inkWidth(shown.mark) * m.iconSize);
-  const most = shown.media ? 325 : 190;
-  const width = Math.min(words ?? Math.ceil(shown.message.length * m.textSize * advance) + 1, most);
+  const available = screenWidth - 2 * look.size.edgeMargin - 2 * (m.edge + m.pad) - slot - m.messageGap;
+  const most = Math.min(look.px(shown.media ? 325 : 190), Math.max(look.px(80), available));
+  const width = Math.min(words ?? measureMonospace(shown.message, m.textSize) + 1, most);
   return { width: slot + (shown.message ? m.messageGap + width : 0), slot, words: width };
 }
 
@@ -204,7 +204,6 @@ function OsdCard({ shown, up }: { shown: Shown; up: boolean }) {
   const { color } = look;
   const { output } = useSession();
   const m = useMeasures();
-  const outputScale = useOutputs()[0]?.scale ?? 1;
   // A message's words as they are set, so the card is as wide as they are and no wider: the same room on each side.
   const [measured, setMeasured] = useState<{ message: string; width: number } | null>(null);
   const message = "message" in shown ? shown.message : "";
@@ -214,13 +213,14 @@ function OsdCard({ shown, up }: { shown: Shown; up: boolean }) {
   const glide = wasUp.current && up;
   wasUp.current = up;
 
-  const content = contentOf(shown, m, words);
+  const content = contentOf(shown, m, words, output.width, look);
   const width = 2 * m.edge + 2 * m.pad + content.width;
   const height = 2 * m.edge + 2 * m.pad + m.iconSize;
-  const textTop = Math.floor(inkTop(m.iconSize, m.textSize, outputScale));
+  const textTop = Math.floor(inkTop(m.iconSize, m.textSize, look.scale));
   const level = "percent" in shown;
   const muted = level && !!shown.muted;
   const pop = up ? look.motion.popupIn : look.motion.popupOut;
+  const contentReveal = revealAfter(look, look.motion.resize, 0.35);
   return (
     <Card
       variant="popup"
@@ -262,10 +262,9 @@ function OsdCard({ shown, up }: { shown: Shown; up: boolean }) {
           {message}
         </Text>
       )}
-      {/* What it says crossfades with what it said: a level taking over from a level keeps its bar, which glides to the
-          new value as the glyph changes. */}
+      {/* What it says crossfades with what it said: levels keep their shared bar while distinct messages wait on card resize. */}
       <Box
-        key={level ? "level" : shown.kind}
+        key={level ? "level" : `${shown.kind}:${shown.message}`}
         position="absolute"
         x={0}
         y={0}
@@ -278,22 +277,21 @@ function OsdCard({ shown, up }: { shown: Shown; up: boolean }) {
         gap={level ? m.gap : m.messageGap}
         initial={glide ? { opacity: 0 } : undefined}
         exit={{ opacity: 0, transition: look.motion.contentOut }}
-        transition={{ opacity: swapIn(look) }}
+        transition={{ opacity: glide ? contentReveal : swapIn(look) }}
       >
         <Mark mark={shown.mark} slot={content.slot} m={m} />
         {"percent" in shown ? (
           <>
             <Box width={m.barWidth} height={m.barHeight} marginTop={Math.round((m.iconSize - m.barHeight) / 2)} flexShrink={0}>
-              <Rect position="absolute" x={0} y={0} width={m.barWidth} height={m.barHeight} fill={color.fillSelected} transition={{ fill: look.motion.theme }} />
-              {/* Muted, the level drains to a trace of where it was: what unmuting brings back. */}
-              <Rect
-                position="absolute"
-                x={0}
-                y={0}
-                width={Math.round((m.barWidth * Math.max(0, Math.min(100, shown.percent))) / 100)}
+              <ProgressBar
+                value={shown.percent}
+                max={100}
+                width={m.barWidth}
                 height={m.barHeight}
-                fill={muted ? alpha(color.value, 0.3) : color.value}
-                transition={{ width: look.motion.slider, fill: look.motion.slider }}
+                radius={0}
+                fillColor={muted ? alpha(color.value, 0.3) : color.value}
+                trackColor={color.fillSelected}
+                motion={look.motion.slider}
               />
             </Box>
             <Box width={m.valueSlot} height={m.iconSize} flexShrink={0}>
@@ -329,17 +327,31 @@ function OsdCard({ shown, up }: { shown: Shown; up: boolean }) {
   );
 }
 
+function LiveProbe({ kind, onChange }: { kind: string; onChange: (shown: Shown | null) => void }) {
+  const live = useLive();
+  useEffect(() => {
+    onChange(live);
+  }, [live, kind, onChange]);
+  return null;
+}
+
 /**
  * The OSD itself: what was flashed, while it is. The card stays once it has been up, unseen between, so a key pressed
  * as it goes turns it round where it is rather than starting it over.
  */
 export function Osd() {
   const own = useSyncExternalStore(subscribe, () => flash.shown);
-  const live = useLive();
-  const shown = own && own.kind.startsWith("live.") ? live : own;
+  const [live, setLive] = useState<Shown | null>(null);
+  const isLive = Boolean(own?.kind.startsWith("live."));
+  const shown = isLive ? live : own;
   const last = useRef<Shown | null>(null);
   if (shown) last.current = shown;
-  return <Screen>{last.current && <OsdCard key="osd" shown={shown ?? last.current} up={shown !== null} />}</Screen>;
+  return (
+    <Screen>
+      {isLive && own && <LiveProbe kind={own.kind} onChange={setLive} />}
+      {last.current && <OsdCard key="osd" shown={shown ?? last.current} up={shown !== null} />}
+    </Screen>
+  );
 }
 
 /** What a media key says: the track and its artist, or what it did when the player says nothing (MediaModel.js osdMessage). */
@@ -361,6 +373,11 @@ export function OsdKeys() {
   // Next and Previous wait for the player to say what it went to, a little (Service.qml trackOsdTimer, ten tries).
   const pending = useRef<{ mark: string; label: string; before: string; timer: NodeJS.Timeout } | null>(null);
   const signature = media ? `${media.player}|${media.title}|${media.artist}` : "";
+  useEffect(() => {
+    return () => {
+      if (pending.current) clearTimeout(pending.current.timer);
+    };
+  }, []);
   useEffect(() => {
     const waiting = pending.current;
     if (!waiting || waiting.before === signature) return;

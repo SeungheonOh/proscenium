@@ -24,7 +24,7 @@
  * costs nothing and asks for no frame.
  */
 
-import { createContext, useContext, useEffect, useMemo, useReducer, useRef, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, type ReactNode } from "react";
 import { getCamera, instant, Rect, Screen, tween, type Animation, type Motion, type Rectangle, type Shading } from "proscenium";
 import { roomCamera } from "../meta/geometry.js";
 import { useMeta } from "../meta/MetaProvider.js";
@@ -33,7 +33,22 @@ import { config } from "./config.js";
 import { switchCrest, switchKind, switchShading, workspaceKind } from "./shaders.js";
 import { effectSpeed, shaderError } from "./effects.js";
 import { useSession } from "./session.js";
-import { bezierAt, easeOut, flightAt, flightEase, flightMotion, flightSeconds, turnMotion, turnRate, useLook, type Look } from "./style.js";
+import { easeOut, flightAt, flightMotion, flightSeconds, turnMotion, turnRate, useLook, type Look } from "./style.js";
+import {
+  along,
+  blendCurve,
+  goneOf,
+  still,
+  sweepOf,
+  turnSeconds,
+  unionRect,
+  weightsAt,
+  type Blend,
+  type Flight,
+  type Velocity,
+} from "./transitions/physics.js";
+
+export type { Velocity };
 
 /** How the screen gets from one workspace to another: config.ts's `workspaceMotion`, unless the environment says. */
 export type WorkspaceMotion = "slide" | "fade" | "none";
@@ -54,14 +69,7 @@ export function workspaceMotion(): WorkspaceMotion {
 /** Seconds of the crossfade of a fade, at speed 1; and of the one under an effect, which hides most of it. */
 const fadeSeconds = 0.2;
 const underEffectSeconds = 0.16;
-/** The crossfade's curve: in and out evenly, so under an effect its middle sits at the effect's height. */
-const blendCurve: [number, number, number, number] = [0.42, 0, 0.58, 1];
-/**
- * How long after its end, by this clock, a motion is taken to be over: the compositor starts it at the
- * frame after it hears of it, so it ends that much later. What is in sight for it stays a little longer.
- */
 const slack = 120;
-/** How long a workspace's windows take to fade out of sight as the screen goes out to the canvas, at speed 1 (canvasFades). */
 const canvasFade = 400;
 
 /** How the workspaces and the canvas's windows come and go as the screen goes out to the canvas and back. */
@@ -77,8 +85,6 @@ export interface CanvasFades {
   canvasOut: Motion;
 }
 
-/** In and out evenly: a fade that starts with the camera, gently, rather than dropping in its first frame. */
-const evenly: [number, number, number, number] = [0.4, 0, 0.6, 1];
 const fadesOf = new WeakMap<Look, Map<number, CanvasFades>>();
 
 /** The fades to and from the canvas, at the effects' speed, as the camera flies (config.ts's `effectSpeed`); with motion off, none. */
@@ -91,11 +97,11 @@ export function canvasFades(look: Look): CanvasFades {
     const fade = (seconds: number, curve: [number, number, number, number]) => (look.reduced ? instant : tween(seconds / speed, curve));
     fades = {
       windowsIn: fade(0.18, easeOut),
-      wallpaperIn: fade(0.4, evenly),
-      wallpaperOut: fade(0.22, evenly),
-      windowsOut: fade(canvasFade / 1000, evenly),
+      wallpaperIn: fade(0.4, blendCurve),
+      wallpaperOut: fade(0.22, blendCurve),
+      windowsOut: fade(canvasFade / 1000, blendCurve),
       canvasIn: fade(0.36, easeOut),
-      canvasOut: fade(0.2, evenly),
+      canvasOut: fade(0.2, blendCurve),
     };
     known.set(speed, fades);
   }
@@ -152,125 +158,6 @@ export interface Change {
   /** Whether the workspaces come and go with the canvas: they then fade as the camera moves. */
   fading: boolean;
   play: Play | null;
-}
-
-/** How fast the camera goes: across and down in world units a second, and its zoom's logarithm a second. */
-export interface Velocity {
-  x: number;
-  y: number;
-  zoom: number;
-}
-
-const still: Velocity = { x: 0, y: 0, zoom: 0 };
-
-/**
- * The camera's flight, as it was asked for: from FROM to TO, from STARTEDAT, over SECONDS. From rest it is
- * the eased flight; one that takes over from a flight under way is a turn, a critically damped spring on each
- * axis that starts at the speed the camera has, so a change of course bends the way instead of making a kink.
- */
-interface Flight {
-  from: View;
-  to: View;
-  startedAt: number;
-  /** For a turn, until it is within half a pixel. */
-  seconds: number;
-  turn: { rate: number; velocity: Velocity } | null;
-}
-
-/** Where FLIGHT has the camera at NOW, and how fast it goes there (or, without SPEED, still: it costs two more samples). */
-function along(flight: Flight, now: number, speed = true): { view: View; velocity: Velocity } {
-  const { from, to, turn } = flight;
-  const time = Math.max(now - flight.startedAt, 0) / 1000;
-  const [low, high] = [Math.log(from.zoom), Math.log(to.zoom)];
-  if (turn) {
-    // As the compositor runs a critically damped spring: from where the turn began, at the speed it had.
-    const { rate, velocity } = turn;
-    const decay = Math.exp(-rate * time);
-    const axis = (start: number, end: number, speed: number) => {
-      const slope = speed + rate * (start - end);
-      return { at: end + decay * (start - end + slope * time), speed: decay * (speed - rate * slope * time) };
-    };
-    const [x, y, zoom] = [axis(from.x, to.x, velocity.x), axis(from.y, to.y, velocity.y), axis(low, high, velocity.zoom)];
-    return { view: { x: x.at, y: y.at, zoom: Math.exp(zoom.at) }, velocity: { x: x.speed, y: y.speed, zoom: zoom.speed } };
-  }
-  const progress = Math.min(time / flight.seconds, 1);
-  const at = (p: number) => {
-    const eased = flightEase(p);
-    return { x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased, zoom: low + (high - low) * eased };
-  };
-  const here = at(progress);
-  const view = { x: here.x, y: here.y, zoom: Math.exp(here.zoom) };
-  if (progress >= 1 || !speed) return { view, velocity: still };
-  const step = 1 / 240;
-  const [a, b] = [at(Math.max(progress - step, 0)), at(Math.min(progress + step, 1))];
-  const span = (Math.min(progress + step, 1) - Math.max(progress - step, 0)) * flight.seconds;
-  return { view, velocity: { x: (b.x - a.x) / span, y: (b.y - a.y) / span, zoom: (b.zoom - a.zoom) / span } };
-}
-
-/** How long a turn from FROM to TO, starting at VELOCITY and closing in at RATE, takes to be within half a pixel. */
-function turnSeconds(from: View, to: View, rate: number, velocity: Velocity): number {
-  const flight: Flight = { from, to, startedAt: 0, seconds: Infinity, turn: { rate, velocity } };
-  for (let time = 0; time < 2.5; time += 1 / 120) {
-    const { view, velocity: speed } = along(flight, time * 1000);
-    const near = Math.abs(view.x - to.x) < 0.5 && Math.abs(view.y - to.y) < 0.5 && Math.abs(Math.log(view.zoom / to.zoom)) < 2e-4;
-    if (near && Math.abs(speed.x) < 0.5 * rate && Math.abs(speed.y) < 0.5 * rate && Math.abs(speed.zoom) < 2e-4 * rate) return time;
-  }
-  return 2.5;
-}
-
-/** The box of the world on screen anywhere along FLIGHT, for a screen of SIZE. */
-function sweepOf(flight: Flight, size: { width: number; height: number }): Rectangle {
-  let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
-  for (let index = 0; index <= 48; index++) {
-    const { x, y, zoom } = along(flight, flight.startedAt + (index / 48) * flight.seconds * 1000, false).view;
-    const [half, tall] = [size.width / 2 / zoom, size.height / 2 / zoom];
-    left = Math.min(left, x - half);
-    right = Math.max(right, x + half);
-    top = Math.min(top, y - tall);
-    bottom = Math.max(bottom, y + tall);
-  }
-  // The compositor's camera runs a frame or so behind this clock, and a turn starts where it is: a margin
-  // keeps what it shows then drawn.
-  const [marginX, marginY] = [size.width / 10, size.height / 10];
-  return { x: left - marginX, y: top - marginY, width: right - left + 2 * marginX, height: bottom - top + 2 * marginY };
-}
-
-function union(a: Rectangle | null, b: Rectangle): Rectangle {
-  if (!a) return b;
-  const [x, y] = [Math.min(a.x, b.x), Math.min(a.y, b.y)];
-  return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
-}
-
-/**
- * A crossfade: the pictures left, drawn over the one on screen, lowest first, with how much of the whole
- * picture each was as it started. They go out together, as the one picture they made, so the screen is
- * at every moment a blend of the workspaces in it, never darker or lighter than one, however many there are.
- */
-interface Blend {
-  layers: { room: number; weight: number }[];
-  /** The workspace they are drawn over: the one the picture changed to. */
-  over: number;
-  startedAt: number;
-  seconds: number;
-  count: number;
-}
-
-/** How much of the whole picture each of BLEND's layers is at NOW. */
-function weightsAt(blend: Blend | null, now: number): { room: number; weight: number }[] {
-  if (!blend) return [];
-  const left = 1 - bezierAt(blendCurve, Math.min(Math.max((now - blend.startedAt) / 1000 / blend.seconds, 0), 1));
-  return blend.layers.map(({ room, weight }) => ({ room, weight: weight * left }));
-}
-
-/**
- * How far gone layer INDEX of LAYERS is AT of the way through their fade: drawn over those below it, it is
- * given just what makes its share of the picture its weight, whatever lies over it.
- */
-function goneOf(layers: readonly { weight: number }[], index: number, at: number): number {
-  const left = 1 - bezierAt(blendCurve, at);
-  const above = layers.slice(index + 1).reduce((sum, layer) => sum + layer.weight, 0) * left;
-  const share = layers[index]!.weight * left;
-  return above >= 1 - 1e-6 ? 1 : 1 - Math.min(share / (1 - above), 1);
 }
 
 /** What the changes keep between renders. */
@@ -367,35 +254,41 @@ export function Changes({ children }: { children: ReactNode }) {
   const now = performance.now();
 
   /** Where the camera shows ROOM: a workspace filling the screen, or the canvas as it comes on screen. */
-  function viewOf(room: number, kept: Kept): View | null {
-    if (room === canvasRoom) return kept.canvasView;
-    if (!output) return null;
-    const rect = rectOf(room);
-    const { x, y, zoom } = roomCamera({ ...rect, x: rect.x + offset.x, y: rect.y + offset.y }, output);
-    return { x: x ?? 0, y: y ?? 0, zoom: zoom ?? 1 };
-  }
+  const viewOf = useCallback(
+    (room: number, state: Kept): View | null => {
+      if (room === canvasRoom) return state.canvasView;
+      if (!output) return null;
+      const rect = rectOf(room);
+      const { x, y, zoom } = roomCamera({ ...rect, x: rect.x + offset.x, y: rect.y + offset.y }, output);
+      return { x: x ?? 0, y: y ?? 0, zoom: zoom ?? 1 };
+    },
+    [canvasRoom, output, rectOf, offset.x, offset.y],
+  );
 
   const first = useRef(true);
-  const kept = useRef<Kept>({
-    last: activeRoom,
-    shown: activeRoom,
-    canvasView: activeRoom !== null && activeRoom === canvasRoom ? canvas.entering() : null,
-    flight: null,
-    // A reload finds the camera where it was: nothing flies.
-    transition: instant,
-    transitionUntil: Infinity,
-    sweep: null,
-    sweepUntil: 0,
-    fadingUntil: 0,
-    swap: null,
-    blend: null,
-    leftFor: null,
-    offset,
-    held: null,
-    heldUntil: 0,
-    play: null,
-    count: 0,
-  }).current;
+  const keptRef = useRef<Kept | null>(null);
+  if (!keptRef.current) {
+    keptRef.current = {
+      last: activeRoom,
+      shown: activeRoom,
+      canvasView: activeRoom !== null && activeRoom === canvasRoom ? canvas.entering() : null,
+      flight: null,
+      transition: instant,
+      transitionUntil: Infinity,
+      sweep: null,
+      sweepUntil: 0,
+      fadingUntil: 0,
+      swap: null,
+      blend: null,
+      leftFor: null,
+      offset,
+      held: null,
+      heldUntil: 0,
+      play: null,
+      count: 0,
+    };
+  }
+  const kept = keptRef.current;
   charge = { kept, output: output?.name };
 
   /** Where the camera is now and how fast it goes: along its flight, or at rest where it was last sent. */
@@ -466,7 +359,7 @@ export function Changes({ children }: { children: ReactNode }) {
         if (crossing || kept.fadingUntil > now) kept.fadingUntil = Math.max(kept.fadingUntil, kept.transitionUntil, now + canvasFade / speed + slack);
         else if (kept.flight) {
           // Every workspace the camera passes over is in sight until it lands; and those it was over already.
-          kept.sweep = union(kept.sweepUntil > now ? kept.sweep : null, sweepOf(kept.flight, size));
+          kept.sweep = unionRect(kept.sweepUntil > now ? kept.sweep : null, sweepOf(kept.flight, size));
           kept.sweepUntil = kept.transitionUntil;
         }
       } else if (activeRoom === kept.shown) {
@@ -532,7 +425,7 @@ export function Changes({ children }: { children: ReactNode }) {
     if (!Number.isFinite(next)) return;
     const timer = setTimeout(tick, Math.max(next - performance.now(), 0) + 1);
     return () => clearTimeout(timer);
-  });
+  }, [next]);
 
   const blend = kept.blend;
   const going = useMemo(
@@ -546,16 +439,22 @@ export function Changes({ children }: { children: ReactNode }) {
         : [],
     [blend],
   );
-  const value: Change = {
-    shown: kept.shown,
-    camera: kept.shown !== null ? viewOf(kept.shown, kept) : null,
-    transition: kept.transition,
-    sweep: kept.sweepUntil > now ? kept.sweep : null,
-    going,
-    held: kept.held,
-    fading: kept.fadingUntil > now,
-    play: kept.play,
-  };
+  const camera = kept.shown !== null ? viewOf(kept.shown, kept) : null;
+  const sweep = kept.sweepUntil > now ? kept.sweep : null;
+  const fading = kept.fadingUntil > now;
+  const value = useMemo<Change>(
+    () => ({
+      shown: kept.shown,
+      camera,
+      transition: kept.transition,
+      sweep,
+      going,
+      held: kept.held,
+      fading,
+      play: kept.play,
+    }),
+    [kept.shown, camera, kept.transition, sweep, going, kept.held, fading, kept.play],
+  );
   return <ChangeContext.Provider value={value}>{children}</ChangeContext.Provider>;
 }
 
@@ -582,12 +481,15 @@ export function SwitchEffects() {
     return uses;
   }, [look, workspace?.shader, canvas?.shader, kind, aim, leap]);
 
-  if (!focusOutput || uses.length === 0) return null;
-  // The play: `go` from where it starts to the end, in even time; over, the use is back at 0 and behind its gate.
   const live = kind !== null && uses.some((use) => use.id === kind) && performance.now() - startedAt < seconds * 1000 + 250;
-  const animate: Animation | undefined = live
-    ? { shaders: { [kind]: { go: [from, 1] } }, duration: seconds * (1 - from), ease: "linear", key: count }
-    : undefined;
+  const animate = useMemo<Animation | undefined>(
+    () =>
+      live && kind !== null
+        ? { shaders: { [kind]: { go: [from, 1] } }, duration: seconds * (1 - from), ease: "linear", key: count }
+        : undefined,
+    [live, kind, from, seconds, count],
+  );
+  if (!focusOutput || uses.length === 0) return null;
   return (
     <Screen output={focusOutput.name}>
       <Rect

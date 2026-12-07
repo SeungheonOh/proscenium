@@ -211,6 +211,20 @@ const commands: readonly Command[] = [
     run: (session) => openPanel(session, "clock"),
   },
   {
+    id: "elsewhen",
+    label: "World Clock",
+    icon: "globe",
+    keywords: ["world", "clock", "timezone", "time", "cities", "elsewhen"],
+    run: (session) => openPanel(session, "elsewhen"),
+  },
+  {
+    id: "weather",
+    label: "Weather",
+    icon: "mapPin",
+    keywords: ["forecast", "temperature", "rain", "sun", "climate"],
+    run: (session) => openPanel(session, "weather"),
+  },
+  {
     id: "remote",
     label: "Remote",
     icon: "remote",

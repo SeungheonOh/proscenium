@@ -41,6 +41,7 @@ import { Menu } from "./omarchy/Menu.js";
 import { Notifications } from "./omarchy/Notifications.js";
 import { Osd } from "./omarchy/Osd.js";
 import { PaperDesk, PaperGround, PaperTools } from "./omarchy/Paper.js";
+import { Polkit } from "./omarchy/Polkit.js";
 import { Popups } from "./omarchy/popups/Popups.js";
 import { Session } from "./omarchy/session.js";
 import { SwitchEffects } from "./omarchy/Transitions.js";
@@ -79,6 +80,7 @@ export default function Omarchy() {
             <Emojis />
             <BarTips />
             <Capture />
+            <Polkit />
             <Keys />
             <Input />
             <Idle />

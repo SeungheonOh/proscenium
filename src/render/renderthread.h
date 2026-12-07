@@ -53,3 +53,7 @@ EGLSyncKHR render_thread_fence_create(struct render_thread *thread);
 void render_thread_fence_wait(struct render_thread *thread, EGLSyncKHR fence);
 /* Destroy FENCE without waiting on it (e.g. if the frame was dropped before commit). */
 void render_thread_fence_destroy(struct render_thread *thread, EGLSyncKHR fence);
+/* From a job: export an EGL native fence sync fd after flushing what the render thread
+ * drew so display commits can wait on it without stalling the main thread; returns -1
+ * when native fences are unavailable (calling glFinish() instead so the buffer is ready). */
+int render_thread_export_fence_fd(struct render_thread *thread);

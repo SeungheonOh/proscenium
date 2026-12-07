@@ -30,7 +30,7 @@ import { themeById, type Palette } from "./themes.js";
 import { KitTheme } from "./ui.js";
 
 /** What drops from a bar item. */
-export type PopupId = "agents" | "audio" | "bluetooth" | "network" | "clock" | "remote" | "power";
+export type PopupId = "agents" | "audio" | "bluetooth" | "network" | "clock" | "elsewhen" | "weather" | "remote" | "power";
 
 export type Surface =
   /** The launcher: applications and a calculator, the clipboard's history, the themes, or the theme's backgrounds. */

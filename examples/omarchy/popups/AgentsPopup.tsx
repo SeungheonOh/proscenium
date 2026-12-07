@@ -194,7 +194,7 @@ function AgentRow({ line, defaultAgent, makesOpen, cursor, onLaunch, onStar, onT
             const rightText = hovered || rowActive || !reset ? `${pct}%${reset ? ` · ${reset}` : ""}` : reset;
             return (
               <Box key={limit.label} flexDirection="row" alignItems="center" gap={look.space.md}>
-                <Label role="caption" color={faint(look, 1.5)} width={look.px(54)} flexShrink={0}>
+                <Label role="caption" color={faint(look, 1.5)} width={look.px(78)} flexShrink={0}>
                   {shortLimitLabel(limit.label)}
                 </Label>
                 <Box flexGrow={1} flexBasis={0} minWidth={0}>
@@ -244,7 +244,7 @@ function AgentRow({ line, defaultAgent, makesOpen, cursor, onLaunch, onStar, onT
 
       {makeAvailable && (
         <Expand open={makesOpen} axis="y" size={makeHeight} motion={look.motion.resize}>
-          <Box flexDirection="row" gap={look.space.xs} paddingTop={look.space.xs}>
+          <Box width="100%" flexDirection="row" gap={look.space.xs} paddingTop={look.space.xs}>
             {starterPrompts.map((prompt) => (
               <Pressable
                 key={prompt.kind}
@@ -255,10 +255,12 @@ function AgentRow({ line, defaultAgent, makesOpen, cursor, onLaunch, onStar, onT
                   return {
                     flexGrow: 1,
                     flexBasis: 0,
+                    minWidth: 0,
                     height: look.size.control,
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "center",
+                    paddingX: look.space.xs,
                     gap: look.space.xs,
                     radius: innerRadius(look),
                     fill: paint.fill,
@@ -270,7 +272,7 @@ function AgentRow({ line, defaultAgent, makesOpen, cursor, onLaunch, onStar, onT
                 }}
               >
                 <Icon icon={prompt.glyph} size={12} tone="dim" />
-                <Label role="caption" tone="text">
+                <Label role="caption" tone="text" flexShrink={1}>
                   {prompt.label}
                 </Label>
               </Pressable>

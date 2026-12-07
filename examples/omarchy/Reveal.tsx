@@ -32,7 +32,7 @@ export function Expand({ open, axis, size, motion, children }: ExpandProps) {
 
   return (
     <Box
-      width={axis === "x" ? (open ? size : 0) : undefined}
+      width={axis === "x" ? (open ? size : 0) : "100%"}
       height={axis === "y" ? (open ? size : 0) : undefined}
       flexShrink={0}
       clip
@@ -41,7 +41,7 @@ export function Expand({ open, axis, size, motion, children }: ExpandProps) {
       {open && (
         <Box
           key="expand-content"
-          width={axis === "x" ? size : undefined}
+          width={axis === "x" ? size : "100%"}
           height={axis === "y" ? size : undefined}
           flexDirection={axis === "x" ? "row" : "column"}
           flexShrink={0}

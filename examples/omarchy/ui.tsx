@@ -190,6 +190,8 @@ export const glyph = {
   gameTile: "\u{f02b4}",
   key: "\u{f0306}",
   mediaNote: "\u{f075a}",
+  globe: "\u{f01e7}",
+  mapPin: "\u{f041}",
 } as const;
 
 /** Battery glyphs by tenths, as Omarchy's power panel and bar show them: plain, and charging. */

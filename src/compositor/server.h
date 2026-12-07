@@ -177,6 +177,7 @@ struct output_frame {
     bool late;
     /* Started late: how long before its vblank it started, as frame_lead had it. */
     int64_t lead;
+    uint64_t sync_point;
 };
 
 struct output {
@@ -249,6 +250,8 @@ struct output {
      * the session is locked, it draws clients only if it was there and has not changed. */
     bool lock_covered;
     double lock_place[4];
+    struct wlr_drm_syncobj_timeline *sync_timeline;
+    uint64_t sync_point;
     struct wl_listener frame, request_state, destroy, present, needs_frame, damage, commit;
 };
 

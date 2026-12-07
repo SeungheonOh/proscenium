@@ -71,19 +71,21 @@ export const barSlotCenter = SlotContext;
 type Tone = "text" | "accent" | "red" | "yellow";
 
 interface BarIconProps {
-  icon: GlyphName;
+  icon?: GlyphName;
+  char?: string;
   color?: string;
   tone?: Tone;
   center?: number;
 }
 
 /** An icon on the bar, optically scaled to barIcon size and centered in its slot. */
-export function BarIcon({ icon, color, tone = "text", center }: BarIconProps) {
+export function BarIcon({ icon, char, color, tone = "text", center }: BarIconProps) {
   const look = useLook();
   const { height, scale } = useContext(BarContext);
   const middle = useContext(SlotContext);
   const mark = icon === "omarchy";
-  const fit = fitGlyph(glyph[icon], look.size.barIcon, center ?? middle, height, scale, mark);
+  const text = char ?? (icon ? glyph[icon] : "");
+  const fit = fitGlyph(text, look.size.barIcon, center ?? middle, height, scale, mark);
   return (
     <Text
       font={mark ? "omarchy" : look.font}
@@ -95,7 +97,7 @@ export function BarIcon({ icon, color, tone = "text", center }: BarIconProps) {
       interactive={false}
       transition={{ color: look.motion.theme }}
     >
-      {glyph[icon]}
+      {text}
     </Text>
   );
 }

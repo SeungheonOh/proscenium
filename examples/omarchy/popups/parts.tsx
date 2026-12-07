@@ -40,7 +40,7 @@ export const panelAnchors = new Map<PopupId, number>();
 
 /** The section of the bar a panel's item sits in: Tab walks a section, and a panel switches by morphing only within one. */
 export function panelSection(id: PopupId): "center" | "right" {
-  return id === "clock" ? "center" : "right";
+  return id === "clock" || id === "elsewhen" || id === "weather" ? "center" : "right";
 }
 
 /** The panels of ID's section, left to right, as the bar shows them now. */

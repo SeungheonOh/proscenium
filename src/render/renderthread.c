@@ -50,6 +50,7 @@ struct render_thread {
     PFNEGLCREATESYNCKHRPROC create_sync;
     PFNEGLDESTROYSYNCKHRPROC destroy_sync;
     PFNEGLWAITSYNCKHRPROC wait_sync;
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_native_fence;
 };
 
 static void push(struct job **head, struct job **tail, struct job *job) {
@@ -168,6 +169,10 @@ struct render_thread *render_thread_create(EGLDisplay display, EGLContext share)
     }
     if (!thread->create_sync || !thread->destroy_sync || !thread->wait_sync)
         thread->create_sync = NULL;
+    if (thread->create_sync && thread->destroy_sync &&
+        strstr(extensions, "EGL_ANDROID_native_fence_sync"))
+        thread->dup_native_fence =
+            (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
     pthread_mutex_init(&thread->lock, NULL);
     pthread_cond_init(&thread->wake, NULL);
     pthread_cond_init(&thread->ran, NULL);
@@ -242,6 +247,21 @@ void render_thread_fence_wait(struct render_thread *thread, EGLSyncKHR fence) {
 void render_thread_fence_destroy(struct render_thread *thread, EGLSyncKHR fence) {
     if (!thread || fence == EGL_NO_SYNC_KHR) return;
     if (thread->destroy_sync) thread->destroy_sync(thread->display, fence);
+}
+
+int render_thread_export_fence_fd(struct render_thread *thread) {
+    if (thread && thread->dup_native_fence && thread->create_sync && thread->destroy_sync) {
+        EGLSyncKHR sync =
+            thread->create_sync(thread->display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+        if (sync != EGL_NO_SYNC_KHR) {
+            glFlush();
+            int fd = thread->dup_native_fence(thread->display, sync);
+            thread->destroy_sync(thread->display, sync);
+            if (fd != EGL_NO_NATIVE_FENCE_FD_ANDROID && fd >= 0) return fd;
+        }
+    }
+    glFinish();
+    return -1;
 }
 
 static void enqueue(struct render_thread *thread, struct job *job) {

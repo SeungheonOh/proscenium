@@ -57,6 +57,8 @@ void display_frame_feedback(struct display_frame *frame);
 void display_frame_done(struct display_frame *frame, bool committed);
 /* Wait (on the main GL context's GPU queue) for FRAME's render-thread fence, if any. */
 void display_frame_wait(struct display_frame *frame);
+/* Native sync file fd for FRAME's GPU rendering if exported by the render thread, else -1. */
+int display_frame_fence_fd(const struct display_frame *frame);
 void display_frame_free(struct display_frame *frame);
 
 void display_add_damage(struct output *output, const pixman_region32_t *damage);

@@ -39,6 +39,7 @@ import { advance } from "./system/glyphs.js";
 import { useKept } from "./system/kept.js";
 import { remoteAccess } from "./system/remote.js";
 import { createProcessStore, createStore } from "./system/store.js";
+import { formatTemperature, notifyWeatherSummary, refreshWeather, useWeather } from "./system/weather.js";
 import { openTerminal } from "./terminal.js";
 import { TimerChip, timerChipWidth, useTimer } from "./Timer.js";
 import { config } from "./config.js";
@@ -202,13 +203,18 @@ export function Bar() {
   const trailing = look.px(2);
   const leftFixed = edge + slot + slot + trailing;
   const chipWidths = [...(recording ? [recordingChipWidth(look)] : []), ...(timer ? [timerChipWidth(look, timer)] : [])];
+  const centerEndWidth = 2 * slot;
   const chips = chipWidths.length > 0 ? space.sm + needs(chipWidths.map((width) => ({ width }))) + (chipWidths.length - 1) * space.md : 0;
 
   const roomy =
-    (screen - clockWidth(format)) / 2 - space.md - indicatorsWidth >= Math.max(leftFixed + needs(numbers), edge + needs(status) + chips);
+    (screen - clockWidth(format)) / 2 >=
+    Math.max(
+      leftFixed + needs(numbers) + space.md + indicatorsWidth,
+      edge + needs(status) + space.md + centerEndWidth + chips,
+    );
   const shownFormat = roomy ? format : "HH:mm";
   const clock = clockWidth(shownFormat);
-  const kept = new Set<object>(fit([...numbers, ...ranked], screen - clock - indicatorsWidth - chips - 2 * space.md - leftFixed - edge));
+  const kept = new Set<object>(fit([...numbers, ...ranked], screen - clock - indicatorsWidth - centerEndWidth - chips - 2 * space.md - leftFixed - edge));
   const shownNumbers = numbers.filter((each) => kept.has(each));
   const shownStatus = ranked.filter((each) => kept.has(each));
 
@@ -217,19 +223,25 @@ export function Bar() {
   const leftEnd = canvasLeft + slot;
   const statusLeftStart = screen - edge - needs(shownStatus);
   const clockLeft = Math.round(
-    Math.max(Math.min((screen - clock) / 2, statusLeftStart - space.md - chips - clock), leftEnd + indicatorsWidth + space.md),
+    Math.max(Math.min((screen - clock) / 2, statusLeftStart - space.md - chips - centerEndWidth - clock), leftEnd + indicatorsWidth + space.md),
   );
+  const elsewhenLeft = clockLeft + clock;
+  const weatherLeft = elsewhenLeft + slot;
 
   // Publish button & panel anchor geometry outside render.
   const anchors = useMemo(() => {
-    const entries: [PopupId, number][] = [["clock", Math.round(clockLeft + clock / 2)]];
+    const entries: [PopupId, number][] = [
+      ["clock", Math.round(clockLeft + clock / 2)],
+      ["elsewhen", Math.round(elsewhenLeft + slot / 2)],
+      ["weather", Math.round(weatherLeft + slot / 2)],
+    ];
     let left = statusLeftStart;
     for (const { spec, width } of shownStatus) {
       if (spec.popupId) entries.push([spec.popupId, Math.round(left + width / 2)]);
       left += width;
     }
     return entries;
-  }, [clockLeft, clock, statusLeftStart, shownStatus]);
+  }, [clockLeft, clock, elsewhenLeft, weatherLeft, slot, statusLeftStart, shownStatus]);
 
   useLayoutEffect(() => {
     canvasButton.x = canvasLeft + slot / 2;
@@ -354,6 +366,8 @@ export function Bar() {
                 >
                   <ClockText format={shownFormat} />
                 </Item>
+                <ElsewhenItem x={elsewhenLeft} width={slot} />
+                <WeatherItem x={weatherLeft} width={slot} />
 
                 {shownStatus.map(({ spec, width }, index) => {
                   const last = index === shownStatus.length - 1;
@@ -364,7 +378,7 @@ export function Bar() {
               </Group>
             </BarContext.Provider>
           </TipContext.Provider>
-          <Box x={clockLeft + clock + space.sm} height={height} flexDirection="row" alignItems="center" gap={space.md}>
+          <Box x={clockLeft + clock + centerEndWidth + space.sm} height={height} flexDirection="row" alignItems="center" gap={space.md}>
             <RecordingChip />
             <TimerChip />
           </Box>
@@ -407,3 +421,44 @@ function CanvasGlyph({ on }: { on: boolean }) {
   }, [landed]);
   return <BarIcon icon="infinity" tone={on || lit ? "accent" : "text"} />;
 }
+
+const ElsewhenItem = memo(function ElsewhenItem({ x, width }: { x: number; width: number }) {
+  const { toggle } = useSession();
+  const open = useSurfaceIs((surface) => surface?.kind === "popup" && surface.id === "elsewhen");
+  return (
+    <Item
+      x={x}
+      width={width}
+      open={open}
+      onPress={() => toggle({ kind: "popup", id: "elsewhen", anchor: Math.round(x + width / 2) })}
+      tip="World Clock"
+    >
+      <BarIcon icon="globe" />
+    </Item>
+  );
+});
+
+const WeatherItem = memo(function WeatherItem({ x, width }: { x: number; width: number }) {
+  const look = useLook();
+  const { toggle } = useSession();
+  const weather = useWeather();
+  const open = useSurfaceIs((surface) => surface?.kind === "popup" && surface.id === "weather");
+  const tip = weather.current
+    ? `${weather.locationLabel} · ${formatTemperature(weather.current.tempC, weather.imperial)} · ${weather.current.condition}`
+    : weather.loading
+      ? "Updating weather…"
+      : "Weather";
+  return (
+    <Item
+      x={x}
+      width={width}
+      open={open}
+      onPress={() => toggle({ kind: "popup", id: "weather", anchor: Math.round(x + width / 2) })}
+      onSecondaryPress={notifyWeatherSummary}
+      onMiddlePress={() => void refreshWeather()}
+      tip={tip}
+    >
+      <BarIcon char={weather.current?.icon ?? "\ue33d"} color={weather.current ? undefined : faded(look, 0.5)} />
+    </Item>
+  );
+});

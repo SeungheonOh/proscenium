@@ -34,6 +34,7 @@ import { windowAlpha } from "./rules.js";
 import { currentSurface, useSession, useSurfaceIs, type Surface } from "./session.js";
 import { launchDefaultAgent } from "./system/agents.js";
 import { notify } from "./system/notifications.js";
+import { usePolkitActive } from "./system/polkit.js";
 import { createStore } from "./system/store.js";
 import { directoryOf, openTerminal } from "./terminal.js";
 
@@ -130,6 +131,7 @@ export function Keys() {
   const marking = useMarking();
   const inRoom = activeRoom !== null && !canvas.on;
   const locked = useLocked();
+  const polkitActive = usePolkitActive();
   const setLayout = useSetLayout();
 
   const onFocused = (action: (window: number) => void) => () => {
@@ -636,7 +638,7 @@ export function Keys() {
     };
   }, []);
 
-  if (locked) return <OsdKeys />;
+  if (locked || polkitActive) return <OsdKeys />;
   return <KeyTable keys={stableKeys} press={press} inRoom={inRoom} marking={marking} />;
 }
 

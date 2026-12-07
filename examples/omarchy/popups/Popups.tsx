@@ -24,10 +24,12 @@ import { AgentsPopup } from "./AgentsPopup.js";
 import { AudioPopup } from "./AudioPopup.js";
 import { BluetoothPopup } from "./BluetoothPopup.js";
 import { ClockPopup } from "./ClockPopup.js";
+import { ElsewhenPopup } from "./ElsewhenPopup.js";
 import { NetworkPopup } from "./NetworkPopup.js";
 import { narrowScreen, panelAnchors, panelGap, panelPrebuild, panelSection, PanelLive, popupKey, sectionPanels } from "./parts.js";
 import { PowerPopup } from "./PowerPopup.js";
 import { RemotePopup, remoteWidth } from "./RemotePopup.js";
+import { WeatherPopup } from "./WeatherPopup.js";
 
 const panels: Record<PopupId, () => React.ReactNode> = {
   agents: AgentsPopup,
@@ -35,13 +37,16 @@ const panels: Record<PopupId, () => React.ReactNode> = {
   bluetooth: BluetoothPopup,
   network: NetworkPopup,
   clock: ClockPopup,
+  elsewhen: ElsewhenPopup,
+  weather: WeatherPopup,
   remote: RemotePopup,
   power: PowerPopup,
 };
 
-/** A panel's width where the screen has room (Omarchy's: 380, the clock's 560). */
+/** A panel's width where the screen has room (Omarchy's: 380, clock 560, weather 440). */
 function panelWidth(id: PopupId, look: Look): number {
   if (id === "clock") return look.size.clockPanelWidth;
+  if (id === "weather") return look.px(440);
   if (id === "remote") return remoteWidth(look);
   return look.size.panelWidth;
 }
@@ -52,13 +57,13 @@ function panelWidth(id: PopupId, look: Look): number {
  * (no battery for the power panel), under the bar's right end.
  */
 export function togglePanel(session: SessionValue, id: PopupId): void {
-  const anchor = panelAnchors.get(id) ?? (id === "clock" ? session.output.width / 2 : session.output.width - 40);
+  const anchor = panelAnchors.get(id) ?? (panelSection(id) === "center" ? session.output.width / 2 : session.output.width - 40);
   session.toggle({ kind: "popup", id, anchor });
 }
 
 /** Opens panel ID under its bar item from a menu, launcher, or control center link. */
 export function openPanel(session: SessionValue, id: PopupId): void {
-  const anchor = panelAnchors.get(id) ?? (id === "clock" ? session.output.width / 2 : session.output.width - 40);
+  const anchor = panelAnchors.get(id) ?? (panelSection(id) === "center" ? session.output.width / 2 : session.output.width - 40);
   session.open({ kind: "popup", id, anchor });
 }
 
@@ -80,7 +85,7 @@ const lingerMilliseconds = 200;
 /** When the hidden panels are built after the world loads, one at a time, apart, so startup's own motion goes first. */
 const prebuildDelayMilliseconds = 2000;
 const prebuildStepMilliseconds = 300;
-const prebuildOrder: PopupId[] = ["audio", "network", "agents", "bluetooth", "power", "clock", "remote"];
+const prebuildOrder: PopupId[] = ["audio", "network", "agents", "bluetooth", "elsewhen", "weather", "power", "clock", "remote"];
 
 type Section = "right" | "center";
 const sections: Section[] = ["right", "center"];

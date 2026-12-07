@@ -9,7 +9,7 @@
  */
 
 import { useContext, useEffect, useState } from "react";
-import { Box, Rect, scale, Text } from "proscenium";
+import { Box, Rect, Text } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useBattery, type BatteryInfo } from "../../lib/system/battery.js";
 import {
@@ -226,7 +226,7 @@ function HistoryChart({ history }: { history: BatteryHistory }) {
 function SaverLine({ label, italic = false, value, onChange, cursor, onHover }: { label: string; italic?: boolean; value: boolean; onChange: () => void; cursor: boolean; onHover: () => void }) {
   const look = useLook();
   return (
-    <Box flexDirection="row" alignItems="center" flexShrink={0} gap={look.space.lg} onPointerEnter={onHover}>
+    <Box flexDirection="row" alignItems="center" width="100%" flexShrink={0} gap={look.space.lg} onPointerEnter={onHover}>
       <Label role="small" color={faint(look, 1.5)} italic={italic} flexShrink={1}>
         {label}
       </Label>
@@ -241,28 +241,19 @@ interface ProfileButtonProps {
   name: string;
   /** The button's width: a third of the row, less the gaps. */
   width: number;
+  pad: number;
+  fontSize: number;
   active: boolean;
   cursor: boolean;
   onHover: () => void;
   onPress: () => void;
 }
 
-function ProfileButton({ name, width, active, cursor, onHover, onPress }: ProfileButtonProps) {
+function ProfileButton({ name, width, pad, fontSize, active, cursor, onHover, onPress }: ProfileButtonProps) {
   const look = useLook();
   const { color } = look;
   const live = useContext(PanelLive);
   const profile = profiles[name] ?? { label: name.charAt(0).toUpperCase() + name.slice(1), icon: "batteryCharging" as GlyphName };
-  // As Omarchy's buttons of a fixed width fit their label: the full padding if it fits, else half of
-  // it, and then a smaller size, down to three quarters, before anything is cut off.
-  const icon = Math.round(look.px(14) * 1.25);
-  const gap = look.space.sm;
-  const textWidth = (size: number) => measureMonospace(profile.label, size);
-  const charAdvance = Math.max(1, measureMonospace("W", 12) / 12);
-  const room = (pad: number) => width - 2 - 2 * pad - icon - gap;
-  const full = look.size.controlPadX;
-  const pad = textWidth(look.type.small) <= room(full) ? full : Math.round(full / 2);
-  const fit = Math.floor((room(pad) / (Math.max(1, [...profile.label].length) * charAdvance)) * 2) / 2;
-  const size = Math.max(Math.round(look.type.small * 0.75), Math.min(look.type.small, fit));
   return (
     <Pressable
       onPress={live ? onPress : undefined}
@@ -279,19 +270,18 @@ function ProfileButton({ name, width, active, cursor, onHover, onPress }: Profil
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
-          gap,
+          gap: look.space.sm,
           paddingX: pad,
           radius: innerRadius(look),
           fill: paint.fill,
           border: { width: 1, color: paint.border },
-          transform: scale(paint.scale),
           cursor: "pointer",
-          transition: { default: look.motion.control, transform: look.motion.press },
+          transition: { fill: look.motion.control, border: look.motion.control },
         };
       }}
     >
       <Icon icon={profile.icon} size={14} />
-      <Text font={look.font} size={size} weight={active ? 700 : 400} color={color.text} maxLines={1} flexShrink={1} transition={{ color: look.motion.theme }}>
+      <Text font={look.font} size={fontSize} weight={active ? 700 : 400} color={color.text} maxLines={1} flexShrink={1} transition={{ color: look.motion.theme }}>
         {profile.label}
       </Text>
     </Pressable>
@@ -302,7 +292,24 @@ function Profiles({ profile, cursor, setProfile }: { profile: PowerProfileInfo |
   const look = useLook();
   const count = profile?.available.length ?? 1;
   const row = cardInnerSize(look, "popup", look.size.panelWidth, 0, look.size.popupPad).width;
-  const width = Math.floor((row - look.space.md * (count - 1)) / count);
+  const width = Math.max(0, Math.floor((row - look.space.md * (count - 1)) / count));
+  const icon = Math.round(look.px(14) * 1.25);
+  const gap = look.space.sm;
+  const full = look.size.controlPadX;
+  const charAdvance = Math.max(1, measureMonospace("W", 12) / 12);
+  const maxChars = (profile?.available ?? []).reduce((max, name) => {
+    const label = profiles[name]?.label ?? name;
+    return Math.max(max, [...label].length);
+  }, 1);
+  const fitsFull = (profile?.available ?? []).every((name) => {
+    const label = profiles[name]?.label ?? name;
+    return measureMonospace(label, look.type.small) <= width - 2 - 2 * full - icon - gap;
+  });
+  const pad = fitsFull ? full : Math.round(full / 2);
+  const room = Math.max(0, width - 2 - 2 * pad - icon - gap);
+  const fit = Math.floor((room / (maxChars * charAdvance)) * 2) / 2;
+  const fontSize = Math.max(Math.round(look.type.small * 0.75), Math.min(look.type.small, fit));
+
   return (
     <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
       <SectionHeader title="Power profile" />
@@ -312,7 +319,9 @@ function Profiles({ profile, cursor, setProfile }: { profile: PowerProfileInfo |
             <ProfileButton
               key={name}
               name={name}
-              width={Math.max(0, width)}
+              width={width}
+              pad={pad}
+              fontSize={fontSize}
               active={profile.current === name}
               cursor={cursor.at === `profile:${name}`}
               onHover={() => cursor.set(`profile:${name}`)}

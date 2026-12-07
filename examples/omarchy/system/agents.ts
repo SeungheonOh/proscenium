@@ -175,12 +175,13 @@ function formatTokens(count: number): string {
 }
 
 export function shortLimitLabel(label: string): string {
-  const lower = label.toLowerCase();
-  if (lower.includes("session") || lower.includes("5-hour") || lower.includes("5h")) return "Session";
-  if (lower.includes("week") || lower.includes("7-day")) return "Weekly";
-  if (lower.includes("month") || lower.includes("30-day")) return "Monthly";
-  if (lower.includes("daily")) return "Daily";
-  return label.length > 16 ? `${label.slice(0, 15)}…` : label;
+  const cleaned = label.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+  const lower = cleaned.toLowerCase();
+  if (lower === "session" || lower === "5-hour" || lower === "5h") return "Session";
+  if (lower === "weekly" || lower === "7-day") return "Weekly";
+  if (lower === "monthly" || lower === "30-day") return "Monthly";
+  if (lower === "daily") return "Daily";
+  return cleaned.length > 14 ? `${cleaned.slice(0, 13)}…` : cleaned;
 }
 
 export function formatReset(resetsAt?: string): string {
@@ -430,9 +431,6 @@ function buildSnapshot(refreshing: boolean, defaultOverride?: string): AgentsSna
     if (oa !== undefined && ob !== undefined) return oa - ob;
     if (oa !== undefined) return -1;
     if (ob !== undefined) return 1;
-    const aDef = a.defaultId !== "" && a.defaultId === defaultAgent && (!a.account || a.account.active);
-    const bDef = b.defaultId !== "" && b.defaultId === defaultAgent && (!b.account || b.account.active);
-    if (aDef !== bDef) return aDef ? -1 : 1;
     if (a.limits.length !== b.limits.length) return b.limits.length - a.limits.length;
     if (a.ready !== b.ready) return a.ready ? -1 : 1;
     return a.name.localeCompare(b.name);

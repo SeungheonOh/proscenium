@@ -225,6 +225,7 @@ static void free_director(void *data) {
 static void set_lock_held(struct server *server, bool held) {
     if (server->seat_state.lock_held == held) return;
     server->seat_state.lock_held = held;
+    if (held) outputs_cover_lock(server);
     invalidate_displays(server);
 }
 
@@ -307,7 +308,8 @@ static void send_welcome(struct director *director) {
     static const char *const features[] = {
         "resize-border", "exit-transition", "set-input",    "idle",
         "warp-window",   "window-pid",      "key-codes",    "session-lock",
-        "send-keys",     "idle-inhibit",    "output-power",
+        "send-keys",     "idle-inhibit",    "output-power", "image-preload",
+        "scroll-settings",
     };
     json_key(w, "features");
     json_array_begin(w);
@@ -354,6 +356,17 @@ static bool apply_op(struct server *server, const struct json_value *op, double 
     return protocol_fail(error, "Unknown op.");
 }
 
+/* Whether DIRECTOR's message waits, or is dropped: the session is locked and it does not hold
+ * the lock. Told once in the log. */
+static bool set_aside(struct director *director, const char *type) {
+    if (!director->link->server->seat_state.locked || director->holds_lock) return false;
+    if (!director->told_set_aside)
+        wlr_log(WLR_INFO, "the session is locked: %s and the like wait for the director to lock",
+                type);
+    director->told_set_aside = true;
+    return true;
+}
+
 static bool apply_commit(struct director *director, const struct json_value *message,
                          struct protocol_error *error) {
     struct server *server = director->link->server;
@@ -362,15 +375,11 @@ static bool apply_commit(struct director *director, const struct json_value *mes
         return protocol_fail(error, "commit requires an ops array.");
     /* A locked session keeps the picture the lock left until a director holds the lock: one
      * that does not know of it would draw the desktop over it. */
-    if (server->seat_state.locked && !director->holds_lock) {
-        if (!director->told_set_aside)
-            wlr_log(WLR_INFO, "the session is locked: commits wait for the director to lock");
-        director->told_set_aside = true;
-        return true;
-    }
+    if (set_aside(director, "commits")) return true;
     /* From its first commit the director's scene replaces the fallback layout. */
     director->committed = true;
-    double time = server_time(server);
+    double time = server_commit_time(server);
+    double received = now_seconds();
     int rejected = 0;
     struct protocol_error first = {0};
     for (size_t i = 0; i < ops->array.count; i++) {
@@ -380,6 +389,9 @@ static bool apply_commit(struct director *director, const struct json_value *mes
     }
     scene_finish_commit(&server->scene, time);
     stage_reindex(server);
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: commit ops=%zu at=%.4f applied in %.1fms", ops->array.count,
+                received, (now_seconds() - received) * 1e3);
     if (rejected)
         return protocol_fail(error, "%d op%s rejected; first: %s", rejected,
                              rejected == 1 ? "" : "s", first.message);
@@ -694,8 +706,7 @@ static bool output_power(struct server *server, const struct json_value *message
         /* One unplugged meanwhile has nothing to power. */
         if (!output) return true;
     }
-    server->wake_on_input = !wake || wake->type != JSON_FALSE;
-    outputs_set_power(server, output, on->type == JSON_TRUE);
+    outputs_set_power(server, output, on->type == JSON_TRUE, !wake || wake->type != JSON_FALSE);
     return true;
 }
 
@@ -735,6 +746,20 @@ static bool dispatch(struct director *director, const struct json_value *message
     struct server *server = director->link->server;
     const struct json_value *type = json_get(message, "type");
     if (json_is_string(type, "commit")) return apply_commit(director, message, error);
+    /* Nor, as its commits wait, does such a director act on what shows or what reaches a
+     * client: windows, cameras, the pointer, input played or a share accepted (a capture
+     * fails, in capture.c). Outputs' power, settings, measuring and the clipboard go on;
+     * its keyboard grab and input watch stand, and hear nothing until it locks. */
+    static const char *const held_back[] = {"focus", "close", "crossfade", "camera",
+                                            "warp-pointer", "inject", "share-accept"};
+    for (size_t i = 0; i < ARRAY_LENGTH(held_back); i++) {
+        if (!json_is_string(type, held_back[i]) || !set_aside(director, held_back[i])) continue;
+        /* The client asking to share hears no. */
+        int64_t id;
+        if (i == ARRAY_LENGTH(held_back) - 1 && message_id(message, "share-accept", &id, error))
+            share_cancel(server, (uint32_t)id);
+        return true;
+    }
     if (json_is_string(type, "focus")) {
         struct window *window;
         if (!window_field(server, message, &window, true, error)) return false;

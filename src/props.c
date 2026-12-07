@@ -123,6 +123,9 @@ const struct prop_spec PROP_SPECS[PROP_COUNT] = {
     [PROP_RESIZE_BORDER] = {"resizeBorder", TYPE_NUMBER, NUMBER(0)},
     [PROP_RESIZE_REQUEST] = {"resizeRequest", TYPE_BOOLEAN, BOOLEAN(false)},
     [PROP_WHILE_LOCKED] = {"whileLocked", TYPE_BOOLEAN, BOOLEAN(false)},
+    [PROP_PRELOAD] = {"preload", TYPE_BOOLEAN, BOOLEAN(false)},
+    [PROP_SCROLL_TOUCHPAD] = {"scrollTouchpad", TYPE_NUMBER},
+    [PROP_SCROLL_MOUSE] = {"scrollMouse", TYPE_NUMBER},
 };
 
 #define TRANSFORM_PROPS                                                                            \
@@ -147,7 +150,7 @@ static const struct kind_row KINDS[KIND_COUNT] = {
                     PROP_MAX_LINES, PROP_DRAGGABLE, PROP_INTERACTIVE, PROP_CURSOR, END}},
     [KIND_IMAGE] = {"image",
                     {TRANSFORM_PROPS, BOX_PROPS, PROP_SRC, PROP_FIT, PROP_DRAGGABLE,
-                     PROP_INTERACTIVE, PROP_CURSOR, END}},
+                     PROP_INTERACTIVE, PROP_CURSOR, PROP_PRELOAD, END}},
     [KIND_WEB] = {"web",
                   {TRANSFORM_PROPS, BOX_PROPS, PROP_SRC, PROP_DATA, PROP_REVISION, PROP_FOCUSABLE,
                    PROP_INTERACTIVE, PROP_AUTO_FOCUS, PROP_FRAME_TAG, PROP_CURSOR,
@@ -155,7 +158,8 @@ static const struct kind_row KINDS[KIND_COUNT] = {
     [KIND_WINDOW] = {"window",
                      {TRANSFORM_PROPS, BOX_PROPS, PROP_WINDOW, PROP_FULLSCREEN, PROP_MAXIMIZED,
                       PROP_TILED, PROP_FOCUSABLE, PROP_INTERACTIVE, PROP_MOVABLE, PROP_RESIZABLE,
-                      PROP_RESIZE_REQUEST, PROP_RESIZE_BORDER, PROP_SCROLL_AXIS, END}},
+                      PROP_RESIZE_REQUEST, PROP_RESIZE_BORDER, PROP_SCROLL_AXIS,
+                      PROP_SCROLL_TOUCHPAD, PROP_SCROLL_MOUSE, END}},
     [KIND_BACKGROUND] = {"background",
                          {PROP_X, PROP_Y, PROP_TRANSFORM, PROP_OPACITY, PROP_VISIBLE, PROP_BACKFACE,
                           PROP_PAN, PROP_CURSOR, END}},

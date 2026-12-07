@@ -1144,6 +1144,8 @@ void remote_touch_feedback(struct server *server, const char *kind) {
 
 void remote_clipboard(struct server *server, const char *text, size_t length) {
     struct remote *remote = server->remote;
+    /* Locked, what clients copy stays here: the viewer may be anyone at the lock. */
+    if (server->seat_state.locked) return;
     if (remote && remote->viewers > 0) stream_set_clipboard(remote->stream, text, length);
 }
 
@@ -1669,7 +1671,9 @@ static void play(struct remote *remote, const struct stream_event *event) {
         publish_outputs(remote);
         break;
     case STREAM_EVENT_CLIPBOARD:
-        clipboard_set_text(remote->server, event->text, event->text_length);
+        /* Nor does a viewer at the lock put anything where a client would paste it. */
+        if (!remote->server->seat_state.locked)
+            clipboard_set_text(remote->server, event->text, event->text_length);
         break;
     case STREAM_EVENT_PEERS: {
         int count = CLAMP(event->peer_count, 0, STREAM_MAX_PEERS);

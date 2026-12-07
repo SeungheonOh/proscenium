@@ -399,11 +399,14 @@ static bool flip_pending(struct output *output) {
 /* Whether another frame may start building. Without a render thread, one at a time once
  * the flip before it is done; with one, also while the frame before it still draws, but
  * never while a finished one waits for its flip, which would only add latency. A failed
- * frame waits for its retry. */
+ * frame waits for its retry. Nor while one showing motion starting draws: when it is
+ * presented sets when the motion starts (frame_late), which the next frame shows. */
 static bool can_start(struct output *output) {
     if (output->retrying || output->closing) return false;
     if (!output->server->render_thread) return !flip_pending(output) && !output->frame_count;
-    return !output->frame_count || (output->frame_count == 1 && !output->frames[0].finished);
+    return !output->frame_count ||
+           (output->frame_count == 1 && !output->frames[0].finished &&
+            !display_frame_began(output->frames[0].frame));
 }
 
 static void idle_frame(void *data) {
@@ -474,8 +477,7 @@ static void arm_pace_timer(struct output *output, int milliseconds) {
     wl_event_source_timer_update(output->pace_timer, MAX(1, milliseconds));
 }
 
-/* Seconds of one refresh. */
-static double refresh_seconds(struct output *output) {
+double output_refresh_seconds(struct output *output) {
     if (output->refresh > 0) return output->refresh / 1e9;
     if (output->wlr_output->refresh > 0) return 1000.0 / output->wlr_output->refresh;
     return 1.0 / 60;
@@ -488,23 +490,49 @@ static int64_t refresh_nanoseconds(struct output *output) {
     return 1000000000 / 60;
 }
 
-/* The moment a frame built now shows motion at: now, unless frames built before it have yet
- * to show (drawing, or committed and waiting for their flip). Then it shows a refresh after
- * the newest of them, so it shows motion a refresh on: sampled now, two frames built moments
- * apart would show the same moment a refresh apart, and motion would move every other
- * refresh. It is never further ahead than a refresh for each of them, so where flips come
- * sooner than the refresh says, the moments it shows stay with the clock. */
+/* When a frame committed at AT (now_seconds' clock) is presented: at the first vblank after
+ * it on a display that reports its vblanks, else at once. */
+static double present_time(struct output *output, double at) {
+    if (!output->vblank || output->refresh <= 0) return at;
+    double vblank = output->vblank / 1e9, refresh = output->refresh / 1e9;
+    return vblank + fmax(ceil((at - vblank) / refresh), 1) * refresh;
+}
+
+/* The moment a frame built now shows motion at: when it is presented. Now, unless frames
+ * built before it have yet to show (drawing, or committed and waiting for their flip). Then
+ * it shows a refresh after the newest of them, so it shows motion a refresh on: sampled now,
+ * two frames built moments apart would show the same moment a refresh apart, and motion
+ * would move every other refresh. It is never further ahead than a refresh for each of
+ * them, so where flips come sooner than the refresh says, the moments it shows stay with
+ * the clock. On a display that reports its vblanks, the first vblank it can make once built
+ * as long as frames take. */
 static double frame_time(struct output *output) {
     double now = now_seconds();
-    double refresh = refresh_seconds(output);
+    double refresh = output_refresh_seconds(output);
     if (output->timed) {
         /* On its beat a frame shows the beat's own moment, whatever the wakeup's latency; one
          * the beat starts anew at shows now. */
         return output->on_beat ? output->beat / 1e9 : now;
     }
     int ahead = output->frame_count + (output->wlr_output->frame_pending ? 1 : 0);
-    if (!ahead) return now;
-    return fmin(fmax(now, output->sampled_at + refresh), now + ahead * refresh);
+    double at =
+        ahead ? fmin(fmax(now, output->sampled_at + refresh), now + ahead * refresh) : now;
+    if (!output->vblank || output->refresh <= 0) return at;
+    double cost = (output->frame_cost + output->gpu_cost) / 1e9;
+    return present_time(output, fmax(at - refresh / 2, now + cost));
+}
+
+/* FRAME, which shows motion starting (display_frame_began) and was meant to show at TIME, is
+ * presented at SHOWN, or (SHOWN 0) not at all. The motion starts as much later, or with the
+ * next frame, so the first frame shown of it shows it a frame along, however long that
+ * frame took or however late its commit went through. */
+static void frame_late(struct output *output, struct display_frame *frame, double time,
+                       double shown) {
+    double began = display_frame_began(frame);
+    if (!began) return;
+    if (!shown) server_restart_starts(output->server, began);
+    else if (shown - time > output_refresh_seconds(output) / 2)
+        server_delay_starts(output->server, began, shown - time);
 }
 
 /* Milliseconds of one refresh, for retries that must not spin the loop. */
@@ -739,6 +767,7 @@ static bool commit_frame(struct output *output) {
         bool enabled = wlr_output->enabled;
         if (enabled)
             wlr_log(WLR_ERROR, "output %s: cannot draw into its buffer", output_name(output));
+        frame_late(output, frame, pending->time, 0);
         display_frame_done(frame, false);
         drop_frame(output);
         if (!enabled) return true;
@@ -790,6 +819,7 @@ static bool commit_frame(struct output *output) {
         }
         /* Given up on: a new frame repaints what this one would have shown, and all the rest
          * too, in case the failure lost more than this frame. */
+        frame_late(output, frame, pending->time, 0);
         display_frame_done(frame, false);
         drop_frame(output);
         display_damage_whole(output);
@@ -797,6 +827,10 @@ static bool commit_frame(struct output *output) {
         return false;
     }
     output->committed = now_nanoseconds();
+    double shown = present_time(output, output->committed / 1e9);
+    frame_late(output, frame, pending->time, shown);
+    /* Shown later than meant, the next frame shows a refresh after it did. */
+    if (output->frame_count == 1) output->sampled_at = fmax(output->sampled_at, shown);
     display_frame_done(frame, true);
     double build_ms, draw_ms;
     display_frame_times(frame, &build_ms, &draw_ms);
@@ -806,6 +840,10 @@ static bool commit_frame(struct output *output) {
     remote_output_presented(server, output, &damage);
     pixman_region32_fini(&damage);
     int64_t started = pending->started, tried = pending->tried;
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: frame %s sampled=%.4f started=%.4f build=%.1fms draw=%.1fms "
+                "committed=%.4f began=%.4f", output_name(output), pending->time, started / 1e9,
+                build_ms, draw_ms, output->committed / 1e9, display_frame_began(frame));
     drop_frame(output);
     /* Its cost up to its first try: tries after it wait on the display, not on drawing. */
     int64_t cost = server->render_thread ? (int64_t)(MAX(build_ms, draw_ms) * 1e6)
@@ -904,7 +942,8 @@ static void render_frame(struct output *output) {
         return;
     }
     output->sampled_at = time;
-    output->frames[output->frame_count++] = (struct output_frame){frame, buffer, started, 0, false};
+    output->frames[output->frame_count++] =
+        (struct output_frame){frame, buffer, started, 0, false, time};
     if (again) output_request_frame(output);
     display_draw(frame, frame_finished, output);
 }
@@ -914,6 +953,9 @@ static void handle_present(struct wl_listener *listener, void *data) {
     struct wlr_output_event_present *event = data;
     if (!event->presented) return;
     int64_t when = (int64_t)event->when.tv_sec * 1000000000 + event->when.tv_nsec;
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: present %s at=%.4f vsync=%d", output_name(output), when / 1e9,
+                !!(event->flags & WLR_OUTPUT_PRESENT_VSYNC));
     /* A frame that came out after the vblank it aimed for makes later frames start earlier. */
     if (output->target_vblank && when > output->target_vblank + event->refresh / 2)
         output->frame_cost += FRAME_MARGIN;
@@ -1009,23 +1051,59 @@ static void apply_power(struct output *output) {
     if (output->power_timer) wl_event_source_timer_update(output->power_timer, delay);
 }
 
-void outputs_set_power(struct server *server, struct output *output, bool on) {
+void outputs_set_power(struct server *server, struct output *output, bool on,
+                       bool wake_on_input) {
     struct output *each;
     wl_list_for_each(each, &server->outputs, link) {
         if (output && each != output) continue;
         each->power_off = !on;
+        each->wake_on_input = wake_on_input;
         apply_power(each);
     }
 }
 
 void outputs_wake(struct server *server) {
-    if (!server->wake_on_input) return;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
-        if (!output->power_off) continue;
+        if (!output->power_off || !output->wake_on_input) continue;
         output->power_off = false;
         apply_power(output);
     }
+}
+
+/*
+ * The lock's cover.
+ *
+ * The lock is taken before the picture that covers it is committed, and that picture (no
+ * client in it) is drawn over the windows as they were, so an output keeps drawing them
+ * while it lies as it did when the director took the lock. One that comes meanwhile (a
+ * monitor plugged in, the remote viewer's) or that changes its place, size or scale is
+ * not known to be covered, and draws no client until the session unlocks: what the world
+ * draws there shows, over nothing. Without a director holding the lock, none does.
+ */
+
+static void lock_place(struct output *output, double place[4]) {
+    place[0] = output->offset;
+    place[1] = output->width;
+    place[2] = output->height;
+    place[3] = output->wlr_output->scale;
+}
+
+void outputs_cover_lock(struct server *server) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        output->lock_covered = true;
+        lock_place(output, output->lock_place);
+    }
+}
+
+bool output_shows_clients(struct output *output) {
+    struct seat_state *seat = &output->server->seat_state;
+    if (!seat->locked) return true;
+    if (!seat->lock_held || !output->lock_covered) return false;
+    double place[4];
+    lock_place(output, place);
+    return !memcmp(place, output->lock_place, sizeof place);
 }
 
 /* wlr-output-power-management: a client such as an idle daemon powers an output. */
@@ -1035,7 +1113,8 @@ static void handle_output_power_set_mode(struct wl_listener *listener, void *dat
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
         if (output->wlr_output == event->output)
-            outputs_set_power(server, output, event->mode == ZWLR_OUTPUT_POWER_V1_MODE_ON);
+            outputs_set_power(server, output, event->mode == ZWLR_OUTPUT_POWER_V1_MODE_ON,
+                              true);
     }
 }
 
@@ -1227,7 +1306,6 @@ void outputs_init(struct server *server) {
     settle_setting();
     server->new_output.notify = handle_new_output;
     wl_signal_add(&server->backend->events.new_output, &server->new_output);
-    server->wake_on_input = true;
     server->output_power = wlr_output_power_manager_v1_create(server->wl_display);
     server->output_power_set_mode.notify = handle_output_power_set_mode;
     wl_signal_add(&server->output_power->events.set_mode, &server->output_power_set_mode);

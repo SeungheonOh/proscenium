@@ -10,7 +10,7 @@ import type { ReactNode } from "react";
 import { Connection } from "./connection.js";
 import { Container, createRoot, reconciler } from "./host.js";
 import type { StageInputEvent, StageKeyEvent } from "./events.js";
-import type { InjectedPointer, Op, ServerMessage, TextQuery, TextQueryResult, WireProps, WireValue } from "./protocol.js";
+import type { InjectedPointer, Op, ServerMessage, TextQuery, TextQueryResult, WireProps, WireScroll, WireValue } from "./protocol.js";
 import { type Motion, wireMotion } from "./motion.js";
 import { parseChord, resolveAsset } from "./props.js";
 import { Store, type Rectangle } from "./store.js";
@@ -64,12 +64,31 @@ export interface InputSettings {
   naturalScroll?: boolean;
   /** Touchpads: scroll distance times this (default 1). */
   scrollFactor?: number;
+  /**
+   * Scrolling by fingers (touchpads) and by everything else (mouse wheels, trackpoints) set
+   * apart, as Hyprland's `input:touchpad` and `input` settings: `naturalScroll` (touchpads
+   * default true, mice false) and `scrollFactor` (default 1; a mouse's scales its wheel's
+   * notches too, in 120ths). Over `naturalScroll` and `scrollFactor` above, which are the
+   * touchpad's. A window's `scrollTouchpad` or `scrollMouse` replaces the factor for its
+   * scrolling. Compositors without "scroll-settings" leave them out: there mice keep their
+   * defaults.
+   */
+  touchpad?: ScrollSettings;
+  mouse?: ScrollSettings;
   /** Touchpads: a tap clicks (default true). */
   tapToClick?: boolean;
   /** Touchpads: click with two fingers for the right button, three for the middle, instead of by where the click lands. */
   clickfinger?: boolean;
   /** Keyboards start with Num Lock on (default false). */
   numlock?: boolean;
+}
+
+/** How one class of pointer scrolls (InputSettings `touchpad` and `mouse`). */
+export interface ScrollSettings {
+  /** Content follows the fingers, or the wheel turns as content does. */
+  naturalScroll?: boolean;
+  /** Scroll distance times this, 0.01 to 100. */
+  scrollFactor?: number;
 }
 
 export interface SessionOptions {
@@ -92,6 +111,11 @@ export function currentSession(): Session {
 export function queryText(props: WireProps, query: TextQuery): Promise<TextQueryResult> | null {
   if (!current) return null;
   return current.queryText(props, query);
+}
+
+/** SETTINGS as `set-input` has them, or undefined when there are none. */
+function wireScroll(settings: ScrollSettings | undefined): WireScroll | undefined {
+  return settings && { "natural-scroll": settings.naturalScroll, "scroll-factor": settings.scrollFactor };
 }
 
 export class Session {
@@ -383,7 +407,9 @@ export class Session {
     const border = this.store.hasFeature("resize-border");
     const exitTransition = this.store.hasFeature("exit-transition");
     const lock = this.store.hasFeature("session-lock");
-    if (border && exitTransition && lock) return ops;
+    const preload = this.store.hasFeature("image-preload");
+    const scroll = this.store.hasFeature("scroll-settings");
+    if (border && exitTransition && lock && preload && scroll) return ops;
     return ops.map((op) => {
       if (op.op !== "create" && op.op !== "set") return op;
       const props = op.props;
@@ -391,13 +417,20 @@ export class Session {
       const stripBorder = !border && ("resizeBorder" in props || "resizeRequest" in props);
       const stripExit = !exitTransition && exit != null && typeof exit === "object" && "transition" in exit;
       const stripLock = !lock && "whileLocked" in props;
-      if (!stripBorder && !stripExit && !stripLock) return op;
+      const stripPreload = !preload && "preload" in props;
+      const stripScroll = !scroll && ("scrollTouchpad" in props || "scrollMouse" in props);
+      if (!stripBorder && !stripExit && !stripLock && !stripPreload && !stripScroll) return op;
       const next: WireProps = { ...props };
       if (stripBorder) {
         delete next.resizeBorder;
         delete next.resizeRequest;
       }
       if (stripLock) delete next.whileLocked;
+      if (stripPreload) delete next.preload;
+      if (stripScroll) {
+        delete next.scrollTouchpad;
+        delete next.scrollMouse;
+      }
       if (stripExit) {
         const { transition: _, ...rest } = exit!;
         next.exit = rest as WireValue;
@@ -420,6 +453,9 @@ export class Session {
       "hide-cursor-on-key": settings.hideCursorOnKey, "natural-scroll": settings.naturalScroll,
       "scroll-factor": settings.scrollFactor, "tap-to-click": settings.tapToClick,
       clickfinger: settings.clickfinger, numlock: settings.numlock,
+      ...(this.store.hasFeature("scroll-settings")
+        ? { touchpad: wireScroll(settings.touchpad), mouse: wireScroll(settings.mouse) }
+        : {}),
     });
   }
 

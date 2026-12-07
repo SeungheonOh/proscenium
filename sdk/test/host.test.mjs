@@ -545,11 +545,13 @@ test("ops leave out what a compositor without the feature would reject", () => {
   const old = session["supported"](ops);
   assert.deepEqual(session["supported"]([{ op: "create", id: 5, type: "shortcut", props: { key: "F9", whileLocked: true } }])[0].props,
                    { key: "F9" }, "a whileLocked shortcut runs as any other where there is no lock");
+  assert.deepEqual(session["supported"]([{ op: "create", id: 6, type: "image", props: { src: "/a.svg", preload: true } }])[0].props,
+                   { src: "/a.svg" }, "preload is left out where pictures cannot be kept");
   assert.deepEqual(old[0].props, { window: 3, exit: { opacity: 0 } });
   assert.deepEqual(old[1].props, { resizable: true });
   assert.equal(old[2], ops[2]);
   assert.equal(ops[0].props.resizeBorder, 8, "the ops themselves stay whole, for a later compositor");
-  session.store.apply({ ...welcome, features: ["resize-border", "exit-transition", "session-lock"] });
+  session.store.apply({ ...welcome, features: ["resize-border", "exit-transition", "session-lock", "image-preload", "scroll-settings"] });
   assert.equal(session["supported"](ops), ops);
   session.stop();
 });
@@ -633,6 +635,10 @@ test("sendKeys sends the chord's key and modifiers, after this turn's messages, 
   const { session, sent } = connectedSession(["send-keys"]);
   try {
     assert.deepEqual(parseChord("Super+ctrl+Insert"), { key: "Insert", modifiers: ["control", "logo"] });
+    assert.deepEqual(parseChord("Ctrl+V"), { key: "v", modifiers: ["control"] }, "a letter names its key");
+    assert.deepEqual(parseChord("Ctrl+Shift+V"), { key: "v", modifiers: ["control", "shift"] });
+    assert.deepEqual(parseChord("ctrl+shift+v"), { key: "v", modifiers: ["control", "shift"] });
+    assert.deepEqual(parseChord("exclam"), { key: "exclam", modifiers: [] }, "a symbol's own Shift is the compositor's");
     const pasted = session.sendKeys("Shift+Insert");
     session.focus(3);
     await turn();
@@ -679,6 +685,28 @@ test("the world's idle inhibit is sent while any holds it, again on reconnect, a
   try {
     old.session.inhibitIdle()();
     assert.deepEqual(old.sent, []);
+  } finally {
+    old.session.stop();
+  }
+});
+
+test("setInput sends touchpad and mouse scrolling only where the compositor has scroll-settings", () => {
+  const settings = { scrollFactor: 0.4, touchpad: { naturalScroll: false, scrollFactor: 0.4 }, mouse: { scrollFactor: 2 } };
+  const { session, sent } = connectedSession(["set-input", "scroll-settings"]);
+  try {
+    session.setInput(settings);
+    const message = sent.at(-1);
+    assert.deepEqual([message.touchpad, message.mouse, message["scroll-factor"]],
+                     [{ "natural-scroll": false, "scroll-factor": 0.4 }, { "natural-scroll": undefined, "scroll-factor": 2 }, 0.4]);
+    assert.deepEqual(session["supported"]([{ op: "set", id: 3, props: { scrollTouchpad: 1.5 } }])[0].props, { scrollTouchpad: 1.5 });
+  } finally {
+    session.stop();
+  }
+  const old = connectedSession(["set-input"]);
+  try {
+    old.session.setInput(settings);
+    assert.equal("touchpad" in old.sent.at(-1) || "mouse" in old.sent.at(-1), false, "an old compositor hears the flat fields alone");
+    assert.deepEqual(old.session["supported"]([{ op: "set", id: 3, props: { scrollTouchpad: 1.5, scrollMouse: 1 } }])[0].props, {});
   } finally {
     old.session.stop();
   }

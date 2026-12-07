@@ -1,6 +1,7 @@
 // Host components. Each renders one scene node of the same name.
 
 import { createElement, type FC } from "react";
+import { useFeature } from "./hooks.js";
 import type { BackgroundProps, BoxProps, CameraProps, GestureBindingProps, GroupProps, HostType,
   ImageProps, InstancesProps, MirrorProps, PointerBindingProps, RectProps, ReserveProps, ScreenProps,
   ShortcutProps, TextProps, WheelBindingProps, WindowProps } from "./props.js";
@@ -27,6 +28,20 @@ export function Spacer() {
 export const Text = host<TextProps>("text");
 /** Decoded image file, optionally rounded, bordered and shadowed like a Rect. */
 export const Image = host<ImageProps>("image");
+/**
+ * Keeps SOURCES (image paths, as an Image's `src`) decoded and on the GPU while mounted,
+ * though nothing shows them, so an Image showing one later draws it in its first frame:
+ * `<Preload sources={icons} size={48} />` before a launcher opens. SIZE is the box, in
+ * logical pixels, vector images are rasterized for (a frame drawing one larger rasterizes
+ * it again). See ImageProps.preload for what it costs. Renders nothing on compositors
+ * without "image-preload".
+ */
+export function Preload({ sources, size = 64 }: { sources: readonly string[]; size?: number }) {
+  const supported = useFeature("image-preload");
+  if (!supported || !sources.length) return null;
+  return createElement(Group, { visible: false, interactive: false },
+    ...sources.map((src) => createElement(Image, { key: src, src, width: size, height: size, preload: true })));
+}
 /** A client window, configured to `width` x `height` when both are given. */
 export const Window = host<WindowProps>("window");
 /** A window drawn once more, live, at any size: a preview. It takes no input and configures nothing. */

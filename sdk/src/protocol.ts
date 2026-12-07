@@ -11,6 +11,12 @@ import type { Modifier } from "./events.js";
 
 export const PROTOCOL_VERSION = 3;
 
+/** A class of pointers' scrolling in `set-input` ("scroll-settings"). */
+export interface WireScroll {
+  "natural-scroll"?: boolean;
+  "scroll-factor"?: number;
+}
+
 /**
  * Capabilities a compositor announces in its welcome, added after protocol 3
  * was first released. One without a feature rejects ops and ignores messages
@@ -27,7 +33,9 @@ export type Feature =
   | "session-lock" // `session-lock`, the welcome's `locked`, shortcuts' `whileLocked`
   | "send-keys" // `send-keys` and `keys-sent`
   | "idle-inhibit" // `idle-inhibit`
-  | "output-power"; // `output-power`, and outputs' `power`
+  | "output-power" // `output-power`, and outputs' `power`
+  | "image-preload" // image nodes' `preload`
+  | "scroll-settings"; // `set-input`'s `touchpad` and `mouse`, windows' `scrollTouchpad` and `scrollMouse`
 
 
 /** FNV-1a: a short, stable id for some wire content. */
@@ -264,7 +272,7 @@ export type ClientMessage =
   /** Input settings; fields left out stay as they are. */
   | { type: "set-input"; "repeat-rate"?: number; "repeat-delay"?: number; "hide-cursor-on-key"?: boolean;
       "natural-scroll"?: boolean; "scroll-factor"?: number; "tap-to-click"?: boolean; clickfinger?: boolean;
-      numlock?: boolean }
+      numlock?: boolean; touchpad?: WireScroll; mouse?: WireScroll }
   /** Thresholds of seconds without input to be told `idle` of; replaces those before. */
   | { type: "idle-watch"; seconds: number[] }
   | { type: "idle-inhibit"; inhibit: boolean }

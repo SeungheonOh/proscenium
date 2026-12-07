@@ -8,6 +8,7 @@
 #include <gbm.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -372,12 +373,21 @@ static void test_backdrop(struct renderer *renderer) {
         if (blurred) {
             check_smooth("blurred backdrop", 90, 90, 76);
         } else {
-            int mismatches = 0;
+            /* A one-pixel checkerboard is the worst case for sampling: GPUs interpolating
+             * coordinates in less than full precision land a hair off texel centers, and
+             * some pixels come out a step off (254 for 255). A backdrop off by any real
+             * part of a pixel differs by far more, and in every pixel. */
+            int off = 0, far = 0;
             for (int y = 80; y < 176; y++) {
-                for (int x = 80; x < 176; x++)
-                    mismatches += at(x, y)[0] != texels[((y - 32) * 192 + x - 32) * 4];
+                for (int x = 80; x < 176; x++) {
+                    int d = abs(at(x, y)[0] - texels[((y - 32) * 192 + x - 32) * 4]);
+                    off += d != 0;
+                    far += d > 1;
+                }
             }
-            CHECK(mismatches == 0, "the unblurred backdrop differs in %d pixels", mismatches);
+            CHECK(far == 0 && off <= 96 * 96 / 4,
+                  "the unblurred backdrop differs in %d pixels, by more than a step in %d", off,
+                  far);
         }
         /* Outside the paint the checkerboard is untouched. */
         CHECK(at(41, 40)[0] == texels[(8 * 192 + 9) * 4], "the backdrop spilled outside its box");

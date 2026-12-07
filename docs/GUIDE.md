@@ -281,7 +281,7 @@ The module's default export is the root component. Host components:
 | `Rect` | A group drawing a rounded box: `fill` (color or gradient), `radius`, `border`, `shadow`, `blur` (frosted glass), `clip`, `draggable`; pointer handlers. |
 | `Box` | A `Rect` that lays out its children with flexbox; see [Layout](#layout). `Spacer` takes up the free space in a row or column. |
 | `Text` | Text laid out by Pango: `<Text size={14} weight="bold">Hello {name}</Text>`. `font`, `color`, `italic`, `markup` (Pango markup), `width` with `align` and `maxLines`, `lineHeight`; `onMeasure` reports its size. A `Text` inside another styles its part, as in React Native: `<Text>Saved <Text weight="bold">3</Text> files</Text>`. |
-| `Image` | A decoded image file (PNG, JPEG, WebP, GIF, SVG, ...): `src`, `fit` (`fill`, `contain`, `cover`) plus the `Rect` box props; `onLoad` reports its natural size. `import photo from "./photo.jpg"` gives a `src`. |
+| `Image` | A decoded image file (PNG, JPEG, WebP, GIF, SVG, ...): `src`, `fit` (`fill`, `contain`, `cover`) plus the `Rect` box props; `onLoad` reports its natural size. `import photo from "./photo.jpg"` gives a `src`. Vector images are rasterized at the size they are drawn. `preload` keeps the picture loaded while the node is mounted, drawn or not, and `<Preload sources={paths} size={48} />` keeps pictures nothing shows yet, so they draw in their first frame. |
 | `Web` | A page rendered by Chromium: a React DOM module, an HTML file, a built app directory or a URL. See [Web pages](#web-pages). |
 | `Background` | Infinite plane with `fill` and a `dots`/`lines` grid; `pan` makes dragging or scrolling it pan the camera, with momentum. |
 | `Screen` | Children in an output's logical pixels, unaffected by the camera: HUDs, bars, launchers. |
@@ -371,7 +371,7 @@ Hooks and actions:
 | `useWindowIds()` | The ids of `useWindows()`: a new array only when a window maps or unmaps, so memoized children keep still. |
 | `useWindow(id)`, `useFocusedWindow(seat?)`, `useModifiers(seat?)` | Compositor state; components re-render only when it changes. `useModifiers` lists the modifiers held, e.g. to end a switcher when they are let go. |
 | `useOutputs()` | Outputs with their size, scale, `workArea` (what the world's `Reserve`s leave) and `power` (false while powered off). |
-| `setOutputPower(output \| undefined, on, { wakeOnInput }?)` | Powers an output, or all, off or on as DPMS does, e.g. some seconds after locking: the panel goes dark and keeps its size and place, so nothing lays out anew, and draws nothing until it is on. With `wakeOnInput` (the default) the compositor powers the outputs on at a key press, pointer motion, click, wheel, touch or gesture, a frame later, and the input still goes where it would have (as Hyprland's `key_press_enables_dpms` and `mouse_move_enables_dpms`); letting go of a key does not wake them. A director that goes away leaves them to wake at any input. Clients can power outputs too, through wlr-output-power-management (as `wlopm` does). Returns false where there is no `"output-power"`. |
+| `setOutputPower(output \| undefined, on, { wakeOnInput }?)` | Powers an output, or all, off or on as DPMS does, e.g. some seconds after locking: the panel goes dark and keeps its size and place, so nothing lays out anew, and draws nothing until it is on. With `wakeOnInput` (the default; it is kept for each output) the compositor powers the output on at a key press, pointer motion, click, wheel, touch or gesture, a frame later, and the input still goes where it would have (as Hyprland's `key_press_enables_dpms` and `mouse_move_enables_dpms`); letting go of a key does not wake them. A director that goes away leaves them to wake at any input. Clients can power outputs too, through wlr-output-power-management (as `wlopm` does). Returns false where there is no `"output-power"`. |
 | `useCamera(output?)`, `getCamera(output?)`, `moveCamera(move, options?)` | Where a camera is headed, subscribed or once; move it from code. |
 | `useClipboard()`, `copyData(mime, data)` | Text copied this session, newest first (memory only), and `copy(text)`; `copyData` puts any data on the clipboard, e.g. a screenshot as `image/png`. |
 | `usePersistentState(key, initial)`, `usePersistentReducer(key, reducer, initial)` | `useState` and `useReducer` that survive hot reloads, remounts and restarts (saved as JSON in `$XDG_STATE_HOME/proscenium/<world name>.json`). |
@@ -675,7 +675,9 @@ session locked itself, as long as it runs and whatever happens to the world:
 - `PointerBinding`s and other bindings stand down, and so do all `Shortcut`s
   but those marked `whileLocked` (e.g. the volume keys). Keys neither takes go
   to the world's keyboard grab if it holds one, else nowhere: the lock's own
-  field takes them with `useKeyboardGrab`.
+  field takes them with `useKeyboardGrab`. The compositor's own camera moves
+  (a `pan` background dragged or scrolled) stand down too, and windows'
+  idle inhibitors count for nothing, so the outputs may idle off.
 - The lock is sent before the commit that draws it, and unlocking before the
   commit that takes it away. Unmounting the component, the world failing, a
   reload, the director crashing or a new director connecting change nothing:
@@ -684,8 +686,11 @@ session locked itself, as long as it runs and whatever happens to the world:
 - A director that connects to a locked session (a restart, or a world
   connecting anew) finds `useSessionLocked()` true. Until it locks too, its
   commits are set aside and the last picture stays; locking replays its whole
-  scene. While no director holds the lock no client's pixels are drawn at all,
-  so nothing a window shows comes through the frozen picture. The SDK's safe
+  scene. Nor does it focus, close or fade windows, move a camera or the
+  pointer, play input or accept a share meanwhile; its captures fail; its
+  keyboard grab and `useInput` stand but hear nothing until it locks. While no
+  director holds the lock no client's pixels are drawn at all, so nothing a
+  window shows comes through the frozen picture. The SDK's safe
   mode, which takes over when no version of the world renders, does lock and
   shows plain black saying the world failed to load; it never unlocks.
 
@@ -704,13 +709,27 @@ compositor's unit), which ends every client with it. Restarting only the
 director does not unlock: the session stays locked until a director that
 locked unlocks it.
 
+What shows: the windows go on being drawn under the world's lock picture on
+each output that was there when the lock was taken, so the picture must cover
+them (a blurred desktop behind the lock is drawn from them). An output that
+comes while locked (a monitor plugged in, the remote viewer's) or changes its
+place, size or scale draws no client until the session unlocks, only what the
+world draws there. A paint or effect of the lock's whose shader does not
+compile is drawn opaque black. Once the world unlocks, the windows show under
+its lock picture as it leaves.
+
+The remote viewer streams an output as it shows, so while locked it streams the
+lock; its keys and pointer play like local ones, reaching the lock's field and
+no client. It is sent no clipboard while locked, and what it sets is not taken.
+
 What it is not: this is not `ext-session-lock-v1`. The lock screen is the
 world's, in the same process as the rest of it, so a world that locks and then
 unlocks by mistake is unlocked. Screen-sharing clients that already stream go
-on streaming what they share (a window share shows the window), and a client
-can still read the clipboard it was offered. It holds against someone at the
-keyboard and mouse, not against programs already running as the user, which
-can talk to the compositor's director socket.
+on streaming what they share (a window share shows the window). Clients can
+still read and set the clipboard, the one they were offered and through
+wlr-data-control (as `wl-paste` and clipboard managers do). It holds against
+someone at the keyboard and mouse, not against programs already running as the
+user, which can talk to the compositor's director socket.
 
 ### Web pages
 

@@ -1,5 +1,5 @@
 export { Background, Box, Camera, GestureBinding, Group, Image, Instances, Mirror, PointerBinding, Rect,
-  Reserve, Screen, Shortcut, Spacer, Text, WheelBinding, Window } from "./components.js";
+  Preload, Reserve, Screen, Shortcut, Spacer, Text, WheelBinding, Window } from "./components.js";
 export { useCamera, useClipboard, useCompositorInstance, useFeature, useFocusedWindow, useIdle, useIdleInhibit, useIdleInhibited, useInput,
   useKeyboardGrab, useModifiers, useOutputs, usePeers, useRemote, useSessionLock, useSessionLocked,
   usePersistentReducer, usePersistentState, useShares, useWindow, useWindowIds, useWindows } from "./hooks.js";
@@ -35,7 +35,7 @@ export type { Modifier, StageBubblingEvent, StageDragEvent, StageElement,
   StageWheelEvent } from "./events.js";
 export type { CameraInfo, OutputInfo, PeerInfo, Rectangle, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
 import type { CameraInfo } from "./store.js";
-export type { CameraMove, InputSettings, RemoteIdentity, Screenshot, ShareSource } from "./session.js";
+export type { CameraMove, InputSettings, RemoteIdentity, ScrollSettings, Screenshot, ShareSource } from "./session.js";
 export type { Feature, InjectedPointer, RemotePosture, RemoteTouchMode } from "./protocol.js";
 export { encodePng } from "./png.js";
 import type { Motion } from "./motion.js";

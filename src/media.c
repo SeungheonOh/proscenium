@@ -46,12 +46,14 @@ struct media_job {
     void (*text_done)(void *data, struct media_text_raster raster, const char *error);
     void *data;
     char *path;
+    int size; /* Of a vector image, as media_decode_image_at. */
     struct media_image *image; /* Owner thread only. */
 
     /* Results, written by the worker before it finishes the job. */
     struct media_text_raster raster;
     struct media_pixels pixels;
     int width, height;
+    bool scalable;
     char *error;
 };
 
@@ -1229,8 +1231,19 @@ static void premultiply(uint8_t *pixels, int width, int height, int stride) {
     }
 }
 
+int media_vector_size(double need) {
+    double steps = ceil(2 * log2(fmax(need * 1.25, 16)));
+    return (int)MIN(ceil(exp2(steps / 2)), MEDIA_MAX_RASTER_PIXELS);
+}
+
 bool media_decode_image(const char *path, struct media_pixels *pixels, int *width, int *height,
                         char **error) {
+    return media_decode_image_at(path, 0, pixels, width, height, NULL, error);
+}
+
+bool media_decode_image_at(const char *path, int size, struct media_pixels *pixels, int *width,
+                           int *height, bool *scalable, char **error) {
+    if (scalable) *scalable = false;
     *pixels = (struct media_pixels){0};
     *width = *height = 0;
     *error = NULL;
@@ -1247,7 +1260,8 @@ bool media_decode_image(const char *path, struct media_pixels *pixels, int *widt
      * sharp when shown larger or zoomed, small for icons. */
     int64_t limit = natural;
     if (gdk_pixbuf_format_is_scalable(format)) {
-        limit = MAX(natural, MIN(1024, MAX(256, 4 * natural)));
+        limit = size > 0 ? size : MAX(natural, MIN(1024, MAX(256, 4 * natural)));
+        if (scalable) *scalable = true;
     }
     limit = MIN(limit, MEDIA_MAX_RASTER_PIXELS);
     GError *failure = NULL;
@@ -1302,7 +1316,8 @@ static void run_job(struct media_job *job, PangoContext **context) {
         render_text(*context, NULL, &job->style, &job->metrics, job->color, job->scale,
                     &job->raster, &job->error);
     } else {
-        media_decode_image(job->path, &job->pixels, &job->width, &job->height, &job->error);
+        media_decode_image_at(job->path, job->size, &job->pixels, &job->width, &job->height,
+                              &job->scalable, &job->error);
     }
 }
 
@@ -1404,6 +1419,7 @@ static void queue_decode(struct media *media, struct media_image *image) {
     struct media_job *job = xcalloc(1, sizeof *job);
     job->kind = JOB_IMAGE;
     job->path = xstrdup(image->path);
+    job->size = image->size;
     job->image = image;
     image->state = MEDIA_IMAGE_DECODING;
     image->job = job;
@@ -1426,6 +1442,9 @@ static void finish_image(struct media *media, struct media_job *job) {
     if (decoded) {
         image->width = job->width;
         image->height = job->height;
+        image->scalable = job->scalable;
+        image->raster_size = MAX(image->pixels.width, image->pixels.height);
+        image->generation++;
     }
     if (media->image_done) media->image_done(media->data, image, first && decoded);
 }
@@ -1488,6 +1507,10 @@ static void unregister_image(struct media_image *image) {
 }
 
 struct media_image *media_image_acquire(struct media *media, const char *path) {
+    return media_image_acquire_at(media, path, 0);
+}
+
+struct media_image *media_image_acquire_at(struct media *media, const char *path, double need) {
     int64_t seconds, nanoseconds;
     file_stamp(path, &seconds, &nanoseconds);
     VEC_FOR(&media->images, struct media_image *, slot) {
@@ -1495,6 +1518,7 @@ struct media_image *media_image_acquire(struct media *media, const char *path) {
         if (strcmp(existing->path, path) != 0) continue;
         if (existing->stamp_seconds == seconds && existing->stamp_nanoseconds == nanoseconds) {
             existing->refs++;
+            media_image_want(existing, need);
             return existing;
         }
         /* Nodes still holding the old image resolve the new one when next asked. */
@@ -1509,6 +1533,8 @@ struct media_image *media_image_acquire(struct media *media, const char *path) {
     image->stamp_nanoseconds = nanoseconds;
     image->refs = 1;
     image->registered = true;
+    /* Whether it is a vector image the decode tells; one that is not ignores the size. */
+    image->size = need > 0 ? media_vector_size(need) : 0;
     *(struct media_image **)vec_push(&media->images) = image;
     if (path[0] == '/') {
         queue_decode(media, image);
@@ -1539,15 +1565,32 @@ bool media_image_loaded(const struct media_image *image) {
 bool media_image_show(struct media_image *image, bool has_texture) {
     if (image->state == MEDIA_IMAGE_READY && !has_texture) image->state = MEDIA_IMAGE_IDLE;
     if (image->state == MEDIA_IMAGE_IDLE && image->registered) queue_decode(image->media, image);
-    bool shown = image->state == MEDIA_IMAGE_DECODED || image->state == MEDIA_IMAGE_READY;
+    bool shown = image->state == MEDIA_IMAGE_DECODED || image->state == MEDIA_IMAGE_READY ||
+                 (image->state == MEDIA_IMAGE_DECODING && has_texture);
     if (shown) image->touched = now_seconds();
     return shown;
+}
+
+/* Decode IMAGE again if it is wanted larger than it was last decoded. */
+static void decode_larger(struct media_image *image) {
+    if (image->scalable && image->registered && image->size > image->raster_size &&
+        image->state == MEDIA_IMAGE_READY)
+        queue_decode(image->media, image);
+}
+
+void media_image_want(struct media_image *image, double need) {
+    if (!(need > 0) || (image->width && !image->scalable)) return;
+    /* Bigger than drawn already: nothing to do, whatever steps the size would take. */
+    if (need <= MAX(image->size, image->raster_size)) return;
+    image->size = media_vector_size(need);
+    decode_larger(image);
 }
 
 void media_image_uploaded(struct media_image *image) {
     if (image->state != MEDIA_IMAGE_DECODED) return;
     media_pixels_finish(&image->pixels);
     image->state = MEDIA_IMAGE_READY;
+    decode_larger(image);
 }
 
 void media_release_stale(struct media *media, double now) {

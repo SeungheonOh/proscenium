@@ -21,6 +21,8 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <math.h>
+#include <wlr/types/wlr_output.h>
+#include <wlr/util/log.h>
 
 #include "display.h"
 #include "link.h"
@@ -543,13 +545,38 @@ static void report_to_node(struct node *node, void *data) {
     }
 }
 
+static uint64_t image_slot(const struct media_image *image);
+
 static void image_done(void *data, struct media_image *image, bool first) {
     struct server *server = data;
+    /* Uploaded as soon as decoded, so the frame that first shows it has nothing to wait for;
+     * one with a larger raster replaces the texture shown meanwhile. */
+    if (image->state == MEDIA_IMAGE_DECODED && image->pixels.data) {
+        if (trace_motion())
+            wlr_log(WLR_INFO, "trace: image %s decoded at %dx%d, uploaded", image->path,
+                    image->pixels.width, image->pixels.height);
+        struct vec uploads;
+        vec_init(&uploads, sizeof(struct content_upload));
+        install_raster(server, &uploads, image_slot(image), image->serial, 0, 1,
+                       MEDIA_IMAGE_LIFETIME, &image->pixels, GL_RGBA);
+        media_image_uploaded(image);
+        display_upload(server, &uploads);
+        vec_finish(&uploads);
+    }
     if (first || image->state == MEDIA_IMAGE_FAILED) {
         struct image_report report = {server, image};
         scene_for_each(&server->scene, report_to_node, &report);
     }
     scene_changed(server);
+}
+
+/* Device pixels along the longest side NODE's box takes on the densest output: what a
+ * vector image is first rasterized for, before a frame draws it; 0 for a box not sized. */
+static double sized_pixels(struct server *server, const struct node *node) {
+    double scale = 1;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) scale = fmax(scale, output->wlr_output->scale);
+    return fmax(node_number(node, PROP_WIDTH, 0), node_number(node, PROP_HEIGHT, 0)) * scale;
 }
 
 struct media_image *content_image(struct server *server, struct node *node) {
@@ -564,8 +591,20 @@ struct media_image *content_image(struct server *server, struct node *node) {
         media_image_current(cache->image))
         return cache->image;
     if (cache->image) media_image_release(cache->image);
-    cache->image = path ? media_image_acquire(server->media, path) : NULL;
+    cache->image = path ? media_image_acquire_at(server->media, path, sized_pixels(server, node))
+                        : NULL;
     return cache->image;
+}
+
+void content_image_drawn(struct media_image *image, struct box quad, const double uv[8],
+                         double scale) {
+    if (!image->scalable || !media_image_loaded(image)) return;
+    /* The whole picture's size on screen: the box shows only part of it when it covers. */
+    double across = fabs(uv[2] - uv[0]), down = fabs(uv[5] - uv[1]);
+    double width = quad.width * scale / fmax(across, 1e-3);
+    double height = quad.height * scale / fmax(down, 1e-3);
+    double longest = fmax(image->width, image->height);
+    media_image_want(image, fmax(width * longest / image->width, height * longest / image->height));
 }
 
 static uint64_t image_slot(const struct media_image *image) {
@@ -588,8 +627,9 @@ bool content_image_prepare(struct server *server, struct node *node, struct vec 
     if (!image) return false;
     *slot = image_slot(image);
     struct raster_entry *entry = raster_entry(server, *slot);
-    if (!entry || entry->key != image->serial) {
-        if (image->state != MEDIA_IMAGE_DECODED || !image->pixels.data) return false;
+    bool fresh = image->state == MEDIA_IMAGE_DECODED && image->pixels.data;
+    if (!entry || entry->key != image->serial || fresh) {
+        if (!fresh) return false;
         /* The pixels go with the upload: uploaded is what the image becomes. */
         install_raster(server, uploads, *slot, image->serial, 0, 1, MEDIA_IMAGE_LIFETIME,
                        &image->pixels, GL_RGBA);
@@ -722,8 +762,24 @@ void content_node_dead(struct server *server, struct node *node) {
     }
 }
 
+/* Bytes of textures preloaded images keep at most: past it, the rest go once unused a
+ * while, as other images do. */
+#define PRELOAD_BUDGET (256 << 20)
+
 void content_release_stale(struct server *server) {
     double time = now_seconds();
+    /* Preloaded images keep their textures, whether drawn or not. */
+    double kept = 0;
+    VEC_FOR(&server->preloads, struct node *, slot) {
+        struct image_cache *cache = (*slot)->cache;
+        struct media_image *image = cache ? cache->image : NULL;
+        struct raster_entry *entry = image ? raster_entry(server, image_slot(image)) : NULL;
+        if (!entry || entry->key != image->serial || entry->used == time) continue;
+        double bytes = 4.0 * image->raster_size * image->raster_size;
+        if (kept + bytes > PRELOAD_BUDGET) continue;
+        kept += bytes;
+        entry->used = time;
+    }
     media_release_stale(server->media, time);
     /* Rasters unused for their lifetime go with the next frame's uploads. One an output's
      * cached display draws was touched when that display was built. */

@@ -98,6 +98,10 @@ bool content_text_prepare_raster(struct server *server, struct node *node, int o
 
 /* The image NODE shows, or NULL. */
 struct media_image *content_image(struct server *server, struct node *node);
+/* IMAGE is drawn as QUAD with UV (content_image_fit) at SCALE device pixels per unit: a
+ * vector image rasterized smaller than that is rasterized again, larger. */
+void content_image_drawn(struct media_image *image, struct box quad, const double uv[8],
+                         double scale);
 /* Whether IMAGE has pixels to draw now; released ones decode again. */
 bool content_image_shown(struct server *server, struct media_image *image);
 /* Whether NODE's image has a raster to draw, in SLOT, with what it needs in UPLOADS. */

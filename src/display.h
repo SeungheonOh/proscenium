@@ -31,6 +31,9 @@ struct display_frame;
 /* Build OUTPUT's next frame, to draw into BUFFER, which the caller holds until the frame
  * is freed, with motion as it is at TIME, when the frame will show. */
 struct display_frame *display_build(struct output *output, struct wlr_buffer *buffer, double time);
+/* Put UPLOADS (struct content_upload) in place where the renderer draws, before the next
+ * frame draws, rather than with it; they are taken, leaving UPLOADS empty. */
+void display_upload(struct server *server, struct vec *uploads);
 /* Draw FRAME, then DONE(FRAME, DATA) on the main thread: at once when the main thread draws
  * or waits for it, else from the event loop once the render thread drew it. */
 void display_draw(struct display_frame *frame,
@@ -42,6 +45,8 @@ bool display_frame_shown(const struct display_frame *frame);
 bool display_frame_drew(const struct display_frame *frame);
 /* The buffer region it changes. */
 const pixman_region32_t *display_frame_damage(const struct display_frame *frame);
+/* When the motion it first shows started (server_advance), or 0. */
+double display_frame_began(const struct display_frame *frame);
 /* Milliseconds building it took on the main thread, and drawing it. */
 void display_frame_times(const struct display_frame *frame, double *build_ms, double *draw_ms);
 /* Before the commit: the surfaces it shows, which presentation feedback then reports. */

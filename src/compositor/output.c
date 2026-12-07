@@ -16,8 +16,6 @@
 #include <unistd.h>
 #include <wlr/backend.h>
 #include <wlr/backend/headless.h>
-#include <wlr/render/dmabuf.h>
-#include <wlr/render/drm_syncobj.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/pass.h>
 #include <wlr/render/swapchain.h>
@@ -963,10 +961,6 @@ static bool commit_frame(struct output *output) {
         /* Once, whatever tries follow: a cursor drawn again where it moved meanwhile would
          * show twice. */
         pending->tried = now;
-        bool sw_cursor = false;
-        /* What the render thread drew reaches the buffer before wlroots uses it. */
-        if (server->render_thread && server_gl_current(server))
-            display_frame_wait(frame);
         if (wlr_output->software_cursor_locks > 0 || !wlr_output->hardware_cursor) {
             /* Cursors without a plane are drawn over the frame, as wlroots tracks them. */
             struct wlr_render_pass *pass =
@@ -974,19 +968,7 @@ static bool commit_frame(struct output *output) {
             if (pass) {
                 wlr_output_add_software_cursors_to_render_pass(wlr_output, pass, &damage);
                 wlr_render_pass_submit(pass);
-                sw_cursor = true;
             }
-        }
-        int fence_fd = display_frame_fence_fd(frame);
-        if (!sw_cursor && fence_fd >= 0 && wlr_output->backend->features.timeline) {
-            if (!output->sync_timeline) {
-                int drm_fd = wlr_backend_get_drm_fd(wlr_output->backend);
-                if (drm_fd >= 0) output->sync_timeline = wlr_drm_syncobj_timeline_create(drm_fd);
-            }
-            if (output->sync_timeline &&
-                wlr_drm_syncobj_timeline_import_sync_file(output->sync_timeline,
-                                                          ++output->sync_point, fence_fd))
-                pending->sync_point = output->sync_point;
         }
         /* Presentation feedback goes with the next commit that takes, which is this frame's
          * unless it is dropped. */
@@ -996,8 +978,6 @@ static bool commit_frame(struct output *output) {
     wlr_output_state_init(&state);
     wlr_output_state_set_buffer(&state, buffer);
     wlr_output_state_set_damage(&state, &damage);
-    if (pending->sync_point && output->sync_timeline)
-        wlr_output_state_set_wait_timeline(&state, output->sync_timeline, pending->sync_point);
     bool injected = fail_commit();
     errno = 0;
     bool committed = !injected && wlr_output_commit_state(wlr_output, &state);
@@ -1412,10 +1392,6 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
         display_destroy(output->display);
     }
     camera_destroy(output->camera);
-    if (output->sync_timeline) {
-        wlr_drm_syncobj_timeline_unref(output->sync_timeline);
-        output->sync_timeline = NULL;
-    }
     struct message message;
     message_begin(&message, "output-removed");
     json_key(&message.writer, "name");

@@ -320,10 +320,13 @@ const wifi = keptSource<WifiList>(
   (kept) => ({ ...kept, joining: null, busy: null, failed: null, scanning: false }),
 );
 
-/** The Wi-Fi networks in reach, read and rescanned while something shows them. */
-export function useWifiList(): WifiList {
-  return useSyncExternalStore(wifi.subscribe, wifi.read);
+/** The Wi-Fi networks in reach, read and rescanned while something shows them (and while ACTIVE: a panel kept hidden does not). */
+export function useWifiList(active = true): WifiList {
+  return useSyncExternalStore(active ? wifi.subscribe : idle, wifi.read);
 }
+
+/** Subscribes to nothing: for a source a hidden panel holds without keeping it running. */
+const idle = () => () => {};
 
 /** Turns the Wi-Fi radio on or off. */
 export async function setWifiEnabled(on: boolean): Promise<Outcome> {

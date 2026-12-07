@@ -28,11 +28,11 @@ import { FocusScope, Pressable, TextField, useFocusable, type TextFieldHandle } 
 import { config } from "../config.js";
 import { restPointer } from "../Desk.js";
 import { useSession } from "../session.js";
-import { alpha, useLook, type Look } from "../style.js";
-import { Card } from "../ui.js";
+import { alpha, easeOut, placeholderOpacity, useLook, type Look } from "../style.js";
+import { Card, type CardVariant } from "../ui.js";
 
-/** Omarchy's Style.easeOut, Hyprland's easeOutQuint: what every overlay eases on. */
-export const easeOut: [number, number, number, number] = [0.23, 1, 0.32, 1];
+/** Omarchy's Style.easeOut, Hyprland's easeOutQuint: what every overlay eases on (style.ts). */
+export { easeOut };
 
 /**
  * How the keyboard overlays move: they arrive in 180 ms and leave in 120,
@@ -77,17 +77,17 @@ export interface Metrics {
 }
 
 export function metrics(look: Look): Metrics {
-  const row = look.px(50);
+  const row = look.size.menuRow;
   return {
     row,
     detailRow: look.px(58),
     gap: look.space.xs,
-    header: look.px(34),
+    header: look.size.menuHeader,
     headerGap: look.space.md,
     pad: look.size.panelPad,
-    border: Math.max(1, look.px(2)),
-    iconSlot: look.px(36),
-    iconInset: look.px(8),
+    border: Math.max(1, look.size.menuBorder),
+    iconSlot: look.size.menuIconSlot,
+    iconInset: look.size.menuIconInset,
     labelGap: look.px(6),
     textInset: look.px(18),
     trail: look.px(14),
@@ -105,7 +105,7 @@ export function cardChrome(look: Look): number {
 
 /** The placeholder's ink, and an empty state's: the text color, faded as Omarchy fades it. */
 export function placeholderInk(look: Look): string {
-  return alpha(look.color.text, 0.58);
+  return alpha(look.color.text, placeholderOpacity);
 }
 
 /**
@@ -264,6 +264,8 @@ interface OverlayProps {
   onSecondaryPress?: () => void;
   /** What lies over the whole card, e.g. a question it asks: drawn over its edge too. */
   over?: ReactNode;
+  /** The card's kind: the menu's unless given; the app grid's is "launcher", a touch see-through when flat. */
+  variant?: CardVariant;
   children: ReactNode;
 }
 
@@ -276,7 +278,7 @@ const away = scale(0.97);
  * from its first frame and out of the way from the first frame it leaves. A
  * press on the scrim closes; the keyboard is held for as long as it is open.
  */
-export function Overlay({ frame, onClose, onSecondaryPress, over, children }: OverlayProps) {
+export function Overlay({ frame, onClose, onSecondaryPress, over, variant = "menu", children }: OverlayProps) {
   const look = useLook();
   const leaving = useLeaving();
   const { output } = useSession();
@@ -302,7 +304,7 @@ export function Overlay({ frame, onClose, onSecondaryPress, over, children }: Ov
         onPointerDown={onClose}
       />
       <Card
-        variant="menu"
+        variant={variant}
         x={frame.x}
         y={frame.y}
         width={frame.width}

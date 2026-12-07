@@ -7,7 +7,7 @@
  * forgets it; `b` turns the radio on or off.
  */
 
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { Box } from "proscenium";
 import { useSession } from "../session.js";
 import { useLook } from "../style.js";
@@ -23,10 +23,11 @@ import {
 import type { Outcome } from "../system/exec.js";
 import {
   ActionButton,
-  darker,
+  faint,
   Note,
   PanelHeader,
   PanelList,
+  PanelLive,
   PanelRow,
   PanelSwitch,
   SectionHeader,
@@ -76,7 +77,7 @@ function DeviceRow({ device, section, cursor, act }: DeviceRowProps) {
   const forgettable = section !== "available" && device.busy === null;
   const status = statusOf(device, section);
   // Connected and busy devices are drawn in the text color; the rest a step dimmer.
-  const ink = device.failed ? color.red : device.connected || device.busy ? color.text : darker(color.text, 1.5);
+  const ink = device.failed ? color.red : device.connected || device.busy ? color.text : faint(look, 1.5);
   return (
     <PanelRow
       icon={device.connected ? "bluetoothConnected" : "bluetooth"}
@@ -100,7 +101,7 @@ function DeviceRow({ device, section, cursor, act }: DeviceRowProps) {
           <ActionButton
             icon="closeCircle"
             danger
-            color={darker(color.text, 1.4)}
+            color={faint(look, 1.4)}
             cursor={overForget}
             onHover={(hovered) => {
               setOverForget(hovered);
@@ -120,21 +121,23 @@ const rowHeight = (look: ReturnType<typeof useLook>) => look.px(40);
 export function BluetoothPopup() {
   const look = useLook();
   const { notify } = useSession();
-  const bluetooth = useBluetooth();
+  // Kept, hidden, after it closes and before it first opens: it follows BlueZ and scans only while open.
+  const live = useContext(PanelLive);
+  const bluetooth = useBluetooth(live);
   const on = bluetooth.status === "on";
   const present = on || bluetooth.status === "off";
   const [phrase, setPhrase] = useState(0);
 
   // Scans for as long as it is open and the radio is on, as Omarchy's does.
   useEffect(() => {
-    keepScanning(on);
+    keepScanning(on && live);
     return () => keepScanning(false);
-  }, [on]);
+  }, [on, live]);
   useEffect(() => {
-    if (!on) return;
+    if (!on || !live) return;
     const timer = setInterval(() => setPhrase((index) => index + 1), phraseSeconds * 1000);
     return () => clearInterval(timer);
-  }, [on]);
+  }, [on, live]);
 
   async function power(next: boolean) {
     const outcome = await setBluetoothPower(next);

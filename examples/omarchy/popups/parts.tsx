@@ -12,9 +12,9 @@ import { Box, Group, Rect, scale, Text, translate, tween, useOutputs, type Stage
 import { Pressable, ScrollView, type ScrollViewHandle } from "proscenium/ui";
 import { config } from "../config.js";
 import type { PopupId } from "../session.js";
-import { alpha, easeOut, mix, useLook, type Look } from "../style.js";
+import { alpha, contentFade, easeOut, faint, morphMotion, useLook, type Look } from "../style.js";
 import { advance, inkShift } from "../system/glyphs.js";
-import { glyph, Icon, Label, Slider, type GlyphName, type TextRole } from "../ui.js";
+import { batteryGlyphs, chargingGlyphs, glyph, Icon, Label, Slider, Toggle, type GlyphName, type TextRole } from "../ui.js";
 
 /** Between the bar and a panel, and between a panel and the screen's sides: the outer gap. */
 export function panelGap(look: Look): number {
@@ -28,10 +28,8 @@ export function popupInset(look: Look): number {
 /** Screens narrower than this (a phone) give a panel their whole width. */
 export const narrowScreen = 520;
 
-/** A panel switching to its neighbour: the card glides to the new one's place and size (Omarchy's 220 ms morph). */
-export const morphMotion = tween(0.22, easeOut);
-/** The new panel's content fading in over the morph, done well before the card lands (Omarchy's opacity = morph × 1.6). */
-export const contentFade = tween(0.14, easeOut);
+/** The morph and the content fade, now in style.ts (also look.motion.morph and look.motion.contentFade). */
+export { contentFade, morphMotion };
 
 /** Where each bar item that opens a panel is, by the middle of the item: written by the bar, read for Tab and the panel keys. */
 export const panelAnchors = new Map<PopupId, number>();
@@ -49,30 +47,37 @@ export function sectionPanels(id: PopupId): PopupId[] {
     .map(([other]) => other);
 }
 
-/** Glyphs the panels use that the shell's own list (ui.tsx) does not have, as Omarchy's panels draw them. */
+/** How Popups.tsx builds every panel at once, hidden (set while it is mounted). */
+export const panelPrebuild: { all: (() => void) | null } = { all: null };
+
+/** Builds every panel now, hidden: the pointer has come to the bar, so one may open next. */
+export function prebuildPanels(): void {
+  panelPrebuild.all?.();
+}
+
+/** Glyphs the panels use, now all in the shell's own list (ui.tsx): kept so older names still resolve. */
 export const panelGlyphs = {
-  closeCircle: "\u{f0159}",
-  eyeOff: "\u{f0209}",
-  qrcode: "\u{f0432}",
-  speedometer: "\u{f04c5}",
-  wifiLimited: "\u{f0929}",
-  ethernetLimited: "\u{f0202}",
-  wifiDisconnected: "\u{f092e}",
-  leaf: "\u{f032a}",
-  gauge: "\u{f029a}",
-  plug: "\u{f06a5}",
-  alert: "\u{f0026}",
-  web: "\u{f059f}",
-  batteryFull: "\u{f0079}",
-  batteryFullCharging: "\u{f0085}",
+  closeCircle: glyph.closeCircle,
+  eyeOff: glyph.eyeOff,
+  qrcode: glyph.qrcode,
+  speedometer: glyph.speedometer,
+  wifiLimited: glyph.wifiLimited,
+  ethernetLimited: glyph.ethernetLimited,
+  wifiDisconnected: glyph.wifiDisconnected,
+  leaf: glyph.leaf,
+  gauge: glyph.gauge,
+  plug: glyph.plug,
+  alert: glyph.alert,
+  web: glyph.web,
+  batteryFull: glyph.batteryFull,
+  batteryFullCharging: glyph.batteryFullCharging,
 } as const;
 
 /** A glyph by name: the shell's own, or one of the panels'. */
 export type PanelGlyph = GlyphName | keyof typeof panelGlyphs;
 
-/** Battery glyphs by tenths, as Omarchy's power panel and bar show them: plain, and charging. */
-export const batteryGlyphs = [0xf007a, 0xf007b, 0xf007c, 0xf007d, 0xf007e, 0xf007f, 0xf0080, 0xf0081, 0xf0082, 0xf0079].map((code) => String.fromCodePoint(code));
-export const chargingGlyphs = [0xf089c, 0xf0086, 0xf0087, 0xf0088, 0xf089d, 0xf0089, 0xf089e, 0xf008a, 0xf008b, 0xf0085].map((code) => String.fromCodePoint(code));
+/** Battery glyphs by tenths, plain and charging: now in ui.tsx. */
+export { batteryGlyphs, chargingGlyphs };
 
 interface PanelIconProps {
   icon: PanelGlyph | { char: string };
@@ -108,10 +113,8 @@ export function PanelIcon({ icon, size = 14, color, opacity, marginLeft }: Panel
   );
 }
 
-/** Qt's darker(): the color with its value divided by FACTOR, as Omarchy dims labels (1.4 a section's, 1.5 a hint's). */
-export function darker(color: string, factor: number): string {
-  return mix(color, "#000000", 1 - 1 / factor);
-}
+// The panels' quieter text, as Omarchy's Qt.darker but toward the background (style.ts).
+export { darker, faint } from "../style.js";
 
 /** Whether the panel is open rather than fading out: a closing panel takes no input. */
 export const PanelLive = createContext(true);
@@ -129,13 +132,16 @@ let popupKeys: KeyHandler | null = null;
 export function usePopupKeys(handler: KeyHandler): void {
   const latest = useRef(handler);
   latest.current = handler;
+  // Every panel is kept built, hidden; only the open one takes the keys.
+  const live = useContext(PanelLive);
   useEffect(() => {
+    if (!live) return;
     const own: KeyHandler = (event) => latest.current(event);
     popupKeys = own;
     return () => {
       if (popupKeys === own) popupKeys = null;
     };
-  }, []);
+  }, [live]);
 }
 
 /** Gives EVENT to the open panel's keys. */
@@ -179,6 +185,11 @@ export function usePanelCursor(targets: CursorTarget[], other?: (event: StageKey
     setCursor(key);
     setKeyboard(true);
   };
+  // A panel kept after it closes opens again with no cursor, as a new one would.
+  const live = useContext(PanelLive);
+  useEffect(() => {
+    if (!live) setCursor(null);
+  }, [live]);
   // Where the cursor was in the list, for when what it was on goes away (a device forgotten, a network out of reach).
   const lastIndex = useRef(0);
   let index = at === null ? -1 : targets.findIndex((target) => target.key === at);
@@ -245,60 +256,8 @@ export function usePanelCursor(targets: CursorTarget[], other?: (event: StageKey
  * keys have put the cursor on it (the pointer rings it by itself).
  */
 export function PanelSwitch({ value, onChange, cursor, onHover }: { value: boolean; onChange: (value: boolean) => void; cursor: boolean; onHover?: () => void }) {
-  const look = useLook();
-  const { color } = look;
   const live = useContext(PanelLive);
-  const ring = look.px(6);
-  const { toggleWidth: width, toggleHeight: height, toggleKnob: knob } = look.size;
-  const inset = Math.round((height - knob) / 2);
-  const round = look.radius > 0;
-  // Drawn here rather than with the shell's Toggle, whose ring and knob are laid out in its flow.
-  return (
-    <Pressable
-      onPress={() => live && onChange(!value)}
-      onHoverChange={(hovered) => hovered && live && onHover?.()}
-      disabled={!live}
-      focusable={false}
-      hitSlop={ring}
-      style={{
-        width,
-        height,
-        flexShrink: 0,
-        radius: round ? height / 2 : 0,
-        fill: value ? color.fillSelected : color.fill,
-        border: { width: 1, color: value ? alpha(color.text, 0) : color.line },
-        transition: { default: look.motion.control },
-      }}
-    >
-      {({ hovered }) => (
-        <>
-          <Rect
-            position="absolute"
-            x={-ring}
-            y={-ring}
-            width={width + 2 * ring}
-            height={height + 2 * ring}
-            radius={round ? height / 2 + ring : 0}
-            fill={alpha(color.text, 0)}
-            border={{ width: 1, color: alpha(color.text, hovered || cursor ? 0.25 : 0) }}
-            transition={{ default: look.motion.control }}
-            interactive={false}
-          />
-          <Rect
-            position="absolute"
-            x={value ? width - knob - inset : inset}
-            y={inset}
-            width={knob}
-            height={knob}
-            radius={round ? knob / 2 : 0}
-            fill={value ? color.text : darker(color.text, 1.25)}
-            transition={{ default: look.motion.control }}
-            interactive={false}
-          />
-        </>
-      )}
-    </Pressable>
-  );
+  return <Toggle value={value} onChange={(next) => live && onChange(next)} ring={cursor} onHover={() => live && onHover?.()} />;
 }
 
 /**
@@ -345,7 +304,7 @@ export function Caps({ children, role = "caption", color, spacing = 0, weight = 
     <Label
       minWidth={width}
       role={role}
-      color={color ?? darker(look.color.text, 1.4)}
+      color={color ?? faint(look, 1.4)}
       weight={weight}
       markup={spacing > 0}
       flexShrink={1}
@@ -435,7 +394,7 @@ export function SectionHeader({ title, value, valueOff = false }: { title: strin
 export function Note({ children, tone }: { children: string; tone?: string }) {
   const look = useLook();
   return (
-    <Label role="small" color={tone ?? darker(look.color.text, 1.5)} flexShrink={1} maxLines={2} width="100%">
+    <Label role="small" color={tone ?? faint(look, 1.5)} flexShrink={1} maxLines={2} width="100%">
       {children}
     </Label>
   );
@@ -547,7 +506,7 @@ export function PanelRow({
           (pending ? (
             <Pending>{status}</Pending>
           ) : (
-            <Label role="caption" color={statusColor ?? darker(look.color.text, 1.5)} flexShrink={1}>
+            <Label role="caption" color={statusColor ?? faint(look, 1.5)} flexShrink={1}>
               {status}
             </Label>
           ))}
@@ -660,6 +619,10 @@ export function PanelList({ items, gap, maxHeight, cursor, children }: PanelList
   const height = Math.min(content, maxHeight);
   const index = cursor === null ? -1 : items.findIndex((item) => item.key === cursor);
   const scrolls = content > maxHeight;
+  // Back to the top once it all fits again (a password prompt put away), so nothing stays half cut off.
+  useEffect(() => {
+    if (!scrolls && offset.current > 0) scroller.current?.scrollTo(0);
+  }, [scrolls]);
   useEffect(() => {
     if (index < 0 || !scrolls) return;
     const top = tops[index]!;

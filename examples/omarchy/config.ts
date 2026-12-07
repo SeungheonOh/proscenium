@@ -104,6 +104,29 @@ export const config = {
    * blur to 0 for its look.
    */
   windowOpacity: "own" as "own" | "omarchy",
+
+  /**
+   * The dock at the bottom of the screen (Omarchy's plugins/dock), as Omarchy
+   * 4.0 ships it; a phone gets its own instead. What the apps button's menu
+   * and the icons' menus change is remembered over these.
+   */
+  dock: {
+    /**
+     * When it is out. "first-app": on an empty workspace, hiding once the
+     * workspace has a window, back while the pointer is at the screen's bottom;
+     * "always"; "hidden": only while the pointer is there; "off". A maximized
+     * window hides it either way, and a fullscreen one covers it.
+     * OMARCHY_DOCK_VISIBILITY overrides it.
+     */
+    visibility: (process.env.OMARCHY_DOCK_VISIBILITY ?? "first-app") as DockVisibility,
+    /** Its shelf: "auto", glassy once the workspace has a window; "glassy"; or "none", the icons bare. */
+    background: "auto" as DockBackground,
+    /** Its apps, by desktop id, in order; one not installed is left out until it is. */
+    pinned: ["folio", "omarchy-browser", "omarchy-terminal", "omarchy-agent", "omacalc", "omawrite", "cliamp", "Game Vibes"] as readonly string[],
+  },
 };
+
+export type DockVisibility = "always" | "first-app" | "hidden" | "off";
+export type DockBackground = "auto" | "glassy" | "none";
 
 export type Config = typeof config;

@@ -334,7 +334,9 @@ export function replayHistory(): void {
   // Oldest first, so the newest ends on top.
   for (const row of [...rows].reverse()) {
     const { id: _id, card: _card, ...notice } = row;
-    const restored: Notice = { ...notice, id: store.nextId++, actions: undefined, hasDefault: false };
+    // The server lets a sent picture go with its card: past that, the app's icon or letter stands in.
+    const image = notice.image && existsSync(notice.image) ? notice.image : undefined;
+    const restored: Notice = { ...notice, image, id: store.nextId++, actions: undefined, hasDefault: false };
     const duration = row.urgency === 2 ? 0 : replayGrace;
     store.live = [{ notice: restored, duration, remaining: duration, since: store.held ? null : now, restored: true }, ...store.live];
   }

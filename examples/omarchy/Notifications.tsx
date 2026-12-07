@@ -42,7 +42,7 @@ import { useWorkspaces } from "./Desk.js";
 import { useLocked } from "./Lock.js";
 import { flashMessage } from "./Osd.js";
 import { useSession, type Notice } from "./session.js";
-import { alpha, useLook, type Look } from "./style.js";
+import { alpha, faint, useLook, type Look } from "./style.js";
 import {
   attachServer,
   dismiss,
@@ -78,12 +78,6 @@ const lastDrawn = 0.55;
 /** Omarchy's notification type: Liberation Sans, where installed; the shell font fills in what it lacks. */
 function cardFont(look: Look): string {
   return `Liberation Sans, ${look.font}`;
-}
-
-/** Qt.darker: the color with its value divided by FACTOR. */
-function darker(color: string, factor: number): string {
-  const channels = [1, 3, 5].map((at) => Math.round(parseInt(color.slice(at, at + 2), 16) / factor));
-  return `#${channels.map((value) => value.toString(16).padStart(2, "0")).join("")}`;
 }
 
 /** The card's measures, Omarchy's (Toast.qml), at the look's scale. */
@@ -493,7 +487,8 @@ export function Notifications() {
 function More({ count, right, y, motion }: { count: number; right: number; y: number; motion: ReturnType<typeof tween> }) {
   const look = useLook();
   const label = `+${count} more`;
-  const width = Math.ceil(label.length * look.type.small * 0.6) + 2 * look.space.lg;
+  // The shell's font is monospaced: a character is about 0.62 of its size wide.
+  const width = Math.ceil(label.length * look.type.small * 0.62) + 2 * look.size.tooltipPadX;
   return (
     <Card
       variant="tooltip"
@@ -501,7 +496,8 @@ function More({ count, right, y, motion }: { count: number; right: number; y: nu
       y={y}
       width={width}
       height={look.px(22)}
-      padding={0}
+      paddingX={0}
+      paddingY={0}
       alignItems="center"
       justifyContent="center"
       interactive={false}
@@ -551,7 +547,7 @@ function NoticeCard(props: NoticeCardProps) {
   const { color } = look;
   const pressed = useRef<number | null>(null);
   const text = color.text;
-  const dim = darker(text, 1.4);
+  const dim = faint(look, 1.4);
   const urgent = notice.urgency === 2;
   const tint = urgent ? color.red : notice.urgency === 0 ? dim : color.accent;
   const body = notice.markup ?? notice.body;
@@ -753,7 +749,7 @@ function NoticeCard(props: NoticeCardProps) {
               <Text
                 font={font}
                 size={m.titleSize}
-                color={darker(text, 1.15)}
+                color={faint(look, 1.15)}
                 markup={notice.markup !== undefined}
                 maxLines={bodyOpen ? 8 : 2}
                 transition={{ color: look.motion.theme }}
@@ -909,7 +905,7 @@ function Segment(props: { label: string; hint: string; rule: string | null; onPr
           {props.hint}
         </Text>
       )}
-      <Text font={look.font} size={look.type.body} color={hot ? color.text : darker(color.text, 1.15)} maxLines={1} flexShrink={1} transition={{ color: look.motion.quick }}>
+      <Text font={look.font} size={look.type.body} color={hot ? color.text : faint(look, 1.15)} maxLines={1} flexShrink={1} transition={{ color: look.motion.quick }}>
         {props.label}
       </Text>
     </Box>

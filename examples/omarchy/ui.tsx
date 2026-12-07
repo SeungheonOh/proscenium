@@ -31,7 +31,7 @@ import {
   type Theme,
 } from "proscenium/ui";
 import { frosted } from "./shaders.js";
-import { alpha, mix, useLook, type Look } from "./style.js";
+import { alpha, darker, mix, useLook, type Look } from "./style.js";
 import { inkShift } from "./system/glyphs.js";
 
 /** Nerd Font glyphs the shell uses, by what they mean. */
@@ -168,7 +168,22 @@ export const glyph = {
   recordScreen: "\u{f0ec2}",
   stayAwake: "\u{ef59}",
   lightning: "\u{f140b}",
+  // The bar panels' own (Omarchy's Bluetooth, network and power panels).
+  closeCircle: "\u{f0159}",
+  eyeOff: "\u{f0209}",
+  speedometer: "\u{f04c5}",
+  leaf: "\u{f032a}",
+  gauge: "\u{f029a}",
+  plug: "\u{f06a5}",
+  alert: "\u{f0026}",
+  web: "\u{f059f}",
+  batteryFull: "\u{f0079}",
+  batteryFullCharging: "\u{f0085}",
 } as const;
+
+/** Battery glyphs by tenths, as Omarchy's power panel and bar show them: plain, and charging. */
+export const batteryGlyphs = [0xf007a, 0xf007b, 0xf007c, 0xf007d, 0xf007e, 0xf007f, 0xf0080, 0xf0081, 0xf0082, 0xf0079].map((code) => String.fromCodePoint(code));
+export const chargingGlyphs = [0xf089c, 0xf0086, 0xf0087, 0xf0088, 0xf089d, 0xf0089, 0xf089e, 0xf008a, 0xf008b, 0xf0085].map((code) => String.fromCodePoint(code));
 
 export type GlyphName = keyof typeof glyph;
 
@@ -472,6 +487,10 @@ interface ToggleProps {
   disabled?: boolean;
   /** Reachable with Tab, and flipped with Space or Return. */
   focusable?: boolean;
+  /** Shows the hover ring without the pointer: a keyboard cursor resting on it. */
+  ring?: boolean;
+  /** When the pointer comes onto it. */
+  onHover?: () => void;
 }
 
 /**
@@ -482,16 +501,18 @@ interface ToggleProps {
  * stands 6 pixels out from it, outside its own room, so nothing moves.
  * Square, or a capsule where the theme rounds its corners.
  */
-export function Toggle({ value, onChange, disabled = false, focusable = false }: ToggleProps) {
+export function Toggle({ value, onChange, disabled = false, focusable = false, ring: cursor = false, onHover }: ToggleProps) {
   const look = useLook();
   const { color, size } = look;
   const { toggleWidth: width, toggleHeight: height, toggleKnob: knob } = size;
   const inset = Math.round((height - knob) / 2);
   const ring = look.px(6);
+  const stretch = look.px(2);
   const round = look.radius > 0;
   return (
     <Pressable
       onPress={() => onChange?.(!value)}
+      onHoverChange={(hovered) => hovered && onHover?.()}
       disabled={disabled}
       focusable={focusable}
       hitSlop={ring}
@@ -507,7 +528,7 @@ export function Toggle({ value, onChange, disabled = false, focusable = false }:
         transition: { default: look.motion.control },
       }}
     >
-      {({ hovered, focusVisible }) => (
+      {({ hovered, pressed, focusVisible }) => (
         <>
           <Rect
             position="absolute"
@@ -517,18 +538,19 @@ export function Toggle({ value, onChange, disabled = false, focusable = false }:
             height={height + 2 * ring}
             radius={round ? height / 2 + ring : 0}
             fill={alpha(color.text, 0)}
-            border={{ width: 1, color: alpha(color.text, hovered || focusVisible ? 0.25 : 0) }}
+            border={{ width: 1, color: alpha(color.text, hovered || focusVisible || cursor ? 0.25 : 0) }}
             transition={{ default: look.motion.control }}
             interactive={false}
           />
           <Rect
             position="absolute"
-            x={value ? width - knob - inset : inset}
+            // Held, the knob stretches 2 pixels toward where it will go.
+            x={value ? width - knob - inset - (pressed ? stretch : 0) : inset}
             y={inset}
-            width={knob}
+            width={knob + (pressed ? stretch : 0)}
             height={knob}
             radius={round ? knob / 2 : 0}
-            fill={value ? color.text : mix(color.text, "#000000", 0.2)}
+            fill={value ? color.text : darker(color.text, 1.25)}
             transition={{ default: look.motion.control }}
             interactive={false}
           />

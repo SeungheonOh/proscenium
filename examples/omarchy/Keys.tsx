@@ -36,68 +36,76 @@ export interface Binding {
   keys: string;
   label: string;
   group: "Launch" | "Windows" | "Workspaces" | "Canvas" | "Shell";
+  /** What the binding does, where it is one plain thing: the hotkeys list runs it on Enter. */
+  run?: () => void;
 }
+
+/** The plain actions of the bindings, by their keys, as the Keys component last made them. */
+const runners = new Map<string, () => void>();
+/** The binding's action, once Keys has given it. */
+const runs = (keys: string) => () => runners.get(keys)?.();
 
 /** Every key the shell binds, as the hotkeys list shows them. */
 export const bindings: readonly Binding[] = [
-  { keys: "Super+Return", label: "Terminal", group: "Launch" },
-  { keys: "Super+Space", label: "Omarchy menu", group: "Launch" },
-  { keys: "Super+Alt+Space", label: "Launch an application", group: "Launch" },
-  { keys: "Super+Ctrl+V", label: "Clipboard history", group: "Launch" },
-  { keys: "Super+Shift+Return", label: "Browser; Super+Shift+B too", group: "Launch" },
-  { keys: "Super+Shift+F", label: "Files", group: "Launch" },
+  { keys: "Super+Return", label: "Terminal", group: "Launch", run: runs("Super+Return") },
+  { keys: "Super+Space", label: "Omarchy menu", group: "Launch", run: runs("Super+Space") },
+  { keys: "Super+Alt+Space", label: "Apps", group: "Launch", run: runs("Super+Alt+Space") },
+  { keys: "Super+Ctrl+V", label: "Clipboard history", group: "Launch", run: runs("Super+Ctrl+V") },
+  { keys: "Super+Shift+Return", label: "Browser; Super+Shift+B too", group: "Launch", run: runs("Super+Shift+Return") },
+  { keys: "Super+Shift+F", label: "Files", group: "Launch", run: runs("Super+Shift+F") },
 
-  { keys: "Super+W", label: "Close window; Super+Q too", group: "Windows" },
-  { keys: "Ctrl+Alt+Delete", label: "Close all windows", group: "Windows" },
+  { keys: "Super+W", label: "Close window; Super+Q too", group: "Windows", run: runs("Super+W") },
+  { keys: "Ctrl+Alt+Delete", label: "Close all windows", group: "Windows", run: runs("Ctrl+Alt+Delete") },
   { keys: "Super+Arrows", label: "Focus the window that way", group: "Windows" },
   { keys: "Super+Shift+Arrows", label: "Swap, or carry to the next workspace", group: "Windows" },
-  { keys: "Alt+Tab", label: "Next window; Shift for the previous", group: "Windows" },
-  { keys: "Super+J", label: "Toggle window split", group: "Windows" },
-  { keys: "Super+T", label: "Float or tile", group: "Windows" },
-  { keys: "Super+F", label: "Fullscreen; on the canvas, fly to the window", group: "Windows" },
-  { keys: "Super+Ctrl+F", label: "Tiled fullscreen", group: "Windows" },
-  { keys: "Super+Alt+F", label: "Full width", group: "Windows" },
-  { keys: "Super+O", label: "Pop window out (float & pin)", group: "Windows" },
+  { keys: "Alt+Tab", label: "Next window; Shift for the previous", group: "Windows", run: runs("Alt+Tab") },
+  { keys: "Super+J", label: "Toggle window split", group: "Windows", run: runs("Super+J") },
+  { keys: "Super+T", label: "Float or tile", group: "Windows", run: runs("Super+T") },
+  { keys: "Super+F", label: "Fullscreen; on the canvas, fly to the window", group: "Windows", run: runs("Super+F") },
+  { keys: "Super+Ctrl+F", label: "Tiled fullscreen", group: "Windows", run: runs("Super+Ctrl+F") },
+  { keys: "Super+Alt+F", label: "Full width", group: "Windows", run: runs("Super+Alt+F") },
+  { keys: "Super+O", label: "Pop window out (float & pin)", group: "Windows", run: runs("Super+O") },
+  { keys: "Super+M", label: "Minimize window to the dock", group: "Windows", run: runs("Super+M") },
   { keys: "Super+Minus / Equal", label: "Resize: Shift up and down, Alt a little, Ctrl a lot", group: "Windows" },
-  { keys: "Super+Alt+Home", label: "Save window width; Super+Home restores it", group: "Windows" },
-  { keys: "Super+Backspace", label: "Window transparency", group: "Windows" },
-  { keys: "Super+L", label: "Workspace layout: tiling, master, scrolling; Alt back", group: "Windows" },
-  { keys: "Super+R", label: "Scroll: next column width", group: "Windows" },
+  { keys: "Super+Alt+Home", label: "Save window width; Super+Home restores it", group: "Windows", run: runs("Super+Alt+Home") },
+  { keys: "Super+Backspace", label: "Window transparency", group: "Windows", run: runs("Super+Backspace") },
+  { keys: "Super+L", label: "Workspace layout: tiling, master, scrolling; Alt back", group: "Windows", run: runs("Super+L") },
+  { keys: "Super+R", label: "Scroll: next column width", group: "Windows", run: runs("Super+R") },
   { keys: "Super+[ / ]", label: "Scroll: take the next window in / push the last out", group: "Windows" },
   { keys: "Super+Drag", label: "Move; right button resizes", group: "Windows" },
 
   { keys: "Super+1…9, 0", label: "Go to workspace", group: "Workspaces" },
   { keys: "Super+Shift+1…0", label: "Move window to workspace; Alt: silently", group: "Workspaces" },
-  { keys: "Super+Tab", label: "Next workspace; Shift for the previous", group: "Workspaces" },
-  { keys: "Super+Ctrl+Tab", label: "Former workspace", group: "Workspaces" },
+  { keys: "Super+Tab", label: "Next workspace; Shift for the previous", group: "Workspaces", run: runs("Super+Tab") },
+  { keys: "Super+Ctrl+Tab", label: "Former workspace", group: "Workspaces", run: runs("Super+Ctrl+Tab") },
   { keys: "Super+Scroll", label: "Next or previous workspace", group: "Workspaces" },
 
-  { keys: "Super+S", label: "Out to the canvas, and back", group: "Canvas" },
-  { keys: "Super+Alt+S", label: "Send window to the canvas, or back from it", group: "Canvas" },
+  { keys: "Super+S", label: "Out to the canvas, and back", group: "Canvas", run: runs("Super+S") },
+  { keys: "Super+Alt+S", label: "Send window to the canvas, or back from it", group: "Canvas", run: runs("Super+Alt+S") },
   { keys: "Drag / Super+Scroll", label: "Pan and zoom the canvas", group: "Canvas" },
   { keys: "Super+0", label: "Everything on the canvas in view", group: "Canvas" },
   { keys: "Super+Drag", label: "From the ground: select, to copy, send to Claude or group", group: "Canvas" },
-  { keys: "Super+P", label: "Draw on the canvas, and put the paper away", group: "Canvas" },
+  { keys: "Super+P", label: "Draw on the canvas, and put the paper away", group: "Canvas", run: runs("Super+P") },
 
-  { keys: "Super+Ctrl+T", label: "Themes; Super+Ctrl+Shift+Space too", group: "Shell" },
-  { keys: "Super+Ctrl+Space", label: "Next background; Super+Ctrl+W too", group: "Shell" },
+  { keys: "Super+Ctrl+T", label: "Themes; Super+Ctrl+Shift+Space too", group: "Shell", run: runs("Super+Ctrl+T") },
+  { keys: "Super+Ctrl+Space", label: "Background picker; Super+Ctrl+W the next background", group: "Shell", run: runs("Super+Ctrl+Space") },
   { keys: "Super+K", label: "This list", group: "Shell" },
-  { keys: "Super+Escape", label: "System menu", group: "Shell" },
-  { keys: "Super+Ctrl+E", label: "Emoji picker", group: "Shell" },
-  { keys: "Super+Ctrl+L", label: "Lock", group: "Shell" },
+  { keys: "Super+Escape", label: "System menu", group: "Shell", run: runs("Super+Escape") },
+  { keys: "Super+Ctrl+E", label: "Emoji picker", group: "Shell", run: runs("Super+Ctrl+E") },
+  { keys: "Super+Ctrl+L", label: "Lock", group: "Shell", run: runs("Super+Ctrl+L") },
   { keys: "Super+Ctrl+A / B / N / P", label: "Audio, Bluetooth, network, power panels; Super+Ctrl+1…9 by place", group: "Shell" },
-  { keys: "Super+Ctrl+Alt+D", label: "Calendar", group: "Shell" },
-  { keys: "Super+Shift+Space", label: "Hide or show the bar", group: "Shell" },
-  { keys: "Super+N", label: "Control center", group: "Shell" },
+  { keys: "Super+Ctrl+Alt+D", label: "Calendar", group: "Shell", run: runs("Super+Ctrl+Alt+D") },
+  { keys: "Super+Shift+Space", label: "Hide or show the bar", group: "Shell", run: runs("Super+Shift+Space") },
+  { keys: "Super+N", label: "Control center", group: "Shell", run: runs("Super+N") },
   { keys: "Super+Comma", label: "Act on the newest notification, or dismiss it", group: "Shell" },
   { keys: "Super+Alt+Comma", label: "Dismiss the newest notification; Shift for all", group: "Shell" },
   { keys: "Super+Ctrl+Comma", label: "Notifications by keyboard", group: "Shell" },
   { keys: "Super+Shift+Alt+Comma", label: "The last notifications again", group: "Shell" },
   { keys: "Super+Ctrl+Alt+Comma", label: "Silence notifications", group: "Shell" },
-  { keys: "Print", label: "Picture of an area or a window; Shift+Print the screen", group: "Shell" },
-  { keys: "Alt+Print", label: "Record the screen, and stop", group: "Shell" },
-  { keys: "Super+Print", label: "Color picker", group: "Shell" },
-  { keys: "Super+Ctrl+Print", label: "Extract text (OCR) from an area", group: "Shell" },
+  { keys: "Print", label: "Picture of an area or a window; Shift+Print the screen", group: "Shell", run: runs("Print") },
+  { keys: "Alt+Print", label: "Record the screen, and stop", group: "Shell", run: runs("Alt+Print") },
+  { keys: "Super+Print", label: "Color picker", group: "Shell", run: runs("Super+Print") },
+  { keys: "Super+Ctrl+Print", label: "Extract text (OCR) from an area", group: "Shell", run: runs("Super+Ctrl+Print") },
   { keys: "Escape", label: "Close what is open", group: "Shell" },
 ];
 
@@ -353,6 +361,16 @@ export function Keys() {
   }
 
   /** Omarchy's pop-out: floating at 1300 by 900, centered, above the rest and on every workspace; again, back in its tile. */
+  /**
+   * Super+M, as omarchy-hyprland-window-minimize: down into the dock, to wait there until it brings the window
+   * back; the keyboard goes to the next window. Without a dock there is no way back, so nothing happens.
+   */
+  function minimize(window: number) {
+    if (session.dock.visibility === "off") return;
+    dispatch({ type: "minimize", window });
+    focus(null);
+  }
+
   function togglePop(window: number) {
     const tiling = tilingOf(window);
     if (!tiling) return;
@@ -525,6 +543,55 @@ export function Keys() {
     if (at !== undefined && at + by >= 1 && at + by <= 10) workspaces.go(at + by);
   };
 
+  /** Super+P: the paper lies on the canvas, so from a workspace it goes out to it first. */
+  const paper = () => {
+    if (surface?.kind !== "paper" && !workspaces.canvas) workspaces.toggleCanvas();
+    toggle({ kind: "paper" });
+  };
+
+  // What the hotkeys list runs on Enter. It closes itself first, so the window keys run without waiting for it.
+  const plainActions: Record<string, () => void> = {
+    "Super+Return": () => openTerminal(theme),
+    "Super+Space": open({ kind: "menu" }),
+    "Super+Alt+Space": open({ kind: "apps" }),
+    "Super+Ctrl+V": open({ kind: "launcher", mode: "clipboard" }),
+    "Super+Shift+Return": () => launch([installed(config.browser)]),
+    "Super+Shift+F": () => launch([installed(config.files)]),
+    "Super+W": onFocused(close),
+    "Ctrl+Alt+Delete": closeAll,
+    "Alt+Tab": () => cycleWindows(1),
+    "Super+J": onFocused((window) => tilingOf(window) && hypr(tilingOf(window)!.room, { type: "toggleSplit", window })),
+    "Super+T": onFocused(toggleFloating),
+    "Super+F": onFocused(toggleFullscreen),
+    "Super+Ctrl+F": onFocused(toggleTiledFullscreen),
+    "Super+Alt+F": onFocused(toggleMaximized),
+    "Super+O": onFocused(togglePop),
+    "Super+M": onFocused(minimize),
+    "Super+Alt+Home": onFocused(saveWidth),
+    "Super+Backspace": onFocused(toggleTransparency),
+    "Super+L": () => cycleLayout(1),
+    "Super+R": onStrip({ type: "presetWidth", direction: 1 }),
+    "Super+Tab": () => workspaces.step(1),
+    "Super+Ctrl+Tab": workspaces.former,
+    "Super+S": workspaces.toggleCanvas,
+    "Super+Alt+S": onFocused(canvas.send),
+    "Super+P": paper,
+    "Super+Ctrl+T": open({ kind: "launcher", mode: "themes" }),
+    "Super+Ctrl+Space": () => pickBackground(session),
+    "Super+Escape": open({ kind: "menu", route: "system" }),
+    "Super+Ctrl+E": open({ kind: "emoji" }),
+    "Super+Ctrl+L": lockSession,
+    "Super+Ctrl+Alt+D": () => togglePanel(session, "clock"),
+    "Super+Shift+Space": toggleBar,
+    "Super+N": open({ kind: "center" }),
+    Print: () => toggleCapture(session, "picture"),
+    "Alt+Print": () => toggleCapture(session, "recording"),
+    "Super+Print": () => pickColor(session),
+    "Super+Ctrl+Print": () => captureText(session),
+  };
+  runners.clear();
+  for (const [keys, action] of Object.entries(plainActions)) runners.set(keys, action);
+
   // Locked, no key or binding of the shell reaches the desktop; the media keys still work, as under Omarchy's lock.
   if (locked) return <OsdKeys />;
   return (
@@ -608,11 +675,11 @@ export function Keys() {
       <Shortcut keys="Super+Shift+Return" onPress={() => launch([installed(config.browser)])} />
       <Shortcut keys="Super+Shift+F" onPress={() => launch([installed(config.files)])} />
       <Shortcut keys="Super+Space" onPress={open({ kind: "menu" })} />
-      <Shortcut keys="Super+Alt+Space" onPress={open({ kind: "launcher", mode: "apps" })} />
+      <Shortcut keys="Super+Alt+Space" onPress={open({ kind: "apps" })} />
       <Shortcut keys="Super+Ctrl+V" onPress={open({ kind: "launcher", mode: "clipboard" })} />
       <Shortcut keys="Super+Ctrl+Shift+Space" onPress={open({ kind: "launcher", mode: "themes" })} />
       <Shortcut keys="Super+Ctrl+T" onPress={open({ kind: "launcher", mode: "themes" })} />
-      {/* Omarchy's background picker; until there is one of pictures, the next background. The next theme is in the menu. */}
+      {/* Omarchy's background picker, and the next background straight away. The next theme is in the menu. */}
       <Shortcut keys="Super+Ctrl+Space" onPress={() => pickBackground(session)} />
       <Shortcut keys="Super+Ctrl+W" onPress={() => nextBackground(session)} />
       {/* TODO(menu): open at the System section once the menu takes a starting place. */}
@@ -639,6 +706,7 @@ export function Keys() {
       <Shortcut keys="Super+Alt+F" onPress={windowKey(onFocused(toggleMaximized))} />
       <Shortcut keys="Super+T" onPress={windowKey(onFocused(toggleFloating))} />
       <Shortcut keys="Super+O" onPress={windowKey(onFocused(togglePop))} />
+      <Shortcut keys="Super+M" onPress={windowKey(onFocused(minimize))} />
       <Shortcut keys="Super+J" onPress={windowKey(onFocused((window) => tilingOf(window) && hypr(tilingOf(window)!.room, { type: "toggleSplit", window })))} />
       <Shortcut keys="Super+L" onPress={windowKey(() => cycleLayout(1))} />
       <Shortcut keys="XF86Display" onPress={windowKey(() => cycleLayout(1))} />
@@ -664,14 +732,7 @@ export function Keys() {
       <Shortcut keys="Super+S" onPress={workspaceKey(workspaces.toggleCanvas)} />
       <Shortcut keys="Super+Alt+S" onPress={windowKey(onFocused(canvas.send))} />
       {canvas.on && <Shortcut keys="Super+0" onPress={windowKey(() => canvas.showAll(paperBoxes()))} />}
-      <Shortcut
-        keys="Super+P"
-        onPress={() => {
-          // The paper lies on the canvas: from a workspace, go out to it first.
-          if (surface?.kind !== "paper" && !workspaces.canvas) workspaces.toggleCanvas();
-          toggle({ kind: "paper" });
-        }}
-      />
+      <Shortcut keys="Super+P" onPress={paper} />
 
       {numbers.map((number) => [
         // On the canvas Super+0 shows everything on it instead.

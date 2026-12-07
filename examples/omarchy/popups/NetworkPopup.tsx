@@ -12,6 +12,7 @@
 import { useContext, useEffect, useState } from "react";
 import { Box, launch, useClipboard } from "proscenium";
 import { TextField } from "proscenium/ui";
+import { useEscape } from "../launcher/Overlay.js";
 import { useSession } from "../session.js";
 import { useLook } from "../style.js";
 import {
@@ -30,7 +31,7 @@ import {
 import { Label, type GlyphName } from "../ui.js";
 import {
   ActionButton,
-  darker,
+  faint,
   InfoPair,
   Note,
   PanelHeader,
@@ -96,6 +97,11 @@ function Password({ onJoin, onCancel }: { onJoin: (password: string) => void; on
   const { color } = look;
   const [password, setPassword] = useState("");
   const [revealed, setRevealed] = useState(false);
+  // Escape puts the prompt away and keeps the panel, as Omarchy's field does.
+  useEscape(() => {
+    onCancel();
+    return true;
+  });
   // WPA passwords are 8 characters at least.
   const valid = password.length >= 8;
   return (
@@ -128,7 +134,7 @@ function Password({ onJoin, onCancel }: { onJoin: (password: string) => void; on
             border: { width: 1, color: focused ? color.lineHover : color.line },
           })}
           textStyle={{ color: color.text }}
-          placeholderStyle={{ color: darker(color.text, 1.5) }}
+          placeholderStyle={{ color: faint(look, 1.5) }}
         />
       </Box>
       <ActionButton icon={revealed ? "eyeOff" : "eye"} onPress={() => setRevealed(!revealed)} />
@@ -158,7 +164,7 @@ function NetworkRow({ point, list, portal, cursor, asking, onPress, onForget, on
   const busy = list.busy?.ssid === point.ssid;
   const failed = list.failed?.ssid === point.ssid;
   const status = asking ? undefined : statusOf(point, list, portal);
-  const ink = failed || (point.active && portal) ? color.red : point.active || busy ? color.text : darker(color.text, 1.5);
+  const ink = failed || (point.active && portal) ? color.red : point.active || busy ? color.text : faint(look, 1.5);
   const forgettable = point.known && list.busy === null;
   // A lock says the network wants a password; on a known one the pointer turns it into Forget.
   const showForget = forgettable && (lit || overForget);
@@ -197,7 +203,7 @@ function NetworkRow({ point, list, portal, cursor, asking, onPress, onForget, on
                   onPress={onForget}
                 />
               ) : (
-                <Label role="subtitle" color={darker(color.text, 1.4)}>
+                <Label role="subtitle" color={faint(look, 1.4)}>
                   {"\u{f033e}"}
                 </Label>
               )}
@@ -263,15 +269,20 @@ export function NetworkPopup() {
   const link = network.links[0] ?? null;
   const portal = network.connectivity === "portal";
   const restricted = link !== null && (portal || network.connectivity === "limited");
-  const traffic = useTraffic(link?.device ?? null);
+  // Kept, hidden, after it closes: it pings and scans only while open.
+  const traffic = useTraffic(live ? (link?.device ?? null) : null);
   const [phrase, setPhrase] = useState(0);
   // The network whose password is being asked for, by name.
   const [asking, setAsking] = useState<string | null>(null);
   useEffect(() => {
-    if (!link) return;
+    if (!link || !live) return;
     const timer = setInterval(() => setPhrase((index) => index + 1), phraseSeconds * 1000);
     return () => clearInterval(timer);
-  }, [Boolean(link)]);
+  }, [Boolean(link), live]);
+  // A password half typed is put away when the panel closes.
+  useEffect(() => {
+    if (!live) setAsking(null);
+  }, [live]);
 
   async function wifi(on: boolean) {
     const outcome = await setWifiEnabled(on);
@@ -279,7 +290,7 @@ export function NetworkPopup() {
   }
 
   const listed = Boolean(adapter?.enabled);
-  const list = useWifiListWhile(listed);
+  const list = useWifiListWhile(listed, live);
   const networks = listed ? list.networks : [];
 
   async function join(point: AccessPoint, password?: string) {
@@ -419,8 +430,8 @@ export function NetworkPopup() {
 }
 
 /** The Wi-Fi networks in reach, read only while Wi-Fi is on: a list read with it off would only say so. */
-function useWifiListWhile(on: boolean): WifiList {
-  const list = useWifiList();
+function useWifiListWhile(on: boolean, active: boolean): WifiList {
+  const list = useWifiList(active);
   return on ? list : { ...list, scanning: false };
 }
 

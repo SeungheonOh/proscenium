@@ -22,8 +22,9 @@ import {
   type BatteryReport,
   type PowerProfileInfo,
 } from "../../lib/system/power.js";
-import { useLook } from "../style.js";
+import { alpha, useLook } from "../style.js";
 import { fixtures } from "../system/fixtures.js";
+import { advance } from "../system/glyphs.js";
 import { Label } from "../ui.js";
 import {
   batteryGlyphs,
@@ -134,7 +135,8 @@ function useSamplePower(): PowerState {
 
 function useRealPower(): PowerState {
   const battery = useBattery();
-  const report = useBatteryReport();
+  // Kept, hidden, after it closes: the report is read only while it is open.
+  const report = useBatteryReport(useContext(PanelLive));
   const profile = usePowerProfile();
   // Read when the panel opens; an hour's record changes once an hour.
   const [history] = useState(() => readBatteryHistory());
@@ -231,11 +233,31 @@ function SaverLine({ label, italic = false, value, onChange, cursor, onHover }: 
 }
 
 /** One power profile: its icon over… beside its name, washed when it is the one in effect. */
-function ProfileButton({ name, active, cursor, onHover, onPress }: { name: string; active: boolean; cursor: boolean; onHover: () => void; onPress: () => void }) {
+interface ProfileButtonProps {
+  name: string;
+  /** The button's width: a third of the row, less the gaps. */
+  width: number;
+  active: boolean;
+  cursor: boolean;
+  onHover: () => void;
+  onPress: () => void;
+}
+
+function ProfileButton({ name, width, active, cursor, onHover, onPress }: ProfileButtonProps) {
   const look = useLook();
   const { color } = look;
   const live = useContext(PanelLive);
   const profile = profiles[name] ?? { label: name.charAt(0).toUpperCase() + name.slice(1), icon: { char: "\u{f0084}" } };
+  // As Omarchy's buttons of a fixed width fit their label: the full padding if it fits, else half of
+  // it, and then a smaller size, down to three quarters, before anything is cut off.
+  const icon = Math.round(look.px(14) * 1.25);
+  const gap = look.space.sm;
+  const textWidth = (size: number) => Math.ceil([...profile.label].length * size * advance);
+  const room = (pad: number) => width - 2 - 2 * pad - icon - gap;
+  const full = look.size.controlPadX;
+  const pad = textWidth(look.type.small) <= room(full) ? full : Math.round(full / 2);
+  const fit = Math.floor((room(pad) / ([...profile.label].length * advance)) * 2) / 2;
+  const size = Math.max(Math.round(look.type.small * 0.75), Math.min(look.type.small, fit));
   return (
     <Pressable
       onPress={live ? onPress : undefined}
@@ -245,17 +267,17 @@ function ProfileButton({ name, active, cursor, onHover, onPress }: { name: strin
       style={({ hovered, pressed }) => {
         const hot = hovered || cursor;
         return {
-          flexGrow: 1,
-          flexBasis: 0,
+          width,
+          flexShrink: 0,
           height: look.type.small + 2 * (look.size.controlPadY + look.space.xxs) + look.px(4),
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
-          gap: look.space.sm,
-          paddingX: look.space.md,
+          gap,
+          paddingX: pad,
           radius: look.radius,
           fill: pressed ? color.fillPressed : hot ? color.fillHover : active ? color.fillSelected : color.fill,
-          border: { width: 1, color: hot ? color.lineHover : active ? color.fillSelected.replace(/..$/, "00") : color.line },
+          border: { width: 1, color: hot ? color.lineHover : active ? alpha(color.text, 0) : color.line },
           transform: scale(pressed ? 0.97 : 1),
           cursor: "pointer",
           transition: { default: look.motion.control, transform: look.motion.press },
@@ -263,15 +285,20 @@ function ProfileButton({ name, active, cursor, onHover, onPress }: { name: strin
       }}
     >
       <PanelIcon icon={profile.icon} size={14} />
-      <Label role="small" weight={active ? 700 : 400} flexShrink={1}>
+      <Text font={look.font} size={size} weight={active ? 700 : 400} color={color.text} maxLines={1} flexShrink={1} transition={{ color: look.motion.theme }}>
         {profile.label}
-      </Label>
+      </Text>
     </Pressable>
   );
 }
 
 function Profiles({ profile, cursor, setProfile }: { profile: PowerProfileInfo | null; cursor: PanelCursor; setProfile: (name: string) => void }) {
   const look = useLook();
+  const count = profile?.available.length ?? 1;
+  // Equal widths, in whole pixels, known before layout so nothing moves on the first frame:
+  // the card's room inside its padding and border, less the gaps, shared out.
+  const row = look.size.panelWidth - 2 * look.size.popupPad - 4;
+  const width = Math.floor((row - look.space.md * (count - 1)) / count);
   return (
     <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
       <SectionHeader title="Power profile" />
@@ -281,6 +308,7 @@ function Profiles({ profile, cursor, setProfile }: { profile: PowerProfileInfo |
             <ProfileButton
               key={name}
               name={name}
+              width={Math.max(0, width)}
               active={profile.current === name}
               cursor={cursor.at === `profile:${name}`}
               onHover={() => cursor.set(`profile:${name}`)}
@@ -298,6 +326,7 @@ function Profiles({ profile, cursor, setProfile }: { profile: PowerProfileInfo |
 export function PowerPopup() {
   const look = useLook();
   const { battery, report, profile, history, setProfile, setLimit } = usePower();
+  const live = useContext(PanelLive);
   const [phrase, setPhrase] = useState(0);
 
   const percent = battery?.percent ?? 0;
@@ -312,10 +341,10 @@ export function PowerPopup() {
   const discharging = Boolean(battery && !battery.pluggedIn);
   const phrases = charging ? chargingPhrases : discharging ? dischargingPhrases : null;
   useEffect(() => {
-    if (!phrases) return;
+    if (!phrases || !live) return;
     const timer = setInterval(() => setPhrase((index) => index + 1), phraseSeconds * 1000);
     return () => clearInterval(timer);
-  }, [Boolean(phrases)]);
+  }, [Boolean(phrases), live]);
 
   const profileNames = profile?.available ?? [];
   const targets: CursorTarget[] = [

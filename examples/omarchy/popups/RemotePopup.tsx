@@ -10,7 +10,7 @@ import { useSession } from "../session.js";
 import { useLook, type Look } from "../style.js";
 import { remoteAccess, type RemoteAddress } from "../system/remote.js";
 import { type GlyphName } from "../ui.js";
-import { darker, Note, PanelHeader, PanelRow, SectionHeader, Separator, usePanelCursor, type PanelCursor } from "./parts.js";
+import { faint, Note, PanelHeader, PanelRow, SectionHeader, Separator, usePanelCursor, type PanelCursor } from "./parts.js";
 
 interface Viewer {
   id: number;
@@ -67,7 +67,7 @@ function Address({ address, roomy, cursor, copied, onCopy }: { address: RemoteAd
   return (
     <PanelRow
       icon={copied ? "check" : "copy"}
-      iconColor={copied ? look.color.text : darker(look.color.text, 1.4)}
+      iconColor={copied ? look.color.text : faint(look, 1.4)}
       label={address.url.replace(/\/$/, "")}
       status={copied ? "Copied" : roomy ? address.via : undefined}
       height={look.px(40)}

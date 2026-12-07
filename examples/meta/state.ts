@@ -41,11 +41,26 @@ export interface MetaState {
   previous?: number | null;
   /** Each window's tags, as Hyprland tags windows: what a world's rules and toggles mark it with. */
   tags?: Record<number, string[]>;
+  /**
+   * Windows minimized, oldest first, with the room each left and where it floated there: they wait in
+   * `minimizedRoom`, out of every world, as Hyprland's on its special workspace.
+   */
+  minimized?: Minimized[];
   /** The output last worked on, for keyboard actions while no window there has focus. */
   active: string | null;
   /** The compositor instance the window ids belong to. */
   instance: string | null;
 }
+
+/** A window minimized: the room it left, and its box there if it floated. */
+export interface Minimized {
+  window: number;
+  room: number;
+  floating?: Rectangle;
+}
+
+/** The room minimized windows belong to: no room at all, so no world arranges or shows them. */
+export const minimizedRoom = 0;
 
 export const initialMetaState: MetaState = {
   rooms: [{ id: 1, x: 0, y: 0 }],
@@ -78,7 +93,11 @@ export type MetaAction =
   /** An action of `room`'s world. */
   | { type: "world"; room: number; action: WorldAction }
   /** Tag WINDOW with TAG, or untag it with `on` false; toggles without `on`. */
-  | { type: "tag"; window: number; tag: string; on?: boolean };
+  | { type: "tag"; window: number; tag: string; on?: boolean }
+  /** Take WINDOW, with its dialogs, out of its room and its world, to wait until it is restored. */
+  | { type: "minimize"; window: number }
+  /** Bring minimized WINDOW, with its dialogs, back into ROOM, floating as it floated. */
+  | { type: "restore"; window: number; room: number };
 
 /** Actions carry the rooms' environment, which their worlds lay windows out in. */
 export type EnvMetaAction = MetaAction & { env: RoomEnv };
@@ -128,7 +147,7 @@ function syncWorlds(state: MetaState, env: RoomEnv, rooms = state.rooms.map((roo
  */
 function sync(state: MetaState, windows: readonly number[], room: number, instance: string,
               env: RoomEnv): MetaState {
-  if (state.instance !== instance) state = { ...state, roomOf: {}, tags: {}, instance };
+  if (state.instance !== instance) state = { ...state, roomOf: {}, tags: {}, minimized: [], instance };
   const live = new Set(windows);
   const stale = Object.keys(state.roomOf).some((id) => !live.has(Number(id)));
   const fresh = windows.filter((id) => state.roomOf[id] === undefined);
@@ -138,7 +157,8 @@ function sync(state: MetaState, windows: readonly number[], room: number, instan
       const parent = env.windows[id]?.parent;
       roomOf[id] = (parent != null ? roomOf[parent] : undefined) ?? room;
     }
-    state = { ...state, roomOf, tags: omit(state.tags ?? {}, (id) => !live.has(id)) };
+    const minimized = (state.minimized ?? []).filter(({ window }) => live.has(window));
+    state = { ...state, roomOf, tags: omit(state.tags ?? {}, (id) => !live.has(id)), minimized };
   }
   // The rules are for windows as they first come, not for those that have been about since.
   const isNew = new Set(fresh);
@@ -247,6 +267,30 @@ export function metaReducer(saved: MetaState, action: EnvMetaAction): MetaState 
       const world = worldOf(state, action.room);
       const next = reduceWorld(world, action.action, env);
       return next === world ? state : { ...state, worlds: { ...state.worlds, [action.room]: next } };
+    }
+
+    case "minimize": {
+      const from = state.roomOf[action.window];
+      if (from === undefined || from === minimizedRoom) return state;
+      const roomOf = { ...state.roomOf };
+      for (const id of windowsIn(state, from)) if (belongsTo(id, action.window, env)) roomOf[id] = minimizedRoom;
+      const source = worldOf(state, from);
+      const box = source.kind === "hypr" ? source.state.floating[action.window] : undefined;
+      const minimized = [
+        ...(state.minimized ?? []).filter(({ window }) => window !== action.window),
+        { window: action.window, room: from, ...(box ? { floating: box } : null) },
+      ];
+      return syncWorlds({ ...state, roomOf, minimized }, env, [from]);
+    }
+
+    case "restore": {
+      const record = (state.minimized ?? []).find(({ window }) => window === action.window);
+      if (state.roomOf[action.window] !== minimizedRoom || !state.rooms.some((room) => room.id === action.room)) return state;
+      const roomOf = { ...state.roomOf };
+      for (const id of windowsIn(state, minimizedRoom)) if (belongsTo(id, action.window, env)) roomOf[id] = action.room;
+      const carried = record?.floating ? { [action.window]: record.floating } : {};
+      const minimized = (state.minimized ?? []).filter(({ window }) => window !== action.window);
+      return syncWorlds({ ...state, roomOf, minimized }, { ...env, rule: undefined, carried }, [action.room]);
     }
 
     case "tag": {

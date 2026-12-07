@@ -130,9 +130,13 @@ const report = new Source<BatteryReport | null>(null, (source) => {
 });
 
 /** The battery's report, read now and every few seconds while shown; null until read. */
-export function useBatteryReport(): BatteryReport | null {
-  return useSyncExternalStore(report.subscribe, report.read);
+export function useBatteryReport(active = true): BatteryReport | null {
+  // Read once even while inactive, so a panel built hidden is laid out with what it will show.
+  return useSyncExternalStore(active || report.value === null ? report.subscribe : idle, report.read);
 }
+
+/** Subscribes to nothing: the report is not read while nothing ACTIVE shows it. */
+const idle = () => () => {};
 
 /** Turns the charge limit on, off, or lifts it once to charge to 100% (Omarchy's omarchy-battery-limit); whether it took. */
 export async function setChargeLimit(mode: "on" | "off" | "once"): Promise<boolean> {

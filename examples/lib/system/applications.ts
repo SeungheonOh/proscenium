@@ -16,6 +16,18 @@ export interface ApplicationInfo {
   /** Its icon: a theme icon name or a file path, or "". */
   icon: string;
   path: string;
+  /** The entry's own fields, for searching and for matching windows to it (the dock's). */
+  genericName?: string;
+  comment?: string;
+  keywords?: readonly string[];
+  categories?: readonly string[];
+  /** StartupWMClass: the app id its windows carry, where that is not the entry's id. */
+  wmClass?: string;
+  exec?: string;
+  /** Whether it runs in a terminal. */
+  terminal?: boolean;
+  /** X-Omarchy-Dock-Click: how a dock click on the running app answers ("new", "workspace"), or "". */
+  dockClick?: string;
 }
 
 function applicationDirectories(): string[] {
@@ -41,6 +53,9 @@ function desktopEntry(text: string): Map<string, string> {
   return fields;
 }
 
+/** A desktop entry's list field, "a;b;" as ["a", "b"]. */
+const list = (value: string | undefined) => (value ?? "").split(";").map((each) => each.trim()).filter(Boolean);
+
 async function scanApplications(): Promise<ApplicationInfo[]> {
   // Earlier directories win: a user's entry hides, or replaces, a system one with the same id.
   const seen = new Set<string>();
@@ -62,6 +77,14 @@ async function scanApplications(): Promise<ApplicationInfo[]> {
         detail: entry.get("GenericName") ?? entry.get("Comment") ?? "",
         icon: entry.get("Icon") ?? "",
         path,
+        genericName: entry.get("GenericName") ?? "",
+        comment: entry.get("Comment") ?? "",
+        keywords: list(entry.get("Keywords")),
+        categories: list(entry.get("Categories")),
+        wmClass: entry.get("StartupWMClass") ?? "",
+        exec: entry.get("Exec") ?? "",
+        terminal: entry.get("Terminal") === "true",
+        dockClick: entry.get("X-Omarchy-Dock-Click") ?? "",
       });
     }
   }
@@ -99,11 +122,26 @@ const iconRoots = () => {
 const iconThemes = ["hicolor", "Adwaita"];
 const iconSizes = ["48x48", "64x64", "128x128", "256x256", "scalable", "32x32"];
 const iconFiles = new Map<string, string | null>();
+/** The sizes to try for an icon shown large: a vector first, then the biggest pictures. */
+const largeIconSizes = ["scalable", "256x256", "512x512", "128x128", "96x96", "64x64", "48x48", "32x32"];
+const largeIconFiles = new Map<string, string | null>();
 
 /** The file of ICON, a theme icon name or a path, as applications name them; null if none. */
 export function iconFile(icon: string): string | null {
+  return findIcon(icon, iconSizes, iconFiles);
+}
+
+/**
+ * The file of ICON for drawing it large (a dock's, an app grid's): a vector, or
+ * the largest picture there is, so it stays sharp at 56 pixels and magnified.
+ */
+export function largeIconFile(icon: string): string | null {
+  return findIcon(icon, largeIconSizes, largeIconFiles);
+}
+
+function findIcon(icon: string, sizes: readonly string[], cache: Map<string, string | null>): string | null {
   if (!icon) return null;
-  const known = iconFiles.get(icon);
+  const known = cache.get(icon);
   if (known !== undefined) return known;
   let found: string | null = null;
   if (icon.startsWith("/")) found = existsSync(icon) ? icon : null;
@@ -111,7 +149,7 @@ export function iconFile(icon: string): string | null {
     const { themes, data } = iconRoots();
     search: for (const root of themes) {
       for (const theme of iconThemes) {
-        for (const size of iconSizes) {
+        for (const size of sizes) {
           for (const extension of [".png", ".svg"]) {
             const path = join(root, theme, size, "apps", icon + extension);
             if (existsSync(path)) {
@@ -133,7 +171,7 @@ export function iconFile(icon: string): string | null {
       }
     }
   }
-  iconFiles.set(icon, found);
+  cache.set(icon, found);
   return found;
 }
 

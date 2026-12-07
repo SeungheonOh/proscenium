@@ -8,7 +8,7 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { useOutputs, usePersistentState, useRemote, type OutputInfo } from "proscenium";
 import { backgroundOf } from "./backgrounds.js";
-import { config } from "./config.js";
+import { config, type DockBackground, type DockVisibility } from "./config.js";
 import { LookContext, makeLook } from "./style.js";
 import {
   clearHistory,
@@ -30,12 +30,14 @@ import { KitTheme } from "./ui.js";
 export type PopupId = "audio" | "bluetooth" | "network" | "clock" | "remote" | "power";
 
 export type Surface =
-  /** The launcher: applications and a calculator, the clipboard's history, or the themes. */
-  | { kind: "launcher"; mode: "apps" | "clipboard" | "themes" }
+  /** The launcher: applications and a calculator, the clipboard's history, the themes, or the theme's backgrounds. */
+  | { kind: "launcher"; mode: "apps" | "clipboard" | "themes" | "backgrounds" }
   /** The Omarchy menu, at ROUTE if given: a submenu's id, e.g. "system" (Menu.tsx's menuRoutes). */
   | { kind: "menu"; route?: string }
   /** The emoji picker. */
   | { kind: "emoji" }
+  /** Every app on one grid (Super+Alt+Space, and the dock's apps button). */
+  | { kind: "apps" }
   /** The list of key bindings. */
   | { kind: "hotkeys" }
   /** The paper, out on the canvas to draw on. */
@@ -91,6 +93,14 @@ export function nightTint(night: Night): [number, number, number] {
   return kelvinTint(nightKelvin(night));
 }
 
+/** The dock's settings: config.ts's `dock`, with what its menus changed since, which is remembered. */
+export interface DockSettings {
+  visibility: DockVisibility;
+  background: DockBackground;
+  /** Pinned apps, by desktop id, in the dock's order. */
+  pinned: readonly string[];
+}
+
 export interface SessionValue {
   theme: Palette;
   setTheme: (id: string) => void;
@@ -124,9 +134,12 @@ export interface SessionValue {
   /** The theme's background (backgrounds.ts): the one chosen for it, kept per theme across restarts. Null for none. */
   background: string | null;
   /** Shows PATH as the theme's background, and remembers it for the theme. */
-  setBackground: (path: string) => void;
+  setBackground: (path: string | null) => void;
   /** The output the shell draws on, in logical pixels. */
   output: OutputInfo;
+  dock: DockSettings;
+  /** Changes some of the dock's settings, and remembers them across restarts. */
+  setDock: (change: Partial<DockSettings>) => void;
 }
 
 const SessionContext = createContext<SessionValue | null>(null);
@@ -161,6 +174,9 @@ export function Session({ children }: { children: ReactNode }) {
   const [backgrounds, setBackgrounds] = usePersistentState<Readonly<Record<string, string>>>("omarchy.backgrounds", {});
   const theme = themeById(preview ?? chosen);
   const background = backgroundOf(theme.id, backgrounds);
+  // Only what was changed is kept, so the rest follows config.ts.
+  const [dockChanges, setDockChanges] = usePersistentState<Partial<DockSettings>>("omarchy.dock", {});
+  const dock = useMemo<DockSettings>(() => ({ ...config.dock, ...dockChanges }), [dockChanges, config]);
   // A phone or a folded tablet is driving: fingers need larger targets.
   const touch = remote.viewers > 0 && remote.posture !== "desktop";
   // config's values are read when the look is made, so a saved config.ts (a new module) remakes it.
@@ -194,11 +210,17 @@ export function Session({ children }: { children: ReactNode }) {
             night,
             setNight,
             background,
-            setBackground: (path) => setBackgrounds((all) => ({ ...all, [theme.id]: path })),
+            setBackground: (path) =>
+              setBackgrounds((all) => {
+                const { [theme.id]: _, ...rest } = all;
+                return path === null ? rest : { ...rest, [theme.id]: path };
+              }),
             output,
+            dock,
+            setDock: (change) => setDockChanges((all) => ({ ...all, ...change })),
           }
         : null,
-    [theme, surface, notices, notify, history, quiet, night, background, output, setChosen],
+    [theme, surface, notices, notify, history, quiet, night, background, output, setChosen, dock],
   );
 
   if (!value) return null;

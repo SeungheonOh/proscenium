@@ -23,7 +23,7 @@ import { AudioPopup } from "./AudioPopup.js";
 import { BluetoothPopup } from "./BluetoothPopup.js";
 import { ClockPopup } from "./ClockPopup.js";
 import { NetworkPopup } from "./NetworkPopup.js";
-import { contentFade, morphMotion, narrowScreen, panelAnchors, panelGap, panelSection, PanelLive, popupKey, sectionPanels } from "./parts.js";
+import { contentFade, morphMotion, narrowScreen, panelAnchors, panelGap, panelPrebuild, panelSection, PanelLive, popupKey, sectionPanels } from "./parts.js";
 import { PowerPopup } from "./PowerPopup.js";
 import { RemotePopup, remoteWidth } from "./RemotePopup.js";
 
@@ -59,42 +59,176 @@ export function togglePanelAt(session: SessionValue, index: number): void {
   if (id) togglePanel(session, id);
 }
 
-/** How long a closed card stays, faded, to be taken back: past its 120 ms fade. */
+/**
+ * How long a closed card takes its fade (120 ms) before it is hidden, and an
+ * outgoing panel its cross-fade. Panels are kept, hidden, rather than
+ * removed, and are built hidden soon after startup: a panel's text laid out
+ * and drawn for the first time made its first frame come some 65 ms late, most
+ * of its pop already gone.
+ */
 const lingerMilliseconds = 200;
 
-interface Shown {
+/** When the hidden panels are built after the world loads, one at a time, apart, so startup's own motion goes first. */
+const prebuildDelayMilliseconds = 2000;
+const prebuildStepMilliseconds = 300;
+const prebuildOrder: PopupId[] = ["audio", "network", "bluetooth", "power", "clock", "remote"];
+
+type Section = "right" | "center";
+const sections: Section[] = ["right", "center"];
+
+interface Placed {
   id: PopupId;
   anchor: number;
-  /** The card's identity: kept while panels of one section take over from each other, new otherwise. */
-  card: number;
-  /** Whether this panel took the card over from another, so its content fades in over the morph. */
-  morphed: boolean;
+  /** The panel it took over from while open, which cross-fades out under it. */
+  from: PopupId | null;
+  /** Whether it came in on a hidden card: then it takes its place at once, and only the pop moves. */
+  snap: boolean;
+}
+
+/** One section's card: the panels of that part of the bar, the one shown in place, the rest hidden. */
+function SectionCard({ placed, live, built }: { placed: Placed | null; live: boolean; built: PopupId[] }) {
+  const look = useLook();
+  const { close, output } = useSession();
+  // The card is hidden once it has faded, and until it is first opened.
+  const [hidden, setHidden] = useState(true);
+  if (live && hidden) setHidden(false);
+  useEffect(() => {
+    if (live || hidden) return;
+    const timer = setTimeout(() => setHidden(true), lingerMilliseconds);
+    return () => clearTimeout(timer);
+  }, [live, hidden]);
+  // The panel cross-fading out, shown until its fade is done.
+  const [fading, setFading] = useState<PopupId | null>(null);
+  const [lastFrom, setLastFrom] = useState<PopupId | null>(null);
+  const from = placed?.from ?? null;
+  if (from !== lastFrom) {
+    setLastFrom(from);
+    setFading(from);
+  }
+  useEffect(() => {
+    if (!fading) return;
+    const timer = setTimeout(() => setFading(null), lingerMilliseconds);
+    return () => clearTimeout(timer);
+  }, [fading]);
+
+  const gap = panelGap(look);
+  const id = placed?.id ?? built[0]!;
+  const width = Math.min(panelWidth(id, look), output.width - 2 * gap);
+  const anchor = placed?.anchor ?? output.width / 2;
+  const fullWidth = output.width < narrowScreen;
+  const x = fullWidth ? gap : Math.round(Math.min(Math.max(anchor - width / 2, gap), output.width - width - gap));
+  const pop = live ? look.motion.popupIn : look.motion.popupOut;
+  const glide = placed?.snap ? look.motion.instant : morphMotion;
+  const inner = (panel: PopupId) => Math.min(panelWidth(panel, look), output.width - 2 * gap) - 2 * look.size.popupPad - 4;
+  return (
+    <>
+      {/* Everything under the bar: a press outside the panel closes it, and goes no further. */}
+      {live && (
+        <Rect
+          x={0}
+          y={look.barHeight}
+          width={output.width}
+          height={output.height - look.barHeight}
+          fill={alpha(look.color.background, 0)}
+          onPointerDown={close}
+        />
+      )}
+      <Card
+        variant="popup"
+        visible={!hidden}
+        x={x}
+        y={look.barHeight + gap}
+        width={width}
+        maxHeight={output.height - look.barHeight - 2 * gap}
+        clip
+        // It grows from its item's x on its top edge, as Omarchy's.
+        originX={Math.min(Math.max((anchor - x) / width, 0), 1)}
+        originY={0}
+        opacity={live ? 1 : 0}
+        transform={scale(live ? 1 : 0.97)}
+        // A press on the card between its controls is not a press outside it.
+        onPointerDown={() => {}}
+        transition={{
+          default: glide,
+          height: placed?.snap ? look.motion.instant : look.motion.resize,
+          opacity: pop,
+          transform: pop,
+          fill: look.motion.theme,
+          border: look.motion.theme,
+        }}
+      >
+        {built.map((panel) => {
+          const Panel = panels[panel];
+          const current = panel === id && placed !== null;
+          const outgoing = panel === fading && !current;
+          return (
+            <PanelLive.Provider key={panel} value={live && current}>
+              <Box
+                flexDirection="column"
+                flexShrink={0}
+                // The panel shown sizes the card; the others lie over it, hidden, out of its layout.
+                position={current ? "relative" : "absolute"}
+                x={current ? undefined : look.size.popupPad}
+                y={current ? undefined : look.size.popupPad}
+                width={current ? undefined : inner(panel)}
+                visible={current || outgoing}
+                opacity={current ? 1 : 0}
+                transition={{ opacity: placed?.snap ? look.motion.instant : contentFade }}
+              >
+                <Panel />
+              </Box>
+            </PanelLive.Provider>
+          );
+        })}
+      </Card>
+    </>
+  );
 }
 
 export function Popups() {
-  const look = useLook();
   const session = useSession();
-  const { surface, close, output } = session;
+  const { surface } = session;
   const open = surface?.kind === "popup" ? surface : null;
-  const [shown, setShown] = useState<Shown | null>(null);
+  // What each section's card shows, or showed last.
+  const [placed, setPlaced] = useState<Record<Section, Placed | null>>({ right: null, center: null });
+  // The panels built so far: each one opened, or built hidden ahead of its first opening.
+  const [built, setBuilt] = useState<PopupId[]>([]);
+  // Whether each section's card is on screen, for whether a panel taking it over glides or snaps.
+  const [onScreen, setOnScreen] = useState<Record<Section, boolean>>({ right: false, center: false });
 
-  if (open && (!shown || shown.id !== open.id || shown.anchor !== open.anchor)) {
-    const takeOver = shown !== null && shown.id !== open.id && panelSection(shown.id) === panelSection(open.id);
-    const same = shown !== null && shown.id === open.id;
-    setShown({
-      id: open.id,
-      anchor: open.anchor,
-      card: shown && (takeOver || same) ? shown.card : (shown?.card ?? 0) + 1,
-      morphed: takeOver || (same && shown.morphed),
-    });
+  if (open) {
+    const section = panelSection(open.id);
+    const was = placed[section];
+    if (!was || was.id !== open.id || was.anchor !== open.anchor) {
+      const takeOver = was !== null && was.id !== open.id && onScreen[section];
+      setPlaced({ ...placed, [section]: { id: open.id, anchor: open.anchor, from: takeOver ? was.id : null, snap: !onScreen[section] } });
+    }
+    if (!built.includes(open.id)) setBuilt([...built, open.id]);
   }
-
-  // A closed card lingers, faded, then goes; reopened meanwhile it comes back from where it is.
+  const liveSection = open ? panelSection(open.id) : null;
+  // A card counts as on screen while open and through its fade, so a panel opened then takes it over gliding.
   useEffect(() => {
-    if (open || !shown) return;
-    const timer = setTimeout(() => setShown(null), lingerMilliseconds);
-    return () => clearTimeout(timer);
-  }, [open, shown]);
+    for (const section of sections) {
+      const live = section === liveSection;
+      if (live && !onScreen[section]) setOnScreen((now) => ({ ...now, [section]: true }));
+      if (!live && onScreen[section]) {
+        const timer = setTimeout(() => setOnScreen((now) => ({ ...now, [section]: false })), lingerMilliseconds);
+        return () => clearTimeout(timer);
+      }
+    }
+  }, [liveSection, onScreen]);
+
+  // The rest are built hidden: one at a time once startup is over, or all at once when the pointer comes to the bar.
+  useEffect(() => {
+    const add = (ids: PopupId[]) => setBuilt((now) => [...now, ...ids.filter((id) => !now.includes(id))]);
+    panelPrebuild.all = () => add(prebuildOrder);
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    prebuildOrder.forEach((id, index) => timers.push(setTimeout(() => add([id]), prebuildDelayMilliseconds + index * prebuildStepMilliseconds)));
+    return () => {
+      panelPrebuild.all = null;
+      timers.forEach(clearTimeout);
+    };
+  }, []);
 
   useKeyboardGrab(
     open
@@ -115,68 +249,13 @@ export function Popups() {
       : null,
   );
 
-  if (!shown) return <Screen />;
-  const live = open !== null && open.id === shown.id;
-  const gap = panelGap(look);
-  const width = Math.min(panelWidth(shown.id, look), output.width - 2 * gap);
-  const fullWidth = output.width < narrowScreen;
-  const x = fullWidth ? gap : Math.round(Math.min(Math.max(shown.anchor - width / 2, gap), output.width - width - gap));
-  const pop = live ? look.motion.popupIn : look.motion.popupOut;
-  const Panel = panels[shown.id];
-  const away = { opacity: 0, transform: scale(0.97) };
   return (
     <Screen>
-      {/* Everything under the bar: a press outside the panel closes it, and goes no further. */}
-      {live && (
-        <Rect
-          key="outside"
-          x={0}
-          y={look.barHeight}
-          width={output.width}
-          height={output.height - look.barHeight}
-          fill={alpha(look.color.background, 0)}
-          onPointerDown={close}
-        />
-      )}
-      <Card
-        key={`card-${shown.card}`}
-        variant="popup"
-        x={x}
-        y={look.barHeight + gap}
-        width={width}
-        maxHeight={output.height - look.barHeight - 2 * gap}
-        clip
-        // It grows from its item's x on its top edge, as Omarchy's.
-        originX={Math.min(Math.max((shown.anchor - x) / width, 0), 1)}
-        originY={0}
-        opacity={live ? 1 : 0}
-        transform={scale(live ? 1 : 0.97)}
-        initial={away}
-        exit={away}
-        // A press on the card between its controls is not a press outside it.
-        onPointerDown={() => {}}
-        transition={{
-          default: morphMotion,
-          height: look.motion.resize,
-          opacity: pop,
-          transform: pop,
-          fill: look.motion.theme,
-          border: look.motion.theme,
-        }}
-      >
-        <PanelLive.Provider value={live}>
-          <Box
-            key={shown.id}
-            flexDirection="column"
-            flexShrink={0}
-            initial={shown.morphed ? { opacity: 0 } : undefined}
-            exit={{ opacity: 0 }}
-            transition={{ opacity: shown.morphed ? contentFade : look.motion.popupOut }}
-          >
-            <Panel />
-          </Box>
-        </PanelLive.Provider>
-      </Card>
+      {sections.map((section) => {
+        const own = built.filter((id) => panelSection(id) === section);
+        if (own.length === 0) return null;
+        return <SectionCard key={section} placed={placed[section]} live={section === liveSection} built={own} />;
+      })}
     </Screen>
   );
 }

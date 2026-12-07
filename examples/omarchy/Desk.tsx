@@ -30,11 +30,13 @@ import { tileWorkspace, workspaceWindows } from "../hypr/tiling.js";
 import { boxAt, type Direction } from "../lib/geometry.js";
 import { moved, roomGap, type Size } from "../meta/geometry.js";
 import { MetaProvider, useMeta } from "../meta/MetaProvider.js";
+import { minimizedRoom } from "../meta/state.js";
 import { hyprWorkspace, type World } from "../meta/worlds.js";
 import { workspaceFocus } from "../niri/model.js";
 import type { NiriAction } from "../niri/state.js";
 import { backgroundAfter, backgroundFailed, backgroundRead, backgroundsOf, currentLayers, subscribeLayers, wantBackground, wipe, wipeMotion } from "./backgrounds.js";
 import { CanvasProvider, canvasZoom, useCanvas } from "./Canvas.js";
+import { MinimizedContext, type Minimized } from "./dockModel.js";
 import { config } from "./config.js";
 import { cancelGrouping, shownBoxes } from "./Grouping.js";
 import { Ground } from "./Ground.js";
@@ -235,10 +237,53 @@ export function Desk({ children }: { children: ReactNode }) {
     <MetaProvider gap={0} tiling={{ gap: config.gapsIn * 2, outer: config.gapsOut }} rules={windowRule}>
       <CanvasProvider>
         <Arrange />
-        <Changes>{children}</Changes>
+        <MinimizedWindows>
+          <Changes>{children}</Changes>
+        </MinimizedWindows>
       </CanvasProvider>
     </MetaProvider>
   );
+}
+
+/** How long a window takes to go down into the dock, minimized. */
+const minimizeTime = 0.303;
+/** Windows coming back out of the dock, until they have arrived: they start there, unseen. */
+const fromDock = new Set<number>();
+
+/** Where in the dock a window of BOX goes down to: a small picture of it, at the bottom middle of a screen of SIZE. */
+function dockBox(box: Rectangle, size: Size): Rectangle {
+  const width = Math.max(48, Math.round(box.width * 0.12));
+  const height = Math.max(32, Math.round((box.height * width) / Math.max(1, box.width)));
+  return { x: Math.round(size.width / 2 - width / 2), y: size.height - height - 8, width, height };
+}
+
+/**
+ * The windows minimized to the dock (Super+M), for the dock to show and bring back (dockModel.ts). One comes
+ * back to the workspace on screen, focused, as Omarchy's dock brings it back, rising out of the dock.
+ */
+function MinimizedWindows({ children }: { children: ReactNode }) {
+  const meta = useMeta();
+  const { offset } = useCanvas();
+  const { state, present, dispatch, activeRoom, rectOf, size } = meta;
+  const list = state.minimized ?? [];
+  const key = list.map(({ window }) => window).filter((id) => present.has(id)).join();
+  const value = useMemo<Minimized>(
+    () => ({
+      windows: key === "" ? [] : key.split(",").map(Number),
+      restore: (window) => {
+        if (state.roomOf[window] !== minimizedRoom) return;
+        const room = activeRoom ?? state.current;
+        const rect = rectOf(room);
+        const box = dockBox(state.minimized?.find((each) => each.window === window)?.floating ?? { x: 0, y: 0, ...size }, size);
+        shownBoxes.set(window, { ...box, x: rect.x + offset.x + box.x, y: rect.y + offset.y + box.y });
+        fromDock.add(window);
+        dispatch({ type: "restore", window, room });
+        setTimeout(() => focus(window), 0);
+      },
+    }),
+    [key, state, activeRoom, rectOf, size, offset, dispatch],
+  );
+  return <MinimizedContext.Provider value={value}>{children}</MinimizedContext.Provider>;
 }
 
 /**
@@ -382,6 +427,10 @@ interface TileProps {
   noBorder: boolean;
   /** Whether focus follows the mouse into it; a rule may say not (JetBrains, DaVinci Resolve). */
   followMouse: boolean;
+  /** Going down into the dock, minimized: it shrinks there and fades. */
+  minimizing?: boolean;
+  /** Coming back out of the dock: it starts there unseen. */
+  fromDock?: boolean;
   onDragStart: (event: StageDragEvent) => void;
   onDrop: (event: StageDragEvent) => void;
   onResize: (box: Rectangle) => void;
@@ -443,12 +492,12 @@ const Tile = memo(function Tile(props: TileProps) {
       movable={!fullscreen}
       resizable={floating}
       interactive={props.live}
-      opacity={hidden || !shown ? 0 : props.alpha}
+      opacity={hidden || !shown || props.minimizing ? 0 : props.alpha}
       border={{ width: borderWidth, color: focused ? color.activeBorder : color.inactiveBorder }}
       blur={config.blur}
       // A new window starts at its own box, only fading and scaling; one sent from elsewhere starts
       // where it showed there, whole, and travels.
-      initial={from ? { ...from, opacity: props.alpha, transform: scale(1) } : { ...box, ...fx.initial }}
+      initial={from ? { ...from, opacity: props.fromDock ? 0 : props.alpha, transform: scale(1) } : { ...box, ...fx.initial }}
       shaders={fx.shaders}
       exit={fx.exit}
       transition={{
@@ -456,7 +505,9 @@ const Tile = memo(function Tile(props: TileProps) {
         // To and from the canvas the windows are there before the wallpaper comes and after it has gone, so
         // it never shows bare through them.
         // Otherwise it comes and goes out of sight at once, and at rest fades out as it closes.
-        opacity: fresh
+        opacity: props.minimizing
+          ? look.motion.window
+          : fresh
           ? (fx.appear ?? look.motion.fade)
           : props.fading
             ? shown
@@ -589,6 +640,27 @@ const Room = memo(function Room({ room, shown, fading, live, going }: RoomProps)
     if (was && !arrived.current.has(id)) cameFrom.set(id, { ...was, x: was.x - origin.x, y: was.y - origin.y });
   }
   for (const [id, box] of boxes) shownBoxes.set(id, { ...box, x: origin.x + box.x, y: origin.y + box.y });
+  // A window minimized from here goes on being drawn a moment, going down into the dock.
+  const ghosts = useRef(new Map<number, { box: Rectangle; until: number }>());
+  const lastBoxes = useRef(new Map<number, Rectangle>());
+  const lastMembers = useRef(members);
+  const now = performance.now();
+  for (const id of lastMembers.current) {
+    const box = lastBoxes.current.get(id);
+    if (box && !members.includes(id) && meta.state.roomOf[id] === minimizedRoom && !ghosts.current.has(id)) {
+      ghosts.current.set(id, { box: dockBox(box, size), until: now + minimizeTime * 1000 });
+    }
+  }
+  for (const [id, ghost] of ghosts.current) if (ghost.until <= now || members.includes(id)) ghosts.current.delete(id);
+  lastMembers.current = members;
+  lastBoxes.current = boxes;
+  const [, setGhostTick] = useState(0);
+  const ghostKey = [...ghosts.current.keys()].join();
+  useEffect(() => {
+    if (ghostKey === "") return;
+    const timer = setTimeout(() => setGhostTick((tick) => tick + 1), minimizeTime * 1000 + 30);
+    return () => clearTimeout(timer);
+  }, [ghostKey]);
   const boxesKey = [...boxes].map(([id, box]) => `${id}:${box.x}:${box.y}:${box.width}:${box.height}`).join();
   useEffect(() => {
     movedAt = performance.now();
@@ -613,6 +685,7 @@ const Room = memo(function Room({ room, shown, fading, live, going }: RoomProps)
   useEffect(() => {
     const fresh = members.some((id) => !arrived.current.has(id));
     arrived.current = new Set(members);
+    for (const id of members) fromDock.delete(id);
     if (!fresh) return;
     setArriving((count) => count + 1);
     const timer = setTimeout(() => setArriving((count) => count - 1), 520);
@@ -744,7 +817,39 @@ const Room = memo(function Room({ room, shown, fading, live, going }: RoomProps)
         <Wallpaper name={String(room)} width={rect.width} height={rect.height} radius={0} />
       </Group>
       <Group width={rect.width} height={rect.height} clip={clipped}>
-        {windows.map((id) => {
+        {[...windows, ...ghosts.current.keys()].map((id) => {
+          // In one list with the others, so a window going down into the dock stays the same node.
+          const ghost = ghosts.current.get(id);
+          if (ghost)
+            return (
+              <Tile
+                key={id}
+                id={id}
+                box={ghost.box}
+                floating={false}
+                fullscreen={false}
+                focused={false}
+                hidden={false}
+                shown={shown}
+                fading={fading}
+                live={false}
+                entered={entered}
+                from={null}
+                phone={area.width < 720}
+                nudge={null}
+                clientFullscreen={false}
+                alpha={0}
+                radius={null}
+                noBorder
+                followMouse={false}
+                minimizing
+                onDragStart={() => undefined}
+                onDrop={() => undefined}
+                onResize={() => undefined}
+                onFullscreen={() => undefined}
+                onActivate={() => undefined}
+              />
+            );
           const box = boxes.get(id)!;
           const outside = box.x + box.width <= 0 || box.x >= rect.width || box.x < 0 || box.x + box.width > rect.width;
           const info = infos.get(id);
@@ -785,6 +890,7 @@ const Room = memo(function Room({ room, shown, fading, live, going }: RoomProps)
                   : niriAct({ type: "fullscreen", window: id, value })
               }
               onActivate={() => reveal(id)}
+              fromDock={cameFrom.has(id) && fromDock.has(id)}
             />
           );
         })}

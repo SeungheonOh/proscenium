@@ -258,6 +258,7 @@ export function Lock() {
       setArrives(!instantly);
       typed.current = "";
       setCount(0);
+      setChecking(false);
       setRefused(false);
       setRefusals(0);
       setLocked(true);
@@ -308,12 +309,14 @@ export function Lock() {
     setChecking(true);
     void check(attempt).then((right) => {
       if (!mounted.current) return;
-      setChecking(false);
       if (!right) {
+        setChecking(false);
         setRefusals((times) => times + 1);
         setRefused(true);
         return;
       }
+      // Right, the field keeps its "Checking…" as it leaves, rather than saying "Enter Password" again for the
+      // frames before the lock is seen to go.
       // The pointer finds itself over a window without having moved: that window does not take focus for it.
       restPointer();
       setArrives(false);
@@ -339,7 +342,7 @@ export function Lock() {
   // The keyboard is the lock's from the commit that locks: what closed in the same commit has let go of it first.
   useKeyboardGrab(locked ? onKey : null);
 
-  if (stage === "away") return null;
+  if (stage === "away") return <Warm output={session.output.name} />;
   const leaving = stage === "leaving";
   return (
     <>
@@ -352,6 +355,23 @@ export function Lock() {
         </Screen>
       ))}
     </>
+  );
+}
+
+/**
+ * The lock's shaders, in use while it is away so that they are built: a
+ * shader is built on the driver's threads after the first commit that uses
+ * it, and a node draws without it meanwhile. Unbuilt, the lock's face showed
+ * whole for a frame as it came, before its blocks hid it to arrive. Here the
+ * veil's gate is closed and the glyphs' effect has nothing to break up, so
+ * nothing is drawn.
+ */
+function Warm({ output }: { output: string }) {
+  return (
+    <Screen output={output}>
+      <Box x={0} y={0} width={1} height={1} interactive={false} shaders={[{ id: "glyphs", shader: lockGlyphs, uniforms: { gone: 1 } }]} />
+      <Rect x={0} y={0} width={1} height={1} interactive={false} shaders={[{ id: "veil", shader: lockVeil, uniforms: { veil: 0, thaw: 0, hush: 0 } }]} />
+    </Screen>
   );
 }
 

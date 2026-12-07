@@ -14,7 +14,8 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { Box, Group, launch, tween, useModifiers, usePersistentState, type StageKeyEvent } from "proscenium";
 import { launchApplication } from "../lib/system/applications.js";
 import { quit } from "../lib/system/session.js";
-import { stopRecording, useCapture } from "./Capture.js";
+import { captureQr, captureText, pickColor, recordWithAudio, stopRecording, useCapture } from "./Capture.js";
+import { pickBackground } from "./backgrounds.js";
 import { useConfirm, type Confirm } from "./Confirm.js";
 import { hasAbout, showAbout, takeScreenshot } from "./launcher/actions.js";
 import { useDeskActions, type DeskActions } from "./launcher/desk.js";
@@ -172,8 +173,7 @@ const restartEntry = (id: string, label: string, icon: string): Entry => ({
  * Omarchy's menu, less what has nothing to act on here. Install and Remove
  * manage packages by the hundred and are left to Omarchy's own menu; Font,
  * Icons, the Dock, Windows, Branding, Animations, Transcode, Share, Hardware,
- * Speed Test, Screensaver, Snapshots, and the Text, QR and Color captures all
- * drive Hyprland or Quickshell. Draw on the Canvas is the canvas's own.
+ * Speed Test, Screensaver and Snapshots all drive Hyprland or Quickshell. Draw on the Canvas is the canvas's own.
  */
 const root: Entry = {
   id: "root",
@@ -199,6 +199,13 @@ const root: Entry = {
           icon: "\u{f0e0c}",
           aliases: ["theme", "themes"],
           run: (context) => context.session.open({ kind: "launcher", mode: "themes" }),
+        },
+        {
+          id: "appearance.background",
+          label: "Background",
+          icon: "\u{f03e}",
+          aliases: ["background", "wallpaper"],
+          run: ({ session }) => pickBackground(session),
         },
         {
           id: "appearance.top-bar",
@@ -303,8 +310,25 @@ const root: Entry = {
               label: "Screenrecord",
               icon: "\u{f03d}",
               when: ({ recording }) => !recording,
-              run: ({ session }) => session.open({ kind: "capture", mode: "recording" }),
+              children: [
+                { id: "trigger.capture.screenrecord.no-audio", label: "With no audio", icon: "\u{f03d}", run: ({ session }) => recordWithAudio(session, "none") },
+                {
+                  id: "trigger.capture.screenrecord.desktop-audio",
+                  label: "With desktop audio",
+                  icon: "\u{f03d}",
+                  run: ({ session }) => recordWithAudio(session, "desktop"),
+                },
+                {
+                  id: "trigger.capture.screenrecord.microphone",
+                  label: "With desktop + microphone audio",
+                  icon: "\u{f03d}",
+                  run: ({ session }) => recordWithAudio(session, "microphone"),
+                },
+              ],
             },
+            { id: "trigger.capture.text", label: "Text", icon: "\u{f0d11}", run: ({ session }) => captureText(session) },
+            { id: "trigger.capture.qr", label: "QR Code", icon: "\u{f0432}", run: ({ session }) => captureQr(session) },
+            { id: "trigger.capture.color", label: "Color", icon: "\u{f00c9}", run: ({ session }) => pickColor(session) },
           ],
         },
         {

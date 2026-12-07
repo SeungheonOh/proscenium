@@ -187,9 +187,13 @@ const graph = keptSource<AudioGraph>("audio", { ready: false, outputs: [], input
 });
 
 /** The devices and the applications playing; empty until read (`ready`), and without PipeWire. */
-export function useAudioGraph(): AudioGraph {
-  return useSyncExternalStore(graph.subscribe, graph.read);
+export function useAudioGraph(active = true): AudioGraph {
+  // Read once even while inactive, so a panel built hidden is laid out with the devices it will show.
+  return useSyncExternalStore(active || !graph.value.ready ? graph.subscribe : idle, graph.read);
 }
+
+/** Subscribes to nothing: a panel kept hidden holds the graph without following it. */
+const idle = () => () => {};
 
 function patch(id: number, change: Partial<AudioNode>): void {
   held.set(id, { change: { ...held.get(id)?.change, ...change }, until: Date.now() + holdMilliseconds });

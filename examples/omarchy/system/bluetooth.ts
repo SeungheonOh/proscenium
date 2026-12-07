@@ -230,9 +230,13 @@ const bluetooth = keptSource<Bluetooth>(
 );
 
 /** Bluetooth's adapter and devices, current while something shows them. */
-export function useBluetooth(): Bluetooth {
-  return useSyncExternalStore(bluetooth.subscribe, bluetooth.read);
+export function useBluetooth(active = true): Bluetooth {
+  // Read once even while inactive, so a panel built hidden is laid out with the devices it will show.
+  return useSyncExternalStore(active || !bluetooth.value.ready ? bluetooth.subscribe : idle, bluetooth.read);
 }
+
+/** Subscribes to nothing: a panel kept hidden holds the state without following it. */
+const idle = () => () => {};
 
 /** Turns the adapter's radio on or off. */
 export async function setBluetoothPower(on: boolean): Promise<Outcome> {

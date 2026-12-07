@@ -23,6 +23,21 @@ export function mix(a: string, b: string, amount: number): string {
   return `#${x.map((v, i) => Math.round(v + (y[i]! - v) * amount).toString(16).padStart(2, "0")).join("")}`;
 }
 
+/** COLOR made darker as Qt's darker(COLOR, FACTOR) does: 1.25 takes a fifth of its light away. */
+export function darker(color: string, factor: number): string {
+  return mix(color, "#000000", 1 - 1 / factor);
+}
+
+/**
+ * The text color a step quieter, as Omarchy dims its labels with Qt.darker
+ * (1.4 a section's title, 1.5 a hint, 2.2 a day outside the month), but
+ * toward the theme's background rather than black: on a light theme a darker
+ * text would be louder, not quieter.
+ */
+export function faint(look: Look, factor: number): string {
+  return mix(look.color.text, look.color.background, 1 - 1 / factor);
+}
+
 /** Spacing, in pixels at font size 12 (shell.toml [spacing]). */
 const spacing = { xxs: 2, xs: 3, sm: 4, md: 6, lg: 8, xl: 10, xxl: 12, xxxl: 14, huge: 18 } as const;
 /** Type sizes, in pixels at font size 12 (shell.toml [font]). */
@@ -64,6 +79,10 @@ const parts = {
   /** A row of the menu, the clipboard and the key list; the menu's search line. */
   menuRow: 50,
   menuHeader: 34,
+  /** A menu row's icon slot and how far in from the row's edge it sits; the menu's edge. */
+  menuIconSlot: 36,
+  menuIconInset: 8,
+  menuBorder: 2,
   /** A popup card's own width; a bar panel's (audio, Bluetooth, network, power), the clock's, the weather's, media's. */
   cardWidth: 280,
   panelWidth: 380,
@@ -213,6 +232,10 @@ export interface Look {
     notifyOut: Motion;
     /** A panel's height following its content: 200 ms. */
     resize: Motion;
+    /** A bar panel switching to its neighbour, gliding to the new one's place and size: 220 ms. */
+    morph: Motion;
+    /** The new panel's content fading in over the morph, done before the card lands: 140 ms. */
+    contentFade: Motion;
     /** What Omarchy shows and hides at once. */
     instant: Motion;
   };
@@ -224,6 +247,14 @@ export interface Look {
  * answer to the pointer or a key eases on it.
  */
 export const easeOut: [number, number, number, number] = [0.23, 1, 0.32, 1];
+
+/** A bar panel switching to its neighbour: the card glides to the new one's place and size (Omarchy's 220 ms morph). */
+export const morphMotion = tween(0.22, easeOut);
+/** The new panel's content fading in over the morph, done well before the card lands (Omarchy's opacity = morph × 1.6). */
+export const contentFade = tween(0.14, easeOut);
+
+/** How much of the text color a placeholder or an empty state's line keeps (Omarchy's Style.qml). */
+export const placeholderOpacity = 0.58;
 
 /** Eases for what appears and for what travels: out for a short fade, in and out for a flight. */
 const easeOutCubic: [number, number, number, number] = [0.33, 1, 0.68, 1];
@@ -356,6 +387,8 @@ export function makeLook(palette: Palette, touch: boolean): Look {
       notifyIn: tween(0.25, easeOut),
       notifyOut: tween(0.2, easeOut),
       resize: tween(0.2, easeOut),
+      morph: morphMotion,
+      contentFade,
       instant,
     }),
   };

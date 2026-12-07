@@ -16,6 +16,7 @@ import { fold, score } from "./launcher/fuzzy.js";
 import { metrics, OverlayLayer, Presence } from "./launcher/Overlay.js";
 import { Picker } from "./launcher/Picker.js";
 import { ListRow, SlotGlyph } from "./launcher/Row.js";
+import { backgroundsOf } from "./backgrounds.js";
 import { config } from "./config.js";
 import { useSession, type SessionValue } from "./session.js";
 import { useLook, type Look } from "./style.js";
@@ -34,6 +35,9 @@ export function Launcher() {
       </Presence>
       <Presence open={mode === "themes"}>
         <Themes key="themes" />
+      </Presence>
+      <Presence open={mode === "backgrounds"}>
+        <Backgrounds key="backgrounds" />
       </Presence>
     </OverlayLayer>
   );
@@ -435,6 +439,70 @@ function Themes() {
         session.close();
       }}
       empty={(query) => `No matches for “${query.trim()}”`}
+    />
+  );
+}
+
+// ---------------------------------------------------------------- backgrounds
+
+/** "2-coffee-beans.webp" as "Coffee beans": Omarchy's pictures are numbered for their order, which the list keeps. */
+function backgroundName(path: string): string {
+  const name = (path.split("/").pop() ?? path).replace(/\.[^.]+$/, "").replace(/^\d+[-_ ]*/, "").replace(/[-_]+/g, " ").trim();
+  return name === "" ? "Background" : name[0]!.toUpperCase() + name.slice(1);
+}
+
+/**
+ * The theme's backgrounds (Super+Ctrl+Space, a double click on the desktop, or
+ * Appearance › Background): Omarchy's background picker, as a list. Moving the
+ * selection shows the picture, wiped in as any change of it is; Return keeps
+ * it, and Escape takes back the one there was. The rows draw a glyph and not
+ * the picture: the pictures are screen-sized, and the desktop behind the card
+ * is already the preview, at full size.
+ */
+function Backgrounds() {
+  const session = useSession();
+  const list = backgroundsOf(session.theme.id);
+  // The background as the list opens, gone back to if none is chosen.
+  const chosen = useRef(session.background);
+  const kept = useRef(false);
+  const setBackground = useRef(session.setBackground);
+  setBackground.current = session.setBackground;
+  useEffect(
+    () => () => {
+      if (!kept.current) setBackground.current(chosen.current);
+    },
+    [],
+  );
+  const itemsFor = useCallback(
+    (query: string) => {
+      if (query.trim() === "") return list;
+      return list
+        .map((path, order) => ({ path, order, score: score(query, backgroundName(path), []) }))
+        .filter((each) => each.score > 0)
+        .sort((a, b) => b.score - a.score || a.order - b.order)
+        .map((each) => each.path);
+    },
+    [list],
+  );
+  const renderRow = useCallback(
+    (path: string, selected: boolean) => <ListRow icon={"\u{f03e}"} label={`${backgroundName(path)}${path === chosen.current ? " ✓" : ""}`} selected={selected} />,
+    [],
+  );
+  return (
+    <Picker
+      placeholder="Background…"
+      width={listWidth}
+      itemsFor={itemsFor}
+      keyOf={(path) => path}
+      renderRow={renderRow}
+      initial={Math.max(0, list.indexOf(chosen.current ?? ""))}
+      onSelect={(path) => setBackground.current(path ?? chosen.current)}
+      onActivate={(path) => {
+        kept.current = true;
+        session.setBackground(path);
+        session.close();
+      }}
+      empty={(query) => (query.trim() === "" ? "No backgrounds for this theme" : `No matches for “${query.trim()}”`)}
     />
   );
 }

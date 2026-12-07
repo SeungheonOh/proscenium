@@ -124,11 +124,14 @@ export function nextBackground(session: SessionValue, step = 1): void {
 }
 
 /**
- * Omarchy's background picker (Super+Ctrl+Space, and a double press on the
- * desktop). Until the shell has a picker of pictures this steps to the next one.
+ * Omarchy's background picker (Super+Ctrl+Space, a double press on the desktop,
+ * Appearance › Background): the launcher's list of the theme's backgrounds.
+ * Again, it goes. A theme with none says so, as nextBackground does.
  */
 export function pickBackground(session: SessionValue): void {
-  nextBackground(session);
+  if (session.surface?.kind === "launcher" && session.surface.mode === "backgrounds") return session.close();
+  if (backgroundsOf(session.theme.id).length === 0) return nextBackground(session);
+  session.open({ kind: "launcher", mode: "backgrounds" });
 }
 
 /** How long the new picture takes to open over the old: Omarchy's 840 ms on its OutCubic. */

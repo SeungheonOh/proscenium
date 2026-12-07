@@ -5,6 +5,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "../../sdk/node_modules/esbuild/lib/main.js";
 
+const sdkNames = Object.keys(await import("../../sdk/dist/index.js").catch(() => ({}))).filter((name) => name !== "default");
+
 // The sources are TypeScript importing each other as .js: bundle them for node.
 async function load(file) {
   const result = await build({
@@ -13,7 +15,21 @@ async function load(file) {
     write: false,
     format: "esm",
     platform: "node",
-    external: ["proscenium"],
+    // The meta world's state reaches the deck's provider, and so React; the SDK it reaches is never called here,
+    // so it is a stand-in.
+    nodePaths: [fileURLToPath(new URL("../../sdk/node_modules", import.meta.url))],
+    jsx: "automatic",
+    plugins: [{
+      name: "no-sdk",
+      setup(build) {
+        build.onResolve({ filter: /^proscenium$/ }, () => ({ path: "proscenium", namespace: "stub" }));
+        // Every name it exports, each a function giving nothing.
+        build.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
+          contents: "const none = () => ({});\n" + sdkNames.map((name) => `export const ${name} = none;`).join("\n"),
+          loader: "js",
+        }));
+      },
+    }],
   });
   return import("data:text/javascript;base64," + Buffer.from(result.outputFiles[0].text).toString("base64"));
 }
@@ -165,4 +181,34 @@ test("a session saved before trees tiles in its saved order, each window splitti
   const next = hyprReducer(saved, { type: "sync", windows: [1, 12, 14, 20, 21], workspace: 1, instance: "i", recent: [1], area });
   assert.deepEqual(dwindle.leaves(next.trees[1]), [12, 1, 21]);
   assert.equal(normalizeHypr(next), next);
+});
+
+test("a minimized window leaves its room and its tree, and comes back into the room it is restored to", async () => {
+  const { metaReducer, initialMetaState, minimizedRoom } = await load("../meta/state.ts");
+  const { roomInfo } = await load("../meta/worlds.ts");
+  const room = roomInfo({ width: 1920, height: 1200 }, area);
+  const info = (parent = null) => ({ width: 800, height: 600, minWidth: 0, minHeight: 0, maxWidth: 0, maxHeight: 0, parent, appId: "foot", title: "" });
+  const env = { outputs: [], windows: { 1: info(), 2: info(), 3: info(2) }, room };
+  const step = (state, action) => metaReducer(state, { ...action, env });
+  let state = step(initialMetaState, { type: "addRoom", x: 2000, y: 0, size: { width: 1920, height: 1200 } });
+  state = step(state, { type: "sync", windows: [1, 2, 3], room: 1, instance: "a" });
+  const tiled = (state, id) => dwindle.leaves(state.worlds[id].state.trees[1] ?? null);
+  assert.deepEqual(tiled(state, 1).sort(), [1, 2]);
+
+  // Its dialog goes with it, and the tree closes over the gap.
+  state = step(state, { type: "minimize", window: 2 });
+  assert.equal(state.roomOf[2], minimizedRoom);
+  assert.equal(state.roomOf[3], minimizedRoom);
+  assert.deepEqual(tiled(state, 1), [1]);
+  assert.deepEqual(state.minimized, [{ window: 2, room: 1 }]);
+  // A sync with every window still there keeps it waiting.
+  state = step(state, { type: "sync", windows: [1, 2, 3], room: 1, instance: "a" });
+  assert.equal(state.roomOf[2], minimizedRoom);
+
+  // Restored to the workspace on screen, not the one it left.
+  state = step(state, { type: "restore", window: 2, room: 2 });
+  assert.equal(state.roomOf[2], 2);
+  assert.equal(state.roomOf[3], 2);
+  assert.deepEqual(tiled(state, 2), [2]);
+  assert.deepEqual(state.minimized, []);
 });

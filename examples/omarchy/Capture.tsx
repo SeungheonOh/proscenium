@@ -35,7 +35,6 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   Box,
   copyData,
-  encodePng,
   Image,
   instant,
   launch,
@@ -57,6 +56,7 @@ import { Pressable } from "proscenium/ui";
 import { config } from "./config.js";
 import { useMeta } from "../meta/MetaProvider.js";
 import { shownBoxes } from "./Grouping.js";
+import { encodeShot } from "./system/pngencode.js";
 import { nightTint, useSession, type CaptureMode, type SessionValue } from "./session.js";
 import { alpha, useLook, type Look } from "./style.js";
 import { advance } from "./system/glyphs.js";
@@ -245,18 +245,49 @@ export interface Snap {
 /**
  * Reads AREA of the screen, or all of it, without the shell's own passing
  * things (the night light, the card of the picture before), and saves it in
- * Pictures. ONREAD is called as soon as the screen is read.
+ * Pictures. ONREAD is called as soon as the screen is read; ONTHUMB, with a
+ * small copy of the picture in a file, a few milliseconds after, while the
+ * picture itself is still being made (system/pngencode.ts, off the event loop).
  */
-export async function snap(session: SessionValue, area: Rectangle | null, onRead?: () => void): Promise<Snap> {
+export async function snap(
+  session: SessionValue,
+  area: Rectangle | null,
+  onRead?: () => void,
+  onThumb?: (thumb: string, taking: Omit<Snap, "png">) => void,
+): Promise<Snap> {
   const shot = await read(session, area);
+  const { width, height } = shot;
   // The screen is read: the rest takes a moment, which whoever shows a shutter does not wait for.
   onRead?.();
-  const png = await encodePng(shot);
   const path = join(screenshotDirectory, `screenshot-${stamp()}.png`);
+  const serial = ++thumbs;
+  const png = await encodeShot(
+    shot,
+    onThumb && {
+      longest: thumbLongest,
+      onThumb: (small) => {
+        const thumb = join(tmpdir(), `omarchy-screenshot-${process.pid}-${serial}.png`);
+        void writeFile(thumb, small).then(() => {
+          if (shotThumb) void rm(shotThumb, { force: true });
+          shotThumb = thumb;
+          onThumb(thumb, { path, width, height });
+        });
+      },
+    },
+  );
   await mkdir(screenshotDirectory, { recursive: true });
   await writeFile(path, png);
-  return { path, png, width: shot.width, height: shot.height };
+  return { path, png, width, height };
 }
+
+/**
+ * The card's copy of the last picture: the side it is made at, the file it is
+ * in, and how many there have been. Half a 1920-pixel screen: the card starts
+ * its flight the picture's own size, where a smaller copy shows soft.
+ */
+const thumbLongest = 960;
+let shotThumb: string | null = null;
+let thumbs = 0;
 
 /** Reads AREA of the screen, or all of it, as it is without the shell's own passing things. */
 async function read(session: SessionValue, area: Rectangle | null) {
@@ -267,13 +298,18 @@ async function read(session: SessionValue, area: Rectangle | null) {
   return screenshot({ output: session.output.name, ...(area ? { region: area } : null) }).finally(() => set({ bare: false, taken: null }));
 }
 
-/** Takes a picture of AREA of the screen, or of all of it: saved, copied, and shown on a card. */
+/**
+ * Takes a picture of AREA of the screen, or of all of it: shown on a card as
+ * soon as its small copy is made, then copied and saved as the picture itself
+ * is ready, a tenth of a second or so later.
+ */
 export async function shoot(session: SessionValue, area: Rectangle | null): Promise<void> {
   try {
-    const { path, png, width, height } = await snap(session, area);
-    await copyData("image/png", png);
-    const size = `${width} × ${height}`;
-    show({ kind: "picture", path, thumb: path, from: area ?? whole(session), detail: size });
+    const dimensions = ({ width, height }: { width: number; height: number }) => `${width} × ${height}`;
+    const from = area ?? whole(session);
+    const taken = await snap(session, area, undefined, (thumb, taking) => show({ kind: "picture", path: taking.path, thumb, from, detail: dimensions(taking) }));
+    const size = dimensions(taken);
+    await copyData("image/png", taken.png);
     session.remember({ icon: "camera", title: "Screenshot saved and copied", body: `${size} · ${basename(screenshotDirectory)}` });
   } catch (error) {
     session.notify({ icon: "camera", title: "Screenshot failed", body: error instanceof Error ? error.message : String(error) });
@@ -381,9 +417,15 @@ export function recordWithAudio(session: SessionValue, audio: RecordingAudio): v
 /** The pixel at POINT on the screen as "#RRGGBB", copied, as hyprpicker -a copies it. */
 async function takeColor(session: SessionValue, point: { x: number; y: number }): Promise<void> {
   try {
-    const shot = await read(session, { x: point.x, y: point.y, width: 1, height: 1 });
-    // The output pixel at the logical one's top left: the one the loupe marks.
-    const [red, green, blue] = shot.pixels;
+    // The compositor reads no less than 8 by 8: the block is read from the point, or up to it near the
+    // screen's right and bottom edges, and the point's pixel picked out of it, the one the loupe marks.
+    const side = 8;
+    const x = Math.max(0, Math.min(Math.floor(point.x), session.output.width - side));
+    const y = Math.max(0, Math.min(Math.floor(point.y), session.output.height - side));
+    const shot = await read(session, { x, y, width: side, height: side });
+    const scale = shot.width / side;
+    const at = (Math.round((Math.floor(point.y) - y) * scale) * shot.width + Math.round((Math.floor(point.x) - x) * scale)) * 4;
+    const [red, green, blue] = shot.pixels.slice(at, at + 3);
     const hex = `#${[red, green, blue].map((value) => (value ?? 0).toString(16).padStart(2, "0")).join("").toUpperCase()}`;
     await copyData("text/plain;charset=utf-8", new TextEncoder().encode(hex));
     session.notify({ icon: "eyedropper", title: "Color copied", body: hex }, true);
@@ -401,7 +443,7 @@ function excerpt(text: string, longest = 80): string {
 /** The text in AREA, or on the whole screen, read by tesseract as Omarchy's omarchy-capture-text reads it, and copied. */
 async function takeText(session: SessionValue, area: Rectangle | null): Promise<void> {
   try {
-    const png = await encodePng(await read(session, area));
+    const png = await encodeShot(await read(session, area));
     const languages = process.env.OMARCHY_OCR_LANGS || "eng";
     const args = ["stdin", "stdout", "--oem", "1", "--psm", "6", "-l", languages, "--dpi", "300", "-c", "preserve_interword_spaces=1"];
     const text = (await pipe("tesseract", args, png, 30))?.replace(/\s+$/, "") ?? null;
@@ -430,7 +472,7 @@ async function takeText(session: SessionValue, area: Rectangle | null): Promise<
  */
 async function takeQr(session: SessionValue, area: Rectangle | null): Promise<void> {
   try {
-    const png = await encodePng(await read(session, area));
+    const png = await encodeShot(await read(session, area));
     const found = (await pipe("zbarimg", ["-q", "--raw", "-Sdisable", "-Sqrcode.enable", "-"], png))?.replace(/\n$/, "") ?? "";
     if (found === "") {
       session.notify({ icon: "qrcode", title: "No QR code found", body: "Select a region containing a QR code" });

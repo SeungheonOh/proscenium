@@ -54,7 +54,7 @@ import { useWorkspaces, type WorkspaceInfo } from "./Desk.js";
 import { LayoutMark } from "./LayoutItem.js";
 import { flashLevel } from "./Osd.js";
 import { isoWeek, monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
-import { batteryGlyphs, chargingGlyphs, panelAnchors } from "./popups/parts.js";
+import { panelAnchors, prebuildPanels } from "./popups/parts.js";
 import { useSession, type PopupId } from "./session.js";
 import { alpha, mix, useLook, type Look } from "./style.js";
 import { useAudioGraph } from "./system/audio.js";
@@ -66,7 +66,7 @@ import { remoteAccess } from "./system/remote.js";
 import { useUsage } from "./system/usage.js";
 import { floatingAppId, openTerminal } from "./terminal.js";
 import { TimerChip, timerChipWidth, useTimer } from "./Timer.js";
-import { Card, glyph, Label, type GlyphName } from "./ui.js";
+import { batteryGlyphs, Card, chargingGlyphs, glyph, Label, type GlyphName } from "./ui.js";
 import { config } from "./config.js";
 
 /** What is behind the bar's items: nothing, the theme's color frosted, or the theme's color (config.barBackground). */
@@ -1124,7 +1124,10 @@ export function Bar() {
           width={screen}
           height={height}
           y={away ? -height : 0}
-          onPointerEnter={() => setPointerOnBar(true)}
+          onPointerEnter={() => {
+            setPointerOnBar(true);
+            prebuildPanels();
+          }}
           onPointerLeave={() => setPointerOnBar(false)}
           transition={look.motion.window}
         >

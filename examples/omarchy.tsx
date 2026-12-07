@@ -24,6 +24,8 @@ import { Clipboard } from "./omarchy/Clipboard.js";
 import { Center, NightLight } from "./omarchy/Center.js";
 import { Desk, DeskCamera, DeskRooms } from "./omarchy/Desk.js";
 import { DevShots } from "./omarchy/Dev.js";
+import { AppGrid } from "./omarchy/AppGrid.js";
+import { DesktopDock } from "./omarchy/DesktopDock.js";
 import { Dock } from "./omarchy/Dock.js";
 import { Emojis } from "./omarchy/Emojis.js";
 import { GroupSelection } from "./omarchy/Grouping.js";
@@ -58,11 +60,13 @@ export default function Omarchy() {
             <Bar />
             <SentToCanvas />
             <Dock />
+            <DesktopDock />
             <PaperTools />
             <Popups />
             <Center />
             <Menu />
             <Launcher />
+            <AppGrid />
             <Hotkeys />
             <Clipboard />
             <Emojis />

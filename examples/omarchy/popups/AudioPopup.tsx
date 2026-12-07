@@ -7,6 +7,7 @@
  * the cursor is on; the arrows walk the rows and move a level.
  */
 
+import { useContext } from "react";
 import { Box } from "proscenium";
 import { alpha, useLook } from "../style.js";
 import {
@@ -21,9 +22,10 @@ import {
 } from "../system/audio.js";
 import { Icon, Label, Slider, type GlyphName } from "../ui.js";
 import {
-  darker,
+  faint,
   Note,
   PanelHeader,
+  PanelLive,
   PanelRow,
   PanelScroll,
   PanelSwitch,
@@ -142,7 +144,7 @@ function StreamRow({ stream, cursor, onHover }: { stream: AudioNode; cursor: boo
         </Box>
         <Label flexShrink={1}>{stream.detail ? `${stream.label} · ${stream.detail}` : stream.label}</Label>
         <Box flexGrow={1} />
-        <Label role="caption" weight={700} color={darker(color.text, 1.5)} width={look.px(36)} align="end" opacity={stream.muted ? 0.5 : 1}>
+        <Label role="caption" weight={700} color={faint(look, 1.5)} width={look.px(36)} align="end" opacity={stream.muted ? 0.5 : 1}>
           {percent(stream.volume)}
         </Label>
       </Box>
@@ -167,7 +169,8 @@ function Direction({ title, node, devices, prefix, cursor }: { title: string; no
 
 export function AudioPopup() {
   const look = useLook();
-  const audio = useAudioGraph();
+  // Built hidden ahead of time, it follows the graph only while open.
+  const audio = useAudioGraph(useContext(PanelLive));
   const { output, input } = defaults(audio);
   const audible = anyAudible(audio);
 

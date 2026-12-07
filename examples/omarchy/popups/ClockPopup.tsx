@@ -7,7 +7,7 @@
  * numbers) starts weeks on Sunday instead of Monday.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useState } from "react";
 import { Box, Rect, Text, translate, tween, usePersistentState } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useTime } from "../../lib/system/clock.js";
@@ -15,7 +15,7 @@ import { useSession } from "../session.js";
 import { alpha, easeOut, useLook } from "../style.js";
 import { Label } from "../ui.js";
 import { monthGrid, monthNames, sameDay, weekdaysFrom, type WeekStart } from "./calendar.js";
-import { ActionButton, Caps, darker, narrowScreen, panelGap, PanelIcon, usePopupKeys } from "./parts.js";
+import { ActionButton, Caps, PanelLive, faint, narrowScreen, panelGap, PanelIcon, usePopupKeys } from "./parts.js";
 
 type Month = { year: number; month: number };
 
@@ -37,7 +37,7 @@ function YearBar({ year, now, width }: { year: number; now: Date; width: number 
   return (
     <Box flexDirection="row" alignItems="center" width={width} flexShrink={0} gap={look.space.xxl}>
       <Box width={label}>
-        <Caps role="small" weight={400} spacing={1} color={darker(color.text, 1.5)}>
+        <Caps role="small" weight={400} spacing={1} color={faint(look, 1.5)}>
           {String(year)}
         </Caps>
       </Box>
@@ -79,6 +79,11 @@ export function ClockPopup() {
     setShown(next);
     setNext(null);
   }, [next]);
+  // Kept after it closes, it opens again on today's month.
+  const live = useContext(PanelLive);
+  useEffect(() => {
+    if (!live) setShown(today);
+  }, [live]);
   const weeks = useMemo(() => monthGrid(shown.year, shown.month, weekStart), [shown.year, shown.month, weekStart]);
   const names = weekdaysFrom(weekStart);
 
@@ -162,7 +167,7 @@ export function ClockPopup() {
               transition: { default: look.motion.control },
             })}
           >
-            <Caps spacing={1} color={darker(color.text, 1.9)}>
+            <Caps spacing={1} color={faint(look, 1.9)}>
               W
             </Caps>
           </Pressable>
@@ -170,7 +175,7 @@ export function ClockPopup() {
           <Box flexDirection="row" gap={cellGap}>
             {names.map((name) => (
               <Box key={name} width={cell} alignItems="center">
-                <Caps spacing={1} color={darker(color.text, 1.5)}>
+                <Caps spacing={1} color={faint(look, 1.5)}>
                   {name.slice(0, 3)}
                 </Caps>
               </Box>
@@ -198,7 +203,7 @@ export function ClockPopup() {
                 <Box key={week.days[0]!.date.getTime()} flexDirection="row" gap={cellGap} height={cellHeight} flexShrink={0}>
                   {week.days.map((day) => {
                     const isToday = sameDay(day.date, now);
-                    const ink = !day.inMonth ? darker(color.text, 2.2) : weekend(day.date) ? darker(color.text, 1.45) : color.text;
+                    const ink = !day.inMonth ? faint(look, 2.2) : weekend(day.date) ? faint(look, 1.45) : color.text;
                     return (
                       <Box
                         key={day.date.getTime()}
@@ -223,7 +228,7 @@ export function ClockPopup() {
           <Box position="absolute" x={0} y={0} width={weekColumn} flexDirection="column" gap={cellGap}>
             {weeks.map((week) => (
               <Box key={week.days[0]!.date.getTime()} height={cellHeight} alignItems="center" justifyContent="center">
-                <Label role="caption" color={darker(color.text, 1.9)}>
+                <Label role="caption" color={faint(look, 1.9)}>
                   {String(week.number)}
                 </Label>
               </Box>
@@ -236,7 +241,7 @@ export function ClockPopup() {
       <Box flexDirection="row" alignItems="center" flexShrink={0} marginTop={space.sm}>
         <ActionButton icon="chevronLeft" onPress={() => step(-1)} />
         <Box width={look.px(130)} height={Math.round(look.type.body * 1.3) + look.px(10)} alignItems="center" justifyContent="center">
-          <Caps role="body" weight={400} spacing={1} color={darker(color.text, 1.4)}>
+          <Caps role="body" weight={400} spacing={1} color={faint(look, 1.4)}>
             {`${monthNames[shown.month]} ${shown.year}`}
           </Caps>
         </Box>

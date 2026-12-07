@@ -30,6 +30,8 @@ export interface AudioNode {
 export interface AudioGraph {
   /** Whether the graph has been read; before that the lists are empty. */
   ready: boolean;
+  /** True when PipeWire/WirePlumber did not answer the latest read. */
+  unavailable?: boolean;
   outputs: AudioNode[];
   inputs: AudioNode[];
   /** Applications playing sound. */
@@ -51,12 +53,13 @@ const text = (value: unknown): string => (typeof value === "string" ? value : ""
 
 /** A device's name as the panel shows it: without the card's prefix and a redundant "Output" or "Input" (Omarchy's friendlyDeviceLabel). */
 function friendly(label: string): string {
-  return label
+  const cleaned = label
     .trim()
     .replace(/^sof-soundwire\s+/i, "")
     .replace(/^built-?in audio\s+/i, "")
-    .replace(/\s+(Output|Input)$/i, "")
     .replace(/\bMicrophones\b/g, "Microphone");
+  const stripped = cleaned.replace(/\s+(Output|Input)$/i, "").trim();
+  return !stripped || /^dummy$/i.test(stripped) ? cleaned : stripped;
 }
 
 /** A device's kind from what PipeWire knows of it: its form factor, its bus, its name. */
@@ -69,19 +72,20 @@ function kindOf(props: Record<string, unknown>, input: boolean): AudioNode["kind
 }
 
 function readGraph(dump: string): AudioGraph {
-  const graph: AudioGraph = { ready: true, outputs: [], inputs: [], streams: [] };
+  const graph: AudioGraph = { ready: true, unavailable: false, outputs: [], inputs: [], streams: [] };
   let objects: DumpObject[];
   try {
     objects = JSON.parse(dump) as DumpObject[];
   } catch {
-    return graph;
+    return { ...graph, unavailable: true };
   }
   const defaults = objects.find((each) => each.type.endsWith(":Metadata") && each.props?.["metadata.name"] === "default");
   const defaultName = (key: string) => {
     const value = defaults?.metadata?.find((entry) => entry.key === key)?.value;
     return typeof value === "object" && value !== null ? text((value as { name?: unknown }).name) : "";
   };
-  const [defaultSink, defaultSource] = [defaultName("default.audio.sink"), defaultName("default.audio.source")];
+  const defaultSink = defaultName("default.audio.sink") || defaultName("default.configured.audio.sink");
+  const defaultSource = defaultName("default.audio.source") || defaultName("default.configured.audio.source");
 
   for (const object of objects) {
     if (!object.type.endsWith(":Node")) continue;
@@ -123,6 +127,100 @@ function readGraph(dump: string): AudioGraph {
   graph.inputs.sort(byLabel);
   graph.streams.sort(byLabel);
   return graph;
+}
+
+interface PactlEntry {
+  index?: number;
+  name?: string;
+  description?: string;
+  mute?: boolean;
+  monitor_source?: string;
+  volume?: Record<string, { value?: number; value_percent?: string }>;
+  properties?: Record<string, unknown>;
+}
+
+function pactlVolume(entry: PactlEntry): number {
+  const channels = Object.values(entry.volume ?? {});
+  if (channels.length === 0) return 1;
+  const levels = channels.map((ch) => {
+    const pct = parseFloat(ch.value_percent ?? "");
+    if (Number.isFinite(pct)) return pct / 100;
+    return typeof ch.value === "number" ? ch.value / 65536 : 1;
+  });
+  return Math.round(Math.max(...levels) * 100) / 100;
+}
+
+function pactlId(entry: PactlEntry): number {
+  const raw = entry.properties?.["object.id"];
+  const parsed = typeof raw === "string" || typeof raw === "number" ? Number(raw) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : (entry.index ?? 0);
+}
+
+/** Fast PipeWire-Pulse fallback when pw-dump/WirePlumber stalls or times out. */
+async function readFromPactl(): Promise<AudioGraph | null> {
+  const [infoOut, sinksOut, sourcesOut, inputsOut] = await Promise.all([
+    call("pactl", ["-f", "json", "info"], 2),
+    call("pactl", ["-f", "json", "list", "sinks"], 2),
+    call("pactl", ["-f", "json", "list", "sources"], 2),
+    call("pactl", ["-f", "json", "list", "sink-inputs"], 2),
+  ]);
+  if (!sinksOut.ok && !sourcesOut.ok) return null;
+  try {
+    const info = infoOut.ok ? (JSON.parse(infoOut.stdout) as { default_sink_name?: string; default_source_name?: string }) : {};
+    const sinks = sinksOut.ok ? (JSON.parse(sinksOut.stdout) as PactlEntry[]) : [];
+    const sources = sourcesOut.ok ? (JSON.parse(sourcesOut.stdout) as PactlEntry[]) : [];
+    const inputs = inputsOut.ok ? (JSON.parse(inputsOut.stdout) as PactlEntry[]) : [];
+
+    const outputs: AudioNode[] = sinks.map((entry) => {
+      const props = entry.properties ?? {};
+      const name = entry.name ?? "";
+      return {
+        id: pactlId(entry),
+        label: friendly(text(props["node.nick"]) || entry.description || name) || "Unknown",
+        detail: "",
+        volume: pactlVolume(entry),
+        muted: Boolean(entry.mute),
+        isDefault: name !== "" && name === info.default_sink_name,
+        kind: kindOf({ ...props, "node.name": name, "node.description": entry.description ?? "" }, false),
+      };
+    });
+    const micInputs: AudioNode[] = sources
+      .filter((entry) => !entry.monitor_source && !entry.name?.endsWith(".monitor") && entry.properties?.["device.class"] !== "monitor")
+      .map((entry) => {
+        const props = entry.properties ?? {};
+        const name = entry.name ?? "";
+        return {
+          id: pactlId(entry),
+          label: friendly(text(props["node.nick"]) || entry.description || name) || "Unknown",
+          detail: "",
+          volume: pactlVolume(entry),
+          muted: Boolean(entry.mute),
+          isDefault: name !== "" && name === info.default_source_name,
+          kind: "microphone",
+        };
+      });
+    const streams: AudioNode[] = inputs.map((entry) => {
+      const props = entry.properties ?? {};
+      const application = text(props["application.name"]) || text(props["node.description"]) || entry.name || "Unknown";
+      const media = text(props["media.name"]);
+      return {
+        id: pactlId(entry),
+        label: application,
+        detail: media === application ? "" : media,
+        volume: pactlVolume(entry),
+        muted: Boolean(entry.mute),
+        isDefault: false,
+        kind: "application",
+      };
+    });
+    const byLabel = (a: AudioNode, b: AudioNode) => a.label.localeCompare(b.label) || a.id - b.id;
+    outputs.sort(byLabel);
+    micInputs.sort(byLabel);
+    streams.sort(byLabel);
+    return { ready: true, unavailable: false, outputs, inputs: micInputs, streams };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -172,18 +270,54 @@ function sample(): AudioGraph {
   };
 }
 
-const graph = keptSource<AudioGraph>("audio", { ready: false, outputs: [], inputs: [], streams: [] }, (source) => {
+const graph = keptSource<AudioGraph>("audio", { ready: false, unavailable: false, outputs: [], inputs: [], streams: [] }, (source) => {
   if (fixtures) {
     if (!source.value.ready) source.set(sample());
     return () => undefined;
   }
-  const read = () => void call("pw-dump", []).then((dump) => source.set(withHeld(readGraph(dump.stdout))));
-  const refresh = debounced(read, 80);
-  read();
+  let stopped = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearRetry = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+  const read = async () => {
+    const dump = await call("pw-dump", [], 2.5);
+    if (stopped) return;
+    let parsed: AudioGraph | null = dump.ok && dump.stdout.trim().length > 0 ? readGraph(dump.stdout) : null;
+    if (!parsed || parsed.unavailable) parsed = await readFromPactl();
+    if (stopped) return;
+    if (parsed && !parsed.unavailable) {
+      clearRetry();
+      source.set({ ...withHeld(parsed), unavailable: false });
+      return;
+    }
+    const existing = source.value;
+    if (existing.outputs.length > 0 || existing.inputs.length > 0) {
+      source.set({ ...existing, ready: true, unavailable: false });
+    } else {
+      source.set({ ...existing, ready: true, unavailable: true });
+    }
+    if (!retryTimer) {
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!stopped) void read();
+      }, 3000);
+    }
+  };
+  const refresh = debounced(() => void read(), 80);
+  void read();
   // pw-mon prints the graph once, then one block per node that appears, changes or goes.
-  return follow("pw-mon", ["-N"], (line) => {
+  const stopFollow = follow("pw-mon", ["-N"], (line) => {
     if (/^(added|changed|removed):/.test(line)) refresh();
   });
+  return () => {
+    stopped = true;
+    clearRetry();
+    stopFollow();
+  };
   // The bar's speaker reads it while the pointer rests there, so the panel opens with it fresh: kept following for a
   // minute after, so passing over the bar again and again does not start pw-mon and pw-dump each time.
 }, undefined, fixtures ? undefined : 60_000);
@@ -223,8 +357,8 @@ export function setNodeMuted(id: number, muted: boolean): void {
 /** The default output and input, where there are any. */
 export function defaults(audio: AudioGraph): { output: AudioNode | null; input: AudioNode | null } {
   return {
-    output: audio.outputs.find((node) => node.isDefault) ?? null,
-    input: audio.inputs.find((node) => node.isDefault) ?? null,
+    output: audio.outputs.find((node) => node.isDefault) ?? audio.outputs[0] ?? null,
+    input: audio.inputs.find((node) => node.isDefault) ?? audio.inputs[0] ?? null,
   };
 }
 

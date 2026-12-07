@@ -1,17 +1,17 @@
 /**
  * Graphical Polkit / PAM authentication dialog: overlays the desktop with an
  * exclusive keyboard grab when polkit asks for authentication (pkexec, systemctl,
- * disk actions, etc.), matching Omarchy's polkit card aesthetics.
+ * disk actions, etc.), matching Omarchy's modal card design.
  */
 
 import { userInfo } from "node:os";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Box, Rect, scale, Screen, translate, useKeyboardGrab, useOutputs, type StageKeyEvent } from "proscenium";
+import { Box, Rect, scale, Screen, Text, translate, useKeyboardGrab, useOutputs, type StageKeyEvent } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useSession } from "./session.js";
 import { alpha, useLook } from "./style.js";
 import { cancelPolkitRequest, parsePolkitMessage, submitPolkitResponse, usePolkit, type PolkitPrompt } from "./system/polkit.js";
-import { cardBorderWidth, Icon, innerRadius, Label } from "./ui.js";
+import { Card, cardBorderWidth, cardInnerSize, controlPaint, Icon, innerRadius } from "./ui.js";
 
 const longest = 256;
 
@@ -84,6 +84,13 @@ function PolkitCard({ prompt, width }: { prompt: PolkitPrompt; width: number }) 
     return () => clearTimeout(timer);
   }, [prompt.failedCount]);
 
+  const submitCurrent = () => {
+    if (prompt.submitted || !prompt.responseRequired) return;
+    const secret = typed.current;
+    resetInput();
+    submitPolkitResponse(secret);
+  };
+
   const handleKey = (event: StageKeyEvent) => {
     const stroke = strokeOf(event);
     if (!stroke) return;
@@ -94,9 +101,7 @@ function PolkitCard({ prompt, width }: { prompt: PolkitPrompt; width: number }) 
     }
     if (prompt.submitted || !prompt.responseRequired) return;
     if (stroke.kind === "submit") {
-      const secret = typed.current;
-      resetInput();
-      submitPolkitResponse(secret);
+      submitCurrent();
       return;
     }
     if (stroke.kind === "type") typed.current = (typed.current + stroke.text).slice(0, longest);
@@ -118,147 +123,187 @@ function PolkitCard({ prompt, width }: { prompt: PolkitPrompt; width: number }) 
     }
   }, []);
   const otherUser = Boolean(prompt.user && currentUser && prompt.user !== currentUser);
+  const subtitle = [program, otherUser ? `as ${prompt.user}` : ""].filter(Boolean).join(" · ");
 
   const borderEdge = cardBorderWidth("menu");
-  const cardWidth = Math.min(look.px(350), width - 2 * look.px(24));
-  const fieldHeight = look.px(48);
-  const padX = look.space.xl;
-  const iconSlot = look.px(22);
-  const innerWidth = Math.max(80, cardWidth - 2 * (borderEdge + padX) - iconSlot - look.space.lg);
-  const dotSize = look.px(8);
-  const dotPitch = look.px(14);
-  const fit = Math.min(1, innerWidth / Math.max(1, count * dotPitch));
-  const scaledPitch = Math.max(4, Math.floor(dotPitch * fit));
-  const scaledDot = Math.max(3, Math.round(dotSize * fit));
+  const pad = look.size.panelPad;
+  const cardWidth = Math.min(look.px(400), width - 2 * look.px(24));
+  const innerWidth = cardInnerSize(look, "menu", cardWidth, 0, pad).width;
+  const badgeSize = look.px(36);
+  const headerTextWidth = Math.max(80, innerWidth - badgeSize - look.space.lg);
+  const fieldHeight = look.px(44);
+  const fieldInner = Math.max(40, innerWidth - 2 * look.space.lg - 2);
+  const dotBase = look.px(8);
+  const pitchBase = look.px(13);
+  const caretReserve = look.px(8);
+  const fit = Math.min(1, (fieldInner - caretReserve) / Math.max(1, count * pitchBase));
+  const pitch = Math.max(4, Math.floor(pitchBase * fit));
+  const dotSize = Math.max(3, Math.round(dotBase * fit));
 
   const shakeAnimate = useMemo(
     () => (!look.reduced && prompt.failedCount > 0 ? { ...shake, composite: "add" as const, key: prompt.failedCount } : undefined),
     [look.reduced, prompt.failedCount],
   );
 
-  const borderColor = errorFlash ? color.red : prompt.submitted ? color.line : color.accent;
+  const statusColor = errorFlash ? color.red : color.accent;
+  const fieldBorder = errorFlash ? color.red : prompt.submitted ? color.line : color.accent;
   const placeholder = errorFlash
     ? "Wrong password"
     : prompt.submitted
       ? "Checking…"
       : prompt.prompt.replace(/:?\s*$/, "") || "Enter password";
+  const notice = prompt.error || prompt.info;
+  const actionDisabled = prompt.submitted || !prompt.responseRequired;
 
   return (
-    <Box
-      flexDirection="column"
-      alignItems="center"
-      gap={look.space.md}
+    <Card
+      variant="menu"
+      width={cardWidth}
+      padding={pad + borderEdge}
       initial={look.reduced ? undefined : { opacity: 0, transform: scale(0.96) }}
-      transition={{ default: look.motion.popupIn }}
+      animate={shakeAnimate}
+      transition={{ default: look.motion.popupIn, fill: look.motion.theme, border: look.motion.theme }}
+      onPointerDown={(event) => event.stopPropagation()}
     >
-      {/* Justification pill */}
-      <Box
-        maxWidth={Math.min(look.px(520), width - 2 * look.px(24))}
-        flexDirection="column"
-        alignItems="center"
-        gap={look.px(3)}
-        paddingX={look.space.xl}
-        paddingY={look.space.md}
-        radius={innerRadius(look)}
-        fill={alpha(color.background, 0.94)}
-        border={{ width: 1, color: color.line }}
-      >
-        <Box flexDirection="row" alignItems="center" gap={look.space.sm}>
-          <Label role="body" weight={600} tone="bright" align="center" flexShrink={1}>
+      {/* Header: icon badge + title / command subtitle */}
+      <Box width={innerWidth} flexDirection="row" alignItems="center" gap={look.space.lg}>
+        <Box
+          width={badgeSize}
+          height={badgeSize}
+          flexShrink={0}
+          alignItems="center"
+          justifyContent="center"
+          radius={innerRadius(look)}
+          fill={alpha(statusColor, 0.14)}
+          border={{ width: 1, color: alpha(statusColor, 0.35) }}
+          transition={{ fill: look.motion.control, border: look.motion.control }}
+        >
+          <Icon icon="lock" size={16} color={statusColor} />
+        </Box>
+        <Box width={headerTextWidth} flexDirection="column" gap={look.px(2)}>
+          <Text font={look.font} size={look.type.title} weight={600} color={color.bright} maxLines={2} width={headerTextWidth} transition={{ color: look.motion.theme }}>
             {title}
-          </Label>
-          {otherUser && (
-            <Label role="caption" weight={600} tone="accent">
-              {`as ${prompt.user}`}
-            </Label>
+          </Text>
+          {subtitle !== "" && (
+            <Text font={look.font} size={look.type.caption} color={color.dim} maxLines={2} width={headerTextWidth} transition={{ color: look.motion.theme }}>
+              {subtitle}
+            </Text>
           )}
         </Box>
-        {program !== "" && (
-          <Label role="small" tone="dim" align="center" flexShrink={1}>
-            {program}
-          </Label>
+      </Box>
+
+      {/* Password input box */}
+      <Box
+        width={innerWidth}
+        height={fieldHeight}
+        marginTop={look.space.xl}
+        paddingX={look.space.lg}
+        flexDirection="row"
+        alignItems="center"
+        radius={innerRadius(look)}
+        fill={color.fill}
+        border={{ width: 1, color: fieldBorder }}
+        transition={{ fill: look.motion.theme, border: look.motion.control }}
+        clip
+      >
+        {count === 0 ? (
+          <Text
+            font={look.font}
+            size={look.type.body}
+            color={errorFlash ? color.red : alpha(color.text, 0.55)}
+            maxLines={1}
+            width={fieldInner}
+            transition={{ color: look.motion.theme }}
+          >
+            {placeholder}
+          </Text>
+        ) : prompt.echo ? (
+          <Box width={fieldInner} flexDirection="row" alignItems="center" clip>
+            <Text font={look.font} size={look.type.body} color={color.bright} maxLines={1} flexShrink={1} transition={{ color: look.motion.theme }}>
+              {echoText}
+            </Text>
+            <Rect width={2} height={look.px(18)} marginLeft={look.px(2)} fill={color.accent} flexShrink={0} />
+          </Box>
+        ) : (
+          <Box width={fieldInner} flexDirection="row" alignItems="center" clip>
+            {Array.from({ length: count }, (_, idx) => (
+              <Rect
+                key={idx}
+                width={dotSize}
+                height={dotSize}
+                marginLeft={idx === 0 ? 0 : Math.max(1, pitch - dotSize)}
+                radius={dotSize / 2}
+                fill={color.bright}
+                flexShrink={0}
+              />
+            ))}
+            <Rect key="caret" width={2} height={look.px(18)} marginLeft={look.px(4)} fill={color.accent} flexShrink={0} />
+          </Box>
         )}
       </Box>
 
-      {/* Main password field card */}
-      <Box
-        width={cardWidth}
-        height={fieldHeight + 2 * borderEdge}
-        flexDirection="row"
-        alignItems="center"
-        gap={look.space.lg}
-        paddingX={padX}
-        radius={look.radius}
-        fill={alpha(color.background, 0.96)}
-        border={{ width: borderEdge, color: borderColor }}
-        animate={shakeAnimate}
-        transition={{ border: look.motion.control }}
-        onPointerDown={(event) => event.stopPropagation()}
-      >
-        <Box width={iconSlot} alignItems="center" flexShrink={0}>
-          <Icon icon="lock" size={16} color={errorFlash ? color.red : color.accent} />
-        </Box>
-        <Box flexGrow={1} flexShrink={1} height={fieldHeight} justifyContent="center" clip>
-          {prompt.echo && count > 0 ? (
-            <Label role="subtitle" tone="bright">
-              {echoText}
-            </Label>
-          ) : count > 0 ? (
-            <Box flexDirection="row" alignItems="center">
-              {Array.from({ length: count }, (_, idx) => (
-                <Box key={idx} width={scaledPitch} alignItems="center" justifyContent="center">
-                  <Rect width={scaledDot} height={scaledDot} radius={scaledDot / 2} fill={color.bright} />
-                </Box>
-              ))}
-            </Box>
-          ) : (
-            <Box flexDirection="row" alignItems="center" gap={look.space.xs}>
-              {!prompt.submitted && !errorFlash && prompt.responseRequired && (
-                <Rect width={Math.max(1, look.px(2))} height={look.px(18)} fill={color.accent} />
-              )}
-              <Label role="subtitle" color={errorFlash ? color.red : alpha(color.text, 0.55)}>
-                {placeholder}
-              </Label>
-            </Box>
-          )}
-        </Box>
-      </Box>
-
-      {/* PAM info / error notice */}
-      {(prompt.error || prompt.info) !== "" && (
-        <Box
-          paddingX={look.space.lg}
-          paddingY={look.space.xs}
-          radius={innerRadius(look)}
-          fill={alpha(color.background, 0.92)}
-          border={{ width: 1, color: prompt.error ? color.red : color.line }}
+      {/* Inline PAM error / info message */}
+      {notice !== "" && (
+        <Text
+          font={look.font}
+          size={look.type.caption}
+          color={prompt.error ? color.red : color.dim}
+          maxLines={2}
+          width={innerWidth}
+          marginTop={look.space.sm}
+          transition={{ color: look.motion.theme }}
         >
-          <Label role="caption" color={prompt.error ? color.red : color.dim}>
-            {prompt.error || prompt.info}
-          </Label>
-        </Box>
+          {notice}
+        </Text>
       )}
 
-      {/* Cancel button pill */}
-      <Pressable
-        onPress={cancelPolkitRequest}
-        focusable={false}
-        style={({ hovered, pressed }) => ({
-          paddingX: look.space.lg,
-          paddingY: look.space.xs,
-          radius: innerRadius(look),
-          fill: pressed ? color.fillPressed : hovered ? color.fillHover : alpha(color.background, 0.9),
-          border: { width: 1, color: hovered ? color.lineHover : color.line },
-          transform: scale(pressed ? 0.97 : 1),
-          cursor: "pointer",
-          transition: { default: look.motion.control, transform: look.motion.press },
-        })}
-      >
-        <Label role="caption" tone="text">
-          Cancel · Esc
-        </Label>
-      </Pressable>
-    </Box>
+      {/* Action buttons */}
+      <Box width={innerWidth} marginTop={look.space.xl} flexDirection="row" justifyContent="flex-end" alignItems="center" gap={look.space.md}>
+        <Pressable
+          onPress={cancelPolkitRequest}
+          focusable={false}
+          style={({ hovered, pressed }) => {
+            const paint = controlPaint(look, { hovered, pressed });
+            return {
+              height: look.size.control,
+              paddingX: look.space.xl,
+              alignItems: "center",
+              justifyContent: "center",
+              radius: innerRadius(look),
+              fill: paint.fill,
+              border: { width: 1, color: paint.border },
+              cursor: "pointer",
+              transition: { default: look.motion.control },
+            };
+          }}
+        >
+          <Text font={look.font} size={look.type.body} color={color.text} maxLines={1} transition={{ color: look.motion.theme }}>
+            Cancel
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={submitCurrent}
+          disabled={actionDisabled}
+          focusable={false}
+          style={({ hovered, pressed }) => ({
+            height: look.size.control,
+            paddingX: look.space.xl,
+            alignItems: "center",
+            justifyContent: "center",
+            radius: innerRadius(look),
+            fill: alpha(color.accent, pressed && !actionDisabled ? 0.28 : hovered && !actionDisabled ? 0.22 : 0.16),
+            border: { width: 1, color: actionDisabled ? color.line : color.accent },
+            opacity: actionDisabled ? 0.6 : 1,
+            cursor: actionDisabled ? "default" : "pointer",
+            transition: { default: look.motion.control },
+          })}
+        >
+          <Text font={look.font} size={look.type.body} weight={600} color={actionDisabled ? color.dim : color.bright} maxLines={1} transition={{ color: look.motion.theme }}>
+            {prompt.submitted ? "Checking…" : "Authenticate"}
+          </Text>
+        </Pressable>
+      </Box>
+    </Card>
   );
 }
 
@@ -280,7 +325,7 @@ export function Polkit() {
             y={0}
             width={out.width}
             height={out.height}
-            fill={alpha(look.color.background, 0.56)}
+            fill={alpha(look.color.background, 0.52)}
             alignItems="center"
             justifyContent="center"
             onPointerDown={(event) => {

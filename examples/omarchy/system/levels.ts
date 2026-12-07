@@ -3,7 +3,7 @@
  * and the scripts it runs): the output volume in 5% steps or 1 with Alt,
  * capped at 100 and unmuting as it goes (omarchy-audio-output-volume); the
  * display's backlight in 5% steps, 1% at or below 5%, 1% with Alt, all the way
- * with Shift, never below 1% (BrightnessModel.js); the keyboard's backlight in
+ * with Shift, down to 0%; the keyboard's backlight in
  * tenths of its range (omarchy-brightness-keyboard); the microphone's mute
  * (omarchy-audio-input-mute). Each returns what to show, at once: the OSD
  * says the new level as the key lands, not when the device answers.
@@ -96,12 +96,12 @@ export const useDisplayBrightness: () => BrightnessInfo | null = fixture
     }
   : useBrightness;
 
-/** Sets the display's brightness (percent), wherever it lives. */
+/** Sets the display's brightness (percent, 0..100), wherever it lives. */
 export function setDisplayBrightness(percent: number): void {
   if (fixture) {
-    fixture.brightness = Math.min(Math.max(Math.round(percent), 1), 100);
+    fixture.brightness = Math.min(Math.max(Math.round(percent), 0), 100);
     changed();
-  } else setBrightness(percent);
+  } else setBrightness(percent, 0);
 }
 
 export interface LevelReading {
@@ -128,14 +128,14 @@ function stepOf(action: "raise" | "lower" | "+1" | "-1"): number {
   return { raise: 5, lower: -5, "+1": 1, "-1": -1 }[action];
 }
 
-/** omarchy-brightness-display's step for the keys: 1% at or below 5%, otherwise 5%, kept between 1% and 100%. */
+/** Step target for display brightness keys: 1% steps at or below 5%, otherwise 5%, kept between 0% and 100%. */
 function brightnessTarget(action: "raise" | "lower" | "+1" | "-1" | "max" | "min", current: number): number {
   if (action === "max") return 100;
-  if (action === "min") return 1;
+  if (action === "min") return 0;
   if (action === "+1") return Math.min(current + 1, 100);
-  if (action === "-1") return Math.max(current - 1, 1);
+  if (action === "-1") return Math.max(current - 1, 0);
   if (action === "raise") return Math.min(current < 5 ? current + 1 : current + 5, 100);
-  return Math.max(current <= 5 ? current - 1 : current - 5, 1);
+  return Math.max(current <= 5 ? current - 1 : current - 5, 0);
 }
 
 /** The display's backlight after ACTION, from BRIGHTNESS as it is now. */
@@ -143,7 +143,7 @@ export function stepBrightness(action: "raise" | "lower" | "+1" | "-1" | "max" |
   if (!brightness) return null;
   const target = brightnessTarget(action, brightness.percent);
   if (fixture) setDisplayBrightness(target);
-  else setBrightness(target, 1);
+  else setBrightness(target, 0);
   return { percent: target };
 }
 

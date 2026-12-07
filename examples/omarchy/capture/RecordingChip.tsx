@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Rect, scale, translate } from "proscenium";
+import { Rect, translate } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { useSession } from "../session.js";
 import { alpha, useLook, type Look } from "../style.js";
@@ -38,7 +38,7 @@ function Chip({ startedAt }: { startedAt: number }) {
   return (
     <Pressable
       onPress={() => void stopRecording(session)}
-      style={({ hovered, pressed }) => ({
+      style={({ hovered }) => ({
         width: recordingChipWidth(look),
         height,
         flexShrink: 0,
@@ -50,13 +50,12 @@ function Chip({ startedAt }: { startedAt: number }) {
         cursor: "pointer",
         fill: hovered ? look.color.red : alpha(look.color.red, 0.24),
         border: { width: look.size.barChipBorder, color: hovered ? look.color.red : alpha(look.color.red, 0.8) },
-        transform: scale(pressed ? 0.97 : 1),
         initial: { opacity: 0, transform: translate(0, -look.px(8)) },
         exit: { opacity: 0, transform: translate(0, -look.px(8)), transition: look.motion.popupOut },
         transition: {
           default: look.motion.control,
           opacity: look.motion.popupIn,
-          transform: pressed ? look.motion.press : look.motion.popupIn,
+          transform: look.motion.popupIn,
         },
       })}
     >

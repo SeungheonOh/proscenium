@@ -200,49 +200,53 @@ export function AudioPopup() {
 
   // The card's room, less its padding and border, as Omarchy's caps the audio panel at 560.
   const room = cardInnerSize(look, "popup", look.size.panelWidth, look.px(560), look.size.popupPad).height;
+  // Keep PanelHeader outside PanelScroll so the header switch's 6px hover ring is never clipped at the scroll edge.
+  const bodyRoom = Math.max(look.px(120), room - look.px(34) - 1 - 2 * look.space.xxxl - 2 * look.space.lg);
   return (
-    <PanelScroll maxHeight={room}>
-      <Box flexDirection="column" gap={look.space.xxxl}>
-        <PanelHeader
-          icon={output ? volumeGlyph(output.volume, output.muted) : "volumeOff"}
-          iconOff={!output || output.muted}
-          title="Audio"
-          status={output ? mood(output.volume, output.muted) : audio.ready ? "No output" : ""}
-          trailing={
-            output || input ? (
-              <PanelSwitch
-                value={audible}
-                onChange={() => setAllMuted(audio, audible)}
-                cursor={cursor.keyboard && cursor.at === "header"}
-                onHover={() => cursor.set("header")}
-              />
-            ) : undefined
-          }
-        />
-        <Divider />
-        {audio.ready && audio.outputs.length === 0 ? (
-          <Note>No sound devices. Is PipeWire running?</Note>
-        ) : (
-          <Direction title="Output" node={output} devices={audio.outputs} prefix="output" cursor={cursor} />
-        )}
-        {audio.inputs.length > 0 && (
-          <>
-            <Divider />
-            <Direction title="Input" node={input} devices={audio.inputs} prefix="input" cursor={cursor} />
-          </>
-        )}
-        {audio.streams.length > 0 && (
-          <>
-            <Divider />
-            <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
-              <SectionHeader title="Sources" />
-              {audio.streams.map((stream) => (
-                <StreamRow key={stream.id} stream={stream} cursor={cursor.at === `stream:${stream.id}`} onHover={() => cursor.set(`stream:${stream.id}`)} />
-              ))}
-            </Box>
-          </>
-        )}
-      </Box>
-    </PanelScroll>
+    <Box flexDirection="column" gap={look.space.xxxl}>
+      <PanelHeader
+        icon={output ? volumeGlyph(output.volume, output.muted) : "volumeOff"}
+        iconOff={!output || output.muted}
+        title="Audio"
+        status={output ? mood(output.volume, output.muted) : audio.ready ? (audio.unavailable ? "Service busy" : "No output") : ""}
+        trailing={
+          output || input ? (
+            <PanelSwitch
+              value={audible}
+              onChange={() => setAllMuted(audio, audible)}
+              cursor={cursor.keyboard && cursor.at === "header"}
+              onHover={() => cursor.set("header")}
+            />
+          ) : undefined
+        }
+      />
+      <Divider />
+      <PanelScroll maxHeight={bodyRoom}>
+        <Box flexDirection="column" gap={look.space.xxxl}>
+          {audio.ready && audio.outputs.length === 0 ? (
+            <Note>{audio.unavailable ? "Audio service is busy or not responding." : "No sound devices available."}</Note>
+          ) : (
+            <Direction title="Output" node={output} devices={audio.outputs} prefix="output" cursor={cursor} />
+          )}
+          {audio.inputs.length > 0 && (
+            <>
+              <Divider />
+              <Direction title="Input" node={input} devices={audio.inputs} prefix="input" cursor={cursor} />
+            </>
+          )}
+          {audio.streams.length > 0 && (
+            <>
+              <Divider />
+              <Box flexDirection="column" flexShrink={0} gap={look.space.xl}>
+                <SectionHeader title="Sources" />
+                {audio.streams.map((stream) => (
+                  <StreamRow key={stream.id} stream={stream} cursor={cursor.at === `stream:${stream.id}`} onHover={() => cursor.set(`stream:${stream.id}`)} />
+                ))}
+              </Box>
+            </>
+          )}
+        </Box>
+      </PanelScroll>
+    </Box>
   );
 }

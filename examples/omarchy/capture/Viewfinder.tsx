@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Box,
   Rect,
@@ -177,8 +177,10 @@ export function Chooser({ mode }: { mode: CaptureMode }) {
   const [aim, setAim] = useState<{ x: number; y: number } | null>(null);
   const [taking, setTaking] = useState<{ area: Rectangle | null } | null>(null);
 
+  const dispatched = useRef(false);
   useEffect(() => {
-    if (!taking) return;
+    if (!taking || dispatched.current) return;
+    dispatched.current = true;
     session.close();
     const { area } = taking;
     const go = {
@@ -188,8 +190,7 @@ export function Chooser({ mode }: { mode: CaptureMode }) {
       text: () => takeText(session, area),
       qr: () => takeQr(session, area),
     }[mode];
-    const timer = setTimeout(() => void go(), oneFrameMs);
-    return () => clearTimeout(timer);
+    setTimeout(() => void go(), oneFrameMs);
   }, [taking]);
 
   const { audio } = useCapture();

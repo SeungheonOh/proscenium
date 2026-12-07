@@ -51,10 +51,9 @@ const applyBrightness = latestOnly(({ device, value }: { device: string; value: 
 
 /**
  * Set the backlight to PERCENT through logind, which allows the session's own
- * user; never below FLOOR, so a slider dragged to the end leaves the screen
- * lit. Rapid calls keep only the latest.
+ * user; clamped to FLOOR..100 (0..100 by default). Rapid calls keep only the latest.
  */
-export function setBrightness(percent: number, floor = 1): void {
+export function setBrightness(percent: number, floor = 0): void {
   const current = brightness.value ?? readBrightness();
   const maximum = current && brightnessMaximum.get(current.device);
   if (!current || !maximum) return;

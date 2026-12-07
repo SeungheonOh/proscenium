@@ -44,7 +44,9 @@ import { PaperDesk, PaperGround, PaperTools } from "./omarchy/Paper.js";
 import { Polkit } from "./omarchy/Polkit.js";
 import { Popups } from "./omarchy/popups/Popups.js";
 import { Session } from "./omarchy/session.js";
+import { SpeedTest } from "./omarchy/SpeedTest.js";
 import { SwitchEffects } from "./omarchy/Transitions.js";
+import { WifiQr } from "./omarchy/WifiQr.js";
 
 /** The remote view is Omarchy Remote in a browser, under Omarchy's mark. */
 export { remoteIdentity } from "./omarchy/system/remote.js";
@@ -80,6 +82,8 @@ export default function Omarchy() {
             <Emojis />
             <BarTips />
             <Capture />
+            <WifiQr />
+            <SpeedTest />
             <Polkit />
             <Keys />
             <Input />

@@ -7,11 +7,13 @@
  */
 
 import { readFileSync } from "node:fs";
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
+import { launch } from "proscenium";
 import { debounced, follow, Source } from "../../lib/system/source.js";
 import { call, type Outcome } from "./exec.js";
 import { fixtures, later } from "./fixtures.js";
 import { keptSource } from "./kept.js";
+import { createStore } from "./store.js";
 
 /** A connection that is up. */
 export interface Link {
@@ -494,4 +496,120 @@ export function useTraffic(device: string | null): Traffic {
   let source = device ? traffics.get(device) : noDevice;
   if (!source) traffics.set(device!, (source = trafficSource(device!)));
   return useSyncExternalStore(source.subscribe, source.read);
+}
+
+export interface WifiBandState {
+  band: string;
+  selected: string;
+  available: string[];
+  busy: boolean;
+}
+
+const bandStore = createStore<WifiBandState>({
+  band: fixtures ? "5" : "",
+  selected: "auto",
+  available: fixtures ? ["2.4", "5", "6"] : [],
+  busy: false,
+});
+
+function parseBandStatus(raw: string): Pick<WifiBandState, "band" | "selected" | "available"> {
+  let band = "";
+  let selected = "auto";
+  let available: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const key = line.slice(0, tab).trim();
+    const val = line.slice(tab + 1).trim();
+    if (key === "band") band = val;
+    else if (key === "selected") selected = val || "auto";
+    else if (key === "available") available = val ? val.split(/\s+/).filter(Boolean) : [];
+  }
+  return { band, selected, available };
+}
+
+async function refreshWifiBand(): Promise<void> {
+  if (fixtures) return;
+  const outcome = await call("omarchy-network-band", [], 4);
+  if (!outcome.ok) return;
+  const parsed = parseBandStatus(outcome.stdout);
+  const current = bandStore.get();
+  if (current.busy && parsed.available.length === 0) return;
+  bandStore.update({ band: parsed.band, selected: parsed.selected, available: parsed.available });
+}
+
+/** Live Wi-Fi band state ("2.4", "5", "6", and whether "auto" or pinned), polled while open. */
+export function useWifiBand(active: boolean, isWifi: boolean): WifiBandState {
+  useEffect(() => {
+    if (fixtures || !active || !isWifi) return;
+    void refreshWifiBand();
+    const timer = setInterval(() => void refreshWifiBand(), 4000);
+    return () => clearInterval(timer);
+  }, [active, isWifi]);
+  return bandStore.useStore();
+}
+
+export async function setWifiBand(band: string): Promise<Outcome> {
+  const prev = bandStore.get();
+  if (!band || prev.busy) return { ok: false, stdout: "", error: "" };
+  bandStore.update({ selected: band, busy: true });
+  if (fixtures) {
+    await later(150);
+    bandStore.update({ band: band === "auto" ? "5" : band, selected: band, busy: false });
+    return { ok: true, stdout: "", error: "" };
+  }
+  const outcome = await call("omarchy-network-wifi", ["band", band], 15);
+  bandStore.update({ selected: outcome.ok ? band : prev.selected, busy: false });
+  void refreshWifiBand();
+  return outcome;
+}
+
+export interface DnsState {
+  provider: string;
+  providers: string[];
+  busy: boolean;
+}
+
+const defaultDnsProviders = ["DHCP", "Cloudflare", "Google", "Custom"];
+const cnDnsProviders = ["DHCP", "AliDNS", "Custom"];
+
+const dnsStore = createStore<DnsState>({
+  provider: "DHCP",
+  providers: defaultDnsProviders,
+  busy: false,
+});
+
+async function refreshDnsProvider(): Promise<void> {
+  if (fixtures) return;
+  const [dnsOut, regionOut] = await Promise.all([call("omarchy-dns", [], 4), call("omarchy-region", [], 3)]);
+  const provider = dnsOut.ok ? dnsOut.stdout.trim() || "DHCP" : dnsStore.get().provider;
+  const providers = regionOut.ok && regionOut.stdout.trim() === "cn" ? cnDnsProviders : defaultDnsProviders;
+  dnsStore.update({ provider, providers });
+}
+
+/** Configured DNS provider and choices for this region, read when the network popup opens. */
+export function useDnsProvider(active: boolean): DnsState {
+  useEffect(() => {
+    if (fixtures || !active) return;
+    void refreshDnsProvider();
+  }, [active]);
+  return dnsStore.useStore();
+}
+
+export async function setDnsProvider(provider: string): Promise<Outcome> {
+  const prev = dnsStore.get();
+  if (!provider || prev.busy) return { ok: false, stdout: "", error: "" };
+  if (provider === "Custom") {
+    if (!fixtures) launch(["omarchy-launch-floating-terminal-with-presentation", "omarchy-dns Custom"]);
+    return { ok: true, stdout: "", error: "" };
+  }
+  dnsStore.update({ provider, busy: true });
+  if (fixtures) {
+    await later(150);
+    dnsStore.update({ provider, busy: false });
+    return { ok: true, stdout: "", error: "" };
+  }
+  const outcome = await call("omarchy-dns", [provider], 15);
+  dnsStore.update({ provider: outcome.ok ? provider : prev.provider, busy: false });
+  return outcome;
 }

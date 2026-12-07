@@ -331,7 +331,7 @@ export function PanelHeader({ icon, iconOff = false, iconTone, title, status, st
 export function SectionHeader({ title, value, valueOff = false }: { title: string; value?: string; valueOff?: boolean }) {
   const look = useLook();
   return (
-    <Box paddingTop={Math.ceil(look.type.caption * 0.15)} flexShrink={0}>
+    <Box width="100%" paddingTop={Math.ceil(look.type.caption * 0.15)} flexShrink={0}>
       <SharedSectionHeader
         marginBottom={0}
         trailing={

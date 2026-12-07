@@ -11,7 +11,7 @@
 
 import { useContext, useEffect, useState } from "react";
 import { Box, launch, useClipboard } from "proscenium";
-import { TextField } from "proscenium/ui";
+import { Pressable, TextField } from "proscenium/ui";
 import { Expand } from "../Reveal.js";
 import { useEscape } from "../launcher/Overlay.js";
 import { useSession } from "../session.js";
@@ -21,18 +21,23 @@ import {
   connectWifi,
   disconnectWifi,
   forgetWifi,
+  setDnsProvider,
+  setWifiBand,
   setWifiEnabled,
   signalLevel,
+  useDnsProvider,
   useNetwork,
   useTraffic,
+  useWifiBand,
   useWifiList,
   type AccessPoint,
   type Traffic,
   type WifiList,
 } from "../system/network.js";
-import { Divider, Icon, innerRadius, type GlyphName } from "../ui.js";
+import { controlPaint, Divider, Icon, innerRadius, Label, type GlyphName } from "../ui.js";
 import {
   ActionButton,
+  Caps,
   faint,
   InfoPair,
   Note,
@@ -222,6 +227,58 @@ function NetworkRow({ point, list, portal, cursor, asking, onPress, onForget, on
   );
 }
 
+/** Crisp equal-width choice pill for Wi-Fi band and DNS provider rows. */
+function PillButton({
+  label,
+  active,
+  selected = false,
+  cursor,
+  disabled = false,
+  onHover,
+  onPress,
+}: {
+  label: string;
+  active: boolean;
+  selected?: boolean;
+  cursor: boolean;
+  disabled?: boolean;
+  onHover: () => void;
+  onPress: () => void;
+}) {
+  const look = useLook();
+  const live = useContext(PanelLive);
+  return (
+    <Pressable
+      onPress={live && !disabled ? onPress : undefined}
+      onHoverChange={(hovered) => hovered && live && onHover()}
+      disabled={!live || disabled}
+      focusable={false}
+      style={({ hovered, pressed }) => {
+        const paint = controlPaint(look, { hovered: hovered || cursor, pressed, active });
+        return {
+          flexGrow: 1,
+          flexBasis: 0,
+          minWidth: 0,
+          height: look.size.control,
+          alignItems: "center",
+          justifyContent: "center",
+          paddingX: look.space.sm,
+          radius: innerRadius(look),
+          fill: paint.fill,
+          border: { width: 1, color: paint.border },
+          opacity: disabled ? 0.55 : 1,
+          cursor: disabled ? "default" : "pointer",
+          transition: { default: look.motion.control },
+        };
+      }}
+    >
+      <Label role="small" weight={active || selected ? 700 : 400} color={active ? look.color.accent : look.color.text}>
+        {label}
+      </Label>
+    </Pressable>
+  );
+}
+
 const rowHeight = (look: ReturnType<typeof useLook>) => look.px(40);
 
 /** Ping, loss, traffic, address and gateway, two pairs a line (Omarchy's details grid). */
@@ -268,7 +325,7 @@ function Details({ traffic, address, gateway }: { traffic: Traffic; address: str
 export function NetworkPopup() {
   const look = useLook();
   const { color } = look;
-  const { notify, close } = useSession();
+  const { open, notify, close, output } = useSession();
   const live = useContext(PanelLive);
   const network = useNetwork();
   const adapter = network.wifi;
@@ -294,6 +351,32 @@ export function NetworkPopup() {
   const list = useWifiListWhile(listed, live);
   const networks = listed ? list.networks : [];
 
+  const band = useWifiBand(live, link?.kind === "wifi");
+  const dns = useDnsProvider(live);
+
+  const activeAp = networks.find((point) => point.active) ?? null;
+  const canShareQr = link?.kind === "wifi" && !activeAp?.enterprise;
+  const canSpeedTest = link !== null;
+  const showBand = (link?.kind === "wifi" || band.busy) && (band.available.length > 1 || band.selected !== "auto");
+  const bandPinned = band.selected !== "auto";
+
+  function openQr() {
+    if (!canShareQr || !link) return;
+    open({ kind: "wifiqr", iface: link.device, ssid: link.name });
+  }
+
+  function openSpeedTest() {
+    if (!canSpeedTest || !link) return;
+    open({ kind: "speedtest", connection: link.kind === "wifi" ? (link.name || "Wi-Fi") : "Ethernet" });
+  }
+
+  function toggleBandAuto() {
+    if (band.busy) return;
+    if (bandPinned) void setWifiBand("auto");
+    else if (band.band) void setWifiBand(band.band);
+    else if (band.available[0]) void setWifiBand(band.available[0]);
+  }
+
   async function join(point: AccessPoint, password?: string) {
     setAsking(null);
     const outcome = await connectWifi(point, password);
@@ -312,8 +395,28 @@ export function NetworkPopup() {
   }
 
   const targets: CursorTarget[] = [
-    ...(adapter ? [{ key: "header", activate: () => void wifi(!adapter.enabled) }] : []),
+    ...(canShareQr ? [{ key: "header:qr", row: "header", activate: openQr }] : []),
+    ...(canSpeedTest ? [{ key: "header:speed", row: "header", activate: openSpeedTest }] : []),
+    ...(adapter ? [{ key: "header", row: "header", activate: () => void wifi(!adapter.enabled) }] : []),
     ...(portal ? [{ key: "portal", activate: () => signIn() }] : []),
+    ...(showBand ? [{ key: "band:auto", activate: toggleBandAuto }] : []),
+    ...(showBand && bandPinned
+      ? band.available.map((choice) => ({
+          key: `band:${choice}`,
+          row: "band",
+          activate: () => void setWifiBand(choice),
+        }))
+      : []),
+    ...(network.managed
+      ? dns.providers.map((provider) => ({
+          key: `dns:${provider}`,
+          row: "dns",
+          activate: () => {
+            void setDnsProvider(provider);
+            if (provider === "Custom") close();
+          },
+        }))
+      : []),
     ...networks.map((point) => ({
       key: point.ssid,
       activate: () => list.busy === null && asking !== point.ssid && press(point),
@@ -321,6 +424,10 @@ export function NetworkPopup() {
     })),
   ];
   const cursor = usePanelCursor(targets, (event) => {
+    if (event.key === "q" && canShareQr) {
+      openQr();
+      return true;
+    }
     if (event.key !== "w" || !adapter) return false;
     void wifi(!adapter.enabled);
     return true;
@@ -376,10 +483,10 @@ export function NetworkPopup() {
       ),
     });
     for (const point of group) {
-      const open = asking === point.ssid;
+      const openPrompt = asking === point.ssid;
       items.push({
         key: point.ssid,
-        height: rowHeight(look) + (open ? promptHeight(look) : 0),
+        height: rowHeight(look) + (openPrompt ? promptHeight(look) : 0),
         node: (
           <NetworkRow
             key={point.ssid}
@@ -387,7 +494,7 @@ export function NetworkPopup() {
             list={list}
             portal={portal}
             cursor={cursor}
-            asking={open && live}
+            asking={openPrompt && live}
             onPress={() => press(point)}
             onForget={() => void forgetWifi(point)}
             onJoin={(password) => void join(point, password)}
@@ -398,8 +505,11 @@ export function NetworkPopup() {
     }
   }
 
+  const bandTitle = !bandPinned && band.band ? `Wi-Fi band (${band.band} GHz)` : "Wi-Fi band";
+  const listMaxHeight = Math.min(look.px(210), Math.max(look.px(110), output.height - look.px(440)));
+
   return (
-    <Box flexDirection="column" gap={look.space.xxl}>
+    <Box flexDirection="column" gap={look.space.xl}>
       <PanelHeader
         icon={icon}
         iconOff={!network.managed}
@@ -409,18 +519,99 @@ export function NetworkPopup() {
         statusTone={restricted ? color.red : undefined}
         statusKey={link && !restricted ? activePhrase : status}
         trailing={
-          adapter ? (
-            <PanelSwitch value={adapter.enabled} onChange={(on) => void wifi(on)} cursor={cursor.keyboard && cursor.at === "header"} onHover={() => cursor.set("header")} />
+          canShareQr || canSpeedTest || adapter ? (
+            <>
+              {canShareQr && (
+                <ActionButton
+                  icon="qrcode"
+                  iconSize={16}
+                  cursor={cursor.at === "header:qr"}
+                  onHover={(hovered) => hovered && cursor.set("header:qr")}
+                  onPress={openQr}
+                />
+              )}
+              {canSpeedTest && (
+                <ActionButton
+                  icon="speedometer"
+                  iconSize={16}
+                  cursor={cursor.at === "header:speed"}
+                  onHover={(hovered) => hovered && cursor.set("header:speed")}
+                  onPress={openSpeedTest}
+                />
+              )}
+              {adapter && (
+                <PanelSwitch value={adapter.enabled} onChange={(on) => void wifi(on)} cursor={cursor.keyboard && cursor.at === "header"} onHover={() => cursor.set("header")} />
+              )}
+            </>
           ) : undefined
         }
       />
       {portal && <PortalButton cursor={cursor.at === "portal"} onHover={() => cursor.set("portal")} onPress={signIn} />}
       {link && <Details traffic={traffic} address={link.address} gateway={link.gateway} />}
-      {adapter && <Divider />}
+      {showBand && (
+        <>
+          <Divider margin={look.space.xs} />
+          <Box flexDirection="column" flexShrink={0}>
+            <Box flexDirection="row" alignItems="center" justifyContent="space-between" flexShrink={0}>
+              <SectionHeader title={bandTitle} />
+              <Box flexDirection="row" alignItems="center" gap={look.space.md} flexShrink={0}>
+                <Caps>Automatic</Caps>
+                <PanelSwitch
+                  value={!bandPinned}
+                  onChange={toggleBandAuto}
+                  cursor={cursor.keyboard && cursor.at === "band:auto"}
+                  onHover={() => cursor.set("band:auto")}
+                />
+              </Box>
+            </Box>
+            <Expand open={bandPinned} axis="y" size={look.size.control + look.space.md} motion={look.motion.resize}>
+              <Box width="100%" flexDirection="row" gap={look.space.md} paddingTop={look.space.md}>
+                {band.available.map((choice) => (
+                  <PillButton
+                    key={choice}
+                    label={`${choice} GHz`}
+                    active={band.band === choice}
+                    selected={band.selected === choice}
+                    cursor={cursor.at === `band:${choice}`}
+                    disabled={band.busy}
+                    onHover={() => cursor.set(`band:${choice}`)}
+                    onPress={() => void setWifiBand(choice)}
+                  />
+                ))}
+              </Box>
+            </Expand>
+          </Box>
+        </>
+      )}
+      {network.managed && (
+        <>
+          <Divider margin={look.space.xs} />
+          <Box flexDirection="column" flexShrink={0} gap={look.space.md}>
+            <SectionHeader title="DNS provider" />
+            <Box flexDirection="row" gap={look.space.md} flexShrink={0}>
+              {dns.providers.map((provider) => (
+                <PillButton
+                  key={provider}
+                  label={provider}
+                  active={dns.provider === provider}
+                  cursor={cursor.at === `dns:${provider}`}
+                  disabled={dns.busy}
+                  onHover={() => cursor.set(`dns:${provider}`)}
+                  onPress={() => {
+                    void setDnsProvider(provider);
+                    if (provider === "Custom") close();
+                  }}
+                />
+              ))}
+            </Box>
+          </Box>
+        </>
+      )}
+      {adapter && <Divider margin={look.space.xs} />}
       {adapter && !adapter.enabled && <Note>Wi-Fi is off.</Note>}
       {listed && list.scanning && <SectionHeader title="Scanning Wi-Fi…" />}
       {listed && items.length > 0 && (
-        <PanelList items={items} gap={look.space.sm} maxHeight={look.px(252)} cursor={cursor.at} keys={cursor.keyboard}>
+        <PanelList items={items} gap={look.space.sm} maxHeight={listMaxHeight} cursor={cursor.at} keys={cursor.keyboard}>
           {items.map((item) => item.node)}
         </PanelList>
       )}

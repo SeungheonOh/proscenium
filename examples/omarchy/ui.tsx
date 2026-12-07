@@ -476,7 +476,7 @@ export function SectionHeader({
     );
   }
   return (
-    <Box flexDirection="row" alignItems="center" marginBottom={bottom}>
+    <Box width="100%" flexDirection="row" alignItems="center" marginBottom={bottom}>
       <Label role="caption" tone="dim" weight={600}>
         {content}
       </Label>
@@ -531,10 +531,9 @@ export function Button({ label, icon, onPress, primary = false, active = false, 
           radius: innerRadius(look),
           fill: paint.fill,
           border: { width: 1, color: paint.border },
-          transform: scale(paint.scale),
           cursor: disabled ? undefined : "pointer",
           opacity: disabled ? 0.45 : 1,
-          transition: { default: look.motion.control, transform: look.motion.press },
+          transition: { default: look.motion.control },
         };
       }}
     >
@@ -600,10 +599,9 @@ export function IconButton({
           radius: innerRadius(look),
           fill: paint.fill,
           border: { width: 1, color: paint.border },
-          transform: scale(paint.scale),
           cursor: disabled ? undefined : "pointer",
           opacity: disabled ? 0.45 : 1,
-          transition: { default: look.motion.control, transform: look.motion.press },
+          transition: { default: look.motion.control },
         };
       }}
     >

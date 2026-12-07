@@ -50,7 +50,11 @@ export type Surface =
   /** The control center, in from the screen's right. */
   | { kind: "center" }
   /** Choosing what to take a picture of, or to record. */
-  | { kind: "capture"; mode: CaptureMode };
+  | { kind: "capture"; mode: CaptureMode }
+  /** Wi-Fi share QR overlay. */
+  | { kind: "wifiqr"; iface?: string; ssid?: string }
+  /** Internet speed test overlay. */
+  | { kind: "speedtest"; connection?: string };
 
 /** What the capture viewfinder takes: a picture, a recording, a pixel's color, the text in an area, or the QR code in one. */
 export type CaptureMode = "picture" | "recording" | "color" | "text" | "qr";
@@ -200,6 +204,8 @@ function sameSurface(a: Surface | null, b: Surface): boolean {
   if (a.kind === "popup" && b.kind === "popup") return a.id === b.id;
   if (a.kind === "launcher" && b.kind === "launcher") return a.mode === b.mode;
   if (a.kind === "menu" && b.kind === "menu") return a.route === b.route;
+  if (a.kind === "wifiqr" && b.kind === "wifiqr") return a.iface === b.iface && a.ssid === b.ssid;
+  if (a.kind === "speedtest" && b.kind === "speedtest") return a.connection === b.connection;
   return true;
 }
 

@@ -4,7 +4,7 @@
  */
 
 import { useContext, useState } from "react";
-import { Box, scale } from "proscenium";
+import { Box } from "proscenium";
 import { Pressable } from "proscenium/ui";
 import { Expand } from "../Reveal.js";
 import { useSession } from "../session.js";
@@ -128,7 +128,7 @@ function AgentRow({ line, defaultAgent, makesOpen, cursor, onLaunch, onStar, onT
             if (over && live) cursor.set(line.key);
           }}
           focusable={false}
-          style={({ pressed }) => ({
+          style={{
             flexGrow: 1,
             flexShrink: 1,
             flexBasis: 0,
@@ -136,9 +136,7 @@ function AgentRow({ line, defaultAgent, makesOpen, cursor, onLaunch, onStar, onT
             alignItems: "center",
             gap: look.space.sm,
             cursor: launchable ? "pointer" : "default",
-            transform: scale(pressed ? 0.99 : 1),
-            transition: { transform: look.motion.press },
-          })}
+          }}
         >
           <Label weight={600} tone={rowActive ? "accent" : "bright"} flexShrink={0}>
             {line.name}
@@ -265,9 +263,8 @@ function AgentRow({ line, defaultAgent, makesOpen, cursor, onLaunch, onStar, onT
                     radius: innerRadius(look),
                     fill: paint.fill,
                     border: { width: 1, color: paint.border },
-                    transform: scale(paint.scale),
                     cursor: "pointer",
-                    transition: { default: look.motion.control, transform: look.motion.press },
+                    transition: { default: look.motion.control },
                   };
                 }}
               >
@@ -322,9 +319,8 @@ function TileGrid<T extends { key: string; label: string; glyph: GlyphName }>({
                     radius: innerRadius(look),
                     fill: paint.fill,
                     border: { width: 1, color: paint.border },
-                    transform: scale(paint.scale),
                     cursor: "pointer",
-                    transition: { default: look.motion.control, transform: look.motion.press },
+                    transition: { default: look.motion.control },
                   };
                 }}
               >

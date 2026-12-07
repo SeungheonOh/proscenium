@@ -5,7 +5,7 @@
  */
 
 import { useContext, useEffect, useMemo, useState } from "react";
-import { Box, Group, Rect, scale } from "proscenium";
+import { Box, Group, Rect } from "proscenium";
 import { Pressable, TextField } from "proscenium/ui";
 import { useEscape } from "../launcher/Overlay.js";
 import { useSession } from "../session.js";
@@ -69,9 +69,8 @@ function HeaderToggle({
           radius: innerRadius(look),
           fill: paint.fill,
           border: { width: 1, color: paint.border },
-          transform: scale(paint.scale),
           cursor: "pointer",
-          transition: { default: look.motion.control, transform: look.motion.press },
+          transition: { default: look.motion.control },
         };
       }}
     >

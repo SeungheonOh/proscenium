@@ -479,7 +479,7 @@ counted in its own source.
 | Definition | Meaning |
 | --- | --- |
 | `uniforms` | Each uniform's number of values: 1, 2 or 4. |
-| `reads` | `time` (seconds the use's clock has run), `pointer` (in local units, followed with no message to the director), `output` (`to_output(p)`, `from_output(p)` and `output_size`: where the node lies on its output, in output-logical pixels, also with no message), `backdrop` (`backdrop(p)`, what is behind; a paint's `{ blur: "uniform" }` blurs it), `local` (an effect reading `content` only at its own position, so a change repaints only where it happened). |
+| `reads` | `time` (seconds the use's clock has run), `pointer` (in local units, followed with no message to the director), `output` (`to_output(p)`, `from_output(p)` and `output_size`: where the node lies on its output, in output-logical pixels, also with no message), `backdrop` (`backdrop(p)`, what is behind; a paint's `{ blur: "uniform" }` blurs it), `local` (an effect reading `content` only at its own position, so a change repaints only where it happened; an effect sampling anywhere else must not say so). |
 | `extent` | How far a paint or effect draws beyond the box, per side: `pad` plus `pixel` output pixels plus `radius` times the corner radius plus each uniform's value (raised to its `floor`) times its coefficients; a list of such forms means their largest. Pixels outside are never shaded, so keep it tight. |
 | `opaque` | A paint: where it is opaque (`{ inset, when }`), so what it hides is never drawn. A filter: `true` if opaque content stays opaque. |
 | `hole` | A paint: where it draws nothing (`{ inset, when }`), so a border alone draws and repaints only its ring. |
@@ -1063,7 +1063,15 @@ committed.
   time and as late as what starting to drawn took lately still meets the
   vblank, for as long as that fits a refresh (a heavier scene is pipelined as
   before): input then reaches the screen about a refresh sooner, but a frame
-  that takes longer than it did lately misses its vblank. `PROSCENIUM_ONE_FRAME=1`
+  that takes longer than it did lately misses its vblank. So frames are
+  pipelined as before for a few refreshes where one is known to cost more: when
+  nodes come into the scene (a menu, the lock, a window), whose first draw costs
+  the driver more, and before the first slice of a large picture, which waits
+  for a frame drawn ahead. Should frames started late still miss their vblank
+  three times within two seconds, late starts pause on that output for ten
+  seconds, twice as long each time they pause again within a minute, and the
+  log says so once a pause (`frames start pipelined for N s`), so turning it on
+  never leaves frames worse off for long. `PROSCENIUM_ONE_FRAME=1`
   only keeps a frame from starting while the one before it draws.
 - Offscreen items are culled; windows join only outputs where they are visible,
   visible clients receive frame callbacks even when their pixels were not
@@ -1100,8 +1108,13 @@ committed.
 - A picture is copied into a texture as soon as it is decoded, before a frame
   shows it; one of more than 2 MiB a slice of rows at a time, one slice just
   after each frame starts drawing, so no frame waits behind a copy of tens of
-  milliseconds; only when no frame has started for two refreshes do slices go
-  on their own, one every 4 ms. A picture with nothing of it on screen yet is
+  milliseconds; when no frame has started for two refreshes slices go on their
+  own, one every 4 ms, once the renderer has nothing else to do; and while
+  nothing moves on any output they go back to back, 8 MiB at a time, so a
+  wallpaper changed at rest is whole in a few tens of milliseconds. The first
+  slice of a picture also waits for the driver to give its texture storage
+  (10 to 25 ms for a screen-sized picture), so that the frame after it does
+  not pay for it. A picture with nothing of it on screen yet is
   shown, and its load reported, once its texture is whole; one decoded again
   larger keeps showing the smaller meanwhile. Slices of a picture no node holds
   any more, or that a larger picture of it replaces, are dropped, and pictures
@@ -1206,8 +1219,13 @@ the frames that differ; such frames are drawn while the main thread waits, and
 instead. `PROSCENIUM_FAIL_COMMITS=N,K` takes K commits in a row of every N as
 refused, to exercise the paths after a failed commit, and
 `PROSCENIUM_FAIL_DRAWS=N` skips the paints whose key N divides, as if they had
-no program, and `PROSCENIUM_SLOW_SLICES=MS` makes each slice of a sliced picture
-take MS longer where it is put in place, so slices queue up behind the main thread. To find where a frame went late, `PROSCENIUM_FRAME_LOG=1` logs each frame's
+no program, `PROSCENIUM_SLOW_SLICES=MS` makes each slice of a sliced picture
+take MS longer where it is put in place, so slices queue up behind the main
+thread, and `PROSCENIUM_SLOW_DRAWS=N,MS` makes every Nth frame take MS longer to
+draw, as a frame meeting a driver's slow path does. A frame that differs from
+its full redraw is logged with the box the difference lies in and what the frame
+repaired; `PROSCENIUM_CHECK_DUMP=DIR` also writes both, around the difference,
+to DIR as portable pixmaps. To find where a frame went late, `PROSCENIUM_FRAME_LOG=1` logs each frame's
 cost and how long after the frame before it started; `PROSCENIUM_TRACE_ANIM=1`
 adds when input, director commits, configures, resized client commits and
 frames happen, on one clock, with what each frame sampled; with it the SDK logs

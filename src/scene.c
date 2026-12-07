@@ -1795,9 +1795,13 @@ void scene_restart_starts(struct scene *scene, double at) {
 /* Start what changed since the last frame at BEGIN, a refresh before TIME: the moment the
  * frame before showed, whose state it starts from. While frames follow each other that is
  * the moment the scene last showed, exactly, so motion interrupted carries on as shown. */
+double scene_begin(const struct scene *scene, double time, double begin) {
+    return begin - scene->shown_at < (time - begin) / 2 ? scene->shown_at : begin;
+}
+
 static double begin_fresh(struct scene *scene, double time, double begin) {
     double began = 0;
-    if (begin - scene->shown_at < (time - begin) / 2) begin = scene->shown_at;
+    begin = scene_begin(scene, time, begin);
     VEC_FOR(&scene->fresh, struct node *, slot) {
         struct node *node = *slot;
         node->fresh = false;

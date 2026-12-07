@@ -192,6 +192,9 @@ double scene_advance(struct scene *scene, double time, double begin);
 void scene_delay_starts(struct scene *scene, double at, double by);
 /* Motion that began at AT starts with the next frame instead: the frame was not shown. */
 void scene_restart_starts(struct scene *scene, double at);
+/* When motion commits started since the frame before starts, for a frame showing TIME that
+ * would start it at BEGIN. */
+double scene_begin(const struct scene *scene, double time, double begin);
 /* True while a motion that will finish runs, as opposed to an endless loop. */
 bool scene_settling(const struct scene *scene);
 

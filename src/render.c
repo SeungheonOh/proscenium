@@ -2106,6 +2106,10 @@ void render_install_raster_rows(struct renderer *renderer, uint64_t slot, const 
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, width, rows, format, GL_UNSIGNED_BYTE,
                     (const uint8_t *)pixels + (size_t)y * width * 4);
     glBindTexture(GL_TEXTURE_2D, 0);
+    /* The driver gives a new texture its storage at its first upload, and for a large one
+     * that takes 10 to 25 ms; left to the next flush, the frame drawn next would pay it.
+     * Waited for here, it is paid where the slice was sent: just after a frame started. */
+    if (y == 0) glFinish();
     if (y + rows < height) return;
     gl_delete_texture(raster->texture);
     raster->texture = raster->filling;

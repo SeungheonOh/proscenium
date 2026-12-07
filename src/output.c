@@ -405,7 +405,16 @@ static bool flip_pending(struct output *output) {
  * meets the next vblank by what starting to drawn took lately (draw_cost). A frame then shows
  * what came in up to just before its vblank, rather than what there was at the flip a refresh
  * before. Only while that fits a refresh: a frame that takes longer is pipelined as before,
- * so a heavy scene keeps its rate.
+ * so a heavy scene keeps its rate. A frame started late has no frame drawn ahead of it to
+ * cover a job that holds the renderer longer than the slack before the next start: such a
+ * job (the first slice of a large picture) waits until frames, pipelined for a few
+ * refreshes, have one (outputs_room_for_long_job). Nodes new to the scene (a menu, a lock,
+ * a window) are drawn for the first time, with what that costs the driver the first time
+ * (programs' variants, targets): frames showing them are pipelined too
+ * (outputs_scene_grew). A frame started late that misses its
+ * vblank is counted, LATE_MISSES within LATE_MISS_WINDOW pausing late starts on that output
+ * for LATE_PAUSE, twice as long each time it pauses again soon after, so that turning it on
+ * can never leave frames worse off for long.
  *
  * PROSCENIUM_ONE_FRAME=1: with a render thread, a frame starts only once the one before it
  * is committed, never while it draws: what arrives meanwhile goes into the next frame built
@@ -444,10 +453,91 @@ static int64_t frame_lead(struct output *output) {
     return cost + output->gpu_cost + FRAME_MARGIN;
 }
 
-/* Whether OUTPUT's frames start late with a render thread: set, and a frame fits a refresh. */
+#define LATE_MISSES 3
+#define LATE_MISS_WINDOW 2000000000LL
+#define LATE_PAUSE 10000000000LL
+#define LATE_PAUSE_MOST 80000000000LL
+/* Paused again within this long of the last pause ending, a pause is twice as long. */
+#define LATE_PAUSE_AGAIN 60000000000LL
+/* Refreshes frames start pipelined for, to make room for a long job. */
+#define LONG_JOB_REFRESHES 3
+
+/* Whether OUTPUT's frames start late with a render thread: set, a frame fits a refresh, and
+ * neither a long job nor missed vblanks keep them pipelined for now. */
 static bool starts_late(struct output *output) {
-    return output->server->render_thread && late_start_set() &&
+    if (!output->server->render_thread || !late_start_set()) return false;
+    int64_t now = now_nanoseconds();
+    return now >= output->pipelined_until && now >= output->late_paused_until &&
            frame_lead(output) < refresh_nanoseconds(output);
+}
+
+bool output_starts_late(struct output *output) {
+    return starts_late(output);
+}
+
+/* Whether frames on OUTPUT start as late as meets the next vblank, rather than at once. */
+static bool paced(struct output *output) {
+    return output->vblank && output->refresh > 0 && output->streak >= PACED_AFTER;
+}
+
+/* A frame started late on OUTPUT was committed BY nanoseconds after it could still make its
+ * vblank: counted, and too many too close together pause late starts there. */
+static void late_missed(struct output *output, int64_t by) {
+    int64_t now = output->committed;
+    if (trace_motion())
+        wlr_log(WLR_INFO, "trace: frame %s started late missed its vblank by %.1fms at=%.4f",
+                output_name(output), by / 1e6, now / 1e9);
+    output->late_misses[output->late_miss_next] = now;
+    output->late_miss_next = (output->late_miss_next + 1) % LATE_MISSES;
+    int64_t oldest = output->late_misses[output->late_miss_next];
+    if (!oldest || now - oldest > LATE_MISS_WINDOW) return;
+    bool again = output->late_paused_until && now - output->late_paused_until < LATE_PAUSE_AGAIN;
+    output->late_pause = again ? MIN(output->late_pause * 2, LATE_PAUSE_MOST) : LATE_PAUSE;
+    output->late_paused_until = now + output->late_pause;
+    memset(output->late_misses, 0, sizeof output->late_misses);
+    wlr_log(WLR_INFO,
+            "output %s: %d frames started late missed their vblank within %.0f s; frames start "
+            "pipelined for %.0f s (PROSCENIUM_LATE_START)",
+            output_name(output), LATE_MISSES, LATE_MISS_WINDOW / 1e9, output->late_pause / 1e9);
+}
+
+/* Whether OUTPUT shows something that moves or will: a frame is wanted, built or drawn. */
+static bool output_busy(struct output *output) {
+    return output->wlr_output->enabled && !output->closing &&
+           (output->frame_requested || output->next_frame || output->building ||
+            output->frame_count || display_animating(output));
+}
+
+bool outputs_still(struct server *server) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) if (output_busy(output)) return false;
+    return true;
+}
+
+/* Frames on OUTPUT start pipelined for the next few refreshes. */
+static void pipeline_for_now(struct output *output, int64_t now) {
+    output->pipelined_until =
+        MAX(output->pipelined_until, now + LONG_JOB_REFRESHES * refresh_nanoseconds(output));
+}
+
+bool outputs_room_for_long_job(struct server *server) {
+    if (!server->render_thread || !late_start_set()) return true;
+    bool room = true;
+    int64_t now = now_nanoseconds();
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output_busy(output)) continue;
+        if (starts_late(output) || !output->ahead) room = false;
+        pipeline_for_now(output, now);
+    }
+    return room;
+}
+
+void outputs_scene_grew(struct server *server) {
+    if (!server->render_thread || !late_start_set()) return;
+    int64_t now = now_nanoseconds();
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) pipeline_for_now(output, now);
 }
 
 /* Whether another frame may start building. Without a render thread, one at a time once
@@ -663,9 +753,15 @@ int64_t output_free_until(struct output *output) {
     if (last > 0 && now >= last && now - last < 4 * refresh)
         flip = last + ((now - last) / refresh + 1) * refresh;
     if (output->frame_count) return flip_pending(output) ? flip : now;
-    if (!output->frame_requested && !output->next_frame) return INT64_MAX;
+    if (!output->frame_requested && !output->next_frame && !display_animating(output))
+        return INT64_MAX;
     /* On its beat a frame starts at the beat itself. */
     if (output->timed) return flip;
+    /* Started late: once the flip is done, as late as meets the vblank after it if paced. */
+    if (starts_late(output)) {
+        if (!paced(output)) return flip_pending(output) ? flip : now;
+        return (flip_pending(output) ? flip + refresh : flip) - frame_lead(output);
+    }
     int64_t cost = output->frame_cost + output->gpu_cost + FRAME_MARGIN;
     return (flip_pending(output) ? flip + refresh : flip) - cost;
 }
@@ -906,6 +1002,9 @@ static bool commit_frame(struct output *output) {
         return false;
     }
     output->committed = now_nanoseconds();
+    if (pending->deadline && output->committed > pending->deadline)
+        late_missed(output, output->committed - pending->deadline);
+    bool late = pending->late;
     double shown = present_time(output, output->committed / 1e9);
     frame_late(output, frame, pending->time, shown);
     /* Shown later than meant, the next frame shows a refresh after it did. */
@@ -921,9 +1020,9 @@ static bool commit_frame(struct output *output) {
     int64_t started = pending->started, tried = pending->tried;
     if (trace_motion())
         wlr_log(WLR_INFO, "trace: frame %s sampled=%.4f started=%.4f build=%.1fms draw=%.1fms "
-                "committed=%.4f began=%.4f drawn=%.4f", output_name(output), pending->time,
-                started / 1e9, build_ms, draw_ms, output->committed / 1e9,
-                display_frame_began(frame), pending->drawn / 1e9);
+                "committed=%.4f began=%.4f drawn=%.4f lead=%.1fms", output_name(output),
+                pending->time, started / 1e9, build_ms, draw_ms, output->committed / 1e9,
+                display_frame_began(frame), pending->drawn / 1e9, pending->lead / 1e6);
     drop_frame(output);
     /* Its cost up to its first try: tries after it wait on the display, not on drawing. */
     int64_t cost = server->render_thread ? (int64_t)(MAX(build_ms, draw_ms) * 1e6)
@@ -941,6 +1040,9 @@ static bool commit_frame(struct output *output) {
         wlr_log(WLR_INFO, "output %s: a frame took %.1f ms", output_name(output), cost / 1e6);
     note_frame_cost(output, cost);
     output->failures = 0;
+    /* A frame started late is committed as soon as drawn: only now is the loop free until
+     * the next starts. */
+    if (late) windows_frame_started(server);
     return true;
 }
 
@@ -988,6 +1090,14 @@ static void render_frame(struct output *output) {
     struct server *server = output->server;
     struct wlr_output *wlr_output = output->wlr_output;
     int64_t started = now_nanoseconds();
+    bool late = starts_late(output);
+    /* The vblank a frame started late is for: the one aimed at when paced, else the one
+     * after the flip it started at. */
+    int64_t deadline = output->target_vblank;
+    if (late && !deadline && output->flipped &&
+        started - output->flipped < refresh_nanoseconds(output) / 2)
+        deadline = output->flipped + refresh_nanoseconds(output);
+    if (!late) deadline = 0;
     output->frame_requested = false;
     output->building = true;
     struct wlr_output_state state;
@@ -1027,11 +1137,13 @@ static void render_frame(struct output *output) {
         return;
     }
     output->sampled_at = time;
-    output->frames[output->frame_count++] =
-        (struct output_frame){frame, buffer, started, 0, false, time};
+    output->ahead = output->frame_count > 0 || flip_pending(output);
+    output->frames[output->frame_count++] = (struct output_frame){
+        frame, buffer, started, 0, false, time, .deadline = deadline, .late = late,
+        .lead = late ? frame_lead(output) : 0};
     if (again) output_request_frame(output);
     display_draw(frame, frame_finished, output);
-    windows_frame_started(server);
+    if (!late) windows_frame_started(server);
     content_frame_started(server);
 }
 

@@ -9,6 +9,7 @@
  */
 #include <math.h>
 #include <stdio.h>
+#include <wlr/util/log.h>
 
 #include "link.h"
 #include "stage.h"
@@ -32,6 +33,8 @@ struct camera {
     /* An unplaced camera maps world coordinates to output pixels. */
     bool placed;
     bool reported;
+    /* A move a commit started awaits the frame that first shows it. */
+    bool fresh;
     double report[4];
 };
 
@@ -133,6 +136,10 @@ void camera_sample(struct output *output, double time) {
         channel_sample(&camera->x, time);
         channel_sample(&camera->y, time);
     }
+    if (trace_motion() && camera_moving(output))
+        wlr_log(WLR_INFO, "trace: camera %s at=%.4f x=%.2f y=%.2f zoom=%.4f started=%.4f",
+                output_name(output), time, camera->x.value, camera->y.value,
+                exp(camera->zoom.value), camera->x.motion ? camera->x.start_time : 0);
 }
 
 bool camera_moving(struct output *output) {
@@ -166,6 +173,29 @@ void camera_move(struct output *output, const struct camera_move *move, double t
                          time);
     if (move->has[CAMERA_ROTATION])
         channel_retarget(&camera->rotation, move->values[CAMERA_ROTATION], motion, time);
+}
+
+bool camera_take_fresh(struct output *output) {
+    bool fresh = output->camera->fresh;
+    output->camera->fresh = false;
+    return fresh;
+}
+
+void camera_mark_fresh(struct output *output) {
+    output->camera->fresh = true;
+}
+
+bool camera_move_starts(struct output *output, double from, double to) {
+    struct camera *camera = output->camera;
+    struct channel *channels[] = {&camera->x, &camera->y, &camera->zoom, &camera->rotation};
+    bool moved = false;
+    for (int i = 0; i < 4; i++) {
+        if (channels[i]->motion && channels[i]->start_time == from) {
+            channels[i]->start_time = to;
+            moved = true;
+        }
+    }
+    return moved;
 }
 
 void camera_pan(struct output *output, double dx, double dy) {

@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <wlr/render/dmabuf.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/wlr_texture.h>
@@ -1694,6 +1695,8 @@ static int compare_diffed(const void *a, const void *b) {
 
 static struct diffed *find_diffed(struct vec *table, uint64_t key) {
     struct diffed probe = {.key = key};
+    /* An empty table has no data at all, which bsearch may not be given. */
+    if (!table->length) return NULL;
     return bsearch(&probe, table->data, table->length, sizeof probe, compare_diffed);
 }
 
@@ -1725,7 +1728,8 @@ static void diff_items(struct display *display, struct vec *items, struct vec *p
             entry->damage[0] = item->bounds;
         }
     }
-    qsort(current->data, current->length, sizeof(struct diffed), compare_diffed);
+    if (current->length)
+        qsort(current->data, current->length, sizeof(struct diffed), compare_diffed);
     for (size_t i = 0; i < items->length; i++) {
         struct item *item = vec_at(items, i);
         struct diffed *old = find_diffed(previous, item->key);
@@ -2642,7 +2646,7 @@ static void draw_items_range(struct display_frame *frame, int set, int first, in
                 (struct hole){i, pixel_rect(item->read_area, width, height)};
     }
     /* The largest holes cut first. */
-    qsort(holes.data, holes.length, sizeof(struct hole), compare_holes);
+    if (holes.length) qsort(holes.data, holes.length, sizeof(struct hole), compare_holes);
     for (int i = start; i < end; i++) {
         struct item *item = vec_at(items, i);
         if (item->owner != owner) continue;
@@ -2978,6 +2982,33 @@ static bool check_async(void) {
  * software cursor's surroundings are left out. Checked frames are drawn while the
  * main thread waits, unless PROSCENIUM_CHECK=async.
  */
+/* PROSCENIUM_CHECK_DUMP=DIR, for finding out why: a frame that differs is written to DIR as
+ * it was drawn and as redrawn whole, around where they differ (portable pixmaps). */
+static void check_dump(struct output *output, int checked, const unsigned char *drawn,
+                       const unsigned char *full, int width, int height, int x0, int y0, int x1,
+                       int y1) {
+    const char *dir = getenv("PROSCENIUM_CHECK_DUMP");
+    if (!dir || !*dir) return;
+    x0 = MAX(x0 - 64, 0), y0 = MAX(y0 - 64, 0);
+    x1 = MIN(x1 + 64, width - 1), y1 = MIN(y1 + 64, height - 1);
+    const unsigned char *images[2] = {drawn, full};
+    const char *names[2] = {"drawn", "full"};
+    for (int i = 0; i < 2; i++) {
+        char path[4096];
+        snprintf(path, sizeof path, "%s/%s-%d-%s.ppm", dir, output_name(output), checked,
+                 names[i]);
+        FILE *file = fopen(path, "wb");
+        if (!file) continue;
+        fprintf(file, "P6 %d %d 255\n", x1 - x0 + 1, y1 - y0 + 1);
+        /* In the order read, as the check counts rows. */
+        for (int y = y0; y <= y1; y++) {
+            const unsigned char *row = images[i] + ((size_t)y * width) * 4;
+            for (int x = x0; x <= x1; x++) fwrite(row + (size_t)x * 4, 1, 3, file);
+        }
+        fclose(file);
+    }
+}
+
 static void check_frame(struct display_frame *frame, GLuint framebuffer) {
     /* A shader compiling in the background may finish before the full redraw below,
      * making the frame drawn while it was still building non-comparable. */
@@ -3005,7 +3036,7 @@ static void check_frame(struct display_frame *frame, GLuint framebuffer) {
     gl_restore_binding(&saved);
     double cx = frame->cursor[0], cy = frame->cursor[1];
     long differing = 0;
-    int first_x = -1, first_y = -1;
+    int first_x = -1, first_y = -1, x0 = width, y0 = height, x1 = -1, y1 = -1;
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
             if (fabs(x - cx) < 64 && fabs(y - cy) < 64) continue;
@@ -3013,15 +3044,20 @@ static void check_frame(struct display_frame *frame, GLuint framebuffer) {
                                 *b = full + ((size_t)y * width + x) * 4;
             if (abs(a[0] - b[0]) > 2 || abs(a[1] - b[1]) > 2 || abs(a[2] - b[2]) > 2) {
                 if (!differing++) first_x = x, first_y = y;
+                x0 = MIN(x0, x), y0 = MIN(y0, y), x1 = MAX(x1, x), y1 = MAX(y1, y);
             }
         }
     }
     int checked = atomic_fetch_add(&display->checked, 1) + 1;
     if (differing) {
         atomic_fetch_add(&display->mismatched, 1);
+        pixman_box32_t *damaged = pixman_region32_extents(&frame->damage);
         wlr_log(WLR_ERROR,
-                "check: %s frame %d differs from a full redraw in %ld pixels, first at %d,%d",
-                output_name(output), checked, differing, first_x, first_y);
+                "check: %s frame %d differs from a full redraw in %ld pixels, first at %d,%d "
+                "(within %d,%d to %d,%d; the frame repaired %d,%d to %d,%d)",
+                output_name(output), checked, differing, first_x, first_y, x0, y0, x1, y1,
+                damaged->x1, damaged->y1, damaged->x2, damaged->y2);
+        check_dump(output, checked, pixels, full, width, height, x0, y0, x1, y1);
     }
 out:
     free(pixels);
@@ -3029,12 +3065,34 @@ out:
 }
 
 /* Draw FRAME where the renderer draws: its uploads first, then its passes. */
+/* PROSCENIUM_SLOW_DRAWS=N,MS, for testing: every Nth frame drawn takes MS longer, as a frame
+ * that meets a driver's slow path does. */
+static void slow_draw(void) {
+    static int every = -1, ms;
+    static long count;
+    if (every < 0) {
+        const char *setting = getenv("PROSCENIUM_SLOW_DRAWS");
+        const char *comma = setting ? strchr(setting, ',') : NULL;
+        every = comma ? MAX(atoi(setting), 0) : 0;
+        ms = comma ? MAX(atoi(comma + 1), 0) : 0;
+        if (every && ms)
+            wlr_log(WLR_INFO, "every %d frames one takes %d ms longer (PROSCENIUM_SLOW_DRAWS)",
+                    every, ms);
+    }
+    if (!every || !ms || ++count % every) return;
+    /* Whole, though the stall sampler's signals cut a sleep short. */
+    for (int64_t until = now_nanoseconds() + ms * 1000000LL, left;
+         (left = until - now_nanoseconds()) > 0;)
+        usleep((useconds_t)(left / 1000));
+}
+
 static void draw_frame(void *data) {
     struct display_frame *frame = data;
     struct output *output = frame->output;
     struct server *server = output->server;
     struct renderer *renderer = server->renderer;
     double started = now_seconds();
+    slow_draw();
     content_apply_uploads(renderer, &frame->uploads);
     GLuint framebuffer = frame->framebuffer;
     if (server->render_thread)

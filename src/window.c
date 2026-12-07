@@ -397,13 +397,14 @@ static void hold_frame(struct window *window) {
  * as long as copies of its size took lately (server.copy_cost), ends before any output
  * showing motion needs the loop again (output_free_until): holding it then would only make
  * it later. Otherwise it is held back (wlr_surface_lock_pending), a frame requested where the
- * window shows, and applied just after that frame has been handed to be drawn, where the loop
- * has the most of a refresh before it is needed again: in time for the frame after, a frame
- * later than it would have shown at best. One goes at each frame start, and more while they
- * fit: a window shown before one not shown unless that one waited HELD_FAIR_MS, and none
- * past HELD_MAX_MS. A timer lets one go when no frame has started for HELD_IDLE_MS, as when
- * the frame asked for does not come; and a second commit of the window lets the held one go
- * at once, rather than stack behind it to be applied, a copy each, in one turn.
+ * window shows, and applied just after that frame has been handed to be drawn (or, started
+ * late, committed), where the loop has the most of a refresh before it is needed again: in
+ * time for the frame after, a frame later than it would have shown at best. One goes at
+ * each frame start, and more while they fit: a window shown before one not shown unless that
+ * one waited HELD_FAIR_MS, and none past HELD_MAX_MS. A timer lets one go when no frame has
+ * started for HELD_IDLE_MS, as when the frame asked for does not come; and a second commit of
+ * the window lets the held one go at once, rather than stack behind it to be applied, a copy
+ * each, in one turn.
  */
 
 /* Buffers smaller than this upload in well under a millisecond and are applied at once. */

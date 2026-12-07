@@ -169,6 +169,12 @@ struct output_frame {
     double time;
     /* When it was drawn (now_nanoseconds), for the trace. */
     int64_t drawn;
+    /* Started late (PROSCENIUM_LATE_START): the commit after which it misses the vblank it
+     * was started for (now_nanoseconds), 0 when not known. */
+    int64_t deadline;
+    bool late;
+    /* Started late: how long before its vblank it started, as frame_lead had it. */
+    int64_t lead;
 };
 
 struct output {
@@ -198,6 +204,13 @@ struct output {
      * decaying, as frame_cost. */
     int64_t draw_cost;
     int streak;
+    /* PROSCENIUM_LATE_START: until when frames start pipelined, as without it, to make room
+     * for a long job (outputs_room_for_long_job) or new nodes, or after missing vblanks
+     * (late_paused_until, for late_pause); the last misses, as a ring; whether the newest
+     * frame started while one before it had yet to show. */
+    int64_t pipelined_until, late_paused_until, late_pause, late_misses[3];
+    int late_miss_next;
+    bool ahead;
     struct wl_event_source *pace_timer, *idle_frame;
     /* An output with no vblank of its own keeps a beat: frames start a refresh apart by the
      * clock. BEAT is when the last one was due; ON_BEAT, that the frame starting is on it. */
@@ -445,6 +458,12 @@ double output_refresh_seconds(struct output *output);
 /* When the loop must be free again for OUTPUT's next frame to show on time (now_nanoseconds'
  * clock; INT64_MAX when none is wanted): how long work that cannot be split may take now. */
 int64_t output_free_until(struct output *output);
+bool outputs_room_for_long_job(struct server *server);
+/* Nodes came into the scene: with PROSCENIUM_LATE_START, the frames that first show them start
+ * pipelined, as without it. */
+void outputs_scene_grew(struct server *server);
+bool outputs_still(struct server *server);
+bool output_starts_late(struct output *output);
 /* Around drawing a frame of OUTPUT, where the renderer draws: its GPU timer. */
 void output_draw_begin(struct output *output);
 void output_draw_end(struct output *output);

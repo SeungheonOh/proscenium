@@ -419,7 +419,8 @@ static void trim_laid_out(struct media *media) {
         struct media_laid_out *laid = value;
         if (!laid->refs) *(struct media_laid_out **)vec_push(&spare) = laid;
     }
-    qsort(spare.data, spare.length, sizeof(struct media_laid_out *), compare_used);
+    if (spare.length)
+        qsort(spare.data, spare.length, sizeof(struct media_laid_out *), compare_used);
     for (size_t i = 0; i + LAID_OUT_SPARE / 2 < spare.length; i++)
         detach_laid_out(media, *(struct media_laid_out **)vec_at(&spare, i));
     vec_finish(&spare);

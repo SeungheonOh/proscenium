@@ -350,8 +350,11 @@ static bool apply_op(struct server *server, const struct json_value *op, double 
     if (json_is_string(name, "create")) {
         const struct json_value *props = json_given(op, "props");
         struct json_value empty = {.type = JSON_OBJECT};
-        return scene_create_node(&server->scene, id, json_get(op, "type"), props ? props : &empty,
-                                 time, error);
+        if (!scene_create_node(&server->scene, id, json_get(op, "type"), props ? props : &empty,
+                               time, error))
+            return false;
+        outputs_scene_grew(server);
+        return true;
     }
     if (json_is_string(name, "set"))
         return scene_update(&server->scene, id, json_get(op, "props"), time, error);
@@ -473,7 +476,10 @@ static bool move_cameras(struct server *server, const struct json_value *message
         if (target &&
             (target->type != JSON_STRING || strcmp(output_name(output), target->string.chars)))
             continue;
-        camera_move(output, &move, server_time(server));
+        /* As a commit's motion does: from the moment the newest frame shows, until the
+         * frame that first shows it sets when (server_advance). */
+        camera_move(output, &move, server_commit_time(server));
+        camera_mark_fresh(output);
         any = true;
     }
     motion_unref(move.motion);

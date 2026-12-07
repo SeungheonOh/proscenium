@@ -51,6 +51,14 @@ struct mat3 camera_heading_transform(struct output *output);
 bool camera_moving(struct output *output);
 void camera_sample(struct output *output, double time);
 void camera_apply_node(struct output *output, struct node *node, double time);
+/* Moves started by a commit (camera_move, camera_apply_node at server_commit_time) start
+ * with the nodes it moves: when the first frame that shows them sets, and later if that
+ * frame goes out late (camera_move_starts). FRESH: whether such a move awaits its frame,
+ * which it no longer does once asked. */
+bool camera_take_fresh(struct output *output);
+void camera_mark_fresh(struct output *output);
+/* Move what of OUTPUT's camera starts at FROM to start at TO; true when anything did. */
+bool camera_move_starts(struct output *output, double from, double to);
 void camera_center_unplaced(struct output *output);
 /* Native manipulation of a camera: pan by a logical delta, zoom about a point. */
 void camera_pan(struct output *output, double dx, double dy);

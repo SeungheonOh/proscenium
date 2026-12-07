@@ -225,14 +225,19 @@ void stage_reindex(struct server *server) {
     vec_init(&walk.webs, sizeof(struct node *));
     scene_for_each(&server->scene, index_node, &walk);
     wl_list_for_each(window, &server->windows, link) {
-        qsort(window->nodes.data, window->nodes.length, sizeof(struct node *), compare_nodes);
+        if (window->nodes.length)
+            qsort(window->nodes.data, window->nodes.length, sizeof(struct node *), compare_nodes);
     }
     input_install_shortcuts(server);
     struct output *output;
-    double time = server_time(server);
+    /* A camera node's declarations change in commits, and move with what they move. */
+    double time = server_commit_time(server);
     wl_list_for_each(output, &server->outputs, link) {
         struct node *camera = camera_for(server, output);
-        if (camera) camera_apply_node(output, camera, time);
+        if (camera) {
+            camera_apply_node(output, camera, time);
+            camera_mark_fresh(output);
+        }
     }
     cameras_report(server);
     windows_sync_fallback(server);
@@ -316,11 +321,17 @@ double server_commit_time(struct server *server) {
 void server_delay_starts(struct server *server, double at, double by) {
     scene_delay_starts(&server->scene, at, by);
     scene_delay_starts(&server->fallback, at, by);
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) camera_move_starts(output, at, at + by);
 }
 
 void server_restart_starts(struct server *server, double at) {
     scene_restart_starts(&server->scene, at);
     scene_restart_starts(&server->fallback, at);
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (camera_move_starts(output, at, server->scene.shown_at)) camera_mark_fresh(output);
+    }
 }
 
 /* Sample motion at TIME and keep frames coming while anything moves. Finite motion
@@ -337,9 +348,16 @@ double server_advance(struct server *server, double time, double refresh) {
         /* Whatever moved until now has new values, including the step that ends it. */
         if (moved) invalidate_displays(server);
         server->advanced_at = time;
+        /* Cameras a commit moved start when its nodes do. */
+        double committed = server->scene.shown_at;
+        double begin = scene_begin(&server->scene, time, time - refresh);
         began = fmax(scene_advance(&server->scene, time, time - refresh),
                      scene_advance(&server->fallback, time, time - refresh));
-        wl_list_for_each(output, &server->outputs, link) camera_sample(output, time);
+        wl_list_for_each(output, &server->outputs, link) {
+            if (camera_take_fresh(output) && camera_move_starts(output, committed, begin))
+                began = fmax(began, begin);
+            camera_sample(output, time);
+        }
     }
     if (settling(server)) {
         request_frames(server);

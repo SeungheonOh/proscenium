@@ -28,6 +28,7 @@
 
 #include "display.h"
 #include "link.h"
+#include "renderthread.h"
 #include "stage.h"
 
 /* Device pixels of new text rasterized during a frame; larger text goes to the worker. */
@@ -582,16 +583,20 @@ static void report_serial_to_node(struct node *node, void *data) {
 /*
  * A texture copied up in one go keeps the render thread from the frames behind it for as
  * long as the copy takes: 13 ms for a 2896x1630 picture on a laptop GPU. One larger than
- * SLICE_BYTES goes up instead a slice of rows at a time, one slice just after each frame
- * starts drawing, where the thread has most of a refresh before it is needed again; only
- * when no frame has started for two refreshes do slices go on their own, every
- * SLICE_IDLE_MS.
+ * SLICE_BYTES goes up instead a slice of rows at a time. While something moves, one slice
+ * goes just after each frame starts drawing, where the thread has most of a refresh before
+ * it is needed again; when no frame has started for two refreshes, one every SLICE_IDLE_MS.
+ * While nothing moves on any output, no frame waits to be protected: slices go back to
+ * back, SLICE_STILL_BYTES at a time. The first slice also gives the texture its storage,
+ * 10 to 25 ms of the driver's (render_install_raster_rows): with frames started late it
+ * waits for room (outputs_room_for_long_job).
  * Its slot keeps drawing what it had meanwhile, a smaller picture of the same image, and an
  * image with none to show is not shown, nor its load reported, until its texture is whole:
  * a world that waits for onLoad to show it finds it there.
  */
 #define SLICE_BYTES (2 << 20)
 #define SLICE_IDLE_MS 4
+#define SLICE_STILL_BYTES (8 << 20)
 
 struct slicing {
     struct wl_list link; /* server->slicing */
@@ -638,10 +643,9 @@ static int slice_wait(struct server *server) {
     return (int)ceil(fmin(refresh, 0.1) * 2000) + 2;
 }
 
-/* Send the next slice: just after a frame started drawing (FRAME), or from the timer when
- * none has started for a while. The timer is set again for the next: soon while frames do
- * not start, else to stand in for a frame start that does not come. */
-static void slice_next(struct server *server, bool frame) {
+/* Send the next slice, if any is left and it may go now: 0 if not, 2 for a texture's first,
+ * else 1. */
+static int send_slice(struct server *server, bool frame) {
     /* Gone images' go; the rest in order, but those a frame wanted on screen first. */
     struct slicing *slicing, *next, *chosen = NULL;
     double wanted = now_seconds() - 0.1;
@@ -656,8 +660,10 @@ static void slice_next(struct server *server, bool frame) {
             chosen->wanted = entry && entry->used > wanted;
         }
     }
-    if (!chosen) return;
+    if (!chosen) return 0;
     slicing = chosen;
+    bool storage = slicing->next_row == 0;
+    if (storage && !outputs_room_for_long_job(server)) return 0;
     int height = slicing->pixels.height;
     int rows = MIN(slicing->rows, height - slicing->next_row);
     bool last = slicing->next_row + rows >= height;
@@ -693,9 +699,32 @@ static void slice_next(struct server *server, bool frame) {
         if (reported) scene_for_each(&server->scene, report_serial_to_node, &report);
         scene_changed(server);
     }
+    return storage ? 2 : 1;
+}
+
+/* Send slices: just after a frame started drawing (FRAME), one; from the timer when none has
+ * started for a while, one, unless the renderer is still busy; with nothing moving,
+ * SLICE_STILL_BYTES of them, but a texture's first alone. The timer is set again for the
+ * next: at once while nothing moves, soon while frames do not start, else to stand in for a
+ * frame start that does not come. */
+static void slice_next(struct server *server, bool frame) {
+    bool still = !frame && outputs_still(server);
+    /* From the timer, only to a renderer with nothing to do: frames not starting for a while
+     * may be waiting for it, and with nothing moving, the slices sent last are done first, so
+     * a frame wanted meanwhile waits for one batch at most. */
+    bool busy = server->render_thread && render_thread_jobs(server->render_thread) > 0;
+    int64_t sent = 0;
+    if (!frame && busy) goto later;
+    do {
+        int slice = send_slice(server, frame);
+        sent += SLICE_BYTES;
+        if (slice != 1) break;
+    } while (still && sent < SLICE_STILL_BYTES && outputs_still(server));
+later:
     if (!wl_list_empty(&server->slicing))
-        wl_event_source_timer_update(server->slice_timer,
-                                     frame ? slice_wait(server) : SLICE_IDLE_MS);
+        wl_event_source_timer_update(server->slice_timer, frame  ? slice_wait(server)
+                                                          : still ? 1
+                                                                  : SLICE_IDLE_MS);
 }
 
 static int slice_due(void *data) {
@@ -733,8 +762,9 @@ static void upload_sliced(struct server *server, struct media_image *image, bool
     wl_list_insert(server->slicing.prev, &slicing->link);
     if (!server->slice_timer)
         server->slice_timer = wl_event_loop_add_timer(server->loop, slice_due, server);
-    /* Frames starting send it; the timer, should none start. */
-    wl_event_source_timer_update(server->slice_timer, slice_wait(server));
+    /* Frames starting send it; the timer, should none start, or at once if nothing moves. */
+    wl_event_source_timer_update(server->slice_timer,
+                                 outputs_still(server) ? 1 : slice_wait(server));
 }
 
 static void image_done(void *data, struct media_image *image, bool first) {
@@ -744,8 +774,8 @@ static void image_done(void *data, struct media_image *image, bool first) {
     bool sliced = false;
     if (image->state == MEDIA_IMAGE_DECODED && image->pixels.data) {
         if (trace_motion())
-            wlr_log(WLR_INFO, "trace: image %s decoded at %dx%d, uploaded", image->path,
-                    image->pixels.width, image->pixels.height);
+            wlr_log(WLR_INFO, "trace: image %s decoded at %dx%d, uploaded at=%.4f", image->path,
+                    image->pixels.width, image->pixels.height, now_seconds());
         sliced = (int64_t)image->pixels.width * image->pixels.height * 4 > SLICE_BYTES &&
                  image->pixels.stride == image->pixels.width * 4;
         if (sliced) {
@@ -871,6 +901,7 @@ static int slow_slices(void) {
     if (ms < 0) {
         const char *setting = getenv("PROSCENIUM_SLOW_SLICES");
         ms = setting ? MAX(atoi(setting), 0) : 0;
+        if (ms) wlr_log(WLR_INFO, "each slice takes %d ms longer (PROSCENIUM_SLOW_SLICES)", ms);
     }
     return ms;
 }
@@ -883,7 +914,10 @@ void content_apply_uploads(struct renderer *renderer, const struct vec *uploads)
                                   upload->pixels.width, upload->pixels.height, upload->format);
             break;
         case CONTENT_RASTER_ROWS:
-            if (slow_slices()) usleep((useconds_t)slow_slices() * 1000);
+            /* Whole, though the stall sampler's signals cut a sleep short. */
+            for (int64_t until = now_nanoseconds() + slow_slices() * 1000000LL, left;
+                 (left = until - now_nanoseconds()) > 0;)
+                usleep((useconds_t)(left / 1000));
             render_install_raster_rows(renderer, upload->slot, upload->pixels.data,
                                        upload->pixels.width, upload->pixels.height, upload->y,
                                        upload->rows, upload->format);

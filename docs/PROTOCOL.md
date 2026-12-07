@@ -336,7 +336,7 @@ it, with uniforms that animate like any property. Each has a stage:
 | `stage` | `"paint"`, `"filter"` or `"effect"`. |
 | `source` | GLSL ES 1.0 defining the stage's function. At most 64 KiB. Colors are premultiplied. |
 | `uniforms` | Name to 1, 2 or 4 values, in declaration order. At most 16 names, GLSL identifiers outside the `gl_`, `u_`, `v_`, `a_` and `stage_` prefixes, and none of `size`, `radius`, `pixel`, `time`, `pointer`, `paint`, `filter`, `effect`, `content`, `backdrop`, `main`, `output_size`, `to_output` and `from_output`. |
-| `reads` | What it reads beyond its uniforms: `time`, `pointer`, `output` (all stages); `backdrop` (paints and effects): `true`, or for a paint `{blur: <float uniform>}`; `local` (effects): it reads `content` only at its own position. |
+| `reads` | What it reads beyond its uniforms: `time`, `pointer`, `output` (all stages); `backdrop` (paints and effects): `true`, or for a paint `{blur: <float uniform>}`; `local` (effects): it reads `content` only at its own position, so it may be repaired in pieces; one that samples anywhere else (blocks, displacement, blur) must not say so, or near where a repair ends it reads what that repair did not draw. |
 | `extent` | A [bound](#bounds): how far a paint or effect draws beyond the box. None: within it. |
 | `opaque` | A paint's [region](#bounds) it covers opaquely while its condition holds and the node is fully opaque; what it hides is never drawn. A filter's `{when?}`: opaque content stays opaque through it. |
 | `hole` | A paint's [region](#bounds) where it draws nothing while its condition holds: it is drawn, and repaints, as a ring around it. |
@@ -522,7 +522,10 @@ they make, on a display that reports vblanks). A first frame that goes out late
 (new text, a shader built, a texture uploaded) or not at all moves the start as
 much later, so the motion is never shown already partly done and takes its full
 duration on screen. All outputs share one clock: the first frame on any output
-starts the motion. `PROSCENIUM_TRACE_ANIM=1` logs, per frame, what it sampled,
+starts the motion. A camera moved by a `camera` message or a `camera` node's
+props starts the same way, at the same moment as the nodes the same commit
+moves, so a node moved by the camera's travel with the same transition stays put
+on screen on every frame. `PROSCENIUM_TRACE_ANIM=1` logs, per frame, what it sampled,
 how long it took and when it was presented.
 
 Omitted fields take the defaults shown above. The SDK's

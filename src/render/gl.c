@@ -134,8 +134,10 @@ static int native_fence(void) {
     static int usable = -1;
     EGLDisplay display = eglGetCurrentDisplay();
     if (usable < 0) {
+        const char *vendor = (const char *)glGetString(GL_VENDOR);
         const char *extensions = display ? eglQueryString(display, EGL_EXTENSIONS) : NULL;
-        usable = extensions && strstr(extensions, "EGL_ANDROID_native_fence_sync") &&
+        usable = !(vendor && strstr(vendor, "freedreno")) && extensions &&
+                 strstr(extensions, "EGL_ANDROID_native_fence_sync") &&
                  strstr(extensions, "EGL_KHR_fence_sync");
         if (usable) {
             create = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");

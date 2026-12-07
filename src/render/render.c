@@ -579,6 +579,8 @@ struct renderer {
     GLuint current;
     /* The driver builds programs on threads of its own (KHR_parallel_shader_compile). */
     bool parallel_compile;
+    /* Work around freedreno GPU lockups: avoid mid-pass flushes, parallel compiler threads, and sync stalls. */
+    bool is_freedreno;
     /* The driver's vertex attributes and varying vectors, which batched paints must fit. */
     GLint max_attributes, max_varyings;
     float vertices[MAX_VERTICES * 7];
@@ -1192,15 +1194,20 @@ struct renderer *render_create(void) {
         renderer->vertex_attrib_divisor =
             (vertex_attrib_divisor_fn)eglGetProcAddress("glVertexAttribDivisorANGLE");
     renderer->viewport_width = renderer->viewport_height = 1;
+    const char *vendor = (const char *)glGetString(GL_VENDOR);
+    renderer->is_freedreno = vendor && strstr(vendor, "freedreno") != NULL;
     const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
     PFNGLMAXSHADERCOMPILERTHREADSKHRPROC compiler_threads =
         extensions && strstr(extensions, "GL_KHR_parallel_shader_compile")
             ? (PFNGLMAXSHADERCOMPILERTHREADSKHRPROC)eglGetProcAddress(
                   "glMaxShaderCompilerThreadsKHR")
             : NULL;
-    /* PROSCENIUM_PARALLEL_COMPILE=0 does without, as drivers lacking it do, for testing. */
+    /* PROSCENIUM_PARALLEL_COMPILE=0 disables it; =1 forces it even on freedreno. */
     const char *parallel = getenv("PROSCENIUM_PARALLEL_COMPILE");
-    if (compiler_threads && !(parallel && !strcmp(parallel, "0"))) {
+    bool want_parallel = compiler_threads != NULL &&
+                         !(parallel && !strcmp(parallel, "0")) &&
+                         (!renderer->is_freedreno || (parallel && !strcmp(parallel, "1")));
+    if (want_parallel) {
         compiler_threads(0xffffffff);
         renderer->parallel_compile = true;
     }
@@ -1752,7 +1759,9 @@ void render_submit(struct renderer *renderer) {
     /*
      * The driver otherwise holds a frame's commands until it ends, leaving the
      * GPU idle while the CPU records them and the CPU idle while the GPU draws.
+     * On freedreno, mid-frame flushes force tiled GMEM resolves mid-pass.
      */
+    if (renderer->is_freedreno) return;
     double now = now_seconds();
     if (now - renderer->submitted_at > SUBMIT_INTERVAL) {
         flush_batch(renderer);
@@ -1771,7 +1780,19 @@ void render_finish_frame(struct renderer *renderer) {
     renderer->current = 0;
     renderer->attrs_unbatched = false;
     GLenum code = glGetError();
-    if (code != GL_NO_ERROR) wlr_log(WLR_ERROR, "Frame drawing failed with GLES error 0x%x", code);
+    if (code != GL_NO_ERROR) {
+        if (code == 0x0507) { /* GL_CONTEXT_LOST */
+            static double last_lost;
+            double now = now_seconds();
+            if (now - last_lost >= 1.0) {
+                last_lost = now;
+                wlr_log(WLR_ERROR, "Frame drawing failed with GLES error 0x%x (GL_CONTEXT_LOST)",
+                        code);
+            }
+        } else {
+            wlr_log(WLR_ERROR, "Frame drawing failed with GLES error 0x%x", code);
+        }
+    }
 }
 
 bool render_spare_time(const struct renderer *renderer) {
@@ -2154,7 +2175,7 @@ void render_install_raster_rows(struct renderer *renderer, uint64_t slot, const 
     /* The driver gives a new texture its storage at its first upload, and for a large one
      * that takes 10 to 25 ms; left to the next flush, the frame drawn next would pay it.
      * Waited for here, it is paid where the slice was sent: just after a frame started. */
-    if (y == 0) glFinish();
+    if (y == 0 && !renderer->is_freedreno) glFinish();
     if (y + rows < height) return;
     gl_delete_texture(raster->texture);
     raster->texture = raster->filling;

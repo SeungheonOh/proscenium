@@ -59,16 +59,16 @@ export interface VoiceDeskBridge {
   onCloseAssistant: () => void;
 }
 
-let activeDesk: VoiceDeskBridge | null = null;
+const deskGlobal = globalThis as { omarchyVoiceDesk?: VoiceDeskBridge | null };
 
-/** Called by Voice.tsx to keep the live desktop control context fresh. */
+/** Called by Voice.tsx to keep the live desktop control context fresh across hot reloads. */
 export function registerVoiceDesk(bridge: VoiceDeskBridge | null): void {
-  activeDesk = bridge;
+  deskGlobal.omarchyVoiceDesk = bridge;
 }
 
 function desk(): VoiceDeskBridge {
-  if (!activeDesk) throw new Error("Omarchy desktop bridge is not mounted.");
-  return activeDesk;
+  if (!deskGlobal.omarchyVoiceDesk) throw new Error("Omarchy desktop bridge is not mounted.");
+  return deskGlobal.omarchyVoiceDesk;
 }
 
 function driveBinary(): string {

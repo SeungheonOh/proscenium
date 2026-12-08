@@ -619,24 +619,35 @@ function connectGeminiLive(): void {
           if (aecReady) {
             const speakingOut = speaker.isActive() || speaker.isEchoGated();
             if (speakingOut) {
-              if (spectral.level >= 0.14) {
+              const spkLevel = speaker.currentLevel();
+              const ageMs = speaker.playbackAgeMs();
+              // During the first 400 ms of playback PipeWire WebRTC AEC is still converging;
+              // require a higher threshold so startup speaker echo never un-gates the mic.
+              const bargeThreshold =
+                ageMs > 0 && ageMs < 400
+                  ? Math.max(0.48, spkLevel * 0.75)
+                  : Math.max(0.36, spkLevel * 0.7);
+              if (spectral.level >= bargeThreshold) {
                 aecSpeechFrames++;
-                if (aecSpeechFrames >= 2) {
-                  bargeHoldUntil = now + 1500;
-                }
-                if (aecSpeechFrames >= 3 && spectral.level >= 0.22 && speaker.isActive()) {
-                  console.log("[voice] local barge-in interrupt");
-                  if (!runtime.turnDone) runtime.suppressedTurn = true;
-                  speaker.interrupt();
-                  runtime.awaitingNewAssistantTurn = true;
-                  if (cur.phase === "speaking") {
-                    voiceStore.update({ phase: "listening", level: 0, bands: [0, 0, 0, 0] });
+                if (aecSpeechFrames >= 3) {
+                  bargeHoldUntil = now + 1200;
+                  if (speaker.isActive()) {
+                    console.log("[voice] local barge-in interrupt", {
+                      mic: Number(spectral.level.toFixed(2)),
+                      spk: Number(spkLevel.toFixed(2)),
+                    });
+                    if (!runtime.turnDone) runtime.suppressedTurn = true;
+                    speaker.interrupt();
+                    runtime.awaitingNewAssistantTurn = true;
+                    if (cur.phase === "speaking") {
+                      voiceStore.update({ phase: "listening", level: 0, bands: [0, 0, 0, 0] });
+                    }
                   }
                 }
               } else {
                 aecSpeechFrames = 0;
               }
-              const chunk = now < bargeHoldUntil || aecSpeechFrames >= 2 ? pcmBase64 : zeroMicPcmBase64;
+              const chunk = now < bargeHoldUntil ? pcmBase64 : zeroMicPcmBase64;
               if (now < bargeHoldUntil && !speaker.isActive() && cur.phase !== "acting") {
                 publishSpectral(spectral);
               }
@@ -692,7 +703,6 @@ function connectGeminiLive(): void {
         },
       });
       if (voiceStore.get().muted) runtime.mic.setMuted(true);
-      if (voiceStore.get().visionLive) startVisionLoop();
       return;
     }
 

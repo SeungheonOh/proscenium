@@ -387,7 +387,7 @@ const prebufferBytes = 5760; // 120ms jitter buffer before playback starts
 const prebufferMaxWaitMs = 140;
 const idleSilenceStopMs = 600;
 const turnTailSilenceStopMs = 240;
-const echoTailMs = 450;
+const echoTailMs = 700;
 const zeroPcmFrame = Buffer.alloc(frameBytes);
 
 /**
@@ -403,6 +403,8 @@ export class SpeakerStream {
   private playing = false;
   private turnComplete = true;
   private firstQueuedAt = 0;
+  private playingStartedAt = 0;
+  private lastLevel = 0;
   private lastEnqueueAt = 0;
   private lastRealAudioAt = 0;
   private nextFrameAt = 0;
@@ -526,6 +528,7 @@ export class SpeakerStream {
         return;
       }
       this.playing = true;
+      this.playingStartedAt = now;
       this.nextFrameAt = now;
       this.lastRealAudioAt = now;
     }
@@ -542,19 +545,25 @@ export class SpeakerStream {
         this.lastRealAudioAt = now;
         this.echoTailUntil = now + echoTailMs;
         const spectral = analyzePcm16(frame, 24000);
-        this.callbacks.onLevel?.(this.smoother.step(spectral), true);
+        const smoothed = this.smoother.step(spectral);
+        this.lastLevel = smoothed.level;
+        this.callbacks.onLevel?.(smoothed, true);
         continue;
       }
 
       const idleLimit = this.turnComplete ? turnTailSilenceStopMs : idleSilenceStopMs;
       if (now - this.lastRealAudioAt < idleLimit) {
         this.writePcmToChild(zeroPcmFrame);
-        this.callbacks.onLevel?.(this.smoother.step(zeroFrame), true);
+        const smoothed = this.smoother.step(zeroFrame);
+        this.lastLevel = smoothed.level;
+        this.callbacks.onLevel?.(smoothed, true);
         continue;
       }
 
       this.stopPump();
       this.playing = false;
+      this.playingStartedAt = 0;
+      this.lastLevel = 0;
       this.firstQueuedAt = 0;
       const c = this.child;
       this.child = null;
@@ -601,18 +610,29 @@ export class SpeakerStream {
 
   /** Immediately stops queued speaker audio & clears buffered PCM on user barge-in. */
   interrupt(): void {
+    const wasActive = this.playing || this.queuedBytes > 0;
     this.pcmQueue.length = 0;
     this.headOffset = 0;
     this.queuedBytes = 0;
     this.playing = false;
+    this.playingStartedAt = 0;
+    this.lastLevel = 0;
     this.turnComplete = true;
     this.firstQueuedAt = 0;
-    this.echoTailUntil = 0;
+    this.echoTailUntil = wasActive && !this.closed ? Math.max(this.echoTailUntil, Date.now() + 250) : 0;
     this.stopPump();
     const c = this.child;
     this.child = null;
     terminate(c);
     this.callbacks.onLevel?.(this.smoother.reset(), false);
+  }
+
+  currentLevel(): number {
+    return this.playing ? this.lastLevel : 0;
+  }
+
+  playbackAgeMs(): number {
+    return this.playing && this.playingStartedAt > 0 ? Math.max(0, Date.now() - this.playingStartedAt) : 0;
   }
 
   isActive(): boolean {

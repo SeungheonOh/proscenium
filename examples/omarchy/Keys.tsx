@@ -133,6 +133,7 @@ export function Keys() {
   const inRoom = activeRoom !== null && !canvas.on;
   const locked = useLocked();
   const polkitActive = usePolkitActive();
+  const sharePrompt = useShares().some((share) => share.source === null);
   const voiceOpen = useVoiceOpen();
   const setLayout = useSetLayout();
 
@@ -644,7 +645,7 @@ export function Keys() {
     };
   }, []);
 
-  if (locked || polkitActive) return <OsdKeys />;
+  if (locked || polkitActive || sharePrompt) return <OsdKeys />;
   return <KeyTable keys={stableKeys} press={press} inRoom={inRoom} marking={marking} />;
 }
 
@@ -691,8 +692,6 @@ function EscapeKey({ press, marking }: { press: Press; marking: boolean }) {
   const over = useSurfaceIs((surface) => (surface === null ? null : surface.kind === "paper" ? "paper" : "other"));
   const voiceOpen = useVoiceOpen();
   const voiceKeyCard = useVoiceKeyCardOpen();
-  const sharePrompt = useShares().some((share) => share.source === null);
-  if (sharePrompt) return null;
   if (marking) return <Shortcut keys="Escape" onPress={cancelGrouping} />;
   if (over) return <Shortcut keys="Escape" onPress={press(over === "paper" ? "escape:paper" : "escape:overlay")} />;
   if (voiceOpen && !voiceKeyCard) return <Shortcut keys="Escape" onPress={press("escape:voice")} />;

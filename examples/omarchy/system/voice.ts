@@ -84,9 +84,10 @@ You can handle simple quick actions directly AND delegate any complex multi-step
 
 Guidelines:
 - Keep spoken answers concise, natural, and clear — you are speaking out loud.
+- Call action tools (control_system, switch_workspace, launch_app, open_url, manage_window, take_screenshot, mouse_click, push_ui, etc.) SILENTLY FIRST without announcing them beforehand — NEVER say "Sure, switching the theme…" before calling a tool and then repeat it after the tool returns. Wait for the tool result, then confirm concisely ONCE.
 - Handle quick 1-step requests directly with fast tools (volume/brightness/theme/night light via control_system, switching workspace, launching a single app, managing a window, clipboard, quick shell query).
-- When explaining math equations, derivations, formulas, tables, diagrams, or code snippets, call push_ui (kind: "math" with LaTeX, kind: "markdown" with $...$ / $$...$$ / tables / mermaid fences, or kind: "code") so the user sees crisp rendered visuals right inside the transcript card while listening.
-- Call push_ui ONCE per visual and explain it ONCE out loud — never repeat the same explanation twice.
+- When explaining math equations, derivations, formulas, tables, diagrams, or code snippets, call push_ui (kind: "math" with LaTeX, kind: "markdown" with $...$ / $$...$$ / tables / mermaid fences, or kind: "code") FIRST before speaking, then explain the visual ONCE after the tool returns.
+- Call push_ui ONCE per visual and NEVER repeat or rephrase a sentence you already spoke in the same or previous turn.
 - If the user interrupts or says 'stop', 'quiet', 'pause', 'shut up', or 'cancel', stop immediately and stay silent or say only 'Okay' — NEVER continue or repeat your previous explanation.
 - Whenever the user asks to start or run a background task/agent, or asks for multi-step coding, file editing, browser/web, research, or complex GUI work, you MUST call run_agent_task — NEVER say you started a background task unless you actually called run_agent_task and received ok: true. It runs asynchronously in the background—once started, tell the user you've kicked it off so you can stay in conversation, and report the summary when notified.
 - When live screen sharing is enabled, live desktop frames stream automatically via video input with a 0..1000 coordinate grid, and you can still call take_screenshot anytime for a fresh gridded frame.
@@ -202,6 +203,9 @@ interface VoiceRuntime {
   aec?: VoiceEchoCanceller | null;
   suppressedTurn?: boolean;
   cancelledToolIds?: Set<string>;
+  turnOutputText?: string;
+  lastUserLogged?: string;
+  recentTool?: { key: string; at: number; result: Record<string, unknown> } | null;
   worker?: VoiceWorkerManager | null;
   workerDismissTimer?: ReturnType<typeof setTimeout> | null;
   ultra?: { stop: () => void } | null;
@@ -226,6 +230,9 @@ const runtime = ((globalThis as { omarchyVoiceRuntime?: VoiceRuntime }).omarchyV
   aec: null,
   suppressedTurn: false,
   cancelledToolIds: new Set(),
+  turnOutputText: "",
+  lastUserLogged: "",
+  recentTool: null,
   visionTimer: null,
   visionInFlight: false,
   demoTimer: null,
@@ -353,6 +360,9 @@ function stopStreams(): void {
   runtime.aec = null;
   runtime.suppressedTurn = false;
   runtime.cancelledToolIds?.clear();
+  runtime.turnOutputText = "";
+  runtime.lastUserLogged = "";
+  runtime.recentTool = null;
   runtime.worker?.stopAll();
   runtime.worker = null;
   voiceStore.update({ worker: null });
@@ -377,10 +387,17 @@ function sendJson(payload: unknown): void {
   }
 }
 
-async function decodeWsData(data: unknown): Promise<string | null> {
+function decodeWsDataSync(data: unknown): string | null {
   if (typeof data === "string") return data;
   if (Buffer.isBuffer(data)) return data.toString("utf8");
   if (data instanceof ArrayBuffer) return Buffer.from(data).toString("utf8");
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("utf8");
+  return null;
+}
+
+async function decodeWsData(data: unknown): Promise<string | null> {
+  const sync = decodeWsDataSync(data);
+  if (sync !== null) return sync;
   if (typeof Blob !== "undefined" && data instanceof Blob) {
     return Buffer.from(await data.arrayBuffer()).toString("utf8");
   }
@@ -472,6 +489,9 @@ function connectGeminiLive(): void {
   runtime.turnDone = true;
   runtime.suppressedTurn = false;
   runtime.cancelledToolIds = new Set();
+  runtime.turnOutputText = "";
+  runtime.lastUserLogged = "";
+  runtime.recentTool = null;
   runtime.awaitingNewUserTurn = true;
   runtime.awaitingNewAssistantTurn = true;
 
@@ -492,6 +512,7 @@ function connectGeminiLive(): void {
 
   const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
   const ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
   runtime.ws = ws;
 
   const speaker = new SpeakerStream({
@@ -586,8 +607,9 @@ function connectGeminiLive(): void {
 
   ws.addEventListener("message", async (event) => {
     if (gen !== runtime.sessionGen) return;
-    const raw = await decodeWsData(event.data);
-    if (!raw) return;
+    const syncRaw = decodeWsDataSync(event.data);
+    const raw = syncRaw !== null ? syncRaw : await decodeWsData(event.data);
+    if (gen !== runtime.sessionGen || !raw) return;
 
     let msg: Record<string, any>;
     try {
@@ -726,6 +748,7 @@ function connectGeminiLive(): void {
       if (sc.interrupted) {
         console.log("[voice] server interrupted");
         runtime.suppressedTurn = false;
+        runtime.turnOutputText = "";
         speaker.interrupt();
         runtime.turnDone = true;
         runtime.awaitingNewAssistantTurn = true;
@@ -763,6 +786,7 @@ function connectGeminiLive(): void {
         const chunk = sc.outputTranscription.text;
         const prev = runtime.awaitingNewAssistantTurn ? "" : voiceStore.get().assistantTranscript;
         runtime.awaitingNewAssistantTurn = false;
+        runtime.turnOutputText = (runtime.turnOutputText ?? "") + chunk;
         voiceStore.update({ assistantTranscript: (prev + chunk).slice(-320) });
       }
 
@@ -772,6 +796,13 @@ function connectGeminiLive(): void {
           const inline = part?.inlineData;
           if (inline?.data && typeof inline.mimeType === "string" && inline.mimeType.startsWith("audio/pcm")) {
             if (runtime.suppressedTurn) continue;
+            if (!runtime.awaitingNewUserTurn) {
+              const userText = voiceStore.get().userTranscript.trim();
+              if (userText && userText !== runtime.lastUserLogged) {
+                console.log("[voice] user:", userText.slice(0, 140));
+                runtime.lastUserLogged = userText;
+              }
+            }
             runtime.turnDone = false;
             runtime.awaitingNewUserTurn = true;
             if (voiceStore.get().phase !== "acting") {
@@ -783,6 +814,11 @@ function connectGeminiLive(): void {
       }
 
       if (sc.turnComplete) {
+        const spoken = (runtime.turnOutputText ?? "").trim();
+        if (spoken) {
+          console.log("[voice] assistant:", spoken.slice(0, 140));
+        }
+        runtime.turnOutputText = "";
         runtime.suppressedTurn = false;
         runtime.turnDone = true;
         speaker.markTurnComplete();
@@ -797,6 +833,9 @@ function connectGeminiLive(): void {
     const calls = msg.toolCall?.functionCalls;
     if (Array.isArray(calls) && calls.length > 0) {
       console.log("[voice] toolCall:", calls.map((c: any) => c.name).join(", "));
+      const idempotentTools = new Set(["push_ui", "control_system", "switch_workspace", "open_url", "close_voice_assistant"]);
+      const spokeBeforeTool = (runtime.turnOutputText ?? "").trim().length >= 16;
+      runtime.turnOutputText = "";
       voiceStore.update({ phase: "acting", activeTool: calls.map((c: any) => c.name).join(", ") });
       const responses: Array<{ id: string; name: string; response: { output: unknown } }> = [];
       for (const call of calls) {
@@ -807,6 +846,22 @@ function connectGeminiLive(): void {
           continue;
         }
         const args = (call.args && typeof call.args === "object" ? call.args : {}) as Record<string, unknown>;
+        const dedupKey = idempotentTools.has(name) ? `${name}:${JSON.stringify(args)}` : "";
+        if (dedupKey && runtime.recentTool && runtime.recentTool.key === dedupKey && Date.now() - runtime.recentTool.at < 2500) {
+          console.log("[voice] toolDedup:", name);
+          responses.push({
+            id,
+            name,
+            response: {
+              output: {
+                ...runtime.recentTool.result,
+                deduplicated: true,
+                note: "Already executed moments ago — do NOT repeat your previous spoken response.",
+              },
+            },
+          });
+          continue;
+        }
         voiceStore.update({ activeTool: name.replaceAll("_", " ") });
         try {
           const result = await executeVoiceTool(name, args, {
@@ -827,7 +882,16 @@ function connectGeminiLive(): void {
             runtime.cancelledToolIds.delete(id);
             continue;
           }
-          responses.push({ id, name, response: { output: result } });
+          if (dedupKey) {
+            runtime.recentTool = { key: dedupKey, at: Date.now(), result };
+          }
+          const output = spokeBeforeTool
+            ? {
+                ...result,
+                note: "You already spoke to the user before this tool call — do NOT repeat or rephrase what you already said.",
+              }
+            : result;
+          responses.push({ id, name, response: { output } });
         } catch (err) {
           console.error("[voice] toolResult error:", name, err instanceof Error ? err.message : String(err));
           if (runtime.cancelledToolIds?.has(id)) {

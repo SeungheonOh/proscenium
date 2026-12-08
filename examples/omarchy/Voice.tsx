@@ -122,17 +122,21 @@ function readClipboardText(): Promise<string> {
 /** Keeps Proscenium/Omarchy live control context synchronized without blocking render. */
 function VoiceDeskSync() {
   const session = useSession();
+  const outputs = useOutputs();
   const meta = useMeta();
   const workspaces = useWorkspaces();
   const canvas = useCanvas();
   const volume = voiceDeskOutputSync();
-  const bridgeRef = useRef({ session, meta, workspaces, canvas, volume });
-  bridgeRef.current = { session, meta, workspaces, canvas, volume };
+  const bridgeRef = useRef({ session, outputs, meta, workspaces, canvas, volume });
+  bridgeRef.current = { session, outputs, meta, workspaces, canvas, volume };
 
   useEffect(() => {
     registerVoiceDesk({
       get session() {
         return bridgeRef.current.session;
+      },
+      get outputs() {
+        return bridgeRef.current.outputs;
       },
       get meta() {
         return bridgeRef.current.meta;

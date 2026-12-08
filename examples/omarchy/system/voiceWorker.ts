@@ -328,11 +328,11 @@ Use your built-in tools (shell commands, file editing, web search) AND control t
 - \`node ${voiceDesktopPath} open-url <url> [browser]\` -> opens a URL directly in Google Chrome / browser (or focuses existing browser window)
 - \`node ${voiceDesktopPath} window <list|focus|close> [id_or_query]\` -> lists all live mapped windows with workspace/bounds, or focuses/closes a window
 - \`node ${voiceDesktopPath} launch <chrome|terminal|files|command>\` -> launches apps smoothly (resolves chrome -> google-chrome-stable, terminal, etc.)
-- \`node ${voiceDesktopPath} screenshot\` -> saves a live screen PNG and prints screen dimensions & windows JSON (inspect it via screenshot file viewer/read_file)
-- \`node ${voiceDesktopPath} click <x> <y> [left|right|middle] [double]\`
-- \`node ${voiceDesktopPath} move <x> <y>\`
-- \`node ${voiceDesktopPath} drag <fx> <fy> <tx> <ty>\`
-- \`node ${voiceDesktopPath} scroll <x> <y> <steps>\`
+- \`node ${voiceDesktopPath} screenshot\` -> saves a live screen PNG with a 0..1000 coordinate grid overlay and prints normalized window bounds JSON (inspect it via view_file/read_file)
+- \`node ${voiceDesktopPath} click <x> <y> [left|right|middle] [double]\` -> normalized 0..1000 coordinates (0..1000 across screen width & height, matching the screenshot grid)
+- \`node ${voiceDesktopPath} move <x> <y>\` -> normalized 0..1000 coordinates
+- \`node ${voiceDesktopPath} drag <fx> <fy> <tx> <ty>\` -> normalized 0..1000 coordinates
+- \`node ${voiceDesktopPath} scroll <x> <y> <steps>\` -> normalized 0..1000 coordinates
 - \`node ${voiceDesktopPath} type [--enter] <text>\`
 - \`node ${voiceDesktopPath} keys <chord>\` (e.g. ctrl+l, Return, super+Return)
 - \`node ${voiceDesktopPath} workspace <1..10|canvas>\`

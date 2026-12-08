@@ -10,7 +10,7 @@ import { writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { close, copyData, encodePng, focus, launch, screenshot } from "proscenium";
+import { close, copyData, encodePng, focus, launch, screenshot, type OutputInfo } from "proscenium";
 import type { MetaContextValue } from "../../meta/MetaProvider.js";
 import type { Canvas } from "../Canvas.js";
 import { config } from "../config.js";
@@ -20,6 +20,7 @@ import { lockSession } from "../Lock.js";
 import { flashLevel } from "../Osd.js";
 import type { SessionValue } from "../session.js";
 import { setDisplayBrightness, setOutputMuted, setOutputVolume, useOutputVolume } from "./levels.js";
+import { overlayCoordGrid } from "./voiceGrid.js";
 import { openTerminal } from "../terminal.js";
 import { themes } from "../themes.js";
 
@@ -47,6 +48,7 @@ export interface VoiceUiPushInput {
 
 export interface VoiceDeskBridge {
   session: SessionValue;
+  outputs: readonly OutputInfo[];
   meta: MetaContextValue;
   workspaces: Workspaces;
   canvas: Canvas;
@@ -145,9 +147,33 @@ function normalizeChord(keys: string): string {
   return mods.length > 0 ? `chord ${[...mods, sym].join("+")}` : `key ${sym}`;
 }
 
-function clampCoord(value: unknown, max: number, fallback: number): number {
+function clampNorm(value: unknown, fallback = 500): number {
   const n = typeof value === "number" && Number.isFinite(value) ? value : fallback;
-  return Math.max(0, Math.min(Math.round(max), Math.round(n)));
+  return Math.max(0, Math.min(1000, Math.round(n)));
+}
+
+function resolvePoint(rawX: unknown, rawY: unknown, output: OutputInfo, outputs: readonly OutputInfo[]) {
+  const nx = clampNorm(rawX, 500);
+  const ny = clampNorm(rawY, 500);
+  const localX = Math.round((nx / 1000) * output.width);
+  const localY = Math.round((ny / 1000) * output.height);
+  let layoutWidth = output.x + output.width;
+  let layoutHeight = output.height;
+  for (const out of outputs) {
+    if (out.x + out.width > layoutWidth) layoutWidth = out.x + out.width;
+    if (out.height > layoutHeight) layoutHeight = out.height;
+  }
+  const layoutX = Math.max(0, Math.min(layoutWidth, output.x + (nx / 1000) * output.width));
+  const layoutY = Math.max(0, Math.min(layoutHeight, (ny / 1000) * output.height));
+  return {
+    nx,
+    ny,
+    localX,
+    localY,
+    layoutX: layoutX.toFixed(1),
+    layoutY: layoutY.toFixed(1),
+    extent: `extent ${Math.round(layoutWidth)} ${Math.round(layoutHeight)}`,
+  };
 }
 
 function pipeBytes(command: string, args: string[], input: Uint8Array, timeoutMs = 8000): Promise<Buffer | null> {
@@ -173,6 +199,7 @@ export interface CapturedFrame {
 export async function captureScreenFrame(): Promise<CapturedFrame> {
   const { session } = desk();
   const shot = await screenshot({ output: session.output.name });
+  const gridded = overlayCoordGrid(shot.pixels, shot.width, shot.height);
   const jpeg = await pipeBytes(
     "ffmpeg",
     [
@@ -195,7 +222,7 @@ export async function captureScreenFrame(): Promise<CapturedFrame> {
       "5",
       "pipe:1",
     ],
-    shot.pixels,
+    gridded,
   );
   if (jpeg && jpeg.byteLength > 0) {
     return {
@@ -205,7 +232,7 @@ export async function captureScreenFrame(): Promise<CapturedFrame> {
       logicalHeight: session.output.height,
     };
   }
-  const png = await encodePng(shot);
+  const png = await encodePng({ ...shot, pixels: gridded });
   return {
     mimeType: "image/png",
     base64: Buffer.from(png).toString("base64"),
@@ -218,7 +245,8 @@ export async function captureScreenFrame(): Promise<CapturedFrame> {
 export async function captureScreenPngFile(destPath?: string): Promise<{ path: string; logicalWidth: number; logicalHeight: number }> {
   const { session } = desk();
   const shot = await screenshot({ output: session.output.name });
-  const png = await encodePng(shot);
+  const gridded = overlayCoordGrid(shot.pixels, shot.width, shot.height);
+  const png = await encodePng({ ...shot, pixels: gridded });
   const path = destPath && destPath.trim() !== "" ? destPath.trim() : join(tmpdir(), `omarchy-voice-worker-${process.pid}.png`);
   await writeFile(path, png);
   return { path, logicalWidth: session.output.width, logicalHeight: session.output.height };
@@ -239,25 +267,33 @@ function resolveBrowser(hint?: unknown): string {
 }
 
 function listWindowsSnapshot() {
-  const { meta, workspaces } = desk();
+  const { meta, workspaces, session } = desk();
+  const { width: outW, height: outH } = session.output;
   const roomToWs = new Map<number, number>();
   for (const ws of workspaces.list) roomToWs.set(ws.id, ws.number);
+
+  const normX = (px: number) => (outW > 0 ? Math.round((px / outW) * 1000) : undefined);
+  const normY = (py: number) => (outH > 0 ? Math.round((py / outH) * 1000) : undefined);
 
   const list = [...meta.windows.entries()]
     .filter(([id]) => meta.present.has(id))
     .map(([id, info]) => {
       const box = meta.boxes.get(id);
       const roomId = meta.state.roomOf[id];
+      const wPx = box?.width ?? info.width;
+      const hPx = box?.height ?? info.height;
       return {
         id,
         title: info.title,
         appId: info.appId,
         workspace: roomId !== undefined ? (roomToWs.get(roomId) ?? null) : null,
         focused: id === meta.focused,
-        x: box ? Math.round(box.x) : undefined,
-        y: box ? Math.round(box.y) : undefined,
-        width: Math.round(box?.width ?? info.width),
-        height: Math.round(box?.height ?? info.height),
+        x: box ? normX(box.x) : undefined,
+        y: box ? normY(box.y) : undefined,
+        width: normX(wPx),
+        height: normY(hPx),
+        centerX: box ? normX(box.x + box.width / 2) : undefined,
+        centerY: box ? normY(box.y + box.height / 2) : undefined,
       };
     });
   const activeWs = workspaces.list.find((w) => w.active)?.number ?? null;
@@ -275,7 +311,7 @@ export const voiceToolDeclarations = [
   {
     name: "take_screenshot",
     description:
-      "Capture the current live computer screen so you can see open windows, UI elements, text, and cursor coordinates. Call this before clicking UI elements if you haven't seen the screen recently.",
+      "Capture the current live computer screen with a 0..1000 coordinate grid along the edges (x: 0..1000 left-to-right, y: 0..1000 top-to-bottom). Call this before clicking UI elements if you haven't seen the screen recently.",
     parameters: {
       type: "OBJECT",
       properties: {},
@@ -284,12 +320,12 @@ export const voiceToolDeclarations = [
   {
     name: "mouse_click",
     description:
-      "Move the mouse pointer to logical screen coordinates (x, y) and click. Coordinate origin (0, 0) is top-left of the screen.",
+      "Move the mouse pointer to normalized screen coordinates (x, y) in 0..1000 space and click. (0, 0) is top-left, (1000, 1000) is bottom-right, (500, 500) is center — matching the coordinate grid on screenshots.",
     parameters: {
       type: "OBJECT",
       properties: {
-        x: { type: "NUMBER", description: "X coordinate in logical screen pixels" },
-        y: { type: "NUMBER", description: "Y coordinate in logical screen pixels" },
+        x: { type: "NUMBER", description: "Normalized X coordinate from 0 (left edge) to 1000 (right edge)" },
+        y: { type: "NUMBER", description: "Normalized Y coordinate from 0 (top edge) to 1000 (bottom edge)" },
         button: { type: "STRING", description: "Mouse button: left, right, or middle (default left)" },
         double: { type: "BOOLEAN", description: "True for a double click" },
       },
@@ -298,26 +334,26 @@ export const voiceToolDeclarations = [
   },
   {
     name: "mouse_move",
-    description: "Glide the mouse pointer smoothly to (x, y) without clicking.",
+    description: "Move the mouse pointer to normalized screen coordinates (x, y) in 0..1000 space without clicking.",
     parameters: {
       type: "OBJECT",
       properties: {
-        x: { type: "NUMBER", description: "Target X coordinate in logical screen pixels" },
-        y: { type: "NUMBER", description: "Target Y coordinate in logical screen pixels" },
+        x: { type: "NUMBER", description: "Normalized X coordinate from 0 (left edge) to 1000 (right edge)" },
+        y: { type: "NUMBER", description: "Normalized Y coordinate from 0 (top edge) to 1000 (bottom edge)" },
       },
       required: ["x", "y"],
     },
   },
   {
     name: "mouse_drag",
-    description: "Press and drag the mouse pointer from (from_x, from_y) to (to_x, to_y).",
+    description: "Press and drag the mouse pointer from (from_x, from_y) to (to_x, to_y) in normalized 0..1000 screen coordinates.",
     parameters: {
       type: "OBJECT",
       properties: {
-        from_x: { type: "NUMBER" },
-        from_y: { type: "NUMBER" },
-        to_x: { type: "NUMBER" },
-        to_y: { type: "NUMBER" },
+        from_x: { type: "NUMBER", description: "Start X in 0..1000 normalized screen space" },
+        from_y: { type: "NUMBER", description: "Start Y in 0..1000 normalized screen space" },
+        to_x: { type: "NUMBER", description: "End X in 0..1000 normalized screen space" },
+        to_y: { type: "NUMBER", description: "End Y in 0..1000 normalized screen space" },
         button: { type: "STRING", description: "left, right, or middle (default left)" },
       },
       required: ["from_x", "from_y", "to_x", "to_y"],
@@ -325,12 +361,12 @@ export const voiceToolDeclarations = [
   },
   {
     name: "mouse_scroll",
-    description: "Scroll vertically at screen coordinate (x, y). Negative steps scroll up; positive steps scroll down.",
+    description: "Scroll vertically at normalized 0..1000 screen coordinate (x, y). Negative steps scroll up; positive steps scroll down.",
     parameters: {
       type: "OBJECT",
       properties: {
-        x: { type: "NUMBER" },
-        y: { type: "NUMBER" },
+        x: { type: "NUMBER", description: "Normalized X coordinate in 0..1000 space" },
+        y: { type: "NUMBER", description: "Normalized Y coordinate in 0..1000 space" },
         steps: { type: "NUMBER", description: "Wheel notches (negative = up, positive = down)" },
       },
       required: ["x", "y", "steps"],
@@ -563,7 +599,7 @@ export async function executeVoiceTool(
 ): Promise<Record<string, unknown>> {
   const d = desk();
   const { output } = d.session;
-  const extent = `extent ${output.width} ${output.height}`;
+  const coordinateSpace = "normalized 0..1000 (x: 0 left..1000 right, y: 0 top..1000 bottom; matches screenshot grid)";
 
   switch (name) {
     case "take_screenshot": {
@@ -572,6 +608,7 @@ export async function executeVoiceTool(
       ctx.sendVisualFrame(frame);
       return {
         ok: true,
+        coordinateSpace,
         screen: { width: frame.logicalWidth, height: frame.logicalHeight },
         theme: d.session.theme.id,
         ...listWindowsSnapshot(),
@@ -585,6 +622,7 @@ export async function executeVoiceTool(
       return {
         ok: true,
         path: saved.path,
+        coordinateSpace,
         screen: { width: saved.logicalWidth, height: saved.logicalHeight },
         theme: d.session.theme.id,
         ...listWindowsSnapshot(),
@@ -592,43 +630,46 @@ export async function executeVoiceTool(
     }
 
     case "mouse_click": {
-      const x = clampCoord(args.x, output.width, output.width / 2);
-      const y = clampCoord(args.y, output.height, output.height / 2);
+      const p = resolvePoint(args.x, args.y, output, d.outputs);
       const button = typeof args.button === "string" && ["left", "right", "middle"].includes(args.button) ? args.button : "left";
       const dbl = Boolean(args.double);
-      d.onAction(`${dbl ? "Double-clicking" : "Clicking"} (${x}, ${y})`, { x, y });
-      const lines = [extent, `glide ${x} ${y} 110`, `click ${button}`];
+      d.onAction(`${dbl ? "Double-clicking" : "Clicking"} (${p.nx}, ${p.ny})`, { x: p.localX, y: p.localY });
+      const lines = [p.extent, `move ${p.layoutX} ${p.layoutY}`, "sleep 25", `click ${button}`];
       if (dbl) lines.push("sleep 45", `click ${button}`);
       await drive(lines);
-      return { ok: true, x, y, button, double: dbl };
+      return { ok: true, x: p.nx, y: p.ny, logicalX: p.localX, logicalY: p.localY, button, double: dbl };
     }
 
     case "mouse_move": {
-      const x = clampCoord(args.x, output.width, output.width / 2);
-      const y = clampCoord(args.y, output.height, output.height / 2);
-      d.onAction(`Moving to (${x}, ${y})`, { x, y });
-      await drive([extent, `glide ${x} ${y} 140`]);
-      return { ok: true, x, y };
+      const p = resolvePoint(args.x, args.y, output, d.outputs);
+      d.onAction(`Moving to (${p.nx}, ${p.ny})`, { x: p.localX, y: p.localY });
+      await drive([p.extent, `move ${p.layoutX} ${p.layoutY}`]);
+      return { ok: true, x: p.nx, y: p.ny, logicalX: p.localX, logicalY: p.localY };
     }
 
     case "mouse_drag": {
-      const fx = clampCoord(args.from_x, output.width, output.width / 2);
-      const fy = clampCoord(args.from_y, output.height, output.height / 2);
-      const tx = clampCoord(args.to_x, output.width, output.width / 2);
-      const ty = clampCoord(args.to_y, output.height, output.height / 2);
+      const from = resolvePoint(args.from_x, args.from_y, output, d.outputs);
+      const to = resolvePoint(args.to_x, args.to_y, output, d.outputs);
       const button = typeof args.button === "string" && ["left", "right", "middle"].includes(args.button) ? args.button : "left";
-      d.onAction(`Dragging (${fx},${fy}) → (${tx},${ty})`, { x: tx, y: ty });
-      await drive([extent, `glide ${fx} ${fy} 90`, `down ${button}`, `glide ${tx} ${ty} 220`, `up ${button}`]);
-      return { ok: true, from: { x: fx, y: fy }, to: { x: tx, y: ty } };
+      d.onAction(`Dragging (${from.nx},${from.ny}) → (${to.nx},${to.ny})`, { x: to.localX, y: to.localY });
+      await drive([
+        from.extent,
+        `move ${from.layoutX} ${from.layoutY}`,
+        "sleep 20",
+        `down ${button}`,
+        `glide ${to.layoutX} ${to.layoutY} 220`,
+        "sleep 20",
+        `up ${button}`,
+      ]);
+      return { ok: true, from: { x: from.nx, y: from.ny }, to: { x: to.nx, y: to.ny } };
     }
 
     case "mouse_scroll": {
-      const x = clampCoord(args.x, output.width, output.width / 2);
-      const y = clampCoord(args.y, output.height, output.height / 2);
+      const p = resolvePoint(args.x, args.y, output, d.outputs);
       const steps = typeof args.steps === "number" && Number.isFinite(args.steps) ? Math.max(-20, Math.min(20, Math.round(args.steps))) : 3;
-      d.onAction(`Scrolling at (${x}, ${y})`, { x, y });
-      await drive([extent, `move ${x} ${y}`, `wheel ${steps}`]);
-      return { ok: true, x, y, steps };
+      d.onAction(`Scrolling at (${p.nx}, ${p.ny})`, { x: p.localX, y: p.localY });
+      await drive([p.extent, `move ${p.layoutX} ${p.layoutY}`, `wheel ${steps}`]);
+      return { ok: true, x: p.nx, y: p.ny, steps };
     }
 
     case "type_text": {

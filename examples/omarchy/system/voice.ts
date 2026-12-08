@@ -89,8 +89,8 @@ Guidelines:
 - Call push_ui ONCE per visual and explain it ONCE out loud — never repeat the same explanation twice.
 - If the user interrupts or says 'stop', 'quiet', 'pause', 'shut up', or 'cancel', stop immediately and stay silent or say only 'Okay' — NEVER continue or repeat your previous explanation.
 - Whenever the user asks to start or run a background task/agent, or asks for multi-step coding, file editing, browser/web, research, or complex GUI work, you MUST call run_agent_task — NEVER say you started a background task unless you actually called run_agent_task and received ok: true. It runs asynchronously in the background—once started, tell the user you've kicked it off so you can stay in conversation, and report the summary when notified.
-- When live screen sharing is enabled, live desktop frames stream automatically via video input, and you can still call take_screenshot anytime for a fresh frame.
-- When using direct GUI click/drag tools, call take_screenshot first so you have exact logical screen coordinates from (0, 0) top-left.`;
+- When live screen sharing is enabled, live desktop frames stream automatically via video input with a 0..1000 coordinate grid, and you can still call take_screenshot anytime for a fresh gridded frame.
+- ALL pointer tools (mouse_click, mouse_move, mouse_drag, mouse_scroll) take NORMALIZED 0..1000 coordinates (x: 0 left edge to 1000 right edge; y: 0 top edge to 1000 bottom edge), NOT pixel coordinates. Read positions directly from the 100..900 grid lines and edge labels on the screenshot (call take_screenshot first if you haven't seen a fresh frame).`;
 
 function readSavedPrefs(): { voiceName: VoiceName } {
   try {

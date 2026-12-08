@@ -7,7 +7,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Box,
   copyData,
@@ -51,6 +51,7 @@ import {
   useVoice,
   type VoicePhase,
   type VoiceState,
+  type VoiceUiCard,
   type WorkerSnapshot,
 } from "./system/voice.js";
 import { registerVoiceDesk, voiceDeskOutputSync } from "./system/voiceTools.js";
@@ -409,17 +410,150 @@ function useCopyFlash(resetKey: unknown) {
   return { copied, copyText };
 }
 
+const RichCardTray = memo(function RichCardTray({
+  cards,
+  theme,
+  webWidth,
+  headerWidth,
+  maxRichHeight,
+  hasTranscriptAbove,
+  richReady,
+  onReady,
+}: {
+  cards: readonly VoiceUiCard[];
+  theme: RichCardTheme;
+  webWidth: number;
+  headerWidth: number;
+  maxRichHeight: number;
+  hasTranscriptAbove: boolean;
+  richReady: boolean;
+  onReady: (ready: boolean) => void;
+}) {
+  const look = useLook();
+  const { color } = look;
+  const [richHeight, setRichHeight] = useState(() => look.px(96));
+  const fallbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const firstCard = cards[0];
+  const firstCardId = firstCard?.id ?? 0;
+  const { copied: copiedUi, copyText: copyUi } = useCopyFlash(firstCardId);
+  const webProps = useMemo(() => ({ cards, theme }), [cards, theme]);
+
+  useEffect(
+    () => () => {
+      if (fallbackTimer.current) {
+        clearTimeout(fallbackTimer.current);
+        fallbackTimer.current = null;
+      }
+    },
+    [],
+  );
+
+  const clampedRichHeight = Math.min(maxRichHeight, Math.max(look.px(48), richHeight));
+  const richKind = firstCard?.kind ?? "markdown";
+  const richIcon = richKind === "math" ? "calculator" : richKind === "html" ? "window" : "fileDoc";
+  const richTitle =
+    cards.length === 1 && firstCard?.title
+      ? firstCard.title
+      : richKind === "math"
+        ? "Math"
+        : richKind === "code"
+          ? "Code"
+          : "Visual";
+
+  const dividerHeight = hasTranscriptAbove ? 1 + look.px(2) * 2 : 0;
+  const headerHeight = look.px(24);
+  const frameHeight = clampedRichHeight + look.px(12) + 2;
+  const gapCount = hasTranscriptAbove ? 2 : 1;
+  const totalTrayHeight = dividerHeight + headerHeight + frameHeight + gapCount * look.space.sm;
+
+  return (
+    <Box
+      width={headerWidth}
+      height={richReady ? totalTrayHeight : 0}
+      opacity={richReady ? 1 : 0}
+      clip
+      interactive={richReady}
+      flexDirection="column"
+      gap={look.space.sm}
+      transition={{ default: look.motion.resize, opacity: look.motion.popupIn }}
+    >
+      {hasTranscriptAbove && <Divider margin={look.px(2)} />}
+      <Box width={headerWidth} height={headerHeight} flexDirection="row" alignItems="center" gap={look.space.xs}>
+        <Icon icon={richIcon} size={12} color={color.accent} />
+        <Label role="caption" tone="accent" weight={600} maxLines={1} flexShrink={1}>
+          {richTitle}
+        </Label>
+        <Box flexGrow={1} />
+        <IconButton
+          icon={copiedUi ? "check" : "copy"}
+          variant="ghost"
+          size="sm"
+          tone={copiedUi ? "accent" : "text"}
+          onPress={() => copyUi(cards.map((c) => c.content).join("\n\n"))}
+        />
+        <IconButton icon="close" variant="ghost" size="sm" onPress={clearVoiceUi} />
+      </Box>
+      <Box
+        width={webWidth + look.px(12)}
+        padding={look.px(6)}
+        radius={innerRadius(look)}
+        fill={alpha(color.text, 0.035)}
+        border={{ width: 1, color: alpha(color.accent, 0.16) }}
+        clip
+      >
+        <Web
+          src={richCardPage}
+          props={webProps}
+          width={webWidth}
+          height={clampedRichHeight}
+          radius={Math.max(2, innerRadius(look) - look.px(2))}
+          focusable={false}
+          interactive={richReady}
+          transition={{ height: look.motion.resize }}
+          onError={({ message }) => console.error("[voice richCard]", message)}
+          onMessage={(name, val) => {
+            if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+              if (name === "ready") {
+                if (fallbackTimer.current) {
+                  clearTimeout(fallbackTimer.current);
+                  fallbackTimer.current = null;
+                }
+                setRichHeight(Math.ceil(val));
+                onReady(true);
+              } else if (name === "resize") {
+                setRichHeight(Math.ceil(val));
+                if (!richReady && !fallbackTimer.current) {
+                  fallbackTimer.current = setTimeout(() => {
+                    fallbackTimer.current = null;
+                    onReady(true);
+                  }, 600);
+                }
+              }
+            }
+          }}
+        />
+      </Box>
+    </Box>
+  );
+});
+
 /** Native Omarchy frosted caption & rich visual card rendered above the voice loop when active content exists. */
 function SpokenHud({
   voice,
   width,
   outputHeight,
+  targetRichWebWidth,
+  richReady,
+  onRichReady,
   accentDot,
   actionBadge,
 }: {
   voice: VoiceState;
   width: number;
   outputHeight: number;
+  targetRichWebWidth: number;
+  richReady: boolean;
+  onRichReady: (ready: boolean) => void;
   accentDot: string;
   actionBadge: string | null;
 }) {
@@ -431,10 +565,6 @@ function SpokenHud({
   const statusText = statusLabel(voice);
   const hasRichUi = voice.uiCards.length > 0;
   const maxRichHeight = Math.min(look.px(340), Math.max(look.px(160), Math.round(outputHeight * 0.44)));
-  const [richHeight, setRichHeight] = useState(() => look.px(96));
-  const clampedRichHeight = Math.min(maxRichHeight, Math.max(look.px(48), richHeight));
-  const firstCardId = voice.uiCards[0]?.id ?? 0;
-  const { copied: copiedUi, copyText: copyUi } = useCopyFlash(firstCardId);
 
   const richTheme: RichCardTheme = useMemo(
     () => ({
@@ -452,18 +582,6 @@ function SpokenHud({
     [look.palette.mode, color.text, color.bright, color.dim, color.faint, color.accent, color.background, look.font],
   );
 
-  const firstCard = voice.uiCards[0];
-  const richKind = firstCard?.kind ?? "markdown";
-  const richIcon = richKind === "math" ? "calculator" : richKind === "html" ? "window" : "fileDoc";
-  const richTitle =
-    voice.uiCards.length === 1 && firstCard?.title
-      ? firstCard.title
-      : richKind === "math"
-        ? "Math"
-        : richKind === "code"
-          ? "Code"
-          : "Visual";
-
   const hasTranscriptAbove = voice.error !== null || voice.userTranscript !== "" || voice.assistantTranscript !== "";
   const headerBadge = voice.worker?.running ? null : actionBadge;
   const showHeader =
@@ -471,6 +589,7 @@ function SpokenHud({
     headerBadge !== null ||
     voice.phase === "connecting" ||
     voice.phase === "thinking";
+  const hasVisibleContent = (hasRichUi && richReady) || hasTranscriptAbove || showHeader || Boolean(voice.worker);
 
   return (
     <Card
@@ -478,6 +597,7 @@ function SpokenHud({
       width={width}
       padding={borderWidth + pad}
       gap={look.space.sm}
+      opacity={hasVisibleContent ? 1 : 0}
       border={{ width: borderWidth, color: voice.error ? color.red : color.popupBorder }}
       initial={look.reduced ? undefined : { opacity: 0, transform: [translate(0, look.px(10)), scale(0.96)] }}
       exit={look.reduced ? undefined : { opacity: 0, transform: [translate(0, look.px(6)), scale(0.97)], transition: look.motion.popupOut }}
@@ -565,49 +685,16 @@ function SpokenHud({
       )}
 
       {hasRichUi && (
-        <>
-          {hasTranscriptAbove && <Divider margin={look.px(2)} />}
-          <Box width={textWidth} flexDirection="row" alignItems="center" gap={look.space.xs}>
-            <Icon icon={richIcon} size={12} color={color.accent} />
-            <Label role="caption" tone="accent" weight={600} maxLines={1} flexShrink={1}>
-              {richTitle}
-            </Label>
-            <Box flexGrow={1} />
-            <IconButton
-              icon={copiedUi ? "check" : "copy"}
-              variant="ghost"
-              size="sm"
-              tone={copiedUi ? "accent" : "text"}
-              onPress={() => copyUi(voice.uiCards.map((c) => c.content).join("\n\n"))}
-            />
-            <IconButton icon="close" variant="ghost" size="sm" onPress={clearVoiceUi} />
-          </Box>
-          <Box
-            width={textWidth}
-            padding={look.px(6)}
-            radius={innerRadius(look)}
-            fill={alpha(color.text, 0.035)}
-            border={{ width: 1, color: alpha(color.accent, 0.16) }}
-            clip
-          >
-            <Web
-              src={richCardPage}
-              props={{ cards: voice.uiCards, theme: richTheme }}
-              width={Math.max(120, textWidth - look.px(12))}
-              height={clampedRichHeight}
-              radius={Math.max(2, innerRadius(look) - look.px(2))}
-              focusable={false}
-              interactive
-              transition={{ height: look.motion.resize }}
-              onError={({ message }) => console.error("[voice richCard]", message)}
-              onMessage={(name, val) => {
-                if (name === "resize" && typeof val === "number" && Number.isFinite(val) && val > 0) {
-                  setRichHeight(Math.ceil(val));
-                }
-              }}
-            />
-          </Box>
-        </>
+        <RichCardTray
+          cards={voice.uiCards}
+          theme={richTheme}
+          webWidth={targetRichWebWidth}
+          headerWidth={textWidth}
+          maxRichHeight={maxRichHeight}
+          hasTranscriptAbove={hasTranscriptAbove}
+          richReady={richReady}
+          onReady={onRichReady}
+        />
       )}
 
       {voice.worker && <AgentStrip worker={voice.worker} width={textWidth} outputHeight={outputHeight} />}
@@ -927,6 +1014,7 @@ export function Voice() {
   const [hoveredOrb, setHoveredOrb] = useState(false);
   const [actionWave, setActionWave] = useState(0);
   const [staleActionExpired, setStaleActionExpired] = useState(false);
+  const [richReady, setRichReady] = useState(false);
   const lastRipple = useRef(0);
 
   // Two-phase open/close so aura, loop, caption card, and control bar glide in & out smoothly.
@@ -983,7 +1071,14 @@ export function Voice() {
 
   const orbSize = look.px(148);
   const hasRichUi = voice.uiCards.length > 0;
-  const maxHudWidth = hasRichUi ? look.px(540) : look.px(440);
+  useEffect(() => {
+    if (!voice.open || !hasRichUi) setRichReady(false);
+  }, [voice.open, hasRichUi]);
+
+  const targetMaxHudWidth = Math.min(look.px(540), Math.max(look.px(260), output.width - look.px(64)));
+  const targetTextWidth = cardInnerSize(look, "popup", targetMaxHudWidth, 0, look.px(12)).width;
+  const targetRichWebWidth = Math.max(120, targetTextWidth - look.px(12));
+  const maxHudWidth = hasRichUi && richReady ? look.px(540) : look.px(440);
   const hudWidth = Math.min(maxHudWidth, Math.max(look.px(260), output.width - look.px(64)));
   const showKeyCard = voice.open && (voice.editingKey || voice.phase === "needs_key");
   const actionBadge = voice.activeTool ?? (!staleActionExpired ? (voice.recentActions[0]?.label ?? null) : null);
@@ -1109,6 +1204,9 @@ export function Voice() {
                   voice={voice}
                   width={hudWidth}
                   outputHeight={out.height}
+                  targetRichWebWidth={targetRichWebWidth}
+                  richReady={richReady}
+                  onRichReady={setRichReady}
                   accentDot={accentDot}
                   actionBadge={actionBadge}
                 />

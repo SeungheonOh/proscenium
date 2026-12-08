@@ -379,10 +379,15 @@ html, body, #root {
   color: var(--vc-text);
   font-family: var(--vc-font), "Noto Sans", system-ui, -apple-system, sans-serif;
 }
+@keyframes vc-fade-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 .vc-card {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  animation: vc-fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .vc-card + .vc-card {
   padding-top: 8px;
@@ -547,9 +552,25 @@ export default function RichCardPage({ cards = [], theme }: RichCardPageProps) {
     ro.observe(root);
     let cancelled = false;
 
-    void document.fonts?.ready.then(() => {
-      if (!cancelled) reportHeight();
-    });
+    const announceReady = () => {
+      if (cancelled) return;
+      requestAnimationFrame(() => {
+        if (cancelled) return;
+        const h = Math.ceil(root.scrollHeight);
+        if (h > 0) send("ready", h);
+      });
+    };
+    const fontsTimeout = setTimeout(announceReady, 180);
+    if (document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        clearTimeout(fontsTimeout);
+        reportHeight();
+        announceReady();
+      });
+    } else {
+      clearTimeout(fontsTimeout);
+      announceReady();
+    }
 
     const diagrams = root.querySelectorAll<HTMLElement>(".vc-mermaid");
     if (diagrams.length > 0) {
@@ -580,6 +601,7 @@ export default function RichCardPage({ cards = [], theme }: RichCardPageProps) {
 
     return () => {
       cancelled = true;
+      clearTimeout(fontsTimeout);
       ro.disconnect();
     };
   }, [rendered, palette.mode]);

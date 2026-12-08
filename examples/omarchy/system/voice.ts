@@ -7,7 +7,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { useSyncExternalStore } from "react";
 import { createProcessStore } from "./store.js";
-import { MicStream, SpeakerStream, VoiceEchoCanceller, type Bands, type SpectralFrame } from "./voiceAudio.js";
+import {
+  MicStream,
+  SpeakerStream,
+  VoiceEchoCanceller,
+  zeroMicPcmBase64,
+  type Bands,
+  type SpectralFrame,
+} from "./voiceAudio.js";
 import {
   captureScreenFrame,
   executeVoiceTool,
@@ -79,6 +86,8 @@ Guidelines:
 - Keep spoken answers concise, natural, and clear — you are speaking out loud.
 - Handle quick 1-step requests directly with fast tools (volume/brightness/theme/night light via control_system, switching workspace, launching a single app, managing a window, clipboard, quick shell query).
 - When explaining math equations, derivations, formulas, tables, diagrams, or code snippets, call push_ui (kind: "math" with LaTeX, kind: "markdown" with $...$ / $$...$$ / tables / mermaid fences, or kind: "code") so the user sees crisp rendered visuals right inside the transcript card while listening.
+- Call push_ui ONCE per visual and explain it ONCE out loud — never repeat the same explanation twice.
+- If the user interrupts or says 'stop', 'quiet', 'pause', 'shut up', or 'cancel', stop immediately and stay silent or say only 'Okay' — NEVER continue or repeat your previous explanation.
 - Whenever the user asks to start or run a background task/agent, or asks for multi-step coding, file editing, browser/web, research, or complex GUI work, you MUST call run_agent_task — NEVER say you started a background task unless you actually called run_agent_task and received ok: true. It runs asynchronously in the background—once started, tell the user you've kicked it off so you can stay in conversation, and report the summary when notified.
 - When using direct GUI click/drag tools, call take_screenshot first so you have exact logical screen coordinates from (0, 0) top-left.`;
 
@@ -593,13 +602,47 @@ function connectGeminiLive(): void {
         console.log("[voice] aec: fallback");
       }
       voiceStore.update({ phase: "listening", error: null });
+      let aecSpeechFrames = 0;
+      let bargeHoldUntil = 0;
       let fallbackBargeFrames = 0;
       runtime.mic = new MicStream({
         target: aecReady ? aec.sourceName : undefined,
         onAudio: (pcmBase64, spectral) => {
           if (gen !== runtime.sessionGen) return;
           const cur = voiceStore.get();
+          const now = Date.now();
           if (aecReady) {
+            const speakingOut = speaker.isActive() || speaker.isEchoGated();
+            if (speakingOut) {
+              if (spectral.level >= 0.14) {
+                aecSpeechFrames++;
+                if (aecSpeechFrames >= 2) {
+                  bargeHoldUntil = now + 1500;
+                }
+                if (aecSpeechFrames >= 3 && spectral.level >= 0.22 && speaker.isActive()) {
+                  console.log("[voice] local barge-in interrupt");
+                  if (!runtime.turnDone) runtime.suppressedTurn = true;
+                  speaker.interrupt();
+                  runtime.awaitingNewAssistantTurn = true;
+                  if (cur.phase === "speaking") {
+                    voiceStore.update({ phase: "listening", level: 0, bands: [0, 0, 0, 0] });
+                  }
+                }
+              } else {
+                aecSpeechFrames = 0;
+              }
+              const chunk = now < bargeHoldUntil || aecSpeechFrames >= 2 ? pcmBase64 : zeroMicPcmBase64;
+              if (now < bargeHoldUntil && !speaker.isActive() && cur.phase !== "acting") {
+                publishSpectral(spectral);
+              }
+              sendJson({
+                realtimeInput: {
+                  audio: { mimeType: "audio/pcm;rate=16000", data: chunk },
+                },
+              });
+              return;
+            }
+            aecSpeechFrames = 0;
             if (!speaker.isActive() && cur.phase !== "acting") {
               publishSpectral(spectral);
             }
@@ -666,6 +709,7 @@ function connectGeminiLive(): void {
     const sc = msg.serverContent;
     if (sc) {
       if (sc.interrupted) {
+        console.log("[voice] server interrupted");
         runtime.suppressedTurn = false;
         speaker.interrupt();
         runtime.turnDone = true;
@@ -676,14 +720,27 @@ function connectGeminiLive(): void {
       }
 
       if (typeof sc.inputTranscription?.text === "string" && sc.inputTranscription.text) {
-        runtime.suppressedTurn = false;
         const chunk = sc.inputTranscription.text;
-        const prev = runtime.awaitingNewUserTurn ? "" : voiceStore.get().userTranscript;
+        const curState = voiceStore.get();
+        if (chunk.trim() !== "" && (speaker.isActive() || curState.phase === "speaking")) {
+          console.log("[voice] user transcript interrupted speaker");
+          speaker.interrupt();
+          if (!runtime.turnDone) runtime.suppressedTurn = true;
+          runtime.awaitingNewAssistantTurn = true;
+        } else if (runtime.turnDone) {
+          runtime.suppressedTurn = false;
+        }
+        const prev = runtime.awaitingNewUserTurn ? "" : curState.userTranscript;
+        const nextTranscript = (prev + chunk).slice(-240);
+        if (/^(stop|quiet|shut up|pause|cancel|never ?mind|be quiet)[.!?]*$/i.test(nextTranscript.trim())) {
+          speaker.interrupt();
+          if (!runtime.turnDone) runtime.suppressedTurn = true;
+        }
         runtime.awaitingNewUserTurn = false;
         runtime.awaitingNewAssistantTurn = true;
         voiceStore.update({
-          userTranscript: (prev + chunk).slice(-240),
-          ...(voiceStore.get().phase === "listening" ? { phase: "thinking" } : {}),
+          userTranscript: nextTranscript,
+          ...(curState.phase === "listening" || curState.phase === "speaking" ? { phase: "thinking" } : {}),
         });
       }
 

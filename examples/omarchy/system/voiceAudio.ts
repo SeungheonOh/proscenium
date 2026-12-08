@@ -146,6 +146,9 @@ function terminate(child: ChildProcess | null): void {
   }
 }
 
+/** 50 ms of 16 kHz mono s16le silence sent when local echo suppression gates mic audio. */
+export const zeroMicPcmBase64 = Buffer.alloc(1600).toString("base64");
+
 function pactlListShort(kind: "sources" | "sinks"): Promise<string> {
   return new Promise((resolve) => {
     execFile("pactl", ["list", "short", kind], { timeout: 1500 }, (err, stdout) => {
@@ -194,10 +197,13 @@ context.modules = [
       library.name = aec/libspa-aec-webrtc
       node.latency = 480/48000
       audio.rate = 48000
-      audio.channels = 1
+      audio.channels = 2
       aec.args = {
-        webrtc.gain_control = true
+        webrtc.gain_control = false
         webrtc.extended_filter = true
+        webrtc.noise_suppression = true
+        webrtc.high_pass_filter = true
+        webrtc.voice_detection = false
       }
       capture.props = { node.name = "${this.sourceName}_cap" node.passive = true }
       source.props = { node.name = "${this.sourceName}" node.description = "Omarchy Voice AEC Mic" priority.session = 0 priority.driver = 0 }

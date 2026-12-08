@@ -865,6 +865,9 @@ export async function executeVoiceTool(
       });
       if (res.ok) {
         d.onAction(clear ? "Cleared visual card" : kind === "math" ? "Rendered math" : "Updated transcript UI");
+        if (!clear) {
+          return { ...res, displayed: true, note: "Displayed to user; do not repeat what you already said." };
+        }
       }
       return res;
     }

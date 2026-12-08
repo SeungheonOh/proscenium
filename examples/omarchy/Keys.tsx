@@ -8,7 +8,7 @@ import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { close, focus, GestureBinding, launch, PointerBinding, Shortcut, WheelBinding, type Rectangle } from "proscenium";
+import { close, focus, GestureBinding, launch, PointerBinding, Shortcut, useShares, WheelBinding, type Rectangle } from "proscenium";
 import type { HyprAction } from "../hypr/state.js";
 import { directions, neighbour, type Direction } from "../lib/geometry.js";
 import { useMeta } from "../meta/MetaProvider.js";
@@ -36,7 +36,7 @@ import { launchDefaultAgent } from "./system/agents.js";
 import { notify } from "./system/notifications.js";
 import { usePolkitActive } from "./system/polkit.js";
 import { createStore } from "./system/store.js";
-import { closeVoice, toggleVoice, toggleVoiceMute, useVoiceOpen } from "./system/voice.js";
+import { closeVoice, toggleVoice, toggleVoiceMute, useVoiceKeyCardOpen, useVoiceOpen } from "./system/voice.js";
 import { directoryOf, openTerminal } from "./terminal.js";
 
 export type BindingGroup = "Launch" | "Windows" | "Workspaces" | "Canvas" | "Shell";
@@ -690,8 +690,11 @@ const KeyTable = memo(function KeyTable({
 function EscapeKey({ press, marking }: { press: Press; marking: boolean }) {
   const over = useSurfaceIs((surface) => (surface === null ? null : surface.kind === "paper" ? "paper" : "other"));
   const voiceOpen = useVoiceOpen();
+  const voiceKeyCard = useVoiceKeyCardOpen();
+  const sharePrompt = useShares().some((share) => share.source === null);
+  if (sharePrompt) return null;
   if (marking) return <Shortcut keys="Escape" onPress={cancelGrouping} />;
   if (over) return <Shortcut keys="Escape" onPress={press(over === "paper" ? "escape:paper" : "escape:overlay")} />;
-  if (voiceOpen) return <Shortcut keys="Escape" onPress={press("escape:voice")} />;
+  if (voiceOpen && !voiceKeyCard) return <Shortcut keys="Escape" onPress={press("escape:voice")} />;
   return null;
 }

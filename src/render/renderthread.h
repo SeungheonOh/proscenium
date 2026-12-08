@@ -11,7 +11,6 @@
 #pragma once
 
 #include <EGL/egl.h>
-#include <EGL/eglext.h>
 #include <stdbool.h>
 
 struct render_thread;

@@ -7,7 +7,7 @@
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, readlinkSync, unlinkSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { close, copyData, encodePng, focus, launch, screenshot, type OutputInfo } from "proscenium";
@@ -56,7 +56,7 @@ export interface VoiceDeskBridge {
   volumeMuted: boolean;
   onAction: (label: string, point?: { x: number; y: number }) => void;
   onPushUi?: (input: VoiceUiPushInput) => { ok: boolean; count: number; id?: number };
-  onCloseAssistant: () => void;
+  onCloseAssistant: (delayMs?: number) => void;
 }
 
 const deskGlobal = globalThis as { omarchyVoiceDesk?: VoiceDeskBridge | null };
@@ -86,15 +86,22 @@ function driveBinary(): string {
 
 function drive(lines: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(driveBinary(), [], { stdio: ["pipe", "ignore", "pipe"] });
+    const child = spawn(driveBinary(), [], { stdio: ["pipe", "ignore", "pipe"], timeout: 15000 });
     let stderr = "";
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve();
+    };
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+      if (stderr.length < 4096) stderr += chunk.toString("utf8");
     });
-    child.on("error", reject);
-    child.on("exit", (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(stderr.trim() || `proscenium-drive exited with code ${code}`));
+    child.on("error", (err) => finish(err));
+    child.on("close", (code, signal) => {
+      if (code === 0) finish();
+      else finish(new Error(stderr.trim() || `proscenium-drive exited (${code ?? signal ?? "unknown"})`));
     });
     child.stdin.on("error", () => {});
     child.stdin.end(lines.join("\n") + "\n");
@@ -180,9 +187,15 @@ function pipeBytes(command: string, args: string[], input: Uint8Array, timeoutMs
   return new Promise((resolve) => {
     const child = spawn(command, args, { stdio: ["pipe", "pipe", "ignore"], timeout: timeoutMs });
     const chunks: Buffer[] = [];
+    let settled = false;
+    const done = (buf: Buffer | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(buf);
+    };
     child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.on("error", () => resolve(null));
-    child.on("exit", (code) => resolve(code === 0 ? Buffer.concat(chunks) : null));
+    child.on("error", () => done(null));
+    child.on("close", (code) => done(code === 0 ? Buffer.concat(chunks) : null));
     child.stdin.on("error", () => {});
     child.stdin.end(input);
   });
@@ -241,14 +254,17 @@ export async function captureScreenFrame(): Promise<CapturedFrame> {
   };
 }
 
+const defaultWorkerPngPath = join(tmpdir(), `omarchy-voice-worker-${process.pid}.png`);
+
 /** Captures the active output to a PNG file on disk (for worker vision via view_file). */
-export async function captureScreenPngFile(destPath?: string): Promise<{ path: string; logicalWidth: number; logicalHeight: number }> {
+async function captureScreenPngFile(destPath?: string): Promise<{ path: string; logicalWidth: number; logicalHeight: number }> {
   const { session } = desk();
   const shot = await screenshot({ output: session.output.name });
   const gridded = overlayCoordGrid(shot.pixels, shot.width, shot.height);
   const png = await encodePng({ ...shot, pixels: gridded });
-  const path = destPath && destPath.trim() !== "" ? destPath.trim() : join(tmpdir(), `omarchy-voice-worker-${process.pid}.png`);
-  await writeFile(path, png);
+  const custom = destPath && destPath.trim() !== "" ? destPath.trim() : "";
+  const path = custom || defaultWorkerPngPath;
+  await writeFile(path, png, custom ? undefined : { mode: 0o600 });
   return { path, logicalWidth: session.output.width, logicalHeight: session.output.height };
 }
 
@@ -557,15 +573,21 @@ function runBash(command: string, timeoutMs: number): Promise<{ exitCode: number
     const child = spawn("/bin/bash", ["-lc", command], { stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
     let stdout = "";
     let stderr = "";
+    let settled = false;
     const cap = 8192;
+    const done = (exitCode: number | null, errText?: string) => {
+      if (settled) return;
+      settled = true;
+      resolve({ exitCode, stdout: stdout.slice(0, cap), stderr: errText ?? stderr.slice(0, cap) });
+    };
     child.stdout?.on("data", (chunk: Buffer) => {
       if (stdout.length < cap) stdout += chunk.toString("utf8");
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       if (stderr.length < cap) stderr += chunk.toString("utf8");
     });
-    child.on("error", (err) => resolve({ exitCode: 1, stdout, stderr: err.message }));
-    child.on("exit", (code) => resolve({ exitCode: code, stdout: stdout.slice(0, cap), stderr: stderr.slice(0, cap) }));
+    child.on("error", (err) => done(1, err.message));
+    child.on("close", (code) => done(code));
   });
 }
 
@@ -573,22 +595,39 @@ function readClipboard(): Promise<string> {
   return new Promise((resolve) => {
     const child = spawn("wl-paste", ["--no-newline"], { stdio: ["ignore", "pipe", "ignore"], timeout: 3000 });
     const out: Buffer[] = [];
-    child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
-    child.on("error", () => resolve(""));
-    child.on("exit", () => resolve(Buffer.concat(out).toString("utf8").slice(0, 8192)));
+    let bytes = 0;
+    let settled = false;
+    const cap = 8192;
+    const done = (text: string) => {
+      if (settled) return;
+      settled = true;
+      resolve(text);
+    };
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (bytes >= cap) return;
+      const take = bytes + chunk.byteLength > cap ? chunk.subarray(0, cap - bytes) : chunk;
+      out.push(take);
+      bytes += take.byteLength;
+    });
+    child.on("error", () => done(""));
+    child.on("close", () => done(Buffer.concat(out).toString("utf8").slice(0, cap)));
   });
 }
 
 function resolveWindowId(id: unknown, query: unknown): number | null {
   const { meta } = desk();
-  if (typeof id === "number" && meta.windows.has(id)) return id;
-  if (typeof query === "string" && query.trim() !== "") {
+  const hasId = typeof id === "number" && Number.isFinite(id);
+  const hasQuery = typeof query === "string" && query.trim() !== "";
+  if (hasId) return meta.present.has(id) && meta.windows.has(id) ? id : null;
+  if (hasQuery) {
     const q = query.trim().toLowerCase();
     for (const [winId, info] of meta.windows) {
+      if (!meta.present.has(winId)) continue;
       if (info.title.toLowerCase().includes(q) || info.appId.toLowerCase().includes(q)) return winId;
     }
+    return null;
   }
-  return meta.focused;
+  return meta.focused !== null && meta.present.has(meta.focused) ? meta.focused : null;
 }
 
 /** Executes a single Gemini tool call against the live Omarchy desktop. */
@@ -792,7 +831,10 @@ export async function executeVoiceTool(
         d.workspaces.toggleCanvas();
         return { ok: true, canvas: !d.workspaces.canvas };
       }
-      const ws = typeof args.workspace === "number" ? Math.max(1, Math.min(10, Math.round(args.workspace))) : null;
+      const ws =
+        typeof args.workspace === "number" && Number.isFinite(args.workspace)
+          ? Math.max(1, Math.min(10, Math.round(args.workspace)))
+          : null;
       if (ws === null) return { ok: false, error: "Specify workspace (1..10) or canvas: true" };
       d.onAction(`Switching to workspace ${ws}`);
       d.workspaces.go(ws);
@@ -915,7 +957,7 @@ export async function executeVoiceTool(
 
     case "close_voice_assistant": {
       d.onAction("Closing voice assistant");
-      setTimeout(() => d.onCloseAssistant(), 1400);
+      d.onCloseAssistant(1400);
       return { ok: true };
     }
 
@@ -930,6 +972,7 @@ export function voiceDeskOutputSync() {
 
 export interface VoiceDesktopServerOptions {
   onToolCall?: (
+    callId: number,
     name: string,
     args: Record<string, unknown>,
     phase: "start" | "done",
@@ -937,20 +980,26 @@ export interface VoiceDesktopServerOptions {
   ) => void;
 }
 
+const sockGlobal = globalThis as { omarchyVoiceSockSeq?: number; omarchyVoiceCallSeq?: number };
+
 /**
  * Starts a local 0600 Unix domain socket bridge allowing the background worker
  * (via voiceDesktop.mjs) to invoke `executeVoiceTool` asynchronously for desktop control.
  */
 export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): { socketPath: string; stop: () => void } {
   const dir = process.env.XDG_RUNTIME_DIR ?? tmpdir();
-  const socketPath = join(dir, `omarchy-voice-worker-${process.pid}-${Date.now()}.sock`);
+  const sockSeq = (sockGlobal.omarchyVoiceSockSeq = (sockGlobal.omarchyVoiceSockSeq ?? 0) + 1);
+  const socketPath = join(dir, `omarchy-voice-worker-${process.pid}-${Date.now()}-${sockSeq}.sock`);
   try {
     unlinkSync(socketPath);
   } catch {
     // ignore missing file
   }
 
+  const sockets = new Set<Socket>();
   const server: Server = createServer((conn) => {
+    sockets.add(conn);
+    conn.on("close", () => sockets.delete(conn));
     let buf = "";
     conn.on("data", (chunk: Buffer) => {
       buf += chunk.toString("utf8");
@@ -961,15 +1010,28 @@ export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): {
         nl = buf.indexOf("\n");
         if (!line) continue;
         void (async () => {
+          const callId = (sockGlobal.omarchyVoiceCallSeq = (sockGlobal.omarchyVoiceCallSeq ?? 0) + 1);
           let toolName = "";
           let toolArgs: Record<string, unknown> = {};
+          let started = false;
           try {
-            const req = JSON.parse(line) as { name?: string; args?: Record<string, unknown> };
-            toolName = req.name ?? "";
-            toolArgs = req.args ?? {};
-            opts.onToolCall?.(toolName, toolArgs, "start");
+            const parsed: unknown = JSON.parse(line);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("Invalid desktop request payload");
+            }
+            const req = parsed as { name?: unknown; args?: unknown };
+            if (typeof req.name !== "string" || req.name.trim() === "") {
+              throw new Error("Missing desktop tool name");
+            }
+            toolName = req.name.trim();
+            toolArgs =
+              req.args && typeof req.args === "object" && !Array.isArray(req.args)
+                ? (req.args as Record<string, unknown>)
+                : {};
+            started = true;
+            opts.onToolCall?.(callId, toolName, toolArgs, "start");
             const res = await executeVoiceTool(toolName, toolArgs, { sendVisualFrame: () => {} });
-            opts.onToolCall?.(toolName, toolArgs, "done", res);
+            opts.onToolCall?.(callId, toolName, toolArgs, "done", res);
             if (!conn.destroyed && conn.writable) {
               try {
                 conn.write(JSON.stringify(res) + "\n");
@@ -979,7 +1041,7 @@ export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): {
             }
           } catch (err) {
             const errRes = { ok: false, error: err instanceof Error ? err.message : String(err) };
-            if (toolName) opts.onToolCall?.(toolName, toolArgs, "done", errRes);
+            if (started) opts.onToolCall?.(callId, toolName, toolArgs, "done", errRes);
             if (!conn.destroyed && conn.writable) {
               try {
                 conn.write(JSON.stringify(errRes) + "\n");
@@ -994,6 +1056,46 @@ export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): {
     conn.on("error", () => {});
   });
 
+  server.on("error", (err) => {
+    console.error("[voice] desktop socket error:", err.message);
+  });
+
+  const cleanupFiles = () => {
+    try {
+      unlinkSync(socketPath);
+    } catch {
+      // ignore
+    }
+    try {
+      unlinkSync(defaultWorkerPngPath);
+    } catch {
+      // ignore
+    }
+  };
+
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    process.removeListener("exit", stop);
+    for (const s of sockets) {
+      try {
+        s.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    sockets.clear();
+    try {
+      server.close();
+    } catch {
+      // ignore
+    }
+    cleanupFiles();
+  };
+
+  process.once("exit", stop);
+
   server.listen(socketPath, () => {
     try {
       chmodSync(socketPath, 0o600);
@@ -1002,19 +1104,5 @@ export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): {
     }
   });
 
-  return {
-    socketPath,
-    stop: () => {
-      try {
-        server.close();
-      } catch {
-        // ignore
-      }
-      try {
-        unlinkSync(socketPath);
-      } catch {
-        // ignore
-      }
-    },
-  };
+  return { socketPath, stop };
 }

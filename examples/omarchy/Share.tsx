@@ -27,7 +27,7 @@ import {
 import { Pressable } from "proscenium/ui";
 import { PanelScroll, SectionHeader } from "./popups/parts.js";
 import { useSession } from "./session.js";
-import { alpha, useLook, type Look } from "./style.js";
+import { alpha, mouseButton, useLook, type Look } from "./style.js";
 import { Card, cardBorderWidth, cardInnerSize, controlPaint, Icon, innerRadius, Label, type GlyphName } from "./ui.js";
 
 const pulseAnimation = {
@@ -44,7 +44,7 @@ type ShareChoice =
   | { kind: "area"; key: string; icon: GlyphName; label: string; detail: string }
   | { kind: "window"; key: string; icon: GlyphName; label: string; detail: string; windowId: number };
 
-export const sharingChipWidth = (look: Look): number => look.px(74);
+export const sharingChipWidth = (look: Look, count = 1): number => look.px(count > 1 ? 88 : 74);
 
 /** Bar chip shown while one or more portal screen-sharing streams are active. */
 export function SharingChip() {
@@ -64,7 +64,7 @@ function ActiveSharingChip({ active }: { active: readonly ShareInfo[] }) {
         for (const share of active) cancelShare(share.id);
       }}
       style={({ hovered }) => ({
-        width: sharingChipWidth(look),
+        width: sharingChipWidth(look, active.length),
         height,
         flexShrink: 0,
         radius: innerRadius(look),
@@ -124,18 +124,15 @@ function AreaPicker({
 
   function clampedAreaTo(out: OutputInfo, event: StagePointerEvent): (Rectangle & { output: string }) | null {
     if (!start || start.output !== out.name) return null;
-    const rawX = Math.min(start.x, event.screenX);
-    const rawY = Math.min(start.y, event.screenY);
-    const rawW = Math.abs(event.screenX - start.x);
-    const rawH = Math.abs(event.screenY - start.y);
-    const x = Math.max(0, Math.min(out.width - 1, Math.round(rawX)));
-    const y = Math.max(0, Math.min(out.height - 1, Math.round(rawY)));
-    const width = Math.max(0, Math.min(out.width - x, Math.round(rawW)));
-    const height = Math.max(0, Math.min(out.height - y, Math.round(rawH)));
-    return { output: out.name, x, y, width, height };
+    const x0 = Math.max(0, Math.min(out.width, Math.round(Math.min(start.x, event.screenX))));
+    const y0 = Math.max(0, Math.min(out.height, Math.round(Math.min(start.y, event.screenY))));
+    const x1 = Math.max(0, Math.min(out.width, Math.round(Math.max(start.x, event.screenX))));
+    const y1 = Math.max(0, Math.min(out.height, Math.round(Math.max(start.y, event.screenY))));
+    return { output: out.name, x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
   }
 
   function handlePointerUp(out: OutputInfo, event: StagePointerEvent) {
+    if (!start) return;
     const chosen = clampedAreaTo(out, event);
     setStart(null);
     setArea(null);
@@ -165,11 +162,15 @@ function AreaPicker({
             transition={{ default: look.motion.popupIn }}
             onPointerDown={(event) => {
               event.stopPropagation();
-              setStart({ output: out.name, x: event.screenX, y: event.screenY });
-              setArea({ output: out.name, x: Math.round(event.screenX), y: Math.round(event.screenY), width: 0, height: 0 });
+              if ((event.button ?? mouseButton.left) !== mouseButton.left) return;
+              const x = Math.max(0, Math.min(out.width, Math.round(event.screenX)));
+              const y = Math.max(0, Math.min(out.height, Math.round(event.screenY)));
+              setStart({ output: out.name, x, y });
+              setArea({ output: out.name, x, y, width: 0, height: 0 });
             }}
             onPointerMove={start?.output === out.name ? (event) => setArea(clampedAreaTo(out, event)) : undefined}
             onPointerUp={(event) => handlePointerUp(out, event)}
+            onWheel={(event) => event.stopPropagation()}
           >
             {area?.output === out.name ? (
               <Rect
@@ -272,25 +273,26 @@ function ShareCard({
   const windows = useWindows();
 
   const { screenChoices, windowChoices, allChoices } = useMemo(() => {
-    const screens: ShareChoice[] = pending.types.includes("screen")
-      ? [
-          ...outputs.map((out) => ({
-            kind: "output" as const,
-            key: `output:${out.name}`,
-            icon: "monitor" as const,
-            label: outputs.length === 1 ? "Entire screen" : out.name,
-            detail: `${out.width}×${out.height}`,
-            output: out.name,
-          })),
-          {
-            kind: "area" as const,
-            key: "area",
-            icon: "square" as const,
-            label: "Select an area…",
-            detail: "Drag region",
-          },
-        ]
-      : [];
+    const screens: ShareChoice[] =
+      pending.types.includes("screen") && outputs.length > 0
+        ? [
+            ...outputs.map((out) => ({
+              kind: "output" as const,
+              key: `output:${out.name}`,
+              icon: "monitor" as const,
+              label: outputs.length === 1 ? "Entire screen" : out.name,
+              detail: `${out.width}×${out.height}`,
+              output: out.name,
+            })),
+            {
+              kind: "area" as const,
+              key: "area",
+              icon: "square" as const,
+              label: "Select an area…",
+              detail: "Drag region",
+            },
+          ]
+        : [];
 
     const wins: ShareChoice[] = pending.types.includes("window")
       ? windows.map((win) => {
@@ -339,9 +341,9 @@ function ShareCard({
     }
     if (allChoices.length === 0) return;
     if (event.key === "Up" || event.key === "ArrowUp") {
-      setSelected((prev) => (prev - 1 + allChoices.length) % allChoices.length);
+      setSelected((clampedSelected - 1 + allChoices.length) % allChoices.length);
     } else if (event.key === "Down" || event.key === "ArrowDown") {
-      setSelected((prev) => (prev + 1) % allChoices.length);
+      setSelected((clampedSelected + 1) % allChoices.length);
     } else if ((event.key === "Return" || event.key === "KP_Enter") && !event.repeat) {
       activate(allChoices[clampedSelected]);
     }

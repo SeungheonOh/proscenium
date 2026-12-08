@@ -42,6 +42,12 @@ const sanitizeConfig = {
   ADD_ATTR: ["target", "style", "aria-hidden", "focusable", "viewBox", "xmlns", "data-kind"],
 };
 
+const mermaidSanitizeConfig = {
+  ...sanitizeConfig,
+  ADD_TAGS: ["foreignobject", "style"],
+  HTML_INTEGRATION_POINTS: { foreignobject: true },
+};
+
 function sanitize(html: string): string {
   return String(DOMPurify.sanitize(html, sanitizeConfig));
 }
@@ -319,18 +325,29 @@ marked.use({
   },
 });
 
-let mermaidReady: Promise<typeof import("mermaid").default> | null = null;
-function loadMermaid(mode: "dark" | "light") {
-  mermaidReady ??= import("mermaid").then(({ default: mermaid }) => {
+let mermaidModulePromise: Promise<typeof import("mermaid").default> | null = null;
+let mermaidInitializedMode: "dark" | "light" | null = null;
+async function loadMermaid(mode: "dark" | "light") {
+  if (!mermaidModulePromise) {
+    mermaidModulePromise = import("mermaid").then(
+      ({ default: mermaid }) => mermaid,
+      (err) => {
+        mermaidModulePromise = null;
+        throw err;
+      },
+    );
+  }
+  const mermaid = await mermaidModulePromise;
+  if (mermaidInitializedMode !== mode) {
     mermaid.initialize({
       startOnLoad: false,
       theme: mode === "dark" ? "dark" : "neutral",
       securityLevel: "strict",
       fontFamily: "Noto Sans, system-ui, sans-serif",
     });
-    return mermaid;
-  });
-  return mermaidReady;
+    mermaidInitializedMode = mode;
+  }
+  return mermaid;
 }
 
 let diagramSeq = 0;
@@ -551,10 +568,14 @@ export default function RichCardPage({ cards = [], theme }: RichCardPageProps) {
     const ro = new ResizeObserver(reportHeight);
     ro.observe(root);
     let cancelled = false;
+    let readySent = false;
+    let rafId = 0;
 
     const announceReady = () => {
-      if (cancelled) return;
-      requestAnimationFrame(() => {
+      if (cancelled || readySent) return;
+      readySent = true;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
         if (cancelled) return;
         const h = Math.ceil(root.scrollHeight);
         if (h > 0) send("ready", h);
@@ -578,13 +599,14 @@ export default function RichCardPage({ cards = [], theme }: RichCardPageProps) {
         try {
           const mermaid = await loadMermaid(palette.mode);
           for (const el of diagrams) {
-            if (cancelled || el.dataset.drawn === "1") continue;
-            const source = el.textContent ?? "";
+            if (cancelled || el.dataset.drawnMode === palette.mode) continue;
+            const source = el.dataset.source ?? (el.textContent ?? "");
+            el.dataset.source = source;
             try {
               const { svg } = await mermaid.render(`vc-mermaid-${++diagramSeq}`, source);
               if (!cancelled) {
-                el.innerHTML = sanitize(svg);
-                el.dataset.drawn = "1";
+                el.innerHTML = String(DOMPurify.sanitize(svg, mermaidSanitizeConfig));
+                el.dataset.drawnMode = palette.mode;
               }
             } catch (err) {
               if (!cancelled) {
@@ -601,6 +623,7 @@ export default function RichCardPage({ cards = [], theme }: RichCardPageProps) {
 
     return () => {
       cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
       clearTimeout(fontsTimeout);
       ro.disconnect();
     };

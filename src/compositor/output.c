@@ -19,6 +19,7 @@
 #include <sys/timerfd.h>
 #include <unistd.h>
 #include <wlr/backend.h>
+#include <wlr/backend/drm.h>
 #include <wlr/backend/headless.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/pass.h>
@@ -901,6 +902,7 @@ static const char *cursor_plane(struct wlr_output *wlr_output) {
 }
 
 static bool is_msm_drm_output(struct wlr_output *wlr_output) {
+    if (!wlr_output_is_drm(wlr_output)) return false;
     int drm_fd = wlr_backend_get_drm_fd(wlr_output->backend);
     if (drm_fd < 0) return false;
     char name[32] = {0};
@@ -940,6 +942,7 @@ static void add_software_cursor_damage(struct output *output, pixman_region32_t 
         pixman_region32_union_rect(&cursor_damage, &cursor_damage, box.x, box.y, box.width,
                                    box.height);
     }
+    pixman_region32_intersect_rect(&cursor_damage, &cursor_damage, 0, 0, width, height);
     if (pixman_region32_not_empty(&cursor_damage)) {
         pixman_region32_union(damage, damage, &cursor_damage);
         display_add_damage(output, &cursor_damage);
@@ -1026,8 +1029,8 @@ static bool commit_frame(struct output *output) {
                 wlr_output_add_software_cursors_to_render_pass(wlr_output, pass, NULL);
                 wlr_render_pass_submit(pass);
                 if (server_gl_current(server)) glFinish();
+                add_software_cursor_damage(output, &damage);
             }
-            add_software_cursor_damage(output, &damage);
         }
         /* Presentation feedback goes with the next commit that takes, which is this frame's
          * unless it is dropped. */

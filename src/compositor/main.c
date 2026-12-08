@@ -309,8 +309,9 @@ static void destroy_renderer(void *data) {
     server->renderer = NULL;
 }
 
-/* The render thread, unless PROSCENIUM_RENDER_THREAD=0, output buffers are not dma-bufs
- * (which it imports to draw into), or no context shares wlroots'. */
+/* The render thread, unless PROSCENIUM_RENDER_THREAD=0, freedreno (unless
+ * PROSCENIUM_RENDER_THREAD=1), output buffers are not dma-bufs (which it imports to draw into),
+ * or no context shares wlroots'. */
 static void start_render_thread(struct server *server) {
     const char *setting = getenv("PROSCENIUM_RENDER_THREAD");
     if (setting && !strcmp(setting, "0")) return;

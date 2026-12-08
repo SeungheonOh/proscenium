@@ -42,7 +42,8 @@ export function analyzePcm16(pcm: Buffer, sampleRate: number): SpectralFrame {
   const count = Math.floor(pcm.byteLength / 2);
   if (count < 16) return { level: 0, bands: [0, 0, 0, 0] };
 
-  const samples = new Int16Array(pcm.buffer, pcm.byteOffset, count);
+  const aligned = alignedPcmCopy(pcm);
+  const samples = new Int16Array(aligned.buffer, aligned.byteOffset, count);
   let sumSq = 0;
   for (let i = 0; i < count; i++) {
     const s = samples[i]! / 32768;
@@ -128,14 +129,14 @@ function terminate(child: ChildProcess | null): void {
   } catch {
     // ignore closed pipes
   }
-  if (!child.killed && child.exitCode === null) {
+  if (child.exitCode === null && child.signalCode === null) {
     try {
       child.kill("SIGTERM");
     } catch {
       // ignore
     }
     setTimeout(() => {
-      if (!child.killed && child.exitCode === null) {
+      if (child.exitCode === null && child.signalCode === null) {
         try {
           child.kill("SIGKILL");
         } catch {
@@ -157,7 +158,11 @@ function pactlListShort(kind: "sources" | "sinks"): Promise<string> {
   });
 }
 
-let aecSeq = 0;
+const aecGlobal = globalThis as { omarchyVoiceAecSeq?: number };
+
+function hasPipeWireNode(listOutput: string, nodeName: string): boolean {
+  return listOutput.split("\n").some((line) => line.split("\t")[1] === nodeName);
+}
 
 /**
  * Spawns a session-scoped PipeWire WebRTC Echo Canceller (`aec/libspa-aec-webrtc`)
@@ -175,7 +180,7 @@ export class VoiceEchoCanceller {
   private readonly exitCleanup = () => this.stop();
 
   constructor() {
-    const seq = ++aecSeq;
+    const seq = (aecGlobal.omarchyVoiceAecSeq = (aecGlobal.omarchyVoiceAecSeq ?? 0) + 1);
     const tag = `${process.pid}_${seq}`;
     this.sinkName = `omarchy_voice_aec_sink_${tag}`;
     this.sourceName = `omarchy_voice_aec_source_${tag}`;
@@ -217,9 +222,8 @@ context.modules = [
     let spawned = false;
     try {
       writeFileSync(this.confPath, conf, { mode: 0o600 });
-      const child = spawn("pipewire", ["-c", this.confPath], { stdio: ["ignore", "ignore", "pipe"] });
+      const child = spawn("pipewire", ["-c", this.confPath], { stdio: "ignore" });
       this.child = child;
-      child.stderr?.on("error", () => {});
       child.on("error", () => {
         if (this.child === child) this.child = null;
         this.active = false;
@@ -242,7 +246,7 @@ context.modules = [
     while (!this.closed && this.child && this.child.exitCode === null && Date.now() < deadline) {
       const [sources, sinks] = await Promise.all([pactlListShort("sources"), pactlListShort("sinks")]);
       if (this.closed || !this.child || this.child.exitCode !== null) return false;
-      if (sources.includes(this.sourceName) && sinks.includes(this.sinkName)) {
+      if (hasPipeWireNode(sources, this.sourceName) && hasPipeWireNode(sinks, this.sinkName)) {
         this.active = true;
         return true;
       }
@@ -250,10 +254,6 @@ context.modules = [
     }
     if (!this.active) this.stop();
     return false;
-  }
-
-  isActive(): boolean {
-    return this.active && !this.closed && this.child !== null && this.child.exitCode === null;
   }
 
   stop(): void {
@@ -397,7 +397,6 @@ const zeroPcmFrame = Buffer.alloc(frameBytes);
  */
 export class SpeakerStream {
   private child: ChildProcess | null = null;
-  private wroteAudioToChild = false;
   private backendIndex = 0;
   private closed = false;
   private playing = false;
@@ -439,7 +438,6 @@ export class SpeakerStream {
     let stderr = "";
     const child = spawn(spec.cmd, args, { stdio: ["pipe", "ignore", "pipe"] });
     this.child = child;
-    this.wroteAudioToChild = false;
     child.stdin?.on("error", () => {
       // Ignore EPIPE when interrupted mid-write.
     });
@@ -456,8 +454,9 @@ export class SpeakerStream {
       }
     });
     child.on("exit", (code) => {
-      if (this.child === child) this.child = null;
-      if (!this.closed && code !== null && code !== 0 && !this.wroteAudioToChild) {
+      if (this.child !== child) return;
+      this.child = null;
+      if (!this.closed && code !== null && code !== 0) {
         if (this.backendIndex + 1 < speakerBackends.length) {
           this.backendIndex++;
         } else {
@@ -474,7 +473,6 @@ export class SpeakerStream {
     if (proc?.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
       try {
         proc.stdin.write(buf);
-        this.wroteAudioToChild = true;
       } catch {
         // ignore closed pipe
       }

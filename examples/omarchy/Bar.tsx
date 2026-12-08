@@ -135,7 +135,7 @@ export function Bar() {
   const remote = useRemote();
   const timer = useTimer();
   const { recording } = useCapture();
-  const sharing = useShares().some((share) => share.source !== null);
+  const activeShares = useShares().filter((share) => share.source !== null).length;
   const hidden = useBarHidden();
   const awake = useStayAwake();
   const idles = useFeature("idle");
@@ -207,7 +207,7 @@ export function Bar() {
   const leftFixed = edge + slot + slot + trailing;
   const chipWidths = [
     ...(recording ? [recordingChipWidth(look)] : []),
-    ...(sharing ? [sharingChipWidth(look)] : []),
+    ...(activeShares > 0 ? [sharingChipWidth(look, activeShares)] : []),
     ...(timer ? [timerChipWidth(look, timer)] : []),
   ];
   const centerEndWidth = 2 * slot;

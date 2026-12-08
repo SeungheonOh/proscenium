@@ -112,7 +112,7 @@ function clipStepOutput(raw: unknown, max = 280): string {
 }
 
 /** Strips outer `/bin/bash -lc '...'` shell wrappers so desktop commands remain legible. */
-export function unwrapShellCommand(raw: string): string {
+function unwrapShellCommand(raw: string): string {
   let cmd = raw.trim();
   const wrapper = cmd.match(/^(?:\/usr\/bin\/|\/bin\/)?(?:ba|z)?sh\s+-[a-z]*c\s+([\s\S]+)$/);
   if (wrapper?.[1]) {
@@ -166,7 +166,7 @@ function splitShellChain(cmd: string): string[] {
 }
 
 /** Formats shell / voiceDesktop commands into crisp UI step labels + details. */
-export function describeCommand(rawCmd: string, summary?: string): { label: string; detail: string } {
+function describeCommand(rawCmd: string, summary?: string): { label: string; detail: string } {
   const cmd = unwrapShellCommand(rawCmd);
   const segments = splitShellChain(cmd);
   const desktopSeg = segments.find((seg) => /voiceDesktop\.mjs\s+[a-z-]+/.test(seg));
@@ -189,7 +189,7 @@ export function describeCommand(rawCmd: string, summary?: string): { label: stri
 }
 
 /** Formats structured voiceDesktop bridge tool calls (fired live over the Unix socket) for AgentStrip. */
-export function describeDesktopBridgeTool(name: string, args: Record<string, unknown>): { label: string; detail: string } {
+function describeDesktopBridgeTool(name: string, args: Record<string, unknown>): { label: string; detail: string } {
   switch (name) {
     case "open_url":
       return {
@@ -237,7 +237,7 @@ export function describeDesktopBridgeTool(name: string, args: Record<string, unk
 }
 
 /** Formats raw worker tool calls into crisp human-readable activity rows. */
-export function describeToolCall(toolName: string, params?: Record<string, unknown>): { label: string; detail: string } {
+function describeToolCall(toolName: string, params?: Record<string, unknown>): { label: string; detail: string } {
   if (toolName === "run_command" || toolName === "command_execution") {
     const cmd = typeof params?.CommandLine === "string" ? params.CommandLine : "";
     const summary = typeof params?.toolSummary === "string" ? params.toolSummary : "";
@@ -297,14 +297,14 @@ function formatToolStep(toolName: string): string {
 }
 
 function terminateChild(child: ChildProcess | null): void {
-  if (!child || child.killed || child.exitCode !== null) return;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
   try {
     child.kill("SIGTERM");
   } catch {
     return;
   }
   setTimeout(() => {
-    if (!child.killed && child.exitCode === null) {
+    if (child.exitCode === null && child.signalCode === null) {
       try {
         child.kill("SIGKILL");
       } catch {
@@ -354,8 +354,10 @@ export class VoiceWorkerManager {
   private latest: WorkerSnapshot | null = null;
   private taskSeq = 0;
   private bridgeStepSeq = 10000;
-  private readonly pendingBridgeSteps: number[] = [];
+  private readonly pendingBridgeSteps = new Map<number, number>();
   private closed = false;
+  private exitHookRegistered = false;
+  private readonly exitCleanup = () => this.stopAll();
 
   constructor(callbacks: WorkerCallbacks = {}) {
     this.callbacks = callbacks;
@@ -385,20 +387,25 @@ export class VoiceWorkerManager {
   }
 
   private ensureSocket(): string {
+    if (!this.exitHookRegistered) {
+      this.exitHookRegistered = true;
+      process.once("exit", this.exitCleanup);
+    }
     if (!this.ctl) {
       this.ctl = startVoiceDesktopServer({
-        onToolCall: (name, args, phase, result) => {
+        onToolCall: (callId, name, args, phase, result) => {
           const cur = this.latest;
           if (!cur || !cur.running) return;
           if (phase === "start") {
             const desc = describeDesktopBridgeTool(name, args);
             const stepId = ++this.bridgeStepSeq;
-            this.pendingBridgeSteps.push(stepId);
+            this.pendingBridgeSteps.set(callId, stepId);
             this.upsertTaskStep(cur.id, stepId, { label: desc.label, detail: desc.detail, state: "active" }, desc.label);
             return;
           }
-          const stepId = this.pendingBridgeSteps.shift();
+          const stepId = this.pendingBridgeSteps.get(callId);
           if (stepId === undefined) return;
+          this.pendingBridgeSteps.delete(callId);
           const existing = cur.steps.find((s) => s.id === stepId);
           if (!existing) return;
           const ok = result?.ok !== false;
@@ -454,7 +461,7 @@ export class VoiceWorkerManager {
     }
 
     if (opts.newSession) this.conversationId = null;
-    this.pendingBridgeSteps.length = 0;
+    this.pendingBridgeSteps.clear();
     const sockPath = this.ensureSocket();
     const id = ++this.taskSeq;
     const modelTag = formatModelTag(defaultWorkerModel, workerFastMode);
@@ -683,9 +690,11 @@ export class VoiceWorkerManager {
       }
     };
 
-    const handleLine = (rawLine: string) => {
+    const handleLine = (rawLine: string): boolean => {
       const trimmed = rawLine.trim();
-      if (!trimmed.startsWith("{")) return;
+      if (!trimmed.startsWith("{")) {
+        return trimmed.length > 0 && authRequiredRe.test(trimmed);
+      }
       try {
         const evt = JSON.parse(trimmed) as Record<string, any>;
         if (typeof evt.type === "string") handleCodexEvent(evt);
@@ -693,6 +702,7 @@ export class VoiceWorkerManager {
       } catch {
         // ignore non-JSON progress lines
       }
+      return Boolean(streamError && authRequiredRe.test(streamError));
     };
 
     const spawnAttempt = (useResume: boolean) => {
@@ -765,15 +775,13 @@ export class VoiceWorkerManager {
 
       child.stdout?.on("data", (chunk: Buffer) => {
         if (this.proc !== child) return;
-        const text = chunk.toString("utf8");
-        if (authRequiredRe.test(text)) {
-          failAuthRequired();
-          return;
-        }
-        lineBuf += text;
+        lineBuf += chunk.toString("utf8");
         let nl = lineBuf.indexOf("\n");
         while (nl !== -1) {
-          handleLine(lineBuf.slice(0, nl));
+          if (handleLine(lineBuf.slice(0, nl))) {
+            failAuthRequired();
+            return;
+          }
           lineBuf = lineBuf.slice(nl + 1);
           nl = lineBuf.indexOf("\n");
         }
@@ -789,40 +797,46 @@ export class VoiceWorkerManager {
         if (stderr.length < 4096) stderr += text;
       });
 
+      const resetForFreshRetry = (stepText: string) => {
+        this.conversationId = null;
+        lineBuf = "";
+        stderr = "";
+        streamError = null;
+        stepKeyToId.clear();
+        messageOrder.length = 0;
+        messageText.clear();
+        this.pendingBridgeSteps.clear();
+        if (this.latest?.id === id && this.latest.running) {
+          this.latest = { ...this.latest, step: stepText };
+          this.emitUpdate();
+        }
+      };
+
       child.on("error", (err) => {
         if (this.proc !== child) return;
         this.proc = null;
-        if (workerBackend === "codex" && useResume && !accText.trim()) {
+        if (workerBackend === "codex" && continuing && !accText.trim()) {
           console.error("[voice] worker: resume error, retrying fresh thread:", err.message);
-          this.conversationId = null;
-          lineBuf = "";
-          stderr = "";
-          streamError = null;
-          if (this.latest?.id === id && this.latest.running) {
-            this.latest = { ...this.latest, step: "Retrying fresh session…" };
-            this.emitUpdate();
-          }
+          resetForFreshRetry("Retrying fresh session…");
           spawnAttempt(false);
           return;
         }
         finishRun("error", "Failed", err.message);
       });
 
-      child.on("exit", (code) => {
+      child.on("close", (code) => {
         if (this.proc !== child) return;
         this.proc = null;
         if (!this.latest || this.latest.id !== id || !this.latest.running) return;
-        if (lineBuf.trim()) handleLine(lineBuf);
+        if (lineBuf.trim() && handleLine(lineBuf)) {
+          failAuthRequired();
+          return;
+        }
         const ok = code === 0 && !streamError;
-        if (!ok && workerBackend === "codex" && useResume && !accText.trim()) {
+        if (!ok && workerBackend === "codex" && continuing && !accText.trim()) {
           const errReason = streamError || stderr.trim().split("\n").pop() || `exit code ${code}`;
           console.error("[voice] worker: resume failed, retrying fresh thread:", errReason);
-          this.conversationId = null;
-          lineBuf = "";
-          stderr = "";
-          streamError = null;
-          this.latest = { ...this.latest, step: "Retrying fresh session…" };
-          this.emitUpdate();
+          resetForFreshRetry("Retrying fresh session…");
           spawnAttempt(false);
           return;
         }
@@ -883,8 +897,13 @@ export class VoiceWorkerManager {
 
   stopAll(): void {
     this.closed = true;
+    if (this.exitHookRegistered) {
+      this.exitHookRegistered = false;
+      process.removeListener("exit", this.exitCleanup);
+    }
     this.cancelTask();
     this.conversationId = null;
+    this.pendingBridgeSteps.clear();
     this.ctl?.stop();
     this.ctl = null;
   }

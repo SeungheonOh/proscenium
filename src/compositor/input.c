@@ -335,6 +335,7 @@ static void stop_touch_fling_target(struct input *in, const struct window *windo
 }
 
 static void sync_constraint(struct server *server);
+static void hide_cursor(struct server *server);
 
 /* Layout. */
 
@@ -348,6 +349,8 @@ struct output *input_pointer_output(struct server *server, double *x, double *y)
 }
 
 void input_clamp_pointer(struct server *server) {
+    struct input *in = input_of(server);
+    if (in && in->shown_hidden) hide_cursor(server);
     struct output *output = output_at(server, server->cursor->x, server->cursor->y);
     if (!output) return;
     double x = CLAMP(server->cursor->x, output->offset, output->offset + output->width - 1e-6);
@@ -356,6 +359,8 @@ void input_clamp_pointer(struct server *server) {
 }
 
 void input_center_pointer(struct server *server, struct output *output) {
+    struct input *in = input_of(server);
+    if (in && in->shown_hidden) hide_cursor(server);
     wlr_cursor_warp_closest(server->cursor, NULL, output->offset + output->width / 2,
                             output->height / 2);
 }

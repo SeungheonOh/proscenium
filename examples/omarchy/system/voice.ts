@@ -196,6 +196,31 @@ export function useVoiceOpen(): boolean {
   return useSyncExternalStore(voiceStore.subscribe, () => voiceStore.get().open);
 }
 
+let cachedVoiceStatus: { open: boolean; muted: boolean; phase: VoicePhase } | null = null;
+
+export function useVoiceKeyCardOpen(): boolean {
+  return useSyncExternalStore(voiceStore.subscribe, () => {
+    const s = voiceStore.get();
+    return s.open && (s.editingKey || s.phase === "needs_key");
+  });
+}
+
+export function useVoiceStatus(): { open: boolean; muted: boolean; phase: VoicePhase } {
+  return useSyncExternalStore(voiceStore.subscribe, () => {
+    const s = voiceStore.get();
+    if (
+      cachedVoiceStatus &&
+      cachedVoiceStatus.open === s.open &&
+      cachedVoiceStatus.muted === s.muted &&
+      cachedVoiceStatus.phase === s.phase
+    ) {
+      return cachedVoiceStatus;
+    }
+    cachedVoiceStatus = { open: s.open, muted: s.muted, phase: s.phase };
+    return cachedVoiceStatus;
+  });
+}
+
 interface VoiceRuntime {
   ws: WebSocket | null;
   mic: MicStream | null;
@@ -208,11 +233,10 @@ interface VoiceRuntime {
   recentTool?: { key: string; at: number; result: Record<string, unknown> } | null;
   worker?: VoiceWorkerManager | null;
   workerDismissTimer?: ReturnType<typeof setTimeout> | null;
-  ultra?: { stop: () => void } | null;
+  closeTimer?: ReturnType<typeof setTimeout> | null;
   visionTimer: ReturnType<typeof setInterval> | null;
   visionInFlight?: boolean;
   demoTimer: ReturnType<typeof setInterval> | null;
-  turnTimer: ReturnType<typeof setTimeout> | null;
   turnDone: boolean;
   actionSeq: number;
   rippleSeq: number;
@@ -233,10 +257,10 @@ const runtime = ((globalThis as { omarchyVoiceRuntime?: VoiceRuntime }).omarchyV
   turnOutputText: "",
   lastUserLogged: "",
   recentTool: null,
+  closeTimer: null,
   visionTimer: null,
   visionInFlight: false,
   demoTimer: null,
-  turnTimer: null,
   turnDone: true,
   actionSeq: 0,
   rippleSeq: 0,
@@ -245,16 +269,6 @@ const runtime = ((globalThis as { omarchyVoiceRuntime?: VoiceRuntime }).omarchyV
   awaitingNewAssistantTurn: true,
   sessionGen: 0,
 });
-
-// Clean up any stale Ultra session left over from a previous hot reload.
-if (runtime.ultra) {
-  try {
-    runtime.ultra.stop();
-  } catch {
-    // ignore
-  }
-  runtime.ultra = null;
-}
 
 function stripMathDelimiters(raw: string): string {
   const s = raw.trim();
@@ -345,12 +359,13 @@ function stopWorkerDismissTimer(): void {
 }
 
 function stopStreams(): void {
+  ++runtime.sessionGen;
   stopVisionTimer();
   stopDemoTimer();
   stopWorkerDismissTimer();
-  if (runtime.turnTimer) {
-    clearTimeout(runtime.turnTimer);
-    runtime.turnTimer = null;
+  if (runtime.closeTimer) {
+    clearTimeout(runtime.closeTimer);
+    runtime.closeTimer = null;
   }
   runtime.mic?.stop();
   runtime.mic = null;
@@ -363,6 +378,7 @@ function stopStreams(): void {
   runtime.turnOutputText = "";
   runtime.lastUserLogged = "";
   runtime.recentTool = null;
+  runtime.lastWorkerUiTaskId = undefined;
   runtime.worker?.stopAll();
   runtime.worker = null;
   voiceStore.update({ worker: null });
@@ -377,6 +393,8 @@ function stopStreams(): void {
   }
 }
 
+const idempotentTools = new Set(["push_ui", "control_system", "switch_workspace", "open_url", "close_voice_assistant"]);
+
 function sendJson(payload: unknown): void {
   const ws = runtime.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -387,6 +405,22 @@ function sendJson(payload: unknown): void {
   }
 }
 
+function sendAudioChunk(pcmBase64: string): void {
+  sendJson({
+    realtimeInput: {
+      audio: { mimeType: "audio/pcm;rate=16000", data: pcmBase64 },
+    },
+  });
+}
+
+function sendVideoFrame(frame: { mimeType: string; base64: string }): void {
+  sendJson({
+    realtimeInput: {
+      video: { mimeType: frame.mimeType, data: frame.base64 },
+    },
+  });
+}
+
 function decodeWsDataSync(data: unknown): string | null {
   if (typeof data === "string") return data;
   if (Buffer.isBuffer(data)) return data.toString("utf8");
@@ -395,24 +429,23 @@ function decodeWsDataSync(data: unknown): string | null {
   return null;
 }
 
-async function decodeWsData(data: unknown): Promise<string | null> {
-  const sync = decodeWsDataSync(data);
-  if (sync !== null) return sync;
-  if (typeof Blob !== "undefined" && data instanceof Blob) {
+async function decodeWsBlob(data: Blob): Promise<string | null> {
+  try {
     return Buffer.from(await data.arrayBuffer()).toString("utf8");
+  } catch {
+    return null;
   }
-  return null;
 }
 
 function publishSpectral(frame: SpectralFrame): void {
   voiceStore.update({ level: frame.level, bands: frame.bands });
 }
 
-function startSyntheticDemoWave(phase: VoicePhase, label?: string): void {
+function startSyntheticDemoWave(phase: VoicePhase): void {
   stopDemoTimer();
   let t = 0;
   if (phase === "acting") {
-    recordVoiceAction(label ?? "Clicking (640, 360)", { x: 640, y: 360 });
+    recordVoiceAction("Clicking (640, 360)", { x: 640, y: 360 });
   }
   voiceStore.update({
     open: true,
@@ -607,8 +640,9 @@ function connectGeminiLive(): void {
 
   ws.addEventListener("message", async (event) => {
     if (gen !== runtime.sessionGen) return;
-    const syncRaw = decodeWsDataSync(event.data);
-    const raw = syncRaw !== null ? syncRaw : await decodeWsData(event.data);
+    const raw =
+      decodeWsDataSync(event.data) ??
+      (typeof Blob !== "undefined" && event.data instanceof Blob ? await decodeWsBlob(event.data) : null);
     if (gen !== runtime.sessionGen || !raw) return;
 
     let msg: Record<string, any>;
@@ -662,22 +696,14 @@ function connectGeminiLive(): void {
               if (now < bargeHoldUntil && !speaker.isActive() && cur.phase !== "acting") {
                 publishSpectral(spectral);
               }
-              sendJson({
-                realtimeInput: {
-                  audio: { mimeType: "audio/pcm;rate=16000", data: chunk },
-                },
-              });
+              sendAudioChunk(chunk);
               return;
             }
             aecSpeechFrames = 0;
             if (!speaker.isActive() && cur.phase !== "acting") {
               publishSpectral(spectral);
             }
-            sendJson({
-              realtimeInput: {
-                audio: { mimeType: "audio/pcm;rate=16000", data: pcmBase64 },
-              },
-            });
+            sendAudioChunk(pcmBase64);
             return;
           }
           const gated = !runtime.turnDone || speaker.isEchoGated() || cur.phase === "speaking";
@@ -697,11 +723,7 @@ function connectGeminiLive(): void {
               publishSpectral(spectral);
             }
           }
-          sendJson({
-            realtimeInput: {
-              audio: { mimeType: "audio/pcm;rate=16000", data: pcmBase64 },
-            },
-          });
+          sendAudioChunk(pcmBase64);
         },
         onLevel: (spectral) => {
           if (gen !== runtime.sessionGen) return;
@@ -822,7 +844,6 @@ function connectGeminiLive(): void {
     const calls = msg.toolCall?.functionCalls;
     if (Array.isArray(calls) && calls.length > 0) {
       console.log("[voice] toolCall:", calls.map((c: any) => c.name).join(", "));
-      const idempotentTools = new Set(["push_ui", "control_system", "switch_workspace", "open_url", "close_voice_assistant"]);
       const spokeBeforeTool = (runtime.turnOutputText ?? "").trim().length >= 16;
       runtime.turnOutputText = "";
       voiceStore.update({ phase: "acting", activeTool: calls.map((c: any) => c.name).join(", ") });
@@ -854,13 +875,7 @@ function connectGeminiLive(): void {
         voiceStore.update({ activeTool: name.replaceAll("_", " ") });
         try {
           const result = await executeVoiceTool(name, args, {
-            sendVisualFrame: (frame) => {
-              sendJson({
-                realtimeInput: {
-                  video: { mimeType: frame.mimeType, data: frame.base64 },
-                },
-              });
-            },
+            sendVisualFrame: sendVideoFrame,
             startWorkerTask: (goal, opts) => ensureWorker().startTask(goal, opts),
             getWorkerStatus: () => (runtime.worker ? runtime.worker.getStatus() : { ok: true, running: false, status: "idle" }),
             cancelWorkerTask: () => (runtime.worker ? runtime.worker.cancelTask() : { ok: true, cancelledTaskId: null }),
@@ -931,24 +946,24 @@ function connectGeminiLive(): void {
 async function pushLiveVisionFrame(announceError = false): Promise<boolean> {
   if (runtime.visionInFlight) return false;
   const cur = voiceStore.get();
-  if (!cur.open || runtime.ws?.readyState !== WebSocket.OPEN) return false;
+  if (!cur.open || !cur.visionLive || runtime.ws?.readyState !== WebSocket.OPEN) return false;
+  const gen = runtime.sessionGen;
   runtime.visionInFlight = true;
   try {
     const frame = await captureScreenFrame();
-    if (!voiceStore.get().open || runtime.ws?.readyState !== WebSocket.OPEN) return false;
-    sendJson({
-      realtimeInput: {
-        video: { mimeType: frame.mimeType, data: frame.base64 },
-      },
-    });
+    const after = voiceStore.get();
+    if (gen !== runtime.sessionGen || !after.open || !after.visionLive || runtime.ws?.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    sendVideoFrame(frame);
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error("[voice] vision frame error:", msg);
-    if (announceError) voiceStore.update({ error: msg });
+    if (announceError && gen === runtime.sessionGen) voiceStore.update({ error: msg });
     return false;
   } finally {
-    runtime.visionInFlight = false;
+    if (gen === runtime.sessionGen) runtime.visionInFlight = false;
   }
 }
 
@@ -981,8 +996,19 @@ export function openVoice(): void {
 }
 
 /** Disconnects audio & WebSocket cleanly and hides Voice Assistant Mode. */
-export function closeVoice(): void {
-  ++runtime.sessionGen;
+export function closeVoice(delayMs?: number): void {
+  if (typeof delayMs === "number" && delayMs > 0) {
+    if (runtime.closeTimer) {
+      clearTimeout(runtime.closeTimer);
+      runtime.closeTimer = null;
+    }
+    const gen = runtime.sessionGen;
+    runtime.closeTimer = setTimeout(() => {
+      runtime.closeTimer = null;
+      if (gen === runtime.sessionGen) closeVoice();
+    }, delayMs);
+    return;
+  }
   stopStreams();
   voiceStore.update({
     open: false,
@@ -1041,24 +1067,6 @@ export function toggleVisionLive(): void {
   } else {
     stopVisionTimer();
     recordVoiceAction("Screen sharing off");
-  }
-}
-
-export async function sendVoiceSnapshot(): Promise<void> {
-  const cur = voiceStore.get();
-  if (!cur.open) return;
-  recordVoiceAction("Captured screen snapshot");
-  try {
-    const frame = await captureScreenFrame();
-    if (runtime.ws?.readyState === WebSocket.OPEN) {
-      sendJson({
-        realtimeInput: {
-          video: { mimeType: frame.mimeType, data: frame.base64 },
-        },
-      });
-    }
-  } catch (err) {
-    voiceStore.update({ error: err instanceof Error ? err.message : String(err) });
   }
 }
 

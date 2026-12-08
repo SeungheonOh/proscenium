@@ -19,17 +19,7 @@ const DIGITS: Record<string, readonly string[]> = {
 /** Overlays a non-destructive 0..1000 coordinate grid and edge labels onto a copy of PIXELS (RGBA). */
 export function overlayCoordGrid(pixels: Uint8Array, width: number, height: number): Uint8Array {
   const out = new Uint8Array(pixels);
-  if (width < 32 || height < 32) return out;
-
-  const blendPixel = (x: number, y: number, r: number, g: number, b: number, alpha: number) => {
-    if (x < 0 || x >= width || y < 0 || y >= height) return;
-    const i = (y * width + x) * 4;
-    const inv = 1 - alpha;
-    out[i] = Math.round(out[i]! * inv + r * alpha);
-    out[i + 1] = Math.round(out[i + 1]! * inv + g * alpha);
-    out[i + 2] = Math.round(out[i + 2]! * inv + b * alpha);
-    out[i + 3] = 255;
-  };
+  if (!(width >= 32 && height >= 32) || pixels.byteLength < width * height * 4) return out;
 
   const fillRect = (x0: number, y0: number, w: number, h: number, r: number, g: number, b: number, alpha: number) => {
     const startX = Math.max(0, x0);
@@ -100,11 +90,7 @@ export function overlayCoordGrid(pixels: Uint8Array, width: number, height: numb
           const line = glyph[row]!;
           for (let col = 0; col < 5; col++) {
             if (line[col] === "#") {
-              for (let sy = 0; sy < scale; sy++) {
-                for (let sx = 0; sx < scale; sx++) {
-                  blendPixel(cursorX + col * scale + sx, textY + row * scale + sy, 255, 240, 120, 1.0);
-                }
-              }
+              fillRect(cursorX + col * scale, textY + row * scale, scale, scale, 255, 240, 120, 1);
             }
           }
         }

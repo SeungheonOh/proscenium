@@ -15,7 +15,7 @@ import { useKept } from "../system/kept.js";
 import { setOutputMuted, setOutputVolume, useOutputVolume } from "../system/levels.js";
 import { useNetwork } from "../system/network.js";
 import { useUsage } from "../system/usage.js";
-import { openVoice, toggleVoice, toggleVoiceMute, useVoice } from "../system/voice.js";
+import { openVoice, toggleVoice, toggleVoiceMute, useVoiceStatus } from "../system/voice.js";
 import { floatingAppId, openTerminal } from "../terminal.js";
 import { batteryGlyphs, chargingGlyphs, type GlyphName } from "../ui.js";
 import { BarContext, BarIcon, BarLabel, faded, Item, textWidth } from "./primitives.js";
@@ -320,7 +320,7 @@ export const AgentsItem = memo(function AgentsItem(place: StatusProps) {
 
 export const VoiceItem = memo(function VoiceItem(place: StatusProps) {
   const look = useLook();
-  const voice = useVoice();
+  const voice = useVoiceStatus();
   const { height } = useContext(BarContext);
   const dot = look.px(4);
   const middle = place.center ?? place.width / 2;

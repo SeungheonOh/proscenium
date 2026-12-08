@@ -34,7 +34,8 @@ struct display_frame;
  * is freed, with motion as it is at TIME, when the frame will show. */
 struct display_frame *display_build(struct output *output, struct wlr_buffer *buffer, double time);
 /* Put UPLOADS (struct content_upload) in place where the renderer draws, before the next
- * frame draws, rather than with it; they are taken, leaving UPLOADS empty. */
+ * frame draws when the render thread is active or deferred until the next frame when drawing
+ * on the main thread; they are taken, leaving UPLOADS empty. */
 void display_upload(struct server *server, struct vec *uploads);
 /* Draw FRAME, then DONE(FRAME, DATA) on the main thread: at once when the main thread draws
  * or waits for it, else from the event loop once the render thread drew it. */

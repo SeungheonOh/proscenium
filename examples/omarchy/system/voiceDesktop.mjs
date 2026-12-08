@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Desktop-control CLI bridge invoked by the background `agy` worker via run_command.
+ * Desktop-control CLI bridge invoked by the background `codex` / `agy` worker via run_command.
  * Connects over Unix domain socket (`OMARCHY_VOICE_WORKER_SOCK`) to execute live
  * screenshots, virtual input, window/workspace/system controls in voiceTools.ts.
  */
@@ -15,6 +15,23 @@ if (!socketPath) {
 
 const [, , sub, ...rest] = process.argv;
 
+function reqNum(raw, label) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    throw new Error(`Missing numeric ${label}`);
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) throw new Error(`Invalid numeric ${label}: ${raw}`);
+  return n;
+}
+
+function parseObjectJson(raw, label) {
+  const parsed = raw ? JSON.parse(raw) : {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${label} payload must be a JSON object`);
+  }
+  return parsed;
+}
+
 function toRequest(cmd, args) {
   switch (cmd) {
     case "open-url":
@@ -28,29 +45,29 @@ function toRequest(cmd, args) {
       return {
         name: "mouse_click",
         args: {
-          x: Number(args[0]),
-          y: Number(args[1]),
+          x: reqNum(args[0], "x"),
+          y: reqNum(args[1], "y"),
           button: args[2] && ["left", "right", "middle"].includes(args[2]) ? args[2] : "left",
           double: args.includes("double"),
         },
       };
     case "move":
-      return { name: "mouse_move", args: { x: Number(args[0]), y: Number(args[1]) } };
+      return { name: "mouse_move", args: { x: reqNum(args[0], "x"), y: reqNum(args[1], "y") } };
     case "drag":
       return {
         name: "mouse_drag",
         args: {
-          from_x: Number(args[0]),
-          from_y: Number(args[1]),
-          to_x: Number(args[2]),
-          to_y: Number(args[3]),
+          from_x: reqNum(args[0], "from_x"),
+          from_y: reqNum(args[1], "from_y"),
+          to_x: reqNum(args[2], "to_x"),
+          to_y: reqNum(args[3], "to_y"),
           button: args[4] || "left",
         },
       };
     case "scroll":
       return {
         name: "mouse_scroll",
-        args: { x: Number(args[0]), y: Number(args[1]), steps: Number(args[2] ?? 3) },
+        args: { x: reqNum(args[0], "x"), y: reqNum(args[1], "y"), steps: reqNum(args[2] ?? 3, "steps") },
       };
     case "type": {
       const enterIdx = args.indexOf("--enter");
@@ -75,11 +92,8 @@ function toRequest(cmd, args) {
       return args[0] === "canvas"
         ? { name: "switch_workspace", args: { canvas: true } }
         : { name: "switch_workspace", args: { workspace: Number(args[0]) } };
-    case "system": {
-      const raw = args.join(" ").trim();
-      const parsed = raw ? JSON.parse(raw) : {};
-      return { name: "control_system", args: parsed };
-    }
+    case "system":
+      return { name: "control_system", args: parseObjectJson(args.join(" ").trim(), "system") };
     case "clipboard":
       return {
         name: "clipboard",
@@ -94,14 +108,10 @@ function toRequest(cmd, args) {
           ...(args.length > 1 ? { title: args.slice(1).join(" ") } : {}),
         },
       };
-    case "ui": {
-      if (args[0] === "clear") {
-        return { name: "push_ui", args: { clear: true } };
-      }
-      const raw = args.join(" ").trim();
-      const parsed = raw ? JSON.parse(raw) : {};
-      return { name: "push_ui", args: parsed };
-    }
+    case "ui":
+      return args[0] === "clear"
+        ? { name: "push_ui", args: { clear: true } }
+        : { name: "push_ui", args: parseObjectJson(args.join(" ").trim(), "ui") };
     default:
       throw new Error(
         `Unknown subcommand "${cmd ?? ""}". Use: open-url | screenshot | click | move | drag | scroll | type | keys | launch | window | workspace | system | clipboard | math | ui`,
@@ -122,12 +132,27 @@ const client = connect(socketPath, () => {
 });
 
 let buf = "";
+let gotReply = false;
+client.setTimeout(30_000, () => {
+  console.error("voiceDesktop request timed out");
+  client.destroy();
+  process.exit(1);
+});
+
 client.on("data", (chunk) => {
   buf += chunk.toString("utf8");
   const nl = buf.indexOf("\n");
   if (nl !== -1) {
+    gotReply = true;
     console.log(buf.slice(0, nl));
     client.end();
+  }
+});
+
+client.on("close", () => {
+  if (!gotReply) {
+    console.error("voiceDesktop socket closed before receiving a reply");
+    process.exit(1);
   }
 });
 

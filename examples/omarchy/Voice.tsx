@@ -38,7 +38,6 @@ import {
   cycleVoiceName,
   dismissVoiceWorker,
   interruptVoiceSpeech,
-  loadGeminiApiKey,
   openVoiceKeyEditor,
   pushVoiceUi,
   recordVoiceAction,
@@ -113,9 +112,15 @@ function readClipboardText(): Promise<string> {
   return new Promise((resolve) => {
     const child = spawn("wl-paste", ["--no-newline"], { stdio: ["ignore", "pipe", "ignore"], timeout: 2500 });
     const out: Buffer[] = [];
+    let settled = false;
+    const done = (text: string) => {
+      if (settled) return;
+      settled = true;
+      resolve(text);
+    };
     child.stdout?.on("data", (c: Buffer) => out.push(c));
-    child.on("error", () => resolve(""));
-    child.on("exit", () => resolve(Buffer.concat(out).toString("utf8").trim()));
+    child.on("error", () => done(""));
+    child.on("close", () => done(Buffer.concat(out).toString("utf8").trim()));
   });
 }
 
@@ -156,7 +161,7 @@ function VoiceDeskSync() {
       },
       onAction: (label, point) => recordVoiceAction(label, point),
       onPushUi: (input) => pushVoiceUi(input),
-      onCloseAssistant: () => closeVoice(),
+      onCloseAssistant: (delayMs) => closeVoice(delayMs),
     });
     return () => registerVoiceDesk(null);
   }, []);
@@ -225,8 +230,16 @@ function ApiKeyCard({
   const look = useLook();
   const { color } = look;
   const typed = useRef("");
+  const mountedRef = useRef(true);
   const [count, setCount] = useState(0);
   const [err, setErr] = useState("");
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const syncCount = () => {
     setCount(typed.current.length);
@@ -235,6 +248,7 @@ function ApiKeyCard({
 
   const pasteFromClipboard = () => {
     void readClipboardText().then((clip) => {
+      if (!mountedRef.current) return;
       if (!clip) {
         setErr("Clipboard is empty.");
         return;
@@ -250,8 +264,13 @@ function ApiKeyCard({
       setErr("Paste your GEMINI_API_KEY or run Mic Demo.");
       return;
     }
-    typed.current = "";
-    saveGeminiApiKey(clean);
+    try {
+      saveGeminiApiKey(clean);
+      typed.current = "";
+      setCount(0);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Failed to save API key.");
+    }
   };
 
   useKeyboardGrab((event: StageKeyEvent) => {
@@ -598,6 +617,7 @@ function SpokenHud({
       padding={borderWidth + pad}
       gap={look.space.sm}
       opacity={hasVisibleContent ? 1 : 0}
+      interactive={hasVisibleContent}
       border={{ width: borderWidth, color: voice.error ? color.red : color.popupBorder }}
       initial={look.reduced ? undefined : { opacity: 0, transform: [translate(0, look.px(10)), scale(0.96)] }}
       exit={look.reduced ? undefined : { opacity: 0, transform: [translate(0, look.px(6)), scale(0.97)], transition: look.motion.popupOut }}
@@ -1028,6 +1048,7 @@ export function Voice() {
       const id = setTimeout(() => setRevealed(true), 16);
       return () => clearTimeout(id);
     }
+    setHoveredOrb(false);
     setRevealed(false);
     if (look.reduced) {
       setMounted(false);
@@ -1190,7 +1211,7 @@ export function Voice() {
               {showKeyCard && (
                 <ApiKeyCard
                   width={out.width}
-                  hasKey={loadGeminiApiKey() !== null}
+                  hasKey={voice.hasKey}
                   onCloseCard={() => {
                     if (voice.phase === "needs_key") closeVoice();
                     else openVoiceKeyEditor(false);
@@ -1219,6 +1240,7 @@ export function Voice() {
                 alignItems="center"
                 justifyContent="center"
                 cursor="pointer"
+                interactive={revealed}
                 opacity={revealed ? 1 : 0}
                 transform={revealed ? [translate(0, 0), scale(1)] : [translate(0, look.px(10)), scale(0.94)]}
                 transition={{ opacity: uiFade, transform: uiFade }}
@@ -1245,6 +1267,7 @@ export function Voice() {
               />
 
               <Box
+                interactive={revealed}
                 opacity={revealed ? 1 : 0}
                 transform={revealed ? [translate(0, 0), scale(1)] : [translate(0, look.px(8)), scale(0.96)]}
                 transition={{ opacity: uiFade, transform: uiFade }}

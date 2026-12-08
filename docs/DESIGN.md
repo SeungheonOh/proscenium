@@ -17,9 +17,10 @@ renders it with GLES and routes input.
   share group, where every frame is drawn. The main thread builds a frame (the
   item sets it draws, held; client textures resolved and their buffers held;
   rasters and glyphs to upload; the passes), hands it over, and builds the next
-  one while it draws, at most two ahead of the screen. Fences order each side's
-  GL work before the other reads it. A frame drawing web pages, a checked frame
-  and a capture draw while the main thread waits. `PROSCENIUM_RENDER_THREAD=0`
+  one while it draws, at most two ahead of the screen. Fences order main-thread GL
+  work before the render thread reads it, while `draw_frame()` finishes its
+  scanout draw before handing the buffer back. A frame drawing web pages, a
+  checked frame and a capture draw while the main thread waits. `PROSCENIUM_RENDER_THREAD=0`
   draws on the main thread instead, as do `freedreno` (Qualcomm Adreno) unless
   `PROSCENIUM_RENDER_THREAD=1` is set, output buffers that are not dma-bufs, and
   a context that cannot share wlroots' or make the renderer.
@@ -51,7 +52,7 @@ renders it with GLES and routes input.
 | `xdg.c`, `xwayland.c` | xdg-shell and X11 clients as windows; popups, decorations, override-redirect children. |
 | `display.c` | Per-output display lists, damage, repair passes, occlusion, effects, hits, captures; frames: building, preparing, drawing. |
 | `render.c`, `gl.c` | GLES programs: textures, blur, and the shaders' paint, filter and effect programs; batched paints, the glyph atlas's pages, output buffers as framebuffers; render targets. |
-| `renderthread.c` | The render thread: its context, the job queue, fences between the two contexts. |
+| `renderthread.c` | The render thread: its context, the job queue, main-to-render fences. |
 | `content.c` | Text and image nodes on top of `media.c`; what is uploaded where frames draw: rasters by slot, glyphs on the atlas. |
 | `media.c` | Pango text layout (laid out once per style, shared by measuring, layout and drawing), glyph lists and glyph rasters, text rasters, image decoding, the worker. |
 | `webnode.c`, `web.c` | Web nodes: pages on the CEF helper (`web/`), their frames and input. |
@@ -185,9 +186,12 @@ What Proscenium does on `freedreno` / `msm`:
   `PROSCENIUM_RENDER_THREAD=1` is explicitly set.
 - **Clean pass boundaries & scanout completion** (`render.c`, `display.c`,
   `content.c`, `output.c`): skips mid-pass `render_submit()` `glFlush()`,
-  `gpu_timer_create()`, sliced row-0 `glFinish()`, and out-of-frame
-  `display_upload()` scratch FBOs on `freedreno`, and calls `glFinish()` in
-  `draw_frame()` before `drmModeAtomicCommit` so tiled resolves never race scanout.
+  `gpu_timer_create()`, and sliced row-0 `glFinish()` on `freedreno`. Under
+  single-thread rendering (`!server->render_thread`, the default on `freedreno`),
+  `display_upload()` is deferred to the next frame and image uploads are not
+  sliced. `draw_frame()` calls `glFinish()` before `drmModeAtomicCommit` on both
+  `render_thread` and `freedreno` (plus `commit_frame()` after software-cursor
+  passes) so tiled resolves never race scanout.
 - **Software cursor & damage-clip handling on `msm`** (`output.c`, `input.c`):
   omits `wlr_output_state_set_damage` (`FB_DAMAGE_CLIPS`) on `msm` outputs, skips
   the per-frame software cursor pass in `commit_frame()` unless a software

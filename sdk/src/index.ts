@@ -33,13 +33,13 @@ export type { Modifier, StageBubblingEvent, StageDragEvent, StageElement,
   StageMeasureEvent,
   StagePointerEvent, StageRequestEvent, StageResizeEvent,
   StageWheelEvent } from "./events.js";
-export type { CameraInfo, OutputInfo, PeerInfo, Rectangle, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
+export type { CameraInfo, OutputInfo, OutputMode, PeerInfo, Rectangle, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
 import type { CameraInfo } from "./store.js";
-export type { CameraMove, InputSettings, RemoteIdentity, ScrollSettings, Screenshot, ShareSource } from "./session.js";
-export type { Feature, InjectedPointer, RemotePosture, RemoteTouchMode } from "./protocol.js";
+export type { CameraMove, InputSettings, OutputConfig, RemoteIdentity, ScrollSettings, Screenshot, ShareSource } from "./session.js";
+export type { Feature, InjectedPointer, OutputTransform, RemotePosture, RemoteTouchMode } from "./protocol.js";
 export { encodePng } from "./png.js";
 import type { Motion } from "./motion.js";
-import { currentSession, type CameraMove, type InputSettings, type Screenshot, type ShareSource } from "./session.js";
+import { currentSession, type CameraMove, type InputSettings, type OutputConfig, type Screenshot, type ShareSource } from "./session.js";
 import type { Feature, InjectedPointer } from "./protocol.js";
 
 /** Give keyboard focus to WINDOW on the first seat, or clear it with null. */
@@ -111,6 +111,16 @@ export function copyData(mime: string, data: Uint8Array): Promise<void> {
 export function setOutputPower(output: string | undefined, on: boolean,
                                options: { wakeOnInput?: boolean } = {}): boolean {
   return currentSession().setOutputPower(output, on, options.wakeOnInput ?? true);
+}
+
+/** Apply layout, mode, scale, transform, or enabled changes across one or more outputs. */
+export function configureOutputs(configs: readonly OutputConfig[]): boolean {
+  return currentSession().configureOutputs(configs);
+}
+
+/** Apply configuration changes to a single output. */
+export function configureOutput(config: OutputConfig): boolean {
+  return currentSession().configureOutput(config);
 }
 
 /**

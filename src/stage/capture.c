@@ -115,8 +115,8 @@ bool capture_source_size(const struct capture_source *source, int *x, int *y, in
         return protocol_fail(error, "The region must lie on output %s and be 1 by 1 or more.",
                              output_name(output));
     double scale = output->wlr_output->scale;
-    *x = (int)lround(output->offset + r.x);
-    *y = (int)lround(r.y);
+    *x = (int)lround(output->offset_x + r.x);
+    *y = (int)lround(output->offset_y + r.y);
     *width = MAX(1, (int)lround(r.width * scale));
     *height = MAX(1, (int)lround(r.height * scale));
     return true;

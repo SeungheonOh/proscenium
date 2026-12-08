@@ -7,6 +7,7 @@ import { dirname } from "node:path";
 import type { Modifier } from "./events.js";
 import type {
   Feature,
+  OutputTransform,
   RemotePosture,
   RemoteTouchMode,
   ServerMessage,
@@ -45,10 +46,18 @@ export interface Rectangle {
   readonly height: number;
 }
 
+export interface OutputMode {
+  readonly width: number;
+  readonly height: number;
+  readonly refresh: number;
+  readonly preferred: boolean;
+}
+
 export interface OutputInfo {
   readonly name: string;
-  /** Position in the horizontal output row, and size in logical pixels. */
+  /** Position in the 2D output layout, and size in logical pixels. */
   readonly x: number;
+  readonly y: number;
   readonly width: number;
   readonly height: number;
   readonly scale: number;
@@ -56,6 +65,19 @@ export interface OutputInfo {
   readonly workArea: Rectangle;
   /** False while powered off by `setOutputPower`: the panel is dark, its size and place kept. */
   readonly power: boolean;
+  /** False while disabled via display configuration (`configureOutputs`). */
+  readonly enabled: boolean;
+  /** Current refresh rate in mHz (e.g. 60000 for 60 Hz). */
+  readonly refresh: number;
+  readonly transform: OutputTransform;
+  readonly make: string;
+  readonly model: string;
+  readonly serial: string;
+  readonly description: string;
+  readonly physicalWidth: number;
+  readonly physicalHeight: number;
+  readonly currentMode: { readonly width: number; readonly height: number; readonly refresh: number };
+  readonly modes: readonly OutputMode[];
 }
 
 /** Where an output's camera is headed. Pans and zooms update it as they happen. */
@@ -187,8 +209,55 @@ function toWindow(window: WireWindow): WindowInfo {
 }
 
 function toOutput(output: WireOutput): OutputInfo {
-  const { "work-area": workArea, power, ...rest } = output;
-  return Object.freeze({ ...rest, workArea: Object.freeze({ ...workArea }), power: power ?? true });
+  const {
+    "work-area": workArea,
+    power,
+    y,
+    enabled,
+    refresh,
+    transform,
+    make,
+    model,
+    serial,
+    description,
+    "physical-width": physicalWidth,
+    "physical-height": physicalHeight,
+    "current-mode": currentMode,
+    modes,
+    ...rest
+  } = output;
+  const resolvedRefresh = refresh ?? 60000;
+  const fallbackMode = {
+    width: Math.max(1, Math.round(output.width * output.scale)),
+    height: Math.max(1, Math.round(output.height * output.scale)),
+    refresh: resolvedRefresh,
+  };
+  return Object.freeze({
+    ...rest,
+    y: y ?? 0,
+    workArea: Object.freeze({ ...workArea }),
+    power: power ?? true,
+    enabled: enabled ?? true,
+    refresh: resolvedRefresh,
+    transform: transform ?? "normal",
+    make: make ?? "",
+    model: model ?? "",
+    serial: serial ?? "",
+    description: description ?? output.name,
+    physicalWidth: physicalWidth ?? 0,
+    physicalHeight: physicalHeight ?? 0,
+    currentMode: Object.freeze(currentMode ? { ...currentMode } : fallbackMode),
+    modes: Object.freeze(
+      (modes ?? []).map((mode) =>
+        Object.freeze({
+          width: mode.width,
+          height: mode.height,
+          refresh: mode.refresh,
+          preferred: Boolean(mode.preferred),
+        }),
+      ),
+    ),
+  });
 }
 
 const noModifiers: readonly Modifier[] = Object.freeze([]);
@@ -341,7 +410,11 @@ export class Store {
     }
     // Unchanged collections keep their identity, so their readers skip rendering.
     if (windows) this.windowList = [...this.windowMap.values()].sort((left, right) => left.id - right.id);
-    if (outputs) this.outputList = [...this.outputMap.values()].sort((left, right) => left.x - right.x);
+    if (outputs) {
+      this.outputList = [...this.outputMap.values()].sort(
+        (left, right) => left.x - right.x || left.y - right.y || left.name.localeCompare(right.name),
+      );
+    }
     for (const listener of this.listeners) listener();
     return true;
   }

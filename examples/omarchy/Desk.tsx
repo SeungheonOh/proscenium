@@ -15,6 +15,7 @@ import { pruneInitialTitles, resolveRules, windowRule } from "./rules.js";
 import { useSession } from "./session.js";
 import { themeFade } from "./style.js";
 import { isTerminal, recolorTerminals } from "./terminal.js";
+import { resolvePrimaryOutput, useDisplayState } from "./system/displays.js";
 import { Changes, unsettledFor, useChange } from "./Transitions.js";
 import { Carried, dockBox, lowerWindow, peekForMinimize, Room } from "./desk/Room.js";
 import { fromDock, liftingWindow, putDownLift, restPointer, stripViews } from "./desk/Tile.js";
@@ -208,11 +209,15 @@ function MinimizedWindows({ children }: { children: ReactNode }) {
 
 /** The camera, and the ground under everything. */
 export function DeskCamera() {
-  const { outputs } = useMeta();
+  const { outputs, enteredRoom, rectOf, size, activeRoom } = useMeta();
   const canvas = useCanvas();
+  const { offset } = canvas;
   const { camera, transition } = useChange();
-  const output = outputs[0];
+  const displayState = useDisplayState();
+  const output = resolvePrimaryOutput(outputs, displayState.primaryName);
   if (!output) return null;
+  const secondary = outputs.filter((each) => each.enabled && each.name !== output.name);
+  const mirror = displayState.mode === "mirror";
   return (
     <>
       <Camera
@@ -224,6 +229,35 @@ export function DeskCamera() {
         maxZoom={canvasZoom.max}
         transition={transition}
       />
+      {secondary.map((sec) => {
+        if (mirror) {
+          const mirrorZoom = (camera?.zoom ?? 1) * Math.min(sec.width / output.width, sec.height / output.height);
+          return (
+            <Camera
+              key={sec.name}
+              output={sec.name}
+              x={camera?.x}
+              y={camera?.y}
+              zoom={mirrorZoom}
+              transition={transition}
+            />
+          );
+        }
+        const room = enteredRoom(sec) ?? activeRoom;
+        if (room === null) return null;
+        const rect = rectOf(room);
+        const zoom = Math.min(sec.width / size.width, sec.height / size.height);
+        return (
+          <Camera
+            key={sec.name}
+            output={sec.name}
+            x={rect.x + offset.x + size.width / 2}
+            y={rect.y + offset.y + size.height / 2}
+            zoom={zoom}
+            transition={transition}
+          />
+        );
+      })}
       <Ground canvas={canvas.on} onPointerDown={() => cancelGrouping()} />
     </>
   );
@@ -237,10 +271,18 @@ function overlaps(a: Rectangle, b: Rectangle): boolean {
 /** Every numbered workspace, drawn where the canvas was last looked at from. */
 export const DeskRooms = memo(function DeskRooms() {
   const { rooms, room: canvasRoom, offset } = useCanvas();
-  const { activeRoom, rectOf, size } = useMeta();
+  const { activeRoom, enteredRoom, outputs, rectOf, size } = useMeta();
   const change = useChange();
   const { shown, sweep, fading } = change;
   const onCanvas = shown === null || shown === canvasRoom;
+  const displayState = useDisplayState();
+  const primary = resolvePrimaryOutput(outputs, displayState.primaryName);
+  const secondaryRooms = new Set(
+    outputs
+      .filter((o) => o.enabled && o.name !== primary?.name)
+      .map((o) => enteredRoom(o))
+      .filter((r): r is number => r !== null),
+  );
   const going = new Map(change.going.map((each) => [each.room, each]));
   const inSight = (rect: Rectangle) => sweep !== null && overlaps(sweep, { ...rect, x: rect.x + offset.x, y: rect.y + offset.y });
 
@@ -269,14 +311,14 @@ export const DeskRooms = memo(function DeskRooms() {
           const leaving = going.get(room.id);
           const rect = rectOf(room.id);
           const over = leaving ? rectOf(leaving.over) : null;
-          const seen = room.id === shown || leaving !== undefined || inSight(rect);
+          const seen = room.id === shown || secondaryRooms.has(room.id) || leaving !== undefined || inSight(rect);
           return (
             <Room
               key={room.id}
               room={room.id}
               shown={!onCanvas && seen}
               fading={fading}
-              live={!onCanvas && room.id === shown && room.id === activeRoom && !leaving}
+              live={(!onCanvas && room.id === shown && room.id === activeRoom && !leaving) || (secondaryRooms.has(room.id) && room.id !== shown)}
               going={leaving && over ? { ...leaving, dx: over.x - rect.x, dy: over.y - rect.y } : null}
               held={change.held?.room === room.id ? change.held : null}
             />

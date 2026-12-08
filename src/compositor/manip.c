@@ -62,8 +62,8 @@ static struct mat4 node_parent_matrix(struct server *server, struct output *outp
 /* The pointer relative to the manipulated output, even after leaving it. */
 static void manipulation_point(struct server *server, const struct manipulation *manipulation,
                                double *x, double *y) {
-    *x = server->cursor->x - manipulation->output->offset;
-    *y = server->cursor->y;
+    *x = server->cursor->x - manipulation->output->offset_x;
+    *y = server->cursor->y - manipulation->output->offset_y;
 }
 
 /* Output-logical point (X, Y) on NODE's parent plane. */

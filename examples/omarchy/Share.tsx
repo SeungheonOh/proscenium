@@ -447,17 +447,23 @@ function PreviewPane({
       .filter(Boolean)
       .join(" · ");
     if (outputs.length > 1) {
-      let totalW = 0;
-      let maxH = 0;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
       for (const out of outputs) {
-        totalW = Math.max(totalW, out.x + out.width);
-        maxH = Math.max(maxH, out.height);
+        minX = Math.min(minX, out.x);
+        minY = Math.min(minY, out.y);
+        maxX = Math.max(maxX, out.x + out.width);
+        maxY = Math.max(maxY, out.y + out.height);
       }
+      const totalW = Math.max(1, maxX - minX);
+      const totalH = Math.max(1, maxY - minY);
       const boxMaxW = innerW - look.px(16);
       const boxMaxH = stageH - look.px(16);
-      const scaleF = Math.min(boxMaxW / Math.max(1, totalW), boxMaxH / Math.max(1, maxH));
+      const scaleF = Math.min(boxMaxW / totalW, boxMaxH / totalH);
       const layoutW = Math.max(40, Math.round(totalW * scaleF));
-      const layoutH = Math.max(30, Math.round(maxH * scaleF));
+      const layoutH = Math.max(30, Math.round(totalH * scaleF));
       visual = (
         <Box width={layoutW} height={layoutH} position="relative" interactive={false}>
           {outputs.map((out) => {
@@ -468,8 +474,8 @@ function PreviewPane({
               <Box
                 key={out.name}
                 position="absolute"
-                x={Math.round(out.x * scaleF)}
-                y={0}
+                x={Math.round((out.x - minX) * scaleF)}
+                y={Math.round((out.y - minY) * scaleF)}
                 width={mw}
                 height={mh}
                 radius={innerRadius(look)}

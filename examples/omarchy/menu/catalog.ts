@@ -179,6 +179,14 @@ export const root: Entry = {
           run: ({ session }) => pickBackground(session),
         },
         {
+          id: "appearance.displays",
+          label: "Displays",
+          icon: glyph.monitor,
+          aliases: ["display", "displays", "monitor", "monitors", "screen", "resolution", "hdmi", "external", "mirror", "extend", "layout"],
+          description: "Arrange displays, resolution, refresh rate, scale, rotation, and mirror mode",
+          run: (context) => context.session.open({ kind: "displays" }),
+        },
+        {
           id: "appearance.top-bar",
           label: "Menu Bar",
           icon: "\u{f035c}",

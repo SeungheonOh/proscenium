@@ -740,7 +740,65 @@ test("setOutputPower sends output-power where the compositor has it, and outputs
     assert.deepEqual(old.sent, []);
     old.session.receive({ type: "output", output });
     assert.equal(old.session.store.outputs()[0].power, true, "an older compositor's outputs are on");
+    assert.equal(old.session.store.outputs()[0].enabled, true);
+    assert.equal(old.session.store.outputs()[0].y, 0);
+    assert.equal(old.session.store.outputs()[0].transform, "normal");
   } finally {
     old.session.stop();
+  }
+});
+
+test("configureOutputs sends configure-output where supported and store parses rich output fields", () => {
+  const wireOut = {
+    name: "DP-1",
+    x: 1920,
+    y: 120,
+    width: 2560,
+    height: 1440,
+    scale: 1,
+    "work-area": { x: 0, y: 0, width: 2560, height: 1440 },
+    power: true,
+    enabled: true,
+    refresh: 144000,
+    transform: "90",
+    make: "LG",
+    model: "UltraFine",
+    serial: "1234",
+    description: "LG Electronics UltraFine",
+    "physical-width": 600,
+    "physical-height": 340,
+    "current-mode": { width: 2560, height: 1440, refresh: 144000 },
+    modes: [{ width: 2560, height: 1440, refresh: 144000, preferred: true }],
+  };
+  const { session, sent } = connectedSession(["output-config"]);
+  try {
+    session.receive({ type: "output", output: wireOut });
+    const out = session.store.outputs()[0];
+    assert.equal(out.y, 120);
+    assert.equal(out.enabled, true);
+    assert.equal(out.refresh, 144000);
+    assert.equal(out.transform, "90");
+    assert.equal(out.make, "LG");
+    assert.equal(out.modes.length, 1);
+    assert.equal(out.modes[0].preferred, true);
+    assert.equal(
+      session.configureOutputs([{ output: "DP-1", x: 0, y: 0, scale: 1.25, mode: { width: 2560, height: 1440, refresh: 144000 } }]),
+      true,
+    );
+    assert.deepEqual(sent, [
+      {
+        type: "configure-output",
+        outputs: [{ output: "DP-1", x: 0, y: 0, scale: 1.25, mode: { width: 2560, height: 1440, refresh: 144000 } }],
+      },
+    ]);
+  } finally {
+    session.stop();
+  }
+  const legacy = connectedSession(undefined);
+  try {
+    assert.equal(legacy.session.configureOutput({ output: "DP-1", x: 0, y: 0 }), false);
+    assert.deepEqual(legacy.sent, []);
+  } finally {
+    legacy.session.stop();
   }
 });

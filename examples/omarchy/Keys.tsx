@@ -511,6 +511,7 @@ export function Keys() {
     { keys: "Super+Shift+Space", label: "Hide or show the bar", group: "Shell", run: toggleBar },
     { keys: "Super+Shift+V", aliases: ["Super+Alt+V"], label: "Voice assistant", group: "Shell", run: toggleVoice },
     { keys: "Super+Shift+M", label: "Mute voice assistant", group: "Shell", enabled: voiceOpen, run: toggleVoiceMute },
+    { keys: "Super+Shift+D", label: "Displays: arrange monitors, mirror, resolution & scale", group: "Shell", run: open({ kind: "displays" }) },
     { keys: "Super+N", label: "Control center", group: "Shell", run: open({ kind: "center" }) },
     { keys: "Print", label: "Picture of an area or a window; Shift+Print the screen", group: "Shell", run: () => toggleCapture(session, "picture") },
     { keys: "Shift+Print", run: () => void shoot(session, null) },

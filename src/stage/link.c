@@ -326,8 +326,8 @@ static void send_welcome(struct director *director) {
     static const char *const features[] = {
         "resize-border", "exit-transition", "set-input",    "idle",
         "warp-window",   "window-pid",      "key-codes",    "session-lock",
-        "send-keys",     "idle-inhibit",    "output-power", "image-preload",
-        "scroll-settings", "frame-fit",
+        "send-keys",     "idle-inhibit",    "output-power", "output-config",
+        "image-preload", "scroll-settings", "frame-fit",
     };
     json_key(w, "features");
     json_array_begin(w);
@@ -871,6 +871,7 @@ static bool dispatch(struct director *director, const struct json_value *message
     if (json_is_string(type, "send-keys")) return send_keys(director, message, error);
     if (json_is_string(type, "set-input")) return input_configure(server, message, error);
     if (json_is_string(type, "output-power")) return output_power(server, message, error);
+    if (json_is_string(type, "configure-output")) return output_configure(server, message, error);
     if (json_is_string(type, "idle-inhibit")) {
         const struct json_value *inhibit = json_get(message, "inhibit");
         if (!inhibit || (inhibit->type != JSON_TRUE && inhibit->type != JSON_FALSE))

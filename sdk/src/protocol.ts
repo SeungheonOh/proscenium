@@ -35,6 +35,7 @@ export type Feature =
   | "idle-inhibit" // `idle-inhibit`
   | "output-power" // `output-power`, and outputs' `power`
   | "image-preload" // image nodes' `preload`
+  | "output-config" // `configure-output`, and rich 2D output metadata
   | "scroll-settings" // `set-input`'s `touchpad` and `mouse`, windows' `scrollTouchpad` and `scrollMouse`
   | "frame-fit"; // windows' `frameFit`
 
@@ -76,15 +77,46 @@ export interface WireRect {
   height: number;
 }
 
+export type OutputTransform =
+  | "normal"
+  | "90"
+  | "180"
+  | "270"
+  | "flipped"
+  | "flipped-90"
+  | "flipped-180"
+  | "flipped-270";
+
+export interface WireOutputMode {
+  width: number;
+  height: number;
+  refresh: number;
+  preferred?: boolean;
+}
+
 export interface WireOutput {
   name: string;
   x: number;
+  y?: number;
   width: number;
   height: number;
   scale: number;
   "work-area": WireRect;
   /** Missing from compositors without "output-power", where outputs are always on. */
   power?: boolean;
+  /** False when disabled via display configuration (`configure-output`). */
+  enabled?: boolean;
+  /** Current refresh rate in mHz. */
+  refresh?: number;
+  transform?: OutputTransform;
+  make?: string;
+  model?: string;
+  serial?: string;
+  description?: string;
+  "physical-width"?: number;
+  "physical-height"?: number;
+  "current-mode"?: { width: number; height: number; refresh: number };
+  modes?: WireOutputMode[];
 }
 
 export interface WireFocus {
@@ -278,6 +310,18 @@ export type ClientMessage =
   | { type: "idle-watch"; seconds: number[] }
   | { type: "idle-inhibit"; inhibit: boolean }
   | { type: "output-power"; output: string | null; on: boolean; "wake-on-input": boolean }
+  | {
+      type: "configure-output";
+      outputs: {
+        output: string;
+        enabled?: boolean;
+        x?: number;
+        y?: number;
+        mode?: { width: number; height: number; refresh?: number };
+        scale?: number;
+        transform?: OutputTransform;
+      }[];
+    }
   | { type: "inject"; window: number; events: readonly InjectedPointer[] }
   /** While GRAB, keys no shortcut takes come as `key` messages instead of reaching clients. */
   | { type: "grab-keyboard"; grab: boolean }

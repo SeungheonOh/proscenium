@@ -25,6 +25,7 @@ import { Center } from "./omarchy/Center.js";
 import { NightLight } from "./omarchy/NightLight.js";
 import { Desk, DeskCamera, DeskRooms } from "./omarchy/Desk.js";
 import { DevShots } from "./omarchy/Dev.js";
+import { DisplayHotplugWatcher, DisplayQuickSetup, Displays } from "./omarchy/Displays.js";
 import { AppGrid } from "./omarchy/AppGrid.js";
 import { AppKeys } from "./omarchy/Apps.js";
 import { DesktopDock } from "./omarchy/DesktopDock.js";
@@ -77,6 +78,8 @@ export default function Omarchy() {
             <Popups />
             <Center />
             <Menu />
+            <Displays />
+            <DisplayQuickSetup />
             <Launcher />
             <AppGrid />
             <Hotkeys />
@@ -94,6 +97,7 @@ export default function Omarchy() {
             <Idle />
             <AppKeys />
             <DevShots />
+            <DisplayHotplugWatcher />
           </PaperDesk>
         </Desk>
       </Guarded>

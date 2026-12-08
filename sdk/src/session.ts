@@ -10,11 +10,22 @@ import type { ReactNode } from "react";
 import { Connection } from "./connection.js";
 import { Container, createRoot, reconciler } from "./host.js";
 import type { StageInputEvent, StageKeyEvent } from "./events.js";
-import type { InjectedPointer, Op, ServerMessage, TextQuery, TextQueryResult, WireProps, WireScroll, WireValue } from "./protocol.js";
+import type { InjectedPointer, Op, OutputTransform, ServerMessage, TextQuery, TextQueryResult, WireProps, WireScroll, WireValue } from "./protocol.js";
 import { type Motion, wireMotion } from "./motion.js";
 import { parseChord, resolveAsset } from "./props.js";
 import { Store, type Rectangle } from "./store.js";
 import { traceNote, traceThreshold } from "./trace.js";
+
+/** Display configuration for one output passed to `configureOutputs` / `configureOutput`. */
+export interface OutputConfig {
+  output: string;
+  enabled?: boolean;
+  x?: number;
+  y?: number;
+  mode?: { width: number; height: number; refresh?: number };
+  scale?: number;
+  transform?: OutputTransform;
+}
 
 export interface CameraMove {
   x?: number;
@@ -387,6 +398,27 @@ export class Session {
     if (!this.connection.connected || !this.store.hasFeature("output-power")) return false;
     this.connection.send({ type: "output-power", output: output ?? null, on, "wake-on-input": wakeOnInput });
     return true;
+  }
+
+  /** Apply layout/mode/scale/transform configuration across one or more outputs. */
+  configureOutputs(configs: readonly OutputConfig[]): boolean {
+    if (!this.connection.connected || !this.store.hasFeature("output-config")) return false;
+    if (configs.length === 0) return true;
+    const wire = configs.map((cfg) => ({
+      output: cfg.output,
+      ...(cfg.enabled !== undefined ? { enabled: cfg.enabled } : {}),
+      ...(cfg.x !== undefined ? { x: cfg.x } : {}),
+      ...(cfg.y !== undefined ? { y: cfg.y } : {}),
+      ...(cfg.mode !== undefined ? { mode: cfg.mode } : {}),
+      ...(cfg.scale !== undefined ? { scale: cfg.scale } : {}),
+      ...(cfg.transform !== undefined ? { transform: cfg.transform } : {}),
+    }));
+    this.connection.send({ type: "configure-output", outputs: wire });
+    return true;
+  }
+
+  configureOutput(config: OutputConfig): boolean {
+    return this.configureOutputs([config]);
   }
 
   warpPointer(output: string, x: number, y: number): void {

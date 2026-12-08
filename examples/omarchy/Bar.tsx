@@ -20,6 +20,7 @@ import {
   Reserve,
   Screen,
   useFeature,
+  useOutputs,
   usePersistentState,
   useRemote,
   useShares,
@@ -149,6 +150,7 @@ export function Bar() {
   const wheel = useRef(0);
 
   const { output, theme, night, setNight, quiet, setQuiet } = session;
+  const outputCount = useOutputs().length;
   const opened = useSurfaceIs((surface) => (surface?.kind === "popup" ? (surface.id === "clock" ? "clock" : "popup") : null));
   const { space, size } = look;
   const height = look.barHeight;
@@ -190,7 +192,7 @@ export function Bar() {
   const indicatorsWidth = indicators.length * size.barIndicatorSlot;
 
   const status = statusSpecs
-    .filter((spec) => !spec.visible || spec.visible({ hasBattery, attachable, remoteViewers: remote.viewers, bluetoothStatus: bluetooth.status }))
+    .filter((spec) => !spec.visible || spec.visible({ hasBattery, attachable, remoteViewers: remote.viewers, bluetoothStatus: bluetooth.status, outputCount }))
     .map((spec) => ({
       spec,
       width: spec.width ? spec.width({ showPercent, onTogglePercent: () => {} }, look) : slot,
@@ -293,9 +295,9 @@ export function Bar() {
 
   return (
     <>
-      <Reserve top={hidden ? 0 : height} />
+      <Reserve output={output.name} top={hidden ? 0 : height} />
       <LowBattery />
-      <Screen>
+      <Screen output={output.name}>
         <Group
           width={screen}
           height={height}

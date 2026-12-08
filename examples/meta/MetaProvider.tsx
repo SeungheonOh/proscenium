@@ -149,7 +149,7 @@ export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps
   const [saved, send] = usePersistentReducer("metaworld", metaReducer, initialMetaState);
   const state = useMemo(() => normalizeMeta(saved), [saved]);
 
-  const main = outputs[0];
+  const main = outputs.find((output) => output.enabled) ?? outputs[0];
   // GAP, if given, is the space a world keeps between its rooms, in place of roomGap's.
   const size = useMemo(() => (gap === undefined ? roomSize(main) : { ...roomSize(main), gap }), [main?.width, main?.height, gap]);
   const area = useMemo(() => main?.workArea ?? { x: 0, y: 0, width: size.width, height: size.height }, [size, main?.workArea]);
@@ -233,9 +233,9 @@ export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps
   const windowOutput =
     focused === null
       ? undefined
-      : outputs.find((output) => enteredRoom(output) === state.roomOf[focused]);
+      : outputs.find((output) => output.enabled && enteredRoom(output) === state.roomOf[focused]);
   const focusOutput =
-    windowOutput ?? outputs.find((output) => output.name === state.active) ?? outputs[0];
+    windowOutput ?? outputs.find((output) => output.enabled && output.name === state.active) ?? main;
   const activeRoom = focusOutput ? enteredRoom(focusOutput) : null;
   const keyRoom = activeRoom ?? (focused !== null ? (state.roomOf[focused] ?? null) : null);
 
@@ -244,6 +244,21 @@ export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps
       dispatch({ type: "activate", output: windowOutput.name });
     }
   }, [windowOutput]);
+
+  // Give newly connected secondary outputs their own workspace room so they never open onto blank ground.
+  const outputsKey = outputs.map((o) => `${o.name}:${o.enabled ? 1 : 0}`).join(",");
+  useEffect(() => {
+    if (state.rooms.length < 2) return;
+    const shown = new Set(outputs.filter((o) => o.enabled).map((o) => state.entered[o.name]).filter((id) => id !== undefined));
+    for (const out of outputs) {
+      if (!out.enabled || out.name === focusOutput?.name || state.entered[out.name] !== undefined) continue;
+      const free = state.rooms.find((r) => !shown.has(r.id)) ?? state.rooms[1] ?? state.rooms[0];
+      if (free) {
+        shown.add(free.id);
+        dispatch({ type: "enter", output: out.name, room: free.id });
+      }
+    }
+  }, [outputsKey, state.rooms.length]);
 
   // Until the compositor says hello there is nothing to prune against.
   useEffect(() => {

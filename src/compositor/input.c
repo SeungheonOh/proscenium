@@ -343,8 +343,8 @@ struct output *input_pointer_output(struct server *server, double *x, double *y)
     struct output *output = output_at(server, server->cursor->x, server->cursor->y);
     *x = *y = 0;
     if (!output) return NULL;
-    *x = server->cursor->x - output->offset;
-    *y = server->cursor->y;
+    *x = server->cursor->x - output->offset_x;
+    *y = server->cursor->y - output->offset_y;
     return output;
 }
 
@@ -353,16 +353,16 @@ void input_clamp_pointer(struct server *server) {
     if (in && in->shown_hidden) hide_cursor(server);
     struct output *output = output_at(server, server->cursor->x, server->cursor->y);
     if (!output) return;
-    double x = CLAMP(server->cursor->x, output->offset, output->offset + output->width - 1e-6);
-    double y = CLAMP(server->cursor->y, 0.0, output->height - 1e-6);
+    double x = CLAMP(server->cursor->x, output->offset_x, output->offset_x + output->width - 1e-6);
+    double y = CLAMP(server->cursor->y, output->offset_y, output->offset_y + output->height - 1e-6);
     wlr_cursor_warp_closest(server->cursor, NULL, x, y);
 }
 
 void input_center_pointer(struct server *server, struct output *output) {
     struct input *in = input_of(server);
     if (in && in->shown_hidden) hide_cursor(server);
-    wlr_cursor_warp_closest(server->cursor, NULL, output->offset + output->width / 2,
-                            output->height / 2);
+    wlr_cursor_warp_closest(server->cursor, NULL, output->offset_x + output->width / 2,
+                            output->offset_y + output->height / 2);
 }
 
 /* Picking. */
@@ -467,8 +467,8 @@ static struct hit *pick_edges_at(struct server *server, double lx, double ly,
     if (edges) *edges = 0;
     struct output *output = output_at(server, lx, ly);
     if (!output) return NULL;
-    double x = lx - output->offset;
-    double y = ly;
+    double x = lx - output->offset_x;
+    double y = ly - output->offset_y;
     size_t count;
     struct hit *hits = display_hits(output, &count);
     for (size_t i = 0; i < count; i++) {
@@ -2440,7 +2440,7 @@ static bool confines(struct server *server, double lx, double ly) {
         return true;
     if (output_at(server, lx, ly) != output) return false;
     double cx, cy;
-    hit_content(hit, lx - output->offset, ly, &cx, &cy);
+    hit_content(hit, lx - output->offset_x, ly - output->offset_y, &cx, &cy);
     return pixman_region32_contains_point(&in->constraint->region, (int)floor(cx - ox),
                                           (int)floor(cy - oy), NULL);
 }
@@ -2477,7 +2477,7 @@ static void after_motion(struct server *server) {
 
 void input_warp_pointer(struct server *server, struct output *output, double x, double y) {
     struct input *in = input_of(server);
-    wlr_cursor_warp_closest(server->cursor, NULL, output->offset + x, y);
+    wlr_cursor_warp_closest(server->cursor, NULL, output->offset_x + x, output->offset_y + y);
     in->warping = true;
     after_motion(server);
     in->warping = false;
@@ -3018,7 +3018,7 @@ static void emit_hit_axis(struct server *server, const struct hit *hit, double l
         struct output *output = output_at(server, lx, ly);
         if (!output) return;
         double cx, cy;
-        hit_content(cur, lx - output->offset, ly, &cx, &cy);
+        hit_content(cur, lx - output->offset_x, ly - output->offset_y, &cx, &cy);
         web_page_pointer_axis(cur->page, cx, cy, orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL,
                               delta, false);
         return;
@@ -3172,7 +3172,8 @@ static void end_emulated_slot(struct server *server, struct touch_slot *slot, bo
                 const struct hit *cur = current_grab(server, &slot->hit);
                 if (cur && cur->page) {
                     double cx, cy;
-                    hit_content(cur, slot->last_x - output->offset, slot->last_y, &cx, &cy);
+                    hit_content(cur, slot->last_x - output->offset_x,
+                                slot->last_y - output->offset_y, &cx, &cy);
                     if (cur->node && node_bool(cur->node, PROP_FOCUSABLE))
                         focus_page(server, cur->page);
                     web_page_pointer_motion(cur->page, cx, cy);
@@ -3251,7 +3252,7 @@ static void handle_touch_down(struct wl_listener *listener, void *data) {
                                          &lx, &ly);
     struct output *output = output_at(server, lx, ly);
     if (!output) return;
-    double ox = lx - output->offset, oy = ly;
+    double ox = lx - output->offset_x, oy = ly - output->offset_y;
 
     /* A 3rd finger landing during a 2-finger touch pinch cancels it cleanly. */
     if (in->touch_pinch.active) {
@@ -3462,7 +3463,7 @@ static void handle_touch_motion(struct wl_listener *listener, void *data) {
             struct hit *dhit = pick_at(server, lx, ly, no_node);
             if (dhit && dhit->window && window_presentable(dhit->window)) {
                 double cx, cy, sx, sy;
-                hit_content(dhit, lx - output->offset, ly, &cx, &cy);
+                hit_content(dhit, lx - output->offset_x, ly - output->offset_y, &cx, &cy);
                 struct wlr_surface *surface = window_surface_at(dhit->window, cx, cy, &sx, &sy);
                 if (surface) {
                     if (!pt || pt->focus_surface != surface)
@@ -3483,7 +3484,7 @@ static void handle_touch_motion(struct wl_listener *listener, void *data) {
             return;
         double cx, cy;
         const struct hit *cur = current_grab(server, &slot->hit);
-        hit_content(cur, lx - output->offset, ly, &cx, &cy);
+        hit_content(cur, lx - output->offset_x, ly - output->offset_y, &cx, &cy);
         int sox, soy;
         if (!window_surface_offset(slot->hit.window, pt->surface, &sox, &soy)) return;
         wlr_seat_touch_notify_motion(server->seat, event->time_msec, event->touch_id, cx - sox,

@@ -14,7 +14,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Box, Rect, scale, Screen, useKeyboardGrab, type BoxProps, type StageKeyEvent } from "proscenium";
+import { Box, Rect, scale, Screen, useKeyboardGrab, useOutputs, type BoxProps, type StageKeyEvent } from "proscenium";
 import { focusNext, focusPrevious, Pressable } from "proscenium/ui";
 import { useTime } from "../lib/system/clock.js";
 import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
@@ -30,6 +30,7 @@ import { nightKelvin } from "./session.js";
 import { after, alpha, iconSize, measureMonospace, useLook } from "./style.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
 import { setDisplayBrightness, setOutputMuted, setOutputVolume, useDisplayBrightness, useOutputVolume } from "./system/levels.js";
+import { useDisplayState } from "./system/displays.js";
 import { setWifiEnabled, useNetwork } from "./system/network.js";
 import { formatBytes } from "./system/store.js";
 import { useUsage } from "./system/usage.js";
@@ -558,8 +559,19 @@ function History({ history, quiet, now, slack }: { history: readonly PastNotice[
 function SoundPart() {
   const session = useSession();
   const look = useLook();
+  const outputs = useOutputs();
+  const displayState = useDisplayState();
   const volume = useOutputVolume();
   const brightness = useDisplayBrightness();
+  const modeLabel =
+    displayState.mode === "mirror"
+      ? "Mirror"
+      : displayState.mode === "external-only"
+        ? "External only"
+        : displayState.mode === "builtin-only"
+          ? "Built-in only"
+          : "Extend";
+  const displayDetail = outputs.length > 1 ? `${outputs.length} displays · ${modeLabel}` : `${outputs[0]?.width ?? 0}×${outputs[0]?.height ?? 0}`;
   return (
     <Part order={2}>
       <Divider />
@@ -584,6 +596,31 @@ function SoundPart() {
           </Label>
         </Box>
       )}
+      <Pressable
+        onPress={() => session.open({ kind: "displays" })}
+        focusable
+        style={({ hovered, pressed, focusVisible }) => ({
+          height: look.size.row,
+          marginTop: look.space.sm,
+          paddingX: look.space.sm,
+          radius: innerRadius(look),
+          flexDirection: "row",
+          alignItems: "center",
+          gap: look.space.md,
+          cursor: "pointer",
+          fill: pressed ? look.color.fillPressed : hovered || focusVisible ? look.color.fillHover : alpha(look.color.text, 0),
+          transition: { default: look.motion.control },
+        })}
+      >
+        <Icon icon="monitor" tone="dim" />
+        <Label tone="bright" flexGrow={1}>
+          Displays
+        </Label>
+        <Label role="small" tone="dim">
+          {displayDetail}
+        </Label>
+        <Icon icon="chevronRight" tone="dim" />
+      </Pressable>
     </Part>
   );
 }

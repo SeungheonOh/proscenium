@@ -3205,6 +3205,21 @@ static void frame_finished(void *data) {
     if (frame->done) frame->done(frame, frame->data);
 }
 
+/* Draw the whole buffer when active on freedreno (set PROSCENIUM_PARTIAL_DAMAGE=1 to override):
+ * partial glScissor updates on reused UBWC scanout buffers can expose stale GMEM/UBWC tiles. */
+static bool freedreno_full_redraw(const struct server *server) {
+    if (!render_is_freedreno(server->renderer)) return false;
+    static int override = -1;
+    if (override < 0) {
+        const char *setting = getenv("PROSCENIUM_PARTIAL_DAMAGE");
+        override = setting && !strcmp(setting, "1");
+        if (override)
+            wlr_log(WLR_INFO,
+                    "Using partial damage on freedreno (PROSCENIUM_PARTIAL_DAMAGE=1)");
+    }
+    return !override;
+}
+
 struct display_frame *display_build(struct output *output, struct wlr_buffer *buffer, double time) {
     struct server *server = output->server;
     struct display *display = output->display;
@@ -3256,17 +3271,12 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
     struct display_frame *frame = frame_new(output);
     frame->buffer = buffer;
     frame->check = server->check || check_async();
-    mat3_apply(screen_transform(output), server->cursor->x - output->offset, server->cursor->y,
-               &frame->cursor[0], &frame->cursor[1]);
+    mat3_apply(screen_transform(output), server->cursor->x - output->offset_x,
+               server->cursor->y - output->offset_y, &frame->cursor[0], &frame->cursor[1]);
     frame->tap = display->tap;
     frame->tap_data = display->tap_data;
     frame->time = time;
     frame->began = began;
-    frame_passes(&repair, &display->scene->items, frame->width, frame->height, &frame->passes);
-    pixman_region32_fini(&repair);
-    VEC_FOR(&frame->passes, struct rect, r)
-        pixman_region32_union_rect(&frame->damage, &frame->damage, r->x0, r->y0, r->x1 - r->x0,
-                                   r->y1 - r->y0);
     /* Visible clients waiting for a frame progress even when their pixels were not repainted. */
     for (int set = 0; set < SET_COUNT; set++) {
         VEC_FOR(&frame->sets[set]->items, struct item, item) {
@@ -3275,6 +3285,16 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
                 add_surface_once(&frame->callbacks, surface);
         }
     }
+    if (freedreno_full_redraw(server) &&
+        (pixman_region32_not_empty(&repair) || frame->callbacks.length > 0 ||
+         wlr_output->needs_frame))
+        pixman_region32_union_rect(&repair, &repair, 0, 0, display->buffer_width,
+                                   display->buffer_height);
+    frame_passes(&repair, &display->scene->items, frame->width, frame->height, &frame->passes);
+    pixman_region32_fini(&repair);
+    VEC_FOR(&frame->passes, struct rect, r)
+        pixman_region32_union_rect(&frame->damage, &frame->damage, r->x0, r->y0, r->x1 - r->x0,
+                                   r->y1 - r->y0);
     frame->shown = pixman_region32_not_empty(&frame->damage) || frame->callbacks.length;
     if (frame->passes.length) {
         /* A checked frame redraws all of itself: every item is drawn from. */

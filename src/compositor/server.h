@@ -184,9 +184,11 @@ struct output {
     struct wl_list link; /* server.outputs */
     struct wlr_output *wlr_output;
     int index;
-    /* Outputs form one horizontal row in logical pixels, in arrival order. */
-    double offset;
+    /* Outputs' logical layout coordinates (auto-row by default, or custom 2D placement). */
+    double offset_x, offset_y;
     double width, height; /* logical */
+    bool custom_position;
+    bool manually_disabled;
     struct camera *camera;
     struct display *display;
     /* Reserved by the director's reserve nodes, in logical pixels. */
@@ -250,7 +252,7 @@ struct output {
     /* Where it lay when the director took the lock, whose picture covers it as it was: while
      * the session is locked, it draws clients only if it was there and has not changed. */
     bool lock_covered;
-    double lock_place[4];
+    double lock_place[5];
     struct wl_listener frame, request_state, destroy, present, needs_frame, damage, commit;
 };
 
@@ -293,6 +295,7 @@ struct server {
     struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
     struct wlr_output_power_manager_v1 *output_power;
+    struct wlr_output_manager_v1 *output_manager;
     struct wlr_xwayland *xwayland;
 
     struct wl_list outputs;   /* struct output */
@@ -363,7 +366,8 @@ struct server {
     bool check;
     bool screen_sharing;
 
-    struct wl_listener new_output, output_power_set_mode, new_input, new_xdg_toplevel,
+    struct wl_listener new_output, output_power_set_mode, output_manager_apply, output_manager_test,
+        new_input, new_xdg_toplevel,
         new_xdg_popup, new_decoration, activation_request, cursor_motion, cursor_motion_absolute, cursor_button, cursor_axis,
         cursor_frame, cursor_touch_down, cursor_touch_up, cursor_touch_motion,
         cursor_touch_cancel, cursor_touch_frame, swipe_begin, swipe_update, swipe_end,
@@ -479,6 +483,8 @@ void request_frames(struct server *server);
 void output_describe(struct output *output, struct json_writer *writer);
 const char *output_name(struct output *output);
 void outputs_update_reservations(struct server *server);
+bool output_configure(struct server *server, const struct json_value *message,
+                      struct protocol_error *error);
 /* Power OUTPUT, or every output when NULL, on or off (DPMS); off, WAKE_ON_INPUT says
  * whether input powers it on again. */
 void outputs_set_power(struct server *server, struct output *output, bool on,

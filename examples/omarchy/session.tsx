@@ -10,6 +10,7 @@ import { useOutputs, usePersistentState, useRemote, type OutputInfo } from "pros
 import { backgroundOf } from "./backgrounds.js";
 import { config, type DockBackground, type DockVisibility } from "./config.js";
 import { LookContext, makeLook } from "./style.js";
+import { resolvePrimaryOutput, useDisplayState } from "./system/displays.js";
 import { createStore } from "./system/store.js";
 import {
   clearHistory,
@@ -54,7 +55,9 @@ export type Surface =
   /** Wi-Fi share QR overlay. */
   | { kind: "wifiqr"; iface?: string; ssid?: string }
   /** Internet speed test overlay. */
-  | { kind: "speedtest"; connection?: string };
+  | { kind: "speedtest"; connection?: string }
+  /** Display layout, resolution, scale, transform, and mirror configuration modal. */
+  | { kind: "displays" };
 
 /** What the capture viewfinder takes: a picture, a recording, a pixel's color, the text in an area, or the QR code in one. */
 export type CaptureMode = "picture" | "recording" | "color" | "text" | "qr";
@@ -211,7 +214,8 @@ function sameSurface(a: Surface | null, b: Surface): boolean {
 
 export function Session({ children }: { children: ReactNode }) {
   const outputs = useOutputs();
-  const output = outputs[0];
+  const displayState = useDisplayState();
+  const output = resolvePrimaryOutput(outputs, displayState.primaryName);
   const remote = useRemote();
   const [chosen, setChosen] = usePersistentState("omarchy.theme", config.theme);
   const [preview, setPreview] = useState<string | null>(null);

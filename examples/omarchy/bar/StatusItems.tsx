@@ -1,5 +1,5 @@
 import { memo, useContext, useEffect, useState, type ReactNode } from "react";
-import { Rect, Text, useRemote, useWindows } from "proscenium";
+import { Rect, Text, useOutputs, useRemote, useWindows } from "proscenium";
 import { useBattery, type BatteryInfo } from "../../lib/system/battery.js";
 import { run } from "../../lib/system/source.js";
 import { useMeta } from "../../meta/MetaProvider.js";
@@ -26,13 +26,14 @@ export interface StatusProps {
   center?: number;
 }
 
-export type StatusId = "activity" | "remote" | "voice" | "center" | "agents" | "bluetooth" | "audio" | "network" | "battery";
+export type StatusId = "activity" | "remote" | "displays" | "voice" | "center" | "agents" | "bluetooth" | "audio" | "network" | "battery";
 
 export interface StatusVisibilityContext {
   hasBattery: boolean;
   attachable: boolean;
   remoteViewers: number;
   bluetoothStatus: string;
+  outputCount: number;
 }
 
 export interface StatusRenderContext {
@@ -349,6 +350,17 @@ export const VoiceItem = memo(function VoiceItem(place: StatusProps) {
   );
 });
 
+export const DisplaysItem = memo(function DisplaysItem(place: StatusProps) {
+  const { toggle } = useSession();
+  const outputs = useOutputs();
+  const open = useSurfaceIs((surface) => surface?.kind === "displays");
+  return (
+    <Item {...place} open={open} onPress={() => toggle({ kind: "displays" })} tip={`${outputs.length} displays · Super+Shift+D`}>
+      <BarIcon icon="monitor" />
+    </Item>
+  );
+});
+
 export const CenterItem = memo(function CenterItem(place: StatusProps) {
   const { toggle } = useSession();
   const open = useSurfaceIs((surface) => surface?.kind === "center");
@@ -372,6 +384,12 @@ export const statusSpecs: readonly StatusSpec[] = [
     popupId: "remote",
     visible: ({ attachable, remoteViewers }) => attachable || remoteViewers > 0,
     render: (place) => <RemoteItem key="remote" {...place} />,
+  },
+  {
+    id: "displays",
+    priority: 4,
+    visible: ({ outputCount }) => outputCount > 1,
+    render: (place) => <DisplaysItem key="displays" {...place} />,
   },
   {
     id: "voice",

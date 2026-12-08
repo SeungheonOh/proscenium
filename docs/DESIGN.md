@@ -192,8 +192,12 @@ What Proscenium does on `freedreno` / `msm`:
   sliced. `draw_frame()` calls `glFinish()` before `drmModeAtomicCommit` on both
   `render_thread` and `freedreno` (plus `commit_frame()` after software-cursor
   passes) so tiled resolves never race scanout.
-- **Software cursor & damage-clip handling on `msm`** (`output.c`, `input.c`):
-  omits `wlr_output_state_set_damage` (`FB_DAMAGE_CLIPS`) on `msm` outputs, skips
-  the per-frame software cursor pass in `commit_frame()` unless a software
-  cursor is actually visible, and uses `wlr_cursor_unset_image()` instead of the
-  64×64 `clear_cursor` buffer when all outputs use software cursors.
+- **Software cursor & damage handling on `freedreno` / `msm`** (`output.c`, `input.c`,
+  `display.c`, `render.c`): omits `wlr_output_state_set_damage` (`FB_DAMAGE_CLIPS`) on `msm`
+  outputs, skips the per-frame software cursor pass in `commit_frame()` unless a software
+  cursor is actually visible, uses `wlr_cursor_unset_image()` instead of the 64×64
+  `clear_cursor` buffer when all outputs use software cursors, expands non-idle repair regions
+  to full-buffer redraws on `freedreno` (overridable via `PROSCENIUM_PARTIAL_DAMAGE=1`) so
+  reused UBWC swapchain buffers never expose stale tiles or go uncommitted on callback-only
+  ticks, and temporarily disables `GL_SCISSOR_TEST` around full-viewport clears in
+  `render_clear()` so Adreno takes the full-buffer fast-clear path without GMEM loads.

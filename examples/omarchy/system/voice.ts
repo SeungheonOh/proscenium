@@ -89,6 +89,7 @@ Guidelines:
 - Call push_ui ONCE per visual and explain it ONCE out loud — never repeat the same explanation twice.
 - If the user interrupts or says 'stop', 'quiet', 'pause', 'shut up', or 'cancel', stop immediately and stay silent or say only 'Okay' — NEVER continue or repeat your previous explanation.
 - Whenever the user asks to start or run a background task/agent, or asks for multi-step coding, file editing, browser/web, research, or complex GUI work, you MUST call run_agent_task — NEVER say you started a background task unless you actually called run_agent_task and received ok: true. It runs asynchronously in the background—once started, tell the user you've kicked it off so you can stay in conversation, and report the summary when notified.
+- When live screen sharing is enabled, live desktop frames stream automatically via video input, and you can still call take_screenshot anytime for a fresh frame.
 - When using direct GUI click/drag tools, call take_screenshot first so you have exact logical screen coordinates from (0, 0) top-left.`;
 
 function readSavedPrefs(): { voiceName: VoiceName } {
@@ -205,6 +206,7 @@ interface VoiceRuntime {
   workerDismissTimer?: ReturnType<typeof setTimeout> | null;
   ultra?: { stop: () => void } | null;
   visionTimer: ReturnType<typeof setInterval> | null;
+  visionInFlight?: boolean;
   demoTimer: ReturnType<typeof setInterval> | null;
   turnTimer: ReturnType<typeof setTimeout> | null;
   turnDone: boolean;
@@ -225,6 +227,7 @@ const runtime = ((globalThis as { omarchyVoiceRuntime?: VoiceRuntime }).omarchyV
   suppressedTurn: false,
   cancelledToolIds: new Set(),
   visionTimer: null,
+  visionInFlight: false,
   demoTimer: null,
   turnTimer: null,
   turnDone: true,
@@ -313,6 +316,7 @@ export function recordVoiceAction(label: string, point?: { x: number; y: number 
 }
 
 function stopVisionTimer(): void {
+  runtime.visionInFlight = false;
   if (runtime.visionTimer) {
     clearInterval(runtime.visionTimer);
     runtime.visionTimer = null;
@@ -602,6 +606,7 @@ function connectGeminiLive(): void {
         console.log("[voice] aec: fallback");
       }
       voiceStore.update({ phase: "listening", error: null });
+      if (voiceStore.get().visionLive) startVisionLoop();
       let aecSpeechFrames = 0;
       let bargeHoldUntil = 0;
       let fallbackBargeFrames = 0;
@@ -860,22 +865,38 @@ function connectGeminiLive(): void {
   });
 }
 
+async function pushLiveVisionFrame(announceError = false): Promise<boolean> {
+  if (runtime.visionInFlight) return false;
+  const cur = voiceStore.get();
+  if (!cur.open || runtime.ws?.readyState !== WebSocket.OPEN) return false;
+  runtime.visionInFlight = true;
+  try {
+    const frame = await captureScreenFrame();
+    if (!voiceStore.get().open || runtime.ws?.readyState !== WebSocket.OPEN) return false;
+    sendJson({
+      realtimeInput: {
+        video: { mimeType: frame.mimeType, data: frame.base64 },
+      },
+    });
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[voice] vision frame error:", msg);
+    if (announceError) voiceStore.update({ error: msg });
+    return false;
+  } finally {
+    runtime.visionInFlight = false;
+  }
+}
+
 function startVisionLoop(): void {
   stopVisionTimer();
+  void pushLiveVisionFrame(true);
   runtime.visionTimer = setInterval(() => {
     const cur = voiceStore.get();
     if (!cur.open || !cur.visionLive || cur.phase === "acting" || runtime.ws?.readyState !== WebSocket.OPEN) return;
-    void captureScreenFrame()
-      .then((frame) => {
-        if (!voiceStore.get().open || runtime.ws?.readyState !== WebSocket.OPEN) return;
-        sendJson({
-          realtimeInput: {
-            video: { mimeType: frame.mimeType, data: frame.base64 },
-          },
-        });
-      })
-      .catch(() => {});
-  }, 3500);
+    void pushLiveVisionFrame(false);
+  }, 3000);
 }
 
 /** Opens Voice Assistant Mode (connects to Gemini Live if configured, otherwise shows setup card). */
@@ -904,6 +925,7 @@ export function closeVoice(): void {
     open: false,
     phase: "closed",
     muted: false,
+    visionLive: false,
     editingKey: false,
     activeTool: null,
     userTranscript: "",
@@ -947,10 +969,16 @@ export function toggleVoiceMute(): void {
 
 export function toggleVisionLive(): void {
   const cur = voiceStore.get();
+  if (!cur.open) return;
   const next = !cur.visionLive;
   voiceStore.update({ visionLive: next });
-  if (next) startVisionLoop();
-  else stopVisionTimer();
+  if (next) {
+    recordVoiceAction("Screen sharing on");
+    if (runtime.ws?.readyState === WebSocket.OPEN) startVisionLoop();
+  } else {
+    stopVisionTimer();
+    recordVoiceAction("Screen sharing off");
+  }
 }
 
 export async function sendVoiceSnapshot(): Promise<void> {

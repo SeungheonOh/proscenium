@@ -22,6 +22,7 @@ import {
   useFeature,
   usePersistentState,
   useRemote,
+  useShares,
   type StagePointerEvent,
   type StageWheelEvent,
 } from "proscenium";
@@ -33,6 +34,7 @@ import { toggleStayAwake, useStayAwake } from "./Idle.js";
 import { LayoutMark } from "./LayoutItem.js";
 import { panelAnchors, prebuildPanels } from "./popups/parts.js";
 import { useSession, useSurfaceIs, type PopupId } from "./session.js";
+import { SharingChip, sharingChipWidth } from "./Share.js";
 import { alpha, mouseButton, useLook } from "./style.js";
 import { useBluetooth } from "./system/bluetooth.js";
 import { advance } from "./system/glyphs.js";
@@ -133,6 +135,7 @@ export function Bar() {
   const remote = useRemote();
   const timer = useTimer();
   const { recording } = useCapture();
+  const sharing = useShares().some((share) => share.source !== null);
   const hidden = useBarHidden();
   const awake = useStayAwake();
   const idles = useFeature("idle");
@@ -202,7 +205,11 @@ export function Bar() {
   const needs = (list: readonly { width: number }[]) => list.reduce((sum, each) => sum + each.width, 0);
   const trailing = look.px(2);
   const leftFixed = edge + slot + slot + trailing;
-  const chipWidths = [...(recording ? [recordingChipWidth(look)] : []), ...(timer ? [timerChipWidth(look, timer)] : [])];
+  const chipWidths = [
+    ...(recording ? [recordingChipWidth(look)] : []),
+    ...(sharing ? [sharingChipWidth(look)] : []),
+    ...(timer ? [timerChipWidth(look, timer)] : []),
+  ];
   const centerEndWidth = 2 * slot;
   const chips = chipWidths.length > 0 ? space.sm + needs(chipWidths.map((width) => ({ width }))) + (chipWidths.length - 1) * space.md : 0;
 
@@ -380,6 +387,7 @@ export function Bar() {
           </TipContext.Provider>
           <Box x={clockLeft + clock + centerEndWidth + space.sm} height={height} flexDirection="row" alignItems="center" gap={space.md}>
             <RecordingChip />
+            <SharingChip />
             <TimerChip />
           </Box>
         </Group>

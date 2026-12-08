@@ -44,6 +44,7 @@ import { PaperDesk, PaperGround, PaperTools } from "./omarchy/Paper.js";
 import { Polkit } from "./omarchy/Polkit.js";
 import { Popups } from "./omarchy/popups/Popups.js";
 import { Session } from "./omarchy/session.js";
+import { Share } from "./omarchy/Share.js";
 import { SpeedTest } from "./omarchy/SpeedTest.js";
 import { SwitchEffects } from "./omarchy/Transitions.js";
 import { Voice } from "./omarchy/Voice.js";
@@ -86,6 +87,7 @@ export default function Omarchy() {
             <WifiQr />
             <SpeedTest />
             <Voice />
+            <Share />
             <Polkit />
             <Keys />
             <Input />

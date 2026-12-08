@@ -44,7 +44,6 @@ import {
   recordVoiceAction,
   retryVoiceConnection,
   saveGeminiApiKey,
-  sendVoiceSnapshot,
   startVoiceDemo,
   toggleVisionLive,
   toggleVoiceMute,
@@ -942,8 +941,8 @@ function ControlBar({ voice }: { voice: VoiceState }) {
           variant="ghost"
           size="sm"
           active={voice.visionLive}
-          tone={voice.visionLive ? "accent" : "text"}
-          onPress={() => void sendVoiceSnapshot()}
+          color={voice.visionLive ? color.accent : color.text}
+          onPress={toggleVisionLive}
         />
         {voice.visionLive && (
           <Rect

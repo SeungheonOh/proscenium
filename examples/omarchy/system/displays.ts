@@ -504,3 +504,26 @@ export function syncInferredDisplayState(outputs: readonly OutputInfo[]): void {
     displayStore.update({ mode: inferred, primaryName: validPrimary });
   }
 }
+
+const awakeState = globalThis as typeof globalThis & {
+  __omarchyDisplayAwake?: boolean;
+  __omarchyWakeListeners?: Set<() => void>;
+};
+
+export function isDisplayAwake(): boolean {
+  return awakeState.__omarchyDisplayAwake ?? true;
+}
+
+export function setDisplayAwake(awake: boolean): void {
+  const was = awakeState.__omarchyDisplayAwake ?? true;
+  awakeState.__omarchyDisplayAwake = awake;
+  if (!was && awake && awakeState.__omarchyWakeListeners) {
+    for (const listener of awakeState.__omarchyWakeListeners) listener();
+  }
+}
+
+export function onDisplayWake(listener: () => void): () => void {
+  const listeners = (awakeState.__omarchyWakeListeners ??= new Set());
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}

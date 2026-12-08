@@ -5,7 +5,7 @@
  */
 
 import { memo, useContext, useEffect, useMemo, useState } from "react";
-import { Box, useClipboard, usePeers, type RemotePosture } from "proscenium";
+import { Box, copyToClipboard, usePeers, type RemotePosture } from "proscenium";
 import { useSession } from "../session.js";
 import { measureMonospace, useLook, type Look } from "../style.js";
 import { remoteAccess, type RemoteAddress } from "../system/remote.js";
@@ -98,11 +98,21 @@ export function remoteWidth(look: Look): number {
   );
 }
 
+const noViewers: Viewer[] = [];
+
 export function RemotePopup() {
-  const look = useLook();
   const live = useContext(PanelLive);
-  const { output } = useSession();
+  return live ? <LiveRemotePopup /> : <RemotePopupBody live={false} viewers={noViewers} />;
+}
+
+function LiveRemotePopup() {
   const viewers = useViewers();
+  return <RemotePopupBody live viewers={viewers} />;
+}
+
+function RemotePopupBody({ live, viewers }: { live: boolean; viewers: Viewer[] }) {
+  const look = useLook();
+  const { output } = useSession();
   // Read when mounted and when opened: addresses change with networks, never polled on every render.
   const [access, setAccess] = useState<ReturnType<typeof remoteAccess>>(() => {
     const initial = remoteAccess();
@@ -117,7 +127,6 @@ export function RemotePopup() {
   }, [live]);
   // A phone's screen holds the address alone.
   const roomy = remoteWidth(look) <= output.width - 2 * panelGap(look);
-  const { copy } = useClipboard();
   // The address last copied, which says so for a moment.
   const [copied, setCopied] = useState<string | null>(null);
   useEffect(() => {
@@ -126,7 +135,7 @@ export function RemotePopup() {
     return () => clearTimeout(timer);
   }, [copied]);
   const copyAddress = (url: string) => {
-    copy(url);
+    copyToClipboard(url);
     setCopied(url);
   };
   const cursor = usePanelCursor((access?.addresses ?? []).map((address) => ({ key: address.url, activate: () => copyAddress(address.url) })));

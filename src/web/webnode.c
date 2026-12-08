@@ -392,6 +392,7 @@ void web_finish(struct server *server) {
         if (stage_page->node) stage_page->node->web_page = NULL;
         wl_list_remove(&stage_page->link);
         web_page_close(stage_page->page);
+        if (stage_page->settle_timer) wl_event_source_remove(stage_page->settle_timer);
         free(stage_page->src);
         free(stage_page);
     }

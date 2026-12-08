@@ -82,7 +82,7 @@ void modifiers_write(uint32_t modifiers, struct json_writer *writer) {
 
 /* Shaders. */
 
-void shader_report_error(struct server *server, struct node *node, const struct shader *shader,
+bool shader_report_error(struct server *server, struct node *node, const struct shader *shader,
                          const char *error) {
     bool told = true;
     for (int i = 0; i < node->shading_count; i++) {
@@ -91,7 +91,7 @@ void shader_report_error(struct server *server, struct node *node, const struct 
         told = told && shading->reported;
         shading->reported = true;
     }
-    if (told) return;
+    if (told) return false;
     struct strbuf message;
     strbuf_init(&message);
     strbuf_printf(&message, "Shader %s: %s", shader->id, error);
@@ -103,6 +103,7 @@ void shader_report_error(struct server *server, struct node *node, const struct 
         event_end(server, &event);
     }
     strbuf_finish(&message);
+    return true;
 }
 
 /* The fallback: unplaced windows cascade on the first output while no director
@@ -341,12 +342,14 @@ double server_advance(struct server *server, double time, double refresh) {
     struct output *output;
     double began = 0;
     if (time > server->advanced_at) {
-        bool moved = settling(server);
-        wl_list_for_each(output, &server->outputs, link) {
-            if (camera_moving(output) || display_animating(output)) moved = true;
+        bool all_moved = settling(server);
+        if (all_moved) {
+            invalidate_displays(server);
+        } else {
+            wl_list_for_each(output, &server->outputs, link) {
+                if (camera_moving(output) || display_animating(output)) display_invalidate(output);
+            }
         }
-        /* Whatever moved until now has new values, including the step that ends it. */
-        if (moved) invalidate_displays(server);
         server->advanced_at = time;
         /* Cameras a commit moved start when its nodes do. */
         double committed = server->scene.shown_at;

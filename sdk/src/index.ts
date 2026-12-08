@@ -42,6 +42,11 @@ import type { Motion } from "./motion.js";
 import { currentSession, type CameraMove, type InputSettings, type Screenshot, type ShareSource } from "./session.js";
 import type { Feature, InjectedPointer, OutputConfig } from "./protocol.js";
 
+/** Copy TEXT to the clipboard without subscribing to clipboard history. */
+export function copyToClipboard(text: string): void {
+  currentSession().copy(text);
+}
+
 /** Give keyboard focus to WINDOW on the first seat, or clear it with null. */
 export function focus(window: number | null): void {
   currentSession().focus(window);

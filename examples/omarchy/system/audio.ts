@@ -316,6 +316,7 @@ const graph = keptSource<AudioGraph>("audio", { ready: false, unavailable: false
   return () => {
     stopped = true;
     clearRetry();
+    refresh.cancel();
     stopFollow();
   };
   // The bar's speaker reads it while the pointer rests there, so the panel opens with it fresh: kept following for a
@@ -324,8 +325,7 @@ const graph = keptSource<AudioGraph>("audio", { ready: false, unavailable: false
 
 /** The devices and the applications playing; empty until read (`ready`), and without PipeWire. */
 export function useAudioGraph(active = true): AudioGraph {
-  // Read once even while inactive, so a panel built hidden is laid out with the devices it will show.
-  return useSyncExternalStore(active || !graph.value.ready ? graph.subscribe : idle, graph.read);
+  return useSyncExternalStore(active ? graph.subscribe : idle, graph.read);
 }
 
 /** Subscribes to nothing: a panel kept hidden holds the graph without following it. */

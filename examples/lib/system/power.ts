@@ -22,22 +22,28 @@ async function readPowerProfile(): Promise<PowerProfileInfo | null> {
   };
 }
 
+const idleSubscribe = () => () => {};
+
 const powerProfile = new Source<PowerProfileInfo | null>(null, (source) => {
   const refresh = debounced(() => void readPowerProfile().then((value) => source.set(value)), 80);
   refresh();
   // Changes made elsewhere (a power button, the daemon on low battery) arrive as property signals.
-  return follow(
+  const stop = follow(
     "gdbus",
     ["monitor", "--system", "--dest", "org.freedesktop.UPower.PowerProfiles"],
     (line) => {
       if (line.includes("ActiveProfile")) refresh();
     },
   );
+  return () => {
+    refresh.cancel();
+    stop();
+  };
 });
 
 /** The active power profile, from power-profiles-daemon; null without it. */
-export function usePowerProfile(): PowerProfileInfo | null {
-  return useSyncExternalStore(powerProfile.subscribe, powerProfile.read);
+export function usePowerProfile(active = true): PowerProfileInfo | null {
+  return useSyncExternalStore(active ? powerProfile.subscribe : idleSubscribe, powerProfile.read);
 }
 
 export function setPowerProfile(name: string): void {

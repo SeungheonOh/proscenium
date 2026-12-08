@@ -103,26 +103,50 @@ interface Pending {
 interface Encoder {
   worker: Worker;
   pending: Map<number, Pending>;
+  idleTimer: ReturnType<typeof setTimeout> | null;
 }
 
+const workerIdleMs = 60_000;
+
 /**
- * Two workers for the whole run, across reloads of the world: one makes the
- * card's copy while the other makes the picture, so neither waits on the other.
- * They are kept on globalThis, started with the world so the first picture does
- * not wait for one to start, and do not keep the process alive.
+ * Two workers kept on globalThis across hot reloads; started lazily on first
+ * screenshot and terminated after 60s of inactivity so idle sessions pay 0 MB / 0 V8 threads.
  */
 const shared = globalThis as unknown as { omarchyPngWorkers?: { small: Encoder | null; whole: Encoder | null; serial: number } };
 const workers = (shared.omarchyPngWorkers ??= { small: null, whole: null, serial: 0 });
 
+function armIdleTermination(which: "small" | "whole", state: Encoder): void {
+  if (state.idleTimer) clearTimeout(state.idleTimer);
+  if (state.pending.size > 0) {
+    state.idleTimer = null;
+    return;
+  }
+  state.idleTimer = setTimeout(() => {
+    state.idleTimer = null;
+    if (workers[which] === state && state.pending.size === 0) {
+      workers[which] = null;
+      void state.worker.terminate();
+    }
+  }, workerIdleMs);
+  state.idleTimer.unref?.();
+}
+
 function encoder(which: "small" | "whole"): Encoder {
   const running = workers[which];
-  if (running) return running;
+  if (running) {
+    if (running.idleTimer) {
+      clearTimeout(running.idleTimer);
+      running.idleTimer = null;
+    }
+    return running;
+  }
   const worker = new Worker(source, { eval: true });
   worker.unref();
-  const state: Encoder = { worker, pending: new Map() };
+  const state: Encoder = { worker, pending: new Map(), idleTimer: null };
   worker.on("message", (message: { id: number; kind: "thumb" | "full" | "error"; png?: Uint8Array; message?: string }) => {
     const waiting = state.pending.get(message.id);
     state.pending.delete(message.id);
+    armIdleTermination(which, state);
     if (!waiting) return;
     if (message.kind === "thumb") waiting.onThumb?.(message.png!);
     else if (message.kind === "full") waiting.resolve?.(message.png!);
@@ -130,6 +154,10 @@ function encoder(which: "small" | "whole"): Encoder {
   });
   // A worker that dies takes its pictures with it: they fail, and the next picture starts a new one.
   const failAll = (error: Error) => {
+    if (state.idleTimer) {
+      clearTimeout(state.idleTimer);
+      state.idleTimer = null;
+    }
     for (const waiting of state.pending.values()) waiting.reject?.(error);
     state.pending.clear();
     if (workers[which] === state) workers[which] = null;
@@ -139,8 +167,6 @@ function encoder(which: "small" | "whole"): Encoder {
   workers[which] = state;
   return state;
 }
-encoder("small");
-encoder("whole");
 
 /**
  * SHOT as a PNG, made on a worker. With THUMB, ON_THUMB gets a copy no more

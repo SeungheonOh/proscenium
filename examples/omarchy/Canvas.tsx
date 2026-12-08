@@ -310,6 +310,8 @@ export function CanvasProvider({ children }: { children: ReactNode }) {
   const boxes = useMemo(() => new Map(placed), [placed]);
   const members = room === null ? [] : windowsOf(room);
   const membersKey = members.join();
+  const membersRef = useRef(members);
+  membersRef.current = members;
 
   /** The view the canvas was left with, which it comes back on screen with. */
   function remembered(): View {
@@ -416,11 +418,11 @@ export function CanvasProvider({ children }: { children: ReactNode }) {
 
   const showAll = useCallback(
     (also: readonly Rectangle[] = []) => {
-      const windows = members.map((id) => boxes.get(id)).filter((box) => box !== undefined);
+      const windows = membersRef.current.map((id) => boxes.get(id)).filter((box) => box !== undefined);
       const all = output ? viewOf([...windows, ...also], output, look.barHeight) : null;
       if (all && output) moveCamera(all, { output: output.name });
     },
-    [members, boxes, output, look.barHeight],
+    [boxes, output, look.barHeight],
   );
 
   const flyTo = useCallback(

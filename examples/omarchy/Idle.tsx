@@ -50,6 +50,7 @@ interface IdleStore {
   users: number;
   stop: NodeJS.Timeout | null;
   retry: NodeJS.Timeout | null;
+  failures: number;
   hooked: boolean;
 }
 
@@ -63,6 +64,7 @@ const store = ((globalThis as { omarchyIdle?: IdleStore }).omarchyIdle ??= {
   users: 0,
   stop: null,
   retry: null,
+  failures: 0,
   hooked: false,
 });
 
@@ -136,6 +138,7 @@ function startHelper(): void {
     try {
       const { inhibitors } = JSON.parse(line) as { inhibitors?: { app?: string }[] };
       if (!Array.isArray(inhibitors)) return;
+      store.failures = 0;
       store.inhibitors = inhibitors.map((each) => String(each.app ?? ""));
       changed();
     } catch {
@@ -149,13 +152,15 @@ function startHelper(): void {
       store.inhibitors = [];
       changed();
     }
-    // As Omarchy's service: started again in 5 s, unless there is no session bus (78) or no one wants it.
-    if (code !== 78 && store.users > 0) {
+    // Back off up to 60s and stop after 5 consecutive failures, unless session bus is absent (78).
+    const failures = (store.failures = (store.failures ?? 0) + 1);
+    if (code !== 78 && store.users > 0 && failures <= 5) {
+      const delay = Math.min(60_000, 5000 * 2 ** (failures - 1));
       if (store.retry) clearTimeout(store.retry);
       store.retry = setTimeout(() => {
         store.retry = null;
         if (store.users > 0) startHelper();
-      }, 5000);
+      }, delay);
     }
   });
 }

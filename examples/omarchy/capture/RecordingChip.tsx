@@ -30,9 +30,17 @@ function Chip({ startedAt }: { startedAt: number }) {
   const look = useLook();
   const [, tick] = useState(0);
   useEffect(() => {
-    const timer = setInterval(() => tick((count) => count + 1), 250);
-    return () => clearInterval(timer);
-  }, []);
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      const elapsed = Math.max(0, Date.now() - startedAt);
+      timer = setTimeout(() => {
+        tick((count) => count + 1);
+        schedule();
+      }, 1000 - (elapsed % 1000) + 15);
+    };
+    schedule();
+    return () => clearTimeout(timer);
+  }, [startedAt]);
   const height = look.barHeight - 2 * look.px(4);
   const light = look.px(8);
   return (

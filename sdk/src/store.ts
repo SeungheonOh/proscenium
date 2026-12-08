@@ -194,6 +194,66 @@ function deriveRemote(peers: readonly PeerInfo[], prev: RemoteViewerInfo): Remot
 
 type Listener = () => void;
 
+export type StoreTopic =
+  | "windows"
+  | "outputs"
+  | "focus"
+  | "camera"
+  | "modifiers"
+  | "shares"
+  | "peers"
+  | "remote"
+  | "clipboard"
+  | "idle"
+  | "idleInhibited"
+  | "locked"
+  | "features";
+
+const ALL_TOPICS: readonly StoreTopic[] = [
+  "windows",
+  "outputs",
+  "focus",
+  "camera",
+  "modifiers",
+  "shares",
+  "peers",
+  "remote",
+  "clipboard",
+  "idle",
+  "idleInhibited",
+  "locked",
+  "features",
+];
+
+function sameCamera(a: CameraInfo | undefined, b: CameraInfo): boolean {
+  return a !== undefined && a.x === b.x && a.y === b.y && a.zoom === b.zoom && a.rotation === b.rotation;
+}
+
+function sameWindow(a: WindowInfo | undefined, b: WindowInfo): boolean {
+  return (
+    a !== undefined &&
+    a.title === b.title &&
+    a.appId === b.appId &&
+    a.mapped === b.mapped &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.parent === b.parent &&
+    a.minWidth === b.minWidth &&
+    a.minHeight === b.minHeight &&
+    a.maxWidth === b.maxWidth &&
+    a.maxHeight === b.maxHeight &&
+    a.pid === b.pid &&
+    a.xwayland === b.xwayland
+  );
+}
+
+function sameModifiers(a: readonly Modifier[] | undefined, b: readonly Modifier[]): boolean {
+  if (a === b) return true;
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 function toCamera(camera: WireCamera): CameraInfo {
   return Object.freeze({ output: camera.output, x: camera.x, y: camera.y, zoom: camera.zoom,
                          rotation: camera.rotation * 180 / Math.PI });
@@ -276,6 +336,7 @@ export class Store {
   private persistPath: string | null = null;
   private persistTimer: NodeJS.Timeout | null = null;
   private readonly listeners = new Set<Listener>();
+  private readonly topicListeners = new Map<StoreTopic, Set<Listener>>();
   private readonly persistent = new Map<string, unknown>();
   private readonly persistentListeners = new Map<string, Set<Listener>>();
 
@@ -283,6 +344,36 @@ export class Store {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+
+  subscribeTopic = (topic: StoreTopic, listener: Listener): (() => void) => {
+    let set = this.topicListeners.get(topic);
+    if (!set) {
+      set = new Set();
+      this.topicListeners.set(topic, set);
+    }
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.topicListeners.delete(topic);
+    };
+  };
+
+  private notify(...topics: readonly StoreTopic[]): void {
+    if (topics.length > 0 && this.topicListeners.size > 0) {
+      const notified = new Set<Listener>();
+      for (const topic of topics) {
+        const set = this.topicListeners.get(topic);
+        if (!set) continue;
+        for (const listener of set) {
+          if (!notified.has(listener)) {
+            notified.add(listener);
+            listener();
+          }
+        }
+      }
+    }
+    for (const listener of this.listeners) listener();
+  }
 
   windows = (): readonly WindowInfo[] => this.windowList;
   outputs = (): readonly OutputInfo[] => this.outputList;
@@ -314,24 +405,25 @@ export class Store {
   setLocked(locked: boolean): void {
     if (this.lockedState === locked) return;
     this.lockedState = locked;
-    for (const listener of this.listeners) listener();
+    this.notify("locked");
   }
 
   rememberClipboard(text: string): void {
     this.clipboardList = Object.freeze([text, ...this.clipboardList.filter((entry) => entry !== text)]
       .slice(0, 20));
-    for (const listener of this.listeners) listener();
+    this.notify("clipboard");
   }
 
   clearClipboard(): void {
     this.clipboardList = Object.freeze([]);
-    for (const listener of this.listeners) listener();
+    this.notify("clipboard");
   }
 
   /** Apply a compositor message; returns false for messages the store ignores. */
   apply(message: ServerMessage): boolean {
     let windows = false;
     let outputs = false;
+    const topics: StoreTopic[] = [];
     switch (message.type) {
       case "welcome":
         this.display = message.display;
@@ -351,6 +443,7 @@ export class Store {
         this.featureSet = new Set(message.features ?? []);
         this.idleSet = new Set();
         windows = outputs = true;
+        topics.push(...ALL_TOPICS);
         break;
       case "idle": {
         if (this.idleSet.has(message.seconds) === message.idle) return true;
@@ -358,44 +451,69 @@ export class Store {
         if (message.idle) next.add(message.seconds);
         else next.delete(message.seconds);
         this.idleSet = next;
+        topics.push("idle");
         break;
       }
       case "idle-inhibited":
+        if (this.idleInhibitedState === message.inhibited) return true;
         this.idleInhibitedState = message.inhibited;
+        topics.push("idleInhibited");
         break;
-      case "camera":
-        this.cameraMap.set(message.output, toCamera(message));
+      case "camera": {
+        const nextCam = toCamera(message);
+        if (sameCamera(this.cameraMap.get(message.output), nextCam)) return true;
+        this.cameraMap.set(message.output, nextCam);
+        topics.push("camera");
         break;
-      case "window":
-        this.windowMap.set(message.window.id, toWindow(message.window));
+      }
+      case "window": {
+        const nextWin = toWindow(message.window);
+        if (sameWindow(this.windowMap.get(message.window.id), nextWin)) return true;
+        this.windowMap.set(message.window.id, nextWin);
         windows = true;
+        topics.push("windows");
         break;
+      }
       case "window-removed":
         windows = this.windowMap.delete(message.id);
+        if (!windows) return true;
+        topics.push("windows");
         break;
       case "output":
         this.outputMap.set(message.output.name, toOutput(message.output));
         outputs = true;
+        topics.push("outputs");
         break;
       case "output-removed":
         outputs = this.outputMap.delete(message.name);
+        if (!outputs) return true;
+        topics.push("outputs");
         break;
       case "focus":
+        if (this.focusMap.get(message.seat) === message.window) return true;
         this.focusMap.set(message.seat, message.window);
+        topics.push("focus");
         break;
       case "modifiers":
+        if (sameModifiers(this.modifierMap.get(message.seat), message.modifiers)) return true;
         this.modifierMap.set(message.seat, Object.freeze(message.modifiers));
+        topics.push("modifiers");
         break;
       case "clipboard":
         this.rememberClipboard(message.text);
         return true;
       case "shares":
         this.shareList = Object.freeze(message.shares);
+        topics.push("shares");
         break;
-      case "peers":
+      case "peers": {
+        const prevRemote = this.remoteState;
         this.peerList = Object.freeze(message.peers.map(toPeer));
         this.remoteState = deriveRemote(this.peerList, this.remoteState);
+        topics.push("peers");
+        if (this.remoteState !== prevRemote) topics.push("remote");
         break;
+      }
       default:
         return false;
     }
@@ -406,7 +524,7 @@ export class Store {
         (left, right) => left.x - right.x || left.y - right.y || left.name.localeCompare(right.name),
       );
     }
-    for (const listener of this.listeners) listener();
+    this.notify(...topics);
     return true;
   }
 

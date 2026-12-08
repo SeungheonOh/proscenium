@@ -440,7 +440,11 @@ export function Changes({ children }: { children: ReactNode }) {
         : [],
     [blend],
   );
-  const camera = kept.shown !== null ? viewOf(kept.shown, kept) : null;
+  const rawCamera = kept.shown !== null ? viewOf(kept.shown, kept) : null;
+  const camera = useMemo(
+    () => (rawCamera ? { x: rawCamera.x, y: rawCamera.y, zoom: rawCamera.zoom } : null),
+    [rawCamera?.x, rawCamera?.y, rawCamera?.zoom],
+  );
   const sweep = kept.sweepUntil > now ? kept.sweep : null;
   const fading = kept.fadingUntil > now;
   const value = useMemo<Change>(

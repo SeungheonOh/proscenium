@@ -10,7 +10,7 @@
  */
 
 import { useContext, useEffect, useState } from "react";
-import { Box, launch, useClipboard } from "proscenium";
+import { Box, copyToClipboard, launch } from "proscenium";
 import { Pressable, TextField } from "proscenium/ui";
 import { Expand } from "../Reveal.js";
 import { useEscape } from "../launcher/Overlay.js";
@@ -284,11 +284,10 @@ const rowHeight = (look: ReturnType<typeof useLook>) => look.px(40);
 /** Ping, loss, traffic, address and gateway, two pairs a line (Omarchy's details grid). */
 function Details({ traffic, address, gateway }: { traffic: Traffic; address: string | null; gateway: string | null }) {
   const look = useLook();
-  const { copy } = useClipboard();
   const { notify } = useSession();
   const lossy = traffic.loss !== null && traffic.loss > 0;
   const copyable = (label: string, value: string | null) => (value ? () => {
-    copy(value);
+    copyToClipboard(value);
     notify({ icon: "copy", title: `${label} copied`, body: value });
   } : undefined);
   const lines: [string, string, string?, (() => void)?][][] = [
@@ -623,7 +622,7 @@ export function NetworkPopup() {
 
 /** The Wi-Fi networks in reach, read only while Wi-Fi is on: a list read with it off would only say so. */
 function useWifiListWhile(on: boolean, active: boolean): WifiList {
-  const list = useWifiList(active);
+  const list = useWifiList(on && active);
   return on ? list : { ...list, scanning: false };
 }
 

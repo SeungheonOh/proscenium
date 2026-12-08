@@ -129,6 +129,8 @@ export class Container {
   /** This commit's `set` props by node, so a node changed twice sends one op. */
   private readonly sets = new Map<Instance, WireProps>();
   private resync = true;
+  /** True when a Yoga style/tree/text mutation requires re-running calculateLayout(). */
+  private layoutDirty = false;
   /** Commits wait for `resume()`: the receiver has not taken the last one yet. */
   private waiting = false;
   /** Shaders the compositor was sent since the last resync. */
@@ -237,6 +239,7 @@ export class Container {
     if (instance.parent?.html?.block && instance.style.flexShrink === undefined) {
       if (!prevStyle || prevStyle.flexShrink !== undefined) instance.yoga!.setFlexShrink(0);
     }
+    this.layoutDirty = true;
   }
 
   createText(text: string): Instance {
@@ -522,7 +525,10 @@ export class Container {
       if (instance.style !== style && !sameStyle(style, instance.style)) {
         this.applyStyle(instance, style);
       }
-      if (instance.type === "text" && textChanged(previous, instance.wire)) instance.yoga.markDirty();
+      if (instance.type === "text" && textChanged(previous, instance.wire)) {
+        instance.yoga.markDirty();
+        this.layoutDirty = true;
+      }
     }
     // Only the patched props can differ, unless the text inside a Text changed
     // in this commit and was not composed yet, or a NaN from layout is sent again.
@@ -553,7 +559,10 @@ export class Container {
   private refresh(instance: Instance): void {
     const previous = sent(instance);
     instance.wire = this.compose(instance);
-    if (instance.yoga && textChanged(previous, instance.wire)) instance.yoga.markDirty();
+    if (instance.yoga && textChanged(previous, instance.wire)) {
+      instance.yoga.markDirty();
+      this.layoutDirty = true;
+    }
     this.sendChanges(instance, previous);
   }
 
@@ -636,16 +645,21 @@ export class Container {
         if (sibling.yoga) index++;
       }
       parent.yoga!.insertChild(yoga, index);
+      this.layoutDirty = true;
     } else if (child.type === "box") {
       child.yoga ??= this.createLayoutNode(child);
       this.layoutRoots.add(child);
+      this.layoutDirty = true;
     }
   }
 
   /** Frees the Yoga nodes of `instance` and of every Box below it. */
   private freeLayout(instance: Instance): void {
     const visit = (node: Instance, top: boolean) => {
-      if (node.yoga && (top || this.layoutRoots.has(node))) node.yoga.freeRecursive();
+      if (node.yoga && (top || this.layoutRoots.has(node))) {
+        node.yoga.freeRecursive();
+        this.layoutDirty = true;
+      }
       this.layoutRoots.delete(node);
       this.laidOut.delete(node);
       for (const child of node.children) visit(child, false);
@@ -656,11 +670,11 @@ export class Container {
   }
 
   private layout(): void {
-    let ranLayout = false;
+    if (!this.layoutDirty) return;
+    this.layoutDirty = false;
     for (const root of this.layoutRoots) {
       if (!root.yoga!.isDirty()) continue;
       calculateLayout(root.yoga!);
-      ranLayout = true;
     }
     // When real compositor text measurements are pending and we will relayout once they arrive,
     // defer applying estimate geometry so we don't walk & mutate the entire tree twice per resize.
@@ -668,9 +682,11 @@ export class Container {
       Boolean(this.measure) &&
       this.measureRounds < maxMeasureRounds &&
       this.textMetrics.hasPending();
-    if (!willDefer) {
+    if (willDefer) {
+      this.layoutDirty = true;
+    } else {
       for (const root of this.layoutRoots) {
-        if (ranLayout || root.yoga!.hasNewLayout()) this.applyLayout(root);
+        if (root.yoga!.hasNewLayout()) this.applyLayout(root);
       }
     }
     this.requestMeasurements();
@@ -791,7 +807,10 @@ export class Container {
         if (!nodes) continue;
         this.pendingTextByKey.delete(key);
         for (const node of nodes) {
-          if (node.attached && node.yoga) node.yoga.markDirty();
+          if (node.attached && node.yoga) {
+            node.yoga.markDirty();
+            this.layoutDirty = true;
+          }
         }
       }
       this.resolvedDirtyKeys.clear();

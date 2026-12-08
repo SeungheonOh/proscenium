@@ -80,15 +80,36 @@ function readBatteryNow(): BatteryInfo | null {
   }
 }
 
-/** Read again on each change, off the director's loop: the reads are many small files, and this runs on every UPower line. */
+let cachedBatteryDirs: { count: number; dirs: string[] } | null = null;
+
+/** Read again on each change, off the director's loop: reads only discovered battery & mains supplies. */
 async function readBattery(): Promise<BatteryInfo | null> {
   try {
     const entries = await readdir(root);
-    const list = paths(entries);
+    let dirs = cachedBatteryDirs?.count === entries.length ? cachedBatteryDirs.dirs : null;
+    if (!dirs) {
+      const types = await Promise.all(
+        entries.map((entry) =>
+          Promise.all([
+            readFile(`${root}/${entry}/type`, "utf8").then((t) => t.trim(), () => null),
+            readFile(`${root}/${entry}/scope`, "utf8").then((t) => t.trim(), () => null),
+          ]),
+        ),
+      );
+      dirs = entries.filter((entry, i) => {
+        const [type, scope] = types[i]!;
+        return (type === "Battery" && scope !== "Device") || (type === null && entry.startsWith("BAT")) || type === "Mains";
+      });
+      cachedBatteryDirs = { count: entries.length, dirs };
+    }
+    const list = paths(dirs);
     const read = await Promise.all(list.map((path) => readFile(`${root}/${path}`, "utf8").then((text) => text.trim(), () => null)));
     const files = new Map(list.map((path, index) => [path, read[index]!]));
-    return batteryFrom(entries, (path) => files.get(path) ?? null);
+    const parsed = batteryFrom(dirs, (path) => files.get(path) ?? null);
+    if (!parsed) cachedBatteryDirs = null;
+    return parsed;
   } catch {
+    cachedBatteryDirs = null;
     return null;
   }
 }
@@ -108,6 +129,7 @@ const battery = new Source(readBatteryNow(), (source) => {
     fallback = setInterval(refresh, 300_000);
   });
   return () => {
+    refresh.cancel();
     stop();
     clearInterval(fallback);
   };
@@ -116,4 +138,11 @@ const battery = new Source(readBatteryNow(), (source) => {
 /** The first battery's state; null without a battery. */
 export function useBattery(): BatteryInfo | null {
   return useSyncExternalStore(battery.subscribe, battery.read);
+}
+
+const readHasBattery = () => battery.read() !== null;
+
+/** Whether the system has a battery, without re-rendering on watt/percentage updates. */
+export function useHasBattery(): boolean {
+  return useSyncExternalStore(battery.subscribe, readHasBattery);
 }

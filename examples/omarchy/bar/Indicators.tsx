@@ -3,7 +3,7 @@ import { Group } from "proscenium";
 import { useTime } from "../../lib/system/clock.js";
 import { useLook } from "../style.js";
 import type { GlyphName } from "../ui.js";
-import { clockText, hasSeconds } from "./Clock.js";
+import { clockText } from "./Clock.js";
 import { BarContext, BarIcon, Item, textWidth } from "./primitives.js";
 
 export interface Indicator {
@@ -27,7 +27,7 @@ export function Indicators({ clock, list }: { clock: { left: number; width: numb
   const [revealed, setRevealed] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const slot = look.size.barIndicatorSlot;
-  const time = useTime(hasSeconds(clock.format));
+  const time = useTime(false);
   const textLeft = clock.left + Math.round((clock.width / 2 - textWidth(clockText(time, clock.format), look.type.body) / 2) * scale) / scale;
   const right = Math.round(textLeft - (slot - look.size.barIcon) / 2);
   const order = [...list.filter((each) => !each.active), ...list.filter((each) => each.active)];

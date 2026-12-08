@@ -5,9 +5,9 @@
  * does not stop the tea.
  */
 
-import { useEffect, useState } from "react";
 import { scale, translate } from "proscenium";
 import { Pressable } from "proscenium/ui";
+import { useTime } from "../lib/system/clock.js";
 import { useSession, type SessionValue } from "./session.js";
 import { alpha, iconSize, mix, useLook, type Look } from "./style.js";
 import { createProcessStore, pad2 } from "./system/store.js";
@@ -70,12 +70,7 @@ export function remaining(timer: Timer, now = Date.now()): string {
 
 /** Draws its caller anew as the seconds of a running timer pass. */
 export function useSeconds(running: boolean): void {
-  const [, tick] = useState(0);
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => tick((count) => count + 1), 250);
-    return () => clearInterval(timer);
-  }, [running]);
+  useTime(true, running);
 }
 
 /** How wide the timer's chip is: as wide as its digits, an hour's worth being three more. The bar keeps that room by its clock. */

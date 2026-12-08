@@ -43,7 +43,7 @@ async function busProperties(
   }
 }
 
-async function readMedia(): Promise<MediaInfo | null> {
+export async function readMedia(): Promise<MediaInfo | null> {
   const listing = await run("busctl", ["--user", "list", "--no-legend"]);
   const players = (listing ?? "")
     .split("\n")
@@ -84,7 +84,7 @@ const media = new Source<MediaInfo | null>(null, (source) => {
   const refresh = debounced(() => void readMedia().then((value) => source.set(value)), 150);
   refresh();
   // Players announce state and track changes; nothing is polled.
-  return follow(
+  const stop = follow(
     "dbus-monitor",
     [
       "--session",
@@ -95,6 +95,10 @@ const media = new Source<MediaInfo | null>(null, (source) => {
       if (line.startsWith("signal")) refresh();
     },
   );
+  return () => {
+    refresh.cancel();
+    stop();
+  };
 });
 
 /** The media player that is playing, or the first one with a track; null without any. */

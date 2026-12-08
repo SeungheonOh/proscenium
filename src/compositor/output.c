@@ -1011,8 +1011,15 @@ static int64_t settle_setting(void) {
     return settle;
 }
 
-/* Nanoseconds after a flip before OUTPUT commits: the setting, a quarter refresh at most. */
+/* Nanoseconds after a flip before OUTPUT commits: only needed on msm/freedreno (or when
+ * PROSCENIUM_FLIP_SETTLE is explicitly set), a quarter refresh at most. */
 static int64_t flip_settle(struct output *output) {
+    static int explicit_settle = -1;
+    if (explicit_settle < 0) {
+        const char *setting = getenv("PROSCENIUM_FLIP_SETTLE");
+        explicit_settle = setting && *setting;
+    }
+    if (!output->is_msm && !explicit_settle) return 0;
     return MIN(settle_setting(), refresh_nanoseconds(output) / 4);
 }
 
@@ -1472,16 +1479,21 @@ static int power_timer_fired(void *data) {
 }
 
 static void output_stop_frames(struct output *output) {
+    struct itimerspec disarm = {0};
     output->frame_requested = output->next_frame = false;
     output->awaiting_frame = false;
+    if (output->pace_timer) wl_event_source_timer_update(output->pace_timer, 0);
+    if (output->idle_frame) {
+        wl_event_source_remove(output->idle_frame);
+        output->idle_frame = NULL;
+    }
+    if (output->beat_fd >= 0) timerfd_settime(output->beat_fd, 0, &disarm, NULL);
     if (output->commit_due) {
         output->commit_due = false;
-        if (output->commit_fd >= 0) {
-            struct itimerspec disarm = {0};
-            timerfd_settime(output->commit_fd, 0, &disarm, NULL);
-        }
+        if (output->commit_fd >= 0) timerfd_settime(output->commit_fd, 0, &disarm, NULL);
     }
     commit_ready(output);
+    web_output_removed(output->server, output);
 }
 
 static void apply_power(struct output *output) {

@@ -802,3 +802,45 @@ test("configureOutputs sends configure-output where supported and store parses r
     legacy.session.stop();
   }
 });
+
+test("Store topics isolate unrelated updates and patchProps skips equal inline transform objects", async () => {
+  const { session, sent } = connectedSession(["output-config"]);
+  try {
+    let windowsHits = 0;
+    let peersHits = 0;
+    let remoteHits = 0;
+    const unsubWin = session.store.subscribeTopic("windows", () => { windowsHits++; });
+    const unsubPeers = session.store.subscribeTopic("peers", () => { peersHits++; });
+    const unsubRemote = session.store.subscribeTopic("remote", () => { remoteHits++; });
+
+    session.receive({ type: "modifiers", seat: "seat0", modifiers: ["shift"] });
+    session.receive({ type: "modifiers", seat: "seat0", modifiers: ["shift"] });
+    session.receive({ type: "peers", peers: [{ id: 1, name: "Phone", controller: true, controlling: true,
+                                               touch: false, posture: "phone", inset: 0, width: 400, height: 800,
+                                               x: 10, y: 20, normX: 0.1, normY: 0.2, visible: true }] });
+    session.receive({ type: "peers", peers: [{ id: 1, name: "Phone", controller: true, controlling: true,
+                                               touch: false, posture: "phone", inset: 0, width: 400, height: 800,
+                                               x: 12, y: 22, normX: 0.2, normY: 0.3, visible: true }] });
+    assert.equal(windowsHits, 0);
+    assert.equal(peersHits, 2);
+    assert.equal(remoteHits, 1);
+    unsubWin();
+    unsubPeers();
+    unsubRemote();
+
+    function BoxView({ x }) {
+      return h(Rect, { width: 20, height: 20, transform: translate(x, 0) });
+    }
+    const render = async (element) => {
+      reconciler.updateContainerSync(element, session["root"], null, null);
+      reconciler.flushSyncWork();
+      await turn();
+    };
+    await render(h(BoxView, { x: 5 }));
+    sent.length = 0;
+    await render(h(BoxView, { x: 5 }));
+    assert.deepEqual(sent, [], "equal inline transform object should emit no wire commit");
+  } finally {
+    session.stop();
+  }
+});

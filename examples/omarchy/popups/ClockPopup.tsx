@@ -60,10 +60,11 @@ function YearBar({ year, now, width }: { year: number; now: Date; width: number 
 
 export function ClockPopup() {
   const look = useLook();
+  const live = useContext(PanelLive);
   const { output } = useSession();
   const { color, space, size } = look;
-  // The minute's tick carries the date over midnight.
-  const now = useTime();
+  // The minute's tick carries the date over midnight while visible.
+  const now = useTime(false, live);
   const today: Month = { year: now.getFullYear(), month: now.getMonth() };
   const [calendar, setCalendar] = useState<{ shown: Month; direction: number; next: Month | null }>({
     shown: today,
@@ -76,7 +77,6 @@ export function ClockPopup() {
     setCalendar((current) => (current.next ? { shown: current.next, direction: current.direction, next: null } : current));
   }, [calendar.next]);
   // Kept after closing, it resets to today's month whenever it opens again (even across midnight).
-  const live = useContext(PanelLive);
   useEffect(() => {
     if (live) {
       setCalendar({

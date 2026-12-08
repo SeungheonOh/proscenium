@@ -47,6 +47,7 @@ static const char *const SKIP_REASON[SKIP_REASONS] = {"", "no texture", "no rast
  * once in SKIP_HURRIES frames a second at most, keeps SKIP_KEPT of them, and logs
  * SKIP_LINES lines every SKIP_LOG seconds at most. */
 #define SKIP_TRIES 3
+#define SKIP_MAX_RETRIES 6
 #define SKIP_RETRY 0.5
 #define SKIP_LOG 5.0
 #define SKIP_FORGET 2.0
@@ -2254,7 +2255,9 @@ static int start_next_build(void *data) {
     struct server *server = data;
     struct output *output;
     bool moving = false;
-    wl_list_for_each(output, &server->outputs, link) moving |= display_animating(output);
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->wlr_output->enabled) moving |= display_animating(output);
+    }
     bool left = false;
     VEC_FOR(&server->shaders.list, struct shader *, slot) {
         struct shader *shader = *slot;
@@ -2464,7 +2467,7 @@ static void item_skipped(struct display *display, const struct display_frame *fr
         output_request_frame(output);
         return;
     }
-    arm_skip_timer(display);
+    if (entry->tries <= SKIP_MAX_RETRIES) arm_skip_timer(display);
 }
 
 /* What became of ITEM's shader, as REPORT says: one that failed is told to the director,
@@ -2479,10 +2482,14 @@ static void shader_trouble(struct server *server, struct display *display, const
     const struct item *root = item;
     while (root->owner >= 0) root = vec_at(items, (size_t)root->owner);
     if (report->error) {
-        if (item->node)
-            shader_report_error(server, item->node, item->shading.shader, report->error);
-        add_box_damage(display, root->bounds);
-        output_request_frame(display->output);
+        bool first = item->node
+                         ? shader_report_error(server, item->node, item->shading.shader,
+                                               report->error)
+                         : false;
+        if (first) {
+            add_box_damage(display, root->bounds);
+            output_request_frame(display->output);
+        }
     } else if (report->building) {
         add_box_damage(display, root->bounds);
         output_request_frame(display->output);

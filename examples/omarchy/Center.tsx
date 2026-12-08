@@ -328,22 +328,25 @@ function TimerPart() {
 /** How many readings a meter's graph holds. */
 const samples = 40;
 
-/** Readings of VALUE sampled once per second while SHOWN is true. */
-function useHistory(value: number | undefined, shown: boolean): readonly number[] {
-  const kept = useRef<number[]>([]);
-  const last = useRef(value);
-  last.current = value;
-  const [, redraw] = useState(0);
-  useEffect(() => {
-    if (!shown) return;
-    const timer = setInterval(() => {
-      if (last.current === undefined) return;
-      kept.current = [...kept.current.slice(1 - samples), last.current];
-      redraw((count) => count + 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [shown]);
-  return kept.current;
+/** Readings sampled when usage updates while SHOWN is true (2s /proc cadence). */
+function useUsageHistory(
+  usage: { cpu: number; memoryUsed: number; memoryTotal: number } | null | undefined,
+  shown: boolean,
+): {
+  cpu: readonly number[];
+  memory: readonly number[];
+} {
+  const historyRef = useRef<{ cpu: number[]; memory: number[]; last: typeof usage }>({
+    cpu: [],
+    memory: [],
+    last: undefined,
+  });
+  if (shown && usage && usage !== historyRef.current.last) {
+    historyRef.current.last = usage;
+    historyRef.current.cpu = [...historyRef.current.cpu.slice(1 - samples), usage.cpu / 100];
+    historyRef.current.memory = [...historyRef.current.memory.slice(1 - samples), usage.memoryUsed / usage.memoryTotal];
+  }
+  return historyRef.current;
 }
 
 /** A value of the machine's, with its last readings as bars, each 0..1. */
@@ -822,7 +825,6 @@ function Panel({ usage, cpu, memory }: PanelProps) {
 export function Center() {
   const shown = useSurfaceIs((surface) => surface?.kind === "center");
   const usage = useUsage(shown);
-  const cpu = useHistory(usage ? usage.cpu / 100 : undefined, shown);
-  const memory = useHistory(usage ? usage.memoryUsed / usage.memoryTotal : undefined, shown);
+  const { cpu, memory } = useUsageHistory(usage, shown);
   return <Screen>{shown && <Panel usage={usage} cpu={cpu} memory={memory} />}</Screen>;
 }

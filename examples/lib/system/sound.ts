@@ -32,7 +32,10 @@ const volume = new Source<VolumeInfo | null>(null, (source) => {
   const stop = follow("pw-mon", ["-N"], (line) => {
     if (line.startsWith("changed:")) refresh();
   });
-  return stop;
+  return () => {
+    refresh.cancel();
+    stop();
+  };
 });
 
 /** The default output's volume; null until known or without PipeWire. */

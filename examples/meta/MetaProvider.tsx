@@ -133,6 +133,30 @@ function windowEnv(window: WindowInfo): WindowEnv {
   };
 }
 
+function sameWindowListIgnoringSize(a: readonly WindowInfo[], b: readonly WindowInfo[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (
+      x.id !== y.id ||
+      x.title !== y.title ||
+      x.appId !== y.appId ||
+      x.mapped !== y.mapped ||
+      x.parent !== y.parent ||
+      x.minWidth !== y.minWidth ||
+      x.minHeight !== y.minHeight ||
+      x.maxWidth !== y.maxWidth ||
+      x.maxHeight !== y.maxHeight ||
+      x.pid !== y.pid ||
+      x.xwayland !== y.xwayland
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 interface MetaProviderProps {
   children: ReactNode;
   gap?: number;
@@ -166,8 +190,11 @@ export function MetaProvider({ children, gap, primaryOutput, tiling, rules }: Me
   const present = useMemo(() => new Set(ids), [idsKey]);
   // A window's size changes with every frame of a resize, and nothing drawn from this map lays out by it: the map is
   // new only when anything else of a window changes, so a resize does not render the whole world on each frame.
-  const shapeKey = JSON.stringify(list, (key, value) => (key === "width" || key === "height" ? undefined : value));
-  const windows = useMemo(() => new Map(list.map((window) => [window.id, window])), [shapeKey]);
+  const shapeRef = useRef<{ list: readonly WindowInfo[]; map: Map<number, WindowInfo> } | null>(null);
+  if (!shapeRef.current || !sameWindowListIgnoringSize(shapeRef.current.list, list)) {
+    shapeRef.current = { list, map: new Map(list.map((window) => [window.id, window])) };
+  }
+  const windows = shapeRef.current.map;
 
   // Rooms are laid out only by size limits; anything else changing must not lay them out again.
   const limitsKey = list

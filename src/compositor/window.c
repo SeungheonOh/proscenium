@@ -160,9 +160,14 @@ static void hold_frame(struct window *window);
 
 static int fade_tick(void *data) {
     struct window *window = data;
+    if (!window->fade.length || !(window->fade_duration > 0) ||
+        server_time(window->server) - window->fade_start >= window->fade_duration) {
+        release_fade(window);
+        invalidate_displays(window->server);
+        return 0;
+    }
     invalidate_displays(window->server);
-    if (window->fade.length && window->fade_duration > 0)
-        wl_event_source_timer_update(window->fade_tick, FADE_TICK_MS);
+    wl_event_source_timer_update(window->fade_tick, FADE_TICK_MS);
     return 0;
 }
 

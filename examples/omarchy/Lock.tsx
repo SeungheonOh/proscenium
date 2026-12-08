@@ -58,6 +58,7 @@ import {
 } from "proscenium";
 import { useTime } from "../lib/system/clock.js";
 import { useBlank } from "./Blank.js";
+import { closeVoice } from "./system/voice.js";
 import { restPointer } from "./Desk.js";
 import { monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
 import { useSession, useSurfaceIs } from "./session.js";
@@ -264,6 +265,7 @@ export function Lock() {
       }
       if (phrase() !== "") console.error("[omarchy] lock: OMARCHY_LOCK_PHRASE is set, so the lock opens with that phrase and not the account's password");
       session.close();
+      closeVoice();
       setArrives(!instantly);
       typed.current = "";
       setCount(0);
@@ -296,6 +298,7 @@ export function Lock() {
   const sessionLocked = useSessionLocked();
   useEffect(() => {
     if (!sessionLocked || latest.current.locked) return;
+    closeVoice();
     setLocked(true);
     setStage("held");
   }, [sessionLocked]);
@@ -303,6 +306,7 @@ export function Lock() {
   // Whatever opens over the desktop while locked (a timer, a recording ending) is closed at once:
   // the lock's hold on the keyboard is the only one.
   useEffect(() => {
+    if (locked) closeVoice();
     if (locked && anyOpen) session.close();
   }, [locked, anyOpen]);
 

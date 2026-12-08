@@ -273,9 +273,9 @@ function attachWatcher(): () => void {
   };
 }
 
-/** Reactive world clock cities & display options. */
-export function useElsewhen(): ElsewhenState {
-  useEffect(attachWatcher, []);
+/** Reactive world clock cities & display options; watches disk only while ACTIVE. */
+export function useElsewhen(active = true): ElsewhenState {
+  useEffect(() => (active ? attachWatcher() : undefined), [active]);
   return elsewhenStore.useStore();
 }
 

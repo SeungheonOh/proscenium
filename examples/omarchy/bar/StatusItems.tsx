@@ -1,5 +1,5 @@
 import { memo, useContext, useEffect, useState, type ReactNode } from "react";
-import { Rect, Text, useOutputs, useRemote, useWindows } from "proscenium";
+import { Rect, Text, useOutputs, useRemote } from "proscenium";
 import { useBattery, type BatteryInfo } from "../../lib/system/battery.js";
 import { run } from "../../lib/system/source.js";
 import { useMeta } from "../../meta/MetaProvider.js";
@@ -272,17 +272,20 @@ function UsageProbe({ onText }: { onText: (text: string | undefined) => void }) 
 
 export const ActivityItem = memo(function ActivityItem(place: StatusProps) {
   const { theme } = useSession();
-  const windows = useWindows();
-  const { reveal } = useMeta();
+  const { windows, reveal } = useMeta();
   const [watching, setWatching] = useState(false);
   const [load, setLoad] = useState<string | undefined>(undefined);
   return (
     <Item
       {...place}
       onPress={() => {
-        const open = windows.find((window) => window.appId === floatingAppId && window.title === activityTitle);
-        if (open) reveal(open.id);
-        else openTerminal(theme, { run: monitors, floating: true, title: activityTitle });
+        for (const [id, info] of windows) {
+          if (info.appId === floatingAppId && info.title === activityTitle) {
+            reveal(id);
+            return;
+          }
+        }
+        openTerminal(theme, { run: monitors, floating: true, title: activityTitle });
       }}
       onHover={setWatching}
       tip={watching ? load : undefined}

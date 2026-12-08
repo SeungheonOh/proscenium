@@ -27,7 +27,7 @@ import {
   type StagePointerEvent,
   type StageWheelEvent,
 } from "proscenium";
-import { useBattery } from "../lib/system/battery.js";
+import { useHasBattery } from "../lib/system/battery.js";
 import { canvasButton, useLanded } from "./Canvas.js";
 import { RecordingChip, recordingChipWidth, toggleCapture, useCapture } from "./Capture.js";
 import { useWorkspaces, type WorkspaceInfo } from "./Desk.js";
@@ -37,9 +37,8 @@ import { panelAnchors, prebuildPanels } from "./popups/parts.js";
 import { useSession, useSurfaceIs, type PopupId } from "./session.js";
 import { SharingChip, sharingChipWidth } from "./Share.js";
 import { alpha, mouseButton, useLook } from "./style.js";
-import { useBluetooth } from "./system/bluetooth.js";
+import { useBluetoothStatus } from "./system/bluetooth.js";
 import { advance } from "./system/glyphs.js";
-import { useKept } from "./system/kept.js";
 import { remoteAccess } from "./system/remote.js";
 import { createProcessStore, createStore } from "./system/store.js";
 import { formatTemperature, notifyWeatherSummary, refreshWeather, useWeather } from "./system/weather.js";
@@ -140,8 +139,8 @@ export function Bar() {
   const hidden = useBarHidden();
   const awake = useStayAwake();
   const idles = useFeature("idle");
-  const hasBattery = useKept("battery", useBattery()) !== null;
-  const bluetooth = useBluetooth();
+  const hasBattery = useHasBattery();
+  const bluetoothStatus = useBluetoothStatus();
   const [backdrop, setBackdrop] = usePersistentState<Backdrop>(backdropKey, config.barBackground);
   const [format, setFormat] = usePersistentState<string>("omarchy.bar.clockFormat", clockFormats[0]);
   const [showPercent, setShowPercent] = usePersistentState("omarchy.bar.batteryPercent", false);
@@ -192,7 +191,7 @@ export function Bar() {
   const indicatorsWidth = indicators.length * size.barIndicatorSlot;
 
   const status = statusSpecs
-    .filter((spec) => !spec.visible || spec.visible({ hasBattery, attachable, remoteViewers: remote.viewers, bluetoothStatus: bluetooth.status, outputCount }))
+    .filter((spec) => !spec.visible || spec.visible({ hasBattery, attachable, remoteViewers: remote.viewers, bluetoothStatus, outputCount }))
     .map((spec) => ({
       spec,
       width: spec.width ? spec.width({ showPercent, onTogglePercent: () => {} }, look) : slot,

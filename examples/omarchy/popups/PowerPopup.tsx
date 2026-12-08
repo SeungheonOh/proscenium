@@ -138,7 +138,7 @@ function useRealPower(): PowerState {
   const battery = useBattery();
   // Kept, hidden, after it closes: the report is read only while it is open.
   const report = useBatteryReport(live);
-  const profile = usePowerProfile();
+  const profile = usePowerProfile(live);
   // Read on mount and refreshed when opened; an hour's record changes once an hour.
   const [history, setHistory] = useState(() => readBatteryHistory());
   useEffect(() => {
@@ -152,6 +152,7 @@ const usePower = fixtures ? useSamplePower : useRealPower;
 /** The charge as a bar, with the limit marked where charging stops, pulsing while charging. */
 function ChargeBar({ fraction, charging, limit }: { fraction: number; charging: boolean; limit: number | null }) {
   const look = useLook();
+  const live = useContext(PanelLive);
   const { color } = look;
   const [width, setWidth] = useState(0);
   const track = look.px(8);
@@ -170,7 +171,7 @@ function ChargeBar({ fraction, charging, limit }: { fraction: number; charging: 
         fill={color.text}
         opacity={width > 0 ? 1 : 0}
         transition={{ width: look.reduced ? look.motion.instant : look.motion.resize, fill: look.motion.theme }}
-        animate={charging && !look.reduced ? { opacity: [1, 0.55, 1], duration: 1.9, iterations: Infinity, ease: "ease-in-out" } : undefined}
+        animate={charging && live && !look.reduced ? { opacity: [1, 0.55, 1], duration: 1.9, iterations: Infinity, ease: "ease-in-out" } : undefined}
       />
       {limit !== null && (
         <Rect

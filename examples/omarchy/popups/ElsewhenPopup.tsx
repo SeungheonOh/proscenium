@@ -7,6 +7,7 @@
 import { useContext, useEffect, useMemo, useState } from "react";
 import { Box, Group, Rect } from "proscenium";
 import { Pressable, TextField } from "proscenium/ui";
+import { useTime } from "../../lib/system/clock.js";
 import { useEscape } from "../launcher/Overlay.js";
 import { useSession } from "../session.js";
 import { alpha, mouseButton, revealAfter, useLook, type Look } from "../style.js";
@@ -404,8 +405,8 @@ export function ElsewhenPopup() {
   const look = useLook();
   const { output } = useSession();
   const live = useContext(PanelLive);
-  const state = useElsewhen();
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const state = useElsewhen(live);
+  const clockNow = useTime(false, live);
   const [scrubMinutes, setScrubMinutes] = useState(0);
   const [adding, setAdding] = useState(false);
 
@@ -413,11 +414,7 @@ export function ElsewhenPopup() {
     if (!live) {
       setAdding(false);
       setScrubMinutes(0);
-      return;
     }
-    setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
   }, [live]);
 
   useEscape(() => {
@@ -426,7 +423,7 @@ export function ElsewhenPopup() {
     return true;
   });
 
-  const effectiveMs = nowMs + scrubMinutes * 60_000;
+  const effectiveMs = clockNow.getTime() + scrubMinutes * 60_000;
   const rows = useMemo(
     () => state.cities.map((city) => cityClock(city, effectiveMs, state.hour24)),
     [state.cities, effectiveMs, state.hour24],

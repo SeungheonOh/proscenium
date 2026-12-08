@@ -147,7 +147,7 @@ async function readBluetooth(): Promise<Bluetooth> {
 }
 
 /** Runs REFRESH at once and then at most every MILLISECONDS, however often it is asked for. */
-function throttled(refresh: () => void, milliseconds: number): () => void {
+function throttled(refresh: () => void, milliseconds: number): (() => void) & { cancel: () => void } {
   let timer: NodeJS.Timeout | null = null;
   let again = false;
   const fire = () => {
@@ -160,10 +160,18 @@ function throttled(refresh: () => void, milliseconds: number): () => void {
       }
     }, milliseconds);
   };
-  return () => {
+  const trigger = () => {
     if (timer) again = true;
     else fire();
   };
+  trigger.cancel = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    again = false;
+  };
+  return trigger;
 }
 
 /** Reads the state again; a no-op while nothing shows Bluetooth. */
@@ -208,12 +216,15 @@ const bluetooth = keptSource<Bluetooth>(
     const refresh = throttled(() => void readBluetooth().then((value) => source.set(value)), 300);
     update = refresh;
     refresh();
-    // Every change BlueZ announces, and bluetoothd itself coming and going.
+    // Narrow BlueZ match rules so unrelated bus traffic doesn't trigger GetManagedObjects.
     const stop = follow(
       "dbus-monitor",
       [
         "--system",
-        `type='signal',sender='${bluez}'`,
+        `type='signal',sender='${bluez}',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Adapter1'`,
+        `type='signal',sender='${bluez}',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Device1'`,
+        `type='signal',sender='${bluez}',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Battery1'`,
+        `type='signal',sender='${bluez}',interface='org.freedesktop.DBus.ObjectManager'`,
         `type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='${bluez}'`,
       ],
       (line) => {
@@ -221,6 +232,7 @@ const bluetooth = keptSource<Bluetooth>(
       },
     );
     return () => {
+      refresh.cancel();
       stop();
       stopScan();
       update = () => undefined;
@@ -233,6 +245,13 @@ const bluetooth = keptSource<Bluetooth>(
 export function useBluetooth(active = true): Bluetooth {
   // Read once even while inactive, so a panel built hidden is laid out with the devices it will show.
   return useSyncExternalStore(active || !bluetooth.value.ready ? bluetooth.subscribe : idle, bluetooth.read);
+}
+
+const readBluetoothStatus = () => bluetooth.read().status;
+
+/** Only the adapter status ("on" | "off" | "unavailable"), so the bar ignores device list churn. */
+export function useBluetoothStatus(): Bluetooth["status"] {
+  return useSyncExternalStore(bluetooth.subscribe, readBluetoothStatus);
 }
 
 /** Subscribes to nothing: a panel kept hidden holds the state without following it. */

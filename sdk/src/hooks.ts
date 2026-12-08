@@ -2,12 +2,17 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExtern
 import { currentSession } from "./session.js";
 import type { Modifier, StageInputEvent, StageKeyEvent } from "./events.js";
 import type { Feature } from "./protocol.js";
-import type { CameraInfo, OutputInfo, PeerInfo, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
+import type { CameraInfo, OutputInfo, PeerInfo, RemoteViewerInfo, ShareInfo, Store, StoreTopic, WindowInfo } from "./store.js";
+
+function useTopic<T>(topic: StoreTopic, read: (store: Store) => T): T {
+  const store = currentSession().store;
+  const subscribe = useCallback((listener: () => void) => store.subscribeTopic(topic, listener), [store, topic]);
+  return useSyncExternalStore(subscribe, () => read(store));
+}
 
 /** Mapped windows in creation order. */
 export function useWindows(): readonly WindowInfo[] {
-  const store = currentSession().store;
-  const all = useSyncExternalStore(store.subscribe, store.windows);
+  const all = useTopic("windows", (store) => store.windows());
   return useMemo(() => all.filter((window) => window.mapped), [all]);
 }
 
@@ -19,14 +24,12 @@ export function useWindowIds(): readonly number[] {
 }
 
 export function useWindow(id: number): WindowInfo | undefined {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, () => store.window(id));
+  return useTopic("windows", (store) => store.window(id));
 }
 
 /** Outputs left to right, in logical pixels. */
 export function useOutputs(): readonly OutputInfo[] {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, store.outputs);
+  return useTopic("outputs", (store) => store.outputs());
 }
 
 /**
@@ -35,35 +38,31 @@ export function useOutputs(): readonly OutputInfo[] {
  * this back into <Camera> props.
  */
 export function useCamera(output?: string): CameraInfo | undefined {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, () => store.camera(output));
+  return useTopic("camera", (store) => store.camera(output));
 }
 
 /** Text copied this session, newest first, and actions on it. */
 export function useClipboard(): { history: readonly string[]; copy: (text: string) => void;
                                   clear: () => void } {
   const session = currentSession();
-  const history = useSyncExternalStore(session.store.subscribe, session.store.clipboard);
+  const history = useTopic("clipboard", (store) => store.clipboard());
   return useMemo(() => ({ history, copy: (text: string) => session.copy(text),
                           clear: () => session.store.clearClipboard() }), [history, session]);
 }
 
 /** Screen-sharing requests awaiting a choice (source null) and running shares. */
 export function useShares(): readonly ShareInfo[] {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, store.shares);
+  return useTopic("shares", (store) => store.shares());
 }
 
 /** Connected multiplayer remote viewers and their live 60 FPS collaborative cursors. */
 export function usePeers(): readonly PeerInfo[] {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, store.peers);
+  return useTopic("peers", (store) => store.peers());
 }
 
 /** Active remote viewer's device posture, touch mode, and soft-keyboard inset (stable across pointer moves). */
 export function useRemote(): RemoteViewerInfo {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, store.remote);
+  return useTopic("remote", (store) => store.remote());
 }
 
 /**
@@ -74,7 +73,7 @@ export function useRemote(): RemoteViewerInfo {
 export function useIdle(seconds: number): boolean {
   const session = currentSession();
   useEffect(() => session.watchIdle(seconds), [session, seconds]);
-  return useSyncExternalStore(session.store.subscribe, () => session.store.idle(seconds));
+  return useTopic("idle", (store) => store.idle(seconds));
 }
 
 /**
@@ -90,8 +89,7 @@ export function useIdleInhibit(active: boolean): void {
 
 /** Whether a shown window inhibits idling, as a video player does while it plays. */
 export function useIdleInhibited(): boolean {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, store.idleInhibited);
+  return useTopic("idleInhibited", (store) => store.idleInhibited());
 }
 
 /**
@@ -100,8 +98,7 @@ export function useIdleInhibited(): boolean {
  * False until the compositor welcomes the director.
  */
 export function useFeature(feature: Feature): boolean {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, () => store.hasFeature(feature));
+  return useTopic("features", (store) => store.hasFeature(feature));
 }
 
 /**
@@ -122,14 +119,12 @@ export function useSessionLock(locked: boolean | undefined): void {
  * finds it locked shows its lock again. False without "session-lock".
  */
 export function useSessionLocked(): boolean {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, store.locked);
+  return useTopic("locked", (store) => store.locked());
 }
 
 /** Window with keyboard focus on SEAT, or on the first seat. */
 export function useFocusedWindow(seat?: string): number | null {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, () => store.focus(seat));
+  return useTopic("focus", (store) => store.focus(seat));
 }
 
 /**
@@ -138,14 +133,12 @@ export function useFocusedWindow(seat?: string): number | null {
  * belongs to one instance: forget it when this changes.
  */
 export function useCompositorInstance(): string | null {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, () => store.instance);
+  return useTopic("features", (store) => store.instance);
 }
 
 /** Modifiers held on SEAT, or on the first seat: e.g. to end a switcher when they are let go. */
 export function useModifiers(seat?: string): readonly Modifier[] {
-  const store = currentSession().store;
-  return useSyncExternalStore(store.subscribe, () => store.modifiers(seat));
+  return useTopic("modifiers", (store) => store.modifiers(seat));
 }
 
 type SetState<T> = (next: T | ((previous: T) => T)) => void;

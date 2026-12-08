@@ -438,6 +438,16 @@ async function decodeWsBlob(data: Blob): Promise<string | null> {
 }
 
 function publishSpectral(frame: SpectralFrame): void {
+  const cur = voiceStore.get();
+  if (
+    Math.abs(cur.level - frame.level) < 0.005 &&
+    Math.abs(cur.bands[0] - frame.bands[0]) < 0.005 &&
+    Math.abs(cur.bands[1] - frame.bands[1]) < 0.005 &&
+    Math.abs(cur.bands[2] - frame.bands[2]) < 0.005 &&
+    Math.abs(cur.bands[3] - frame.bands[3]) < 0.005
+  ) {
+    return;
+  }
   voiceStore.update({ level: frame.level, bands: frame.bands });
 }
 

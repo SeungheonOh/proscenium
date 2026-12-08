@@ -22,8 +22,10 @@ const secondTime = new Source(new Date(), (source) => {
   return () => clearTimeout(timer);
 });
 
+const idleSubscribe = () => () => {};
+
 /** The current time, updated every second when SECONDS is true, or at the start of every minute. */
-export function useTime(seconds = false): Date {
+export function useTime(seconds = false, active = true): Date {
   const source = seconds ? secondTime : time;
-  return useSyncExternalStore(source.subscribe, source.read);
+  return useSyncExternalStore(active ? source.subscribe : idleSubscribe, source.read);
 }

@@ -361,10 +361,11 @@ export function Note({ children, tone }: { children: string; tone?: string }) {
 /** Text that breathes while something is under way: "Connecting…". */
 export function Pending({ children }: { children: string }) {
   const look = useLook();
+  const live = useContext(PanelLive);
   return (
     <Label
       role="caption"
-      animate={look.reduced ? undefined : { opacity: [1, 0.4, 1], duration: 1.2, iterations: Infinity, ease: "ease-in-out" }}
+      animate={live && !look.reduced ? { opacity: [1, 0.4, 1], duration: 1.2, iterations: Infinity, ease: "ease-in-out" } : undefined}
     >
       {children}
     </Label>

@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { useEffect } from "react";
 import { hasCommand, omarchyPath } from "../launcher/omarchy.js";
+import { isDisplayAwake, onDisplayWake } from "./displays.js";
 import { notify } from "./notifications.js";
 import { createProcessStore } from "./store.js";
 
@@ -66,6 +67,7 @@ const weatherJsonPath = () => join(settingsDir(), "weather.json");
 const weatherUnitPath = () => join(settingsDir(), "weather-unit");
 const userAgent = "omarchy-shell (+https://github.com/omacom/omarchy)";
 const refreshIntervalMs = 15 * 60 * 1000;
+const geoTtlMs = 3 * 60 * 60 * 1000;
 
 const emptyLocation: WeatherLocation = { name: "", latitude: null, longitude: null, country: "" };
 
@@ -275,6 +277,8 @@ interface OpenMeteoGeocodeResponse {
 }
 
 let inFlightRefresh: Promise<void> | null = null;
+let geoCachedAt = 0;
+let lastWeatherFetchAt = 0;
 
 export async function refreshWeather(): Promise<void> {
   if (networkDisabledInTest()) return;
@@ -288,12 +292,18 @@ export async function refreshWeather(): Promise<void> {
     let detected = weatherStore.get().detected;
 
     if (isAuto(configured)) {
-      const geo = await fetchJson<unknown>("https://geo.omarchy.org/", 4000);
-      const parsed = parseLocation(geo);
-      if (parsed.latitude !== null && parsed.longitude !== null) {
-        detected = parsed;
-        target = parsed;
-      } else if (detected.latitude !== null && detected.longitude !== null) {
+      const hasDetected = detected.latitude !== null && detected.longitude !== null;
+      if (!hasDetected || Date.now() - geoCachedAt >= geoTtlMs) {
+        const geo = await fetchJson<unknown>("https://geo.omarchy.org/", 4000);
+        const parsed = parseLocation(geo);
+        if (parsed.latitude !== null && parsed.longitude !== null) {
+          detected = parsed;
+          target = parsed;
+          geoCachedAt = Date.now();
+        } else if (hasDetected) {
+          target = detected;
+        }
+      } else {
         target = detected;
       }
     } else if (configured.latitude === null && configured.name) {
@@ -470,6 +480,7 @@ const lifecycle = {
   watcher: null as FSWatcher | null,
   timer: null as ReturnType<typeof setInterval> | null,
   debounce: null as ReturnType<typeof setTimeout> | null,
+  unsubWake: null as (() => void) | null,
 };
 
 function attachWeather(): () => void {
@@ -491,9 +502,18 @@ function attachWeather(): () => void {
         // Ignore unwatched directory.
       }
     }
-    void refreshWeather();
-    lifecycle.timer = setInterval(() => void refreshWeather(), refreshIntervalMs);
+    const fetchNow = () => {
+      lastWeatherFetchAt = Date.now();
+      void refreshWeather();
+    };
+    fetchNow();
+    lifecycle.timer = setInterval(() => {
+      if (isDisplayAwake()) fetchNow();
+    }, refreshIntervalMs);
     lifecycle.timer.unref?.();
+    lifecycle.unsubWake = onDisplayWake(() => {
+      if (Date.now() - lastWeatherFetchAt >= refreshIntervalMs) fetchNow();
+    });
   }
   return () => {
     lifecycle.users--;
@@ -508,6 +528,8 @@ function attachWeather(): () => void {
       clearTimeout(lifecycle.debounce);
       lifecycle.debounce = null;
     }
+    lifecycle.unsubWake?.();
+    lifecycle.unsubWake = null;
   };
 }
 

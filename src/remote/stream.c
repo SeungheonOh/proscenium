@@ -3051,9 +3051,9 @@ void stream_set_cursor(struct stream *stream, const char *name) {
         snprintf(stream->cursor, sizeof stream->cursor, "%s", name);
         stream->cursor_changed = true;
     }
-    bool changed = stream->cursor_changed;
+    bool should_wake = stream->cursor_changed && stream->active_viewers > 0;
     pthread_mutex_unlock(&stream->lock);
-    if (changed) wake(stream);
+    if (should_wake) wake(stream);
 }
 
 void stream_set_input_kind(struct stream *stream, const char *kind) {
@@ -3063,9 +3063,9 @@ void stream_set_input_kind(struct stream *stream, const char *kind) {
         snprintf(stream->input_kind, sizeof stream->input_kind, "%s", kind);
         stream->input_kind_changed = true;
     }
-    bool changed = stream->input_kind_changed;
+    bool should_wake = stream->input_kind_changed && stream->active_viewers > 0;
     pthread_mutex_unlock(&stream->lock);
-    if (changed) wake(stream);
+    if (should_wake) wake(stream);
 }
 
 void stream_set_touch_feedback(struct stream *stream, const char *kind) {

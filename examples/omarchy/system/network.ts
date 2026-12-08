@@ -11,6 +11,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import { launch } from "proscenium";
 import { debounced, follow, Source } from "../../lib/system/source.js";
 import { call, type Outcome } from "./exec.js";
+import { isDisplayAwake } from "./displays.js";
 import { fixtures, later } from "./fixtures.js";
 import { keptSource } from "./kept.js";
 import { createStore } from "./store.js";
@@ -196,6 +197,7 @@ function sampleNetwork(): Network {
 
 /** How often the connected network's signal is read again; only its bars are kept, so little ever changes. */
 const signalSeconds = 30;
+const ignoredNmDevices = /^(lo|veth|docker|br-|virbr|podman|cni-)[\w.-]*:/;
 
 const listeners = new Set<() => void>();
 
@@ -211,14 +213,20 @@ const network = keptSource<Network>("network", { ready: false, managed: false, l
   }, 150);
   read();
   // nmcli monitor prints a line whenever a device, a connection or connectivity changes.
-  const stop = follow("nmcli", ["monitor"], refresh);
+  const stop = follow("nmcli", ["monitor"], (line) => {
+    const trimmed = line.trim();
+    if (!trimmed || ignoredNmDevices.test(trimmed)) return;
+    refresh();
+  });
   const timer = setInterval(() => {
+    if (!isDisplayAwake()) return;
     const wifi = source.value.wifi;
     if (!wifi || wifi.level === 0) return;
     const level = signalLevel(linkQuality(wifi.device) ?? 100);
     if (level !== wifi.level) source.set({ ...source.value, wifi: { ...wifi, level } });
   }, signalSeconds * 1000);
   return () => {
+    refresh.cancel();
     stop();
     clearInterval(timer);
   };
@@ -262,7 +270,7 @@ async function readWifi(): Promise<AccessPoint[]> {
 }
 
 /** How often the adapter is asked to look again while the networks are on screen. */
-const rescanSeconds = 20;
+const rescanSeconds = 45;
 
 function sampleWifi(): AccessPoint[] {
   if (fixtures === "empty") return [];
@@ -538,13 +546,16 @@ async function refreshWifiBand(): Promise<void> {
   bandStore.update({ band: parsed.band, selected: parsed.selected, available: parsed.available });
 }
 
-/** Live Wi-Fi band state ("2.4", "5", "6", and whether "auto" or pinned), polled while open. */
+/** Live Wi-Fi band state ("2.4", "5", "6", and whether "auto" or pinned), updated on open and link events. */
 export function useWifiBand(active: boolean, isWifi: boolean): WifiBandState {
   useEffect(() => {
     if (fixtures || !active || !isWifi) return;
-    void refreshWifiBand();
-    const timer = setInterval(() => void refreshWifiBand(), 4000);
-    return () => clearInterval(timer);
+    const check = () => void refreshWifiBand();
+    check();
+    listeners.add(check);
+    return () => {
+      listeners.delete(check);
+    };
   }, [active, isWifi]);
   return bandStore.useStore();
 }

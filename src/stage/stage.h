@@ -83,8 +83,8 @@ void windows_describe(struct server *server, struct json_writer *writer);
 bool stage_natural_value(void *data, struct node *node, enum prop_key key, double *out);
 void stage_node_size(void *data, const struct node *node, double *width, double *height);
 void stage_node_dead(void *data, struct node *node);
-/* Tell the director, once per shader, that SHADER of NODE failed to build. */
-void shader_report_error(struct server *server, struct node *node, const struct shader *shader,
+/* Tell the director, once per shader, that SHADER of NODE failed to build; returns true on first report. */
+bool shader_report_error(struct server *server, struct node *node, const struct shader *shader,
                          const char *error);
 
 /* share.c */

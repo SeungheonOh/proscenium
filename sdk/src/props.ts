@@ -1352,6 +1352,7 @@ export function patchProps(type: HostType, previous: Props, next: Props,
     switch (change.kind) {
       case "field":
         if (!change.accepts(value) || !change.accepts(before)) return null;
+        if (typeof value === "object" && value !== null && sameInput(before, value, 0)) continue;
         break;
       case "layout":
         if (value === undefined || before === undefined) return null;

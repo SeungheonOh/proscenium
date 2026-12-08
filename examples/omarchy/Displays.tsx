@@ -31,6 +31,7 @@ import {
   profileToConfigs,
   resolvePrimaryOutput,
   revertDisplayChanges,
+  setDisplayAwake,
   setHotplugPrompt,
   setPrimaryDisplay,
   showDisplayIdentify,
@@ -184,6 +185,7 @@ export function DisplayHotplugWatcher() {
   const prevSnapshot = useRef<Map<string, OutputInfo>>(new Map());
 
   useEffect(() => {
+    setDisplayAwake(outputs.length === 0 || outputs.some((o) => o.power));
     syncInferredDisplayState(outputs);
 
     if (seenNames.current === null) {
@@ -470,10 +472,18 @@ function DisplaysModal() {
   }, [outputs, selectedName]);
 
   useEffect(() => {
-    if (!displayState.revertState) return;
-    setCountdownNow(Date.now());
-    const timer = setInterval(() => setCountdownNow(Date.now()), 250);
-    return () => clearInterval(timer);
+    const revert = displayState.revertState;
+    if (!revert) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      const now = Date.now();
+      setCountdownNow(now);
+      const rem = revert.deadline - now;
+      if (rem <= 0) return;
+      timer = setTimeout(tick, ((rem - 1) % 1000) + 15);
+    };
+    tick();
+    return () => clearTimeout(timer);
   }, [displayState.revertState]);
 
   useKeyboardGrab((event: StageKeyEvent) => {

@@ -44,10 +44,14 @@ function DockButton({ icon, onPress, disabled = false, children }: { icon?: Glyp
 
 export function Dock() {
   const look = useLook();
+  return look.touch ? <TouchDock /> : null;
+}
+
+function TouchDock() {
+  const look = useLook();
   const { output, toggle } = useSession();
   const remote = useRemote();
   const { pages, focused, canvas } = useWorkspaces();
-  if (!look.touch) return null;
 
   const { color } = look;
   const at = focused !== null ? pages.indexOf(focused) : -1;

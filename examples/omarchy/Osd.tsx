@@ -18,7 +18,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Box, Screen, Shortcut, Text, instant, scale, type Motion } from "proscenium";
 import type { Level } from "../components/LevelIndicator.js";
-import { mediaCommand, useMedia, type MediaInfo } from "../lib/system/media.js";
+import { mediaCommand, readMedia, type MediaInfo } from "../lib/system/media.js";
 import { useSession } from "./session.js";
 import { alpha, faint, measureMonospace, revealAfter, useLook, type Look } from "./style.js";
 import {
@@ -349,40 +349,52 @@ function trackOf(media: MediaInfo | null, fallback: string): string {
 export function OsdKeys() {
   const volume = useOutputVolume();
   const brightness = useDisplayBrightness();
-  const media = useMedia();
-  // Next and Previous wait for the player to say what it went to, a little (Service.qml trackOsdTimer, ten tries).
-  const pending = useRef<{ mark: string; label: string; before: string; timer: NodeJS.Timeout } | null>(null);
-  const signature = media ? `${media.player}|${media.title}|${media.artist}` : "";
-  useEffect(() => {
-    return () => {
-      if (pending.current) clearTimeout(pending.current.timer);
-    };
-  }, []);
-  useEffect(() => {
-    const waiting = pending.current;
-    if (!waiting || waiting.before === signature) return;
-    clearTimeout(waiting.timer);
-    pending.current = null;
-    show({ kind: "media", mark: waiting.mark, message: trackOf(media, waiting.label), media: true });
-  }, [signature]);
+  // Next and Previous wait briefly for the player to report the new track via on-demand D-Bus reads.
+  const pollTimers = useRef<NodeJS.Timeout[]>([]);
+  const clearPollTimers = () => {
+    for (const t of pollTimers.current) clearTimeout(t);
+    pollTimers.current = [];
+  };
+  useEffect(() => clearPollTimers, []);
 
   const step = (command: "Next" | "Previous") => () => {
-    if (!media) return show({ kind: "media", mark: glyph.mediaNote, message: "Nothing playing", media: true });
+    clearPollTimers();
     const mark = command === "Next" ? glyph.next : glyph.previous;
     const label = command === "Next" ? "Next" : "Previous";
-    if (pending.current) clearTimeout(pending.current.timer);
-    const timer = setTimeout(() => {
-      pending.current = null;
-      show({ kind: "media", mark, message: trackOf(media, label), media: true });
-    }, 1200);
-    pending.current = { mark, label, before: signature, timer };
-    mediaCommand(command);
+    void readMedia().then((current) => {
+      if (!current) {
+        show({ kind: "media", mark: glyph.mediaNote, message: "Nothing playing", media: true });
+        return;
+      }
+      const before = `${current.player}|${current.title}|${current.artist}`;
+      mediaCommand(command, current.player);
+      const finish = (latest: MediaInfo | null) => {
+        clearPollTimers();
+        show({ kind: "media", mark, message: trackOf(latest, label), media: true });
+      };
+      for (const delay of [150, 450, 900]) {
+        const isLast = delay === 900;
+        pollTimers.current.push(
+          setTimeout(() => {
+            void readMedia().then((latest) => {
+              const sig = latest ? `${latest.player}|${latest.title}|${latest.artist}` : "";
+              if (sig !== before || isLast) finish(latest);
+            });
+          }, delay),
+        );
+      }
+    });
   };
   const playPause = () => {
-    if (!media) return show({ kind: "media", mark: glyph.mediaNote, message: "Nothing playing", media: true });
-    const playing = media.playing;
-    mediaCommand("PlayPause");
-    show({ kind: "media", mark: playing ? glyph.pause : glyph.play, message: trackOf(media, playing ? "Pause" : "Play"), media: true });
+    void readMedia().then((current) => {
+      if (!current) {
+        show({ kind: "media", mark: glyph.mediaNote, message: "Nothing playing", media: true });
+        return;
+      }
+      const playing = current.playing;
+      mediaCommand("PlayPause", current.player);
+      show({ kind: "media", mark: playing ? glyph.pause : glyph.play, message: trackOf(current, playing ? "Pause" : "Play"), media: true });
+    });
   };
   const microphone = () =>
     void toggleMicrophone().then((muted) =>

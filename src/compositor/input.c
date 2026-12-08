@@ -164,6 +164,8 @@ struct input {
     struct node *gesture; /* referenced binding receiving gesture events */
     /* The output the drag icon was last drawn on. */
     struct output *drag_output;
+    /* Last output whose pointer shaders were invalidated by pointer motion. */
+    struct output *pointer_shader_output;
     /* The gesture under way went to the director, not to clients. */
     bool gesture_taken;
     /* A gesture that went to a client, begun and not yet ended: 1 + its GESTURE_ kind. */
@@ -2464,14 +2466,19 @@ static void after_motion(struct server *server) {
                 server->cursor->y, now_seconds(), motion_event_ms);
     motion_event_ms = 0;
     pointer_moved(server);
-    /* Displays with shaders reading the pointer are rebuilt as it moves. */
-    struct output *output;
-    wl_list_for_each(output, &server->outputs, link) {
-        if (display_pointer_shaders(output)) {
-            display_invalidate(output);
-            output_request_frame(output);
-        }
+    /* Only the output under the pointer (and the one it just left) sees pointer motion. */
+    struct input *in = input_of(server);
+    struct output *cur = output_at(server, server->cursor->x, server->cursor->y);
+    struct output *prev = in ? in->pointer_shader_output : NULL;
+    if (prev && prev != cur && display_pointer_shaders(prev)) {
+        display_invalidate(prev);
+        output_request_frame(prev);
     }
+    if (cur && display_pointer_shaders(cur)) {
+        display_invalidate(cur);
+        output_request_frame(cur);
+    }
+    if (in) in->pointer_shader_output = cur;
     if (drag_active(server)) drag_frames(server);
 }
 
@@ -4367,6 +4374,7 @@ void input_finish(struct server *server) {
 void input_forget_output(struct server *server, struct output *output) {
     struct input *in = input_of(server);
     if (in->drag_output == output) in->drag_output = NULL;
+    if (in->pointer_shader_output == output) in->pointer_shader_output = NULL;
     /* A move or resize ends where it got to; a pan simply stops. */
     if (in->manipulation && in->manipulation->output == output)
         manipulation_lost(server, in->manipulation->kind == MANIPULATION_PAN);

@@ -75,6 +75,8 @@ export interface MetaContextValue {
   act: (room: number, action: WorldAction) => void;
   /** The room an output shows, or null while it shows the canvas. */
   enteredRoom: (output: OutputInfo) => number | null;
+  /** The primary output used as the desk's main grid/room reference. */
+  primaryOutput: OutputInfo | undefined;
   /** The output keyboard actions apply to: the focused window's, else the one last worked on. */
   focusOutput: OutputInfo | undefined;
   /** The room `focusOutput` shows, or null on the canvas. */
@@ -134,6 +136,8 @@ function windowEnv(window: WindowInfo): WindowEnv {
 interface MetaProviderProps {
   children: ReactNode;
   gap?: number;
+  /** Preferred primary output name (falls back to first enabled output). */
+  primaryOutput?: string;
   /** The gaps hypr rooms tile with; the hypr world's own without. */
   tiling?: Gaps;
   /** The world's window rules (worlds.ts), consulted as each window first comes. */
@@ -141,7 +145,7 @@ interface MetaProviderProps {
 }
 
 /** Owns the meta world's state and shares it, with its actions, through `useMeta`. */
-export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps) {
+export function MetaProvider({ children, gap, primaryOutput, tiling, rules }: MetaProviderProps) {
   const list = useWindows();
   const outputs = useOutputs();
   const focused = useFocusedWindow();
@@ -149,7 +153,10 @@ export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps
   const [saved, send] = usePersistentReducer("metaworld", metaReducer, initialMetaState);
   const state = useMemo(() => normalizeMeta(saved), [saved]);
 
-  const main = outputs.find((output) => output.enabled) ?? outputs[0];
+  const main =
+    (primaryOutput ? outputs.find((output) => output.name === primaryOutput && output.enabled) : undefined) ??
+    outputs.find((output) => output.enabled) ??
+    outputs[0];
   // GAP, if given, is the space a world keeps between its rooms, in place of roomGap's.
   const size = useMemo(() => (gap === undefined ? roomSize(main) : { ...roomSize(main), gap }), [main?.width, main?.height, gap]);
   const area = useMemo(() => main?.workArea ?? { x: 0, y: 0, width: size.width, height: size.height }, [size, main?.workArea]);
@@ -245,20 +252,20 @@ export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps
     }
   }, [windowOutput]);
 
-  // Give newly connected secondary outputs their own workspace room so they never open onto blank ground.
+  // Give newly connected secondary outputs their own workspace room by default without overriding intentional sharing.
   const outputsKey = outputs.map((o) => `${o.name}:${o.enabled ? 1 : 0}`).join(",");
   useEffect(() => {
-    if (state.rooms.length < 2) return;
-    const shown = new Set(outputs.filter((o) => o.enabled).map((o) => state.entered[o.name]).filter((id) => id !== undefined));
+    if (state.rooms.length < 2 || !main) return;
+    const shown = new Set(outputs.filter((o) => o.enabled).map((o) => state.entered[o.name]).filter((id) => id !== undefined && id !== null));
     for (const out of outputs) {
-      if (!out.enabled || out.name === focusOutput?.name || state.entered[out.name] !== undefined) continue;
+      if (!out.enabled || out.name === main.name || state.entered[out.name] !== undefined) continue;
       const free = state.rooms.find((r) => !shown.has(r.id)) ?? state.rooms[1] ?? state.rooms[0];
       if (free) {
         shown.add(free.id);
         dispatch({ type: "enter", output: out.name, room: free.id });
       }
     }
-  }, [outputsKey, state.rooms.length]);
+  }, [outputsKey, main?.name, state.rooms.length]);
 
   // Until the compositor says hello there is nothing to prune against.
   useEffect(() => {
@@ -328,6 +335,7 @@ export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps
       windowsOf,
       act,
       enteredRoom,
+      primaryOutput: main,
       focusOutput,
       activeRoom,
       keyRoom,
@@ -355,6 +363,7 @@ export function MetaProvider({ children, gap, tiling, rules }: MetaProviderProps
       windowsOf,
       act,
       enteredRoom,
+      main,
       focusOutput,
       activeRoom,
       keyRoom,

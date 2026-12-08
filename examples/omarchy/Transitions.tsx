@@ -245,9 +245,10 @@ export function Changes({ children }: { children: ReactNode }) {
   const meta = useMeta();
   const canvas = useCanvas();
   const look = useLook();
-  const { activeRoom, rectOf, outputs, size } = meta;
+  const { activeRoom, enteredRoom, primaryOutput, rectOf, outputs, size } = meta;
   const { room: canvasRoom, offset } = canvas;
-  const output = outputs[0];
+  const output = primaryOutput ?? outputs[0];
+  const primaryRoom = output ? enteredRoom(output) : activeRoom;
   const speed = effectSpeed(config);
   const plain = flightAt(look, speed);
   const [, tick] = useReducer((count: number) => count + 1, 0);
@@ -269,9 +270,9 @@ export function Changes({ children }: { children: ReactNode }) {
   const keptRef = useRef<Kept | null>(null);
   if (!keptRef.current) {
     keptRef.current = {
-      last: activeRoom,
-      shown: activeRoom,
-      canvasView: activeRoom !== null && activeRoom === canvasRoom ? canvas.entering() : null,
+      last: primaryRoom,
+      shown: primaryRoom,
+      canvasView: primaryRoom !== null && primaryRoom === canvasRoom ? canvas.entering() : null,
       flight: null,
       transition: instant,
       transitionUntil: Infinity,
@@ -322,26 +323,26 @@ export function Changes({ children }: { children: ReactNode }) {
     kept.transitionUntil = now + (kept.flight?.seconds ?? 0) * 1000 + slack;
   }
 
-  if (kept.last !== activeRoom) {
+  if (kept.last !== primaryRoom) {
     const from = kept.last;
-    kept.last = activeRoom;
-    const crossing = canvasRoom !== null && (from === canvasRoom || activeRoom === canvasRoom);
-    if (activeRoom !== null && activeRoom === canvasRoom) {
+    kept.last = primaryRoom;
+    const crossing = canvasRoom !== null && (from === canvasRoom || primaryRoom === canvasRoom);
+    if (primaryRoom !== null && primaryRoom === canvasRoom) {
       kept.canvasView = canvas.entering();
       kept.leftFor = from;
     }
-    if (from !== null && activeRoom !== null && canvasRoom !== null) {
+    if (from !== null && primaryRoom !== null && canvasRoom !== null) {
       // The effect, over the change; with motion off, none.
       const workspace = workspaceKind(process.env.OMARCHY_WORKSPACE_EFFECT ?? config.workspaceEffect);
       const effect = look.reduced ? null : crossing ? switchKind(process.env.OMARCHY_CANVAS_EFFECT ?? config.canvasEffect) : workspace;
-      const [here, there] = [rectOf(from), rectOf(activeRoom)];
+      const [here, there] = [rectOf(from), rectOf(primaryRoom)];
       const travel = crossing ? 1 : Math.hypot(there.x - here.x, there.y - here.y);
       if (effect && travel > 0) {
         const before = kept.play;
         kept.play = {
           kind: crossing ? "canvas" : "workspace",
           aim: crossing ? [1, 0] : [(there.x - here.x) / travel, (there.y - here.y) / travel],
-          leap: crossing ? (activeRoom === canvasRoom ? 1 : -1) : 0,
+          leap: crossing ? (primaryRoom === canvasRoom ? 1 : -1) : 0,
           from: before ? takenUp(before.from + (now - before.startedAt) / 1000 / before.seconds) : 0,
           seconds: effect.seconds / speed,
           swap: effect.swap ?? switchCrest,
@@ -353,16 +354,16 @@ export function Changes({ children }: { children: ReactNode }) {
       const flying = kept.flight !== null && now < kept.flight.startedAt + kept.flight.seconds * 1000 && kept.fadingUntil > now;
       if (crossing || workspaceMotion() === "slide" || flying) {
         kept.swap = null;
-        const to = viewOf(activeRoom, kept);
+        const to = viewOf(primaryRoom, kept);
         if (to) fly(to);
-        kept.shown = activeRoom;
+        kept.shown = primaryRoom;
         if (crossing || kept.fadingUntil > now) kept.fadingUntil = Math.max(kept.fadingUntil, kept.transitionUntil, now + canvasFade / speed + slack);
         else if (kept.flight) {
           // Every workspace the camera passes over is in sight until it lands; and those it was over already.
           kept.sweep = unionRect(kept.sweepUntil > now ? kept.sweep : null, sweepOf(kept.flight, size));
           kept.sweepUntil = kept.transitionUntil;
         }
-      } else if (activeRoom === kept.shown) {
+      } else if (primaryRoom === kept.shown) {
         // Back before the picture changed: it stays as it is, under what is left of the effect.
         kept.swap = null;
       } else {
@@ -372,12 +373,12 @@ export function Changes({ children }: { children: ReactNode }) {
           // Under an effect, where it hides most, in a fade centred there.
           const seconds = Math.max(fade, underEffectSeconds / speed);
           const crest = play.startedAt + Math.max(play.swap - play.from, 0) * play.seconds * 1000;
-          kept.swap = { room: activeRoom, at: Math.max(now, crest - (seconds * 1000) / 2), seconds };
-        } else kept.swap = { room: activeRoom, at: now, seconds: fade };
+          kept.swap = { room: primaryRoom, at: Math.max(now, crest - (seconds * 1000) / 2), seconds };
+        } else kept.swap = { room: primaryRoom, at: now, seconds: fade };
       }
     } else {
       // The first workspace coming on screen as the shell starts.
-      kept.shown = activeRoom;
+      kept.shown = primaryRoom;
       kept.swap = null;
     }
   }

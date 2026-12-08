@@ -3,7 +3,7 @@
  */
 
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Camera, crossfade, focus, Group, instant, type Rectangle } from "proscenium";
+import { Camera, crossfade, focus, Group, instant, type OutputInfo, type Rectangle } from "proscenium";
 import { MetaProvider, useMeta } from "../meta/MetaProvider.js";
 import { minimizedRoom } from "../meta/state.js";
 import { CanvasProvider, canvasZoom, useCanvas } from "./Canvas.js";
@@ -51,15 +51,16 @@ function Arrange() {
   const roomsKey = rooms.map((room) => room.id).join();
 
   useEffect(() => {
-    if (!focusOutput) return;
+    const primary = meta.primaryOutput ?? focusOutput;
+    if (!primary) return;
     const key = `${size.width}x${size.height}`;
     const resized = laidOut.current?.split(":")[0] !== key;
-    const fresh = state.rooms.length === 1 && state.nextRoom === 2 && state.entered[focusOutput.name] === undefined;
+    const fresh = state.rooms.length === 1 && state.nextRoom === 2 && state.entered[primary.name] === undefined;
     if (fresh) {
       for (let index = 1; index < config.workspaces; index++) {
         dispatch({ type: "addRoom", ...gridSpot(index, size), size });
       }
-      dispatch({ type: "enter", output: focusOutput.name, room: state.rooms[0]!.id });
+      dispatch({ type: "enter", output: primary.name, room: state.rooms[0]!.id });
     } else if (laidOut.current !== `${key}:${roomsKey}`) {
       const far = 1e6;
       const misplaced = rooms.some((room, index) => {
@@ -78,7 +79,7 @@ function Arrange() {
       }
     }
     laidOut.current = `${key}:${roomsKey}`;
-  }, [size.width, size.height, focusOutput?.name, roomsKey]);
+  }, [size.width, size.height, meta.primaryOutput?.name, focusOutput?.name, roomsKey]);
 
   const shownRooms = meta.outputs.map((output) => meta.enteredRoom(output));
   const extra = rooms.slice(config.workspaces);
@@ -158,8 +159,9 @@ function Arrange() {
 
 /** Workspaces and the canvas, their state and their keys' sense of direction, for everything below. */
 export function Desk({ children }: { children: ReactNode }) {
+  const { output } = useSession();
   return (
-    <MetaProvider gap={0} tiling={{ gap: config.gapsIn * 2, outer: config.gapsOut }} rules={windowRule}>
+    <MetaProvider gap={0} primaryOutput={output.name} tiling={{ gap: config.gapsIn * 2, outer: config.gapsOut }} rules={windowRule}>
       <CanvasProvider>
         <Arrange />
         <MinimizedWindows>
@@ -168,6 +170,11 @@ export function Desk({ children }: { children: ReactNode }) {
       </CanvasProvider>
     </MetaProvider>
   );
+}
+
+/** Isolated world stage origin for each secondary extended display (away from primary grid & canvas). */
+function secondaryStageOrigin(index: number): { x: number; y: number } {
+  return { x: 0, y: -(index + 1) * 100_000 };
 }
 
 function MinimizedWindows({ children }: { children: ReactNode }) {
@@ -209,15 +216,17 @@ function MinimizedWindows({ children }: { children: ReactNode }) {
 
 /** The camera, and the ground under everything. */
 export function DeskCamera() {
-  const { outputs, enteredRoom, rectOf, size, activeRoom } = useMeta();
+  const { outputs, enteredRoom } = useMeta();
   const canvas = useCanvas();
-  const { offset } = canvas;
   const { camera, transition } = useChange();
   const displayState = useDisplayState();
   const output = resolvePrimaryOutput(outputs, displayState.primaryName);
   if (!output) return null;
+  const primaryRoom = enteredRoom(output);
   const secondary = outputs.filter((each) => each.enabled && each.name !== output.name);
   const mirror = displayState.mode === "mirror";
+  const claimedRooms = new Set<number>();
+  if (primaryRoom !== null) claimedRooms.add(primaryRoom);
   return (
     <>
       <Camera
@@ -229,8 +238,11 @@ export function DeskCamera() {
         maxZoom={canvasZoom.max}
         transition={transition}
       />
-      {secondary.map((sec) => {
-        if (mirror) {
+      {secondary.map((sec, secIndex) => {
+        const secRoom = enteredRoom(sec);
+        const shared = secRoom !== null && claimedRooms.has(secRoom);
+        if (secRoom !== null && !shared) claimedRooms.add(secRoom);
+        if (mirror || (secRoom !== null && secRoom === primaryRoom)) {
           const mirrorZoom = (camera?.zoom ?? 1) * Math.min(sec.width / output.width, sec.height / output.height);
           return (
             <Camera
@@ -243,18 +255,15 @@ export function DeskCamera() {
             />
           );
         }
-        const room = enteredRoom(sec) ?? activeRoom;
-        if (room === null) return null;
-        const rect = rectOf(room);
-        const zoom = Math.min(sec.width / size.width, sec.height / size.height);
+        const secOrigin = secondaryStageOrigin(secIndex);
         return (
           <Camera
             key={sec.name}
             output={sec.name}
-            x={rect.x + offset.x + size.width / 2}
-            y={rect.y + offset.y + size.height / 2}
-            zoom={zoom}
-            transition={transition}
+            x={secOrigin.x + sec.width / 2}
+            y={secOrigin.y + sec.height / 2}
+            zoom={1}
+            transition={instant}
           />
         );
       })}
@@ -277,12 +286,17 @@ export const DeskRooms = memo(function DeskRooms() {
   const onCanvas = shown === null || shown === canvasRoom;
   const displayState = useDisplayState();
   const primary = resolvePrimaryOutput(outputs, displayState.primaryName);
-  const secondaryRooms = new Set(
-    outputs
-      .filter((o) => o.enabled && o.name !== primary?.name)
-      .map((o) => enteredRoom(o))
-      .filter((r): r is number => r !== null),
-  );
+  const primaryRoom = primary ? enteredRoom(primary) : null;
+  const secondaryByRoom = new Map<number, { output: OutputInfo; origin: { x: number; y: number } }>();
+  if (displayState.mode !== "mirror") {
+    const secondary = outputs.filter((o) => o.enabled && o.name !== primary?.name);
+    secondary.forEach((sec, secIndex) => {
+      const r = enteredRoom(sec);
+      if (r !== null && r !== primaryRoom && !secondaryByRoom.has(r)) {
+        secondaryByRoom.set(r, { output: sec, origin: secondaryStageOrigin(secIndex) });
+      }
+    });
+  }
   const going = new Map(change.going.map((each) => [each.room, each]));
   const inSight = (rect: Rectangle) => sweep !== null && overlaps(sweep, { ...rect, x: rect.x + offset.x, y: rect.y + offset.y });
 
@@ -311,16 +325,18 @@ export const DeskRooms = memo(function DeskRooms() {
           const leaving = going.get(room.id);
           const rect = rectOf(room.id);
           const over = leaving ? rectOf(leaving.over) : null;
-          const seen = room.id === shown || secondaryRooms.has(room.id) || leaving !== undefined || inSight(rect);
+          const secEntry = secondaryByRoom.get(room.id) ?? null;
+          const seen = room.id === shown || leaving !== undefined || inSight(rect);
           return (
             <Room
               key={room.id}
               room={room.id}
-              shown={!onCanvas && seen}
+              shown={(!onCanvas && seen) || secEntry !== null}
               fading={fading}
-              live={(!onCanvas && room.id === shown && room.id === activeRoom && !leaving) || (secondaryRooms.has(room.id) && room.id !== shown)}
+              live={(!onCanvas && room.id === shown && room.id === activeRoom && !leaving) || secEntry !== null}
               going={leaving && over ? { ...leaving, dx: over.x - rect.x, dy: over.y - rect.y } : null}
               held={change.held?.room === room.id ? change.held : null}
+              outputOverride={secEntry}
             />
           );
         })}

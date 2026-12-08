@@ -169,7 +169,8 @@ export function Chooser({ mode }: { mode: CaptureMode }) {
   const camera = useCamera(session.output.name);
   const screen: Rectangle = { x: 0, y: 0, width: session.output.width, height: session.output.height };
   const meta = useMeta();
-  const room = meta.outputs[0] ? meta.enteredRoom(meta.outputs[0]) : null;
+  const targetOut = meta.primaryOutput ?? meta.outputs[0];
+  const room = targetOut ? meta.enteredRoom(targetOut) : null;
   const showing = room === null ? [] : meta.windowsOf(room);
   const [start, setStart] = useState<{ x: number; y: number } | null>(null);
   const [dragged, setDragged] = useState<Rectangle | null>(null);

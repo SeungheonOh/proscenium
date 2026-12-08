@@ -12,6 +12,7 @@ import {
   useFeature,
   type Animation,
   type Motion,
+  type OutputInfo,
   type Rectangle,
   type StageDragEvent,
   type StageResizeEvent,
@@ -207,16 +208,23 @@ export interface RoomProps {
   live: boolean;
   going: (Going & { dx: number; dy: number }) | null;
   held: { dx: number; dy: number } | null;
+  outputOverride?: { output: OutputInfo; origin: { x: number; y: number } } | null;
 }
 
-export const Room = memo(function Room({ room, shown, fading, live, going, held }: RoomProps) {
+export const Room = memo(function Room({ room, shown, fading, live, going, held, outputOverride = null }: RoomProps) {
   const meta = useMeta();
   const look = useLook();
   const session = useSession();
   notifyShader.current = session.notify;
   const { offset } = useCanvas();
-  const { size, area, env, outputs, present, focused, bumped, keyRoom, windows: infos } = meta;
+  const { size: metaSize, area: metaArea, env: metaEnv, outputs, present, focused, bumped, keyRoom, windows: infos } = meta;
   const { rectOf, enteredRoom, worldOf, windowsOf, act, reveal } = meta;
+  const size = outputOverride ? { width: outputOverride.output.width, height: outputOverride.output.height, gap: metaSize.gap } : metaSize;
+  const area = outputOverride ? outputOverride.output.workArea : metaArea;
+  const env = useMemo(
+    () => (outputOverride ? { ...metaEnv, room: outputOverride.output, outputs: [outputOverride.output] } : metaEnv),
+    [outputOverride, metaEnv],
+  );
   const [lifted, setLifted] = useState<number | null>(null);
   const dragStart = useRef({ x: 0, y: 0 });
   const grab = useRef({ x: 0, y: 0 });
@@ -230,7 +238,14 @@ export const Room = memo(function Room({ room, shown, fading, live, going, held 
   const [settling, setSettling] = useState<number | null>(null);
   const homing = useRef(false);
 
-  const rect = rectOf(room);
+  const rect = outputOverride
+    ? {
+        x: outputOverride.origin.x - offset.x,
+        y: outputOverride.origin.y - offset.y,
+        width: outputOverride.output.width,
+        height: outputOverride.output.height,
+      }
+    : rectOf(room);
   const origin = { x: rect.x + offset.x, y: rect.y + offset.y };
   const entered = outputs.some((output) => enteredRoom(output) === room);
   const saved = worldOf(room);
@@ -705,6 +720,14 @@ export const Room = memo(function Room({ room, shown, fading, live, going, held 
       >
         <Wallpaper name={String(room)} width={rect.width} height={rect.height} radius={0} />
       </Group>
+      {outputOverride && (
+        <Rect
+          width={rect.width}
+          height={rect.height}
+          fill={alpha(look.color.background, 0)}
+          onPointerDown={() => meta.dispatch({ type: "activate", output: outputOverride.output.name })}
+        />
+      )}
       <Group width={rect.width} height={rect.height} clip={clipped}>
         {[...vacated.current].map(([id, { box, count }]) => (
           <Rect

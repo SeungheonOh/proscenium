@@ -161,7 +161,7 @@ export function GroupSelection() {
   // On the canvas only whether anything is open, and whether it is the paper: what else opens draws nothing here again.
   const over = useSurfaceIs((surface) => (!canvas.on || surface === null ? null : surface.kind === "paper" ? "paper" : "other"));
   const drawing = over === "paper";
-  const output = outputs[0];
+  const output = meta.primaryOutput ?? outputs[0];
 
   function cancel() {
     from.current = null;

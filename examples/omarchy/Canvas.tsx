@@ -257,13 +257,13 @@ export function SentToCanvas() {
 export function CanvasProvider({ children }: { children: ReactNode }) {
   const meta = useMeta();
   const look = useLook();
-  const { state, activeRoom, outputs, focusOutput, focused, size, rectOf, enter, dispatch, addRoom, windowsOf } = meta;
+  const { state, activeRoom, primaryOutput, outputs, focusOutput, focused, size, rectOf, enter, dispatch, addRoom, windowsOf } = meta;
   const [kept, setKept] = usePersistentState<Kept>("omarchy.canvas", { room: null, back: null, view: null, offset: { x: 0, y: 0 } });
   const [placed, setPlaced] = usePersistentState<[number, Placed][]>("omarchy.canvas.windows", []);
   const room = kept.room !== null && state.rooms.some((each) => each.id === kept.room) ? kept.room : null;
   const on = room !== null && activeRoom === room;
   const rooms = useMemo(() => state.rooms.filter((each) => each.id !== room), [state.rooms, room]);
-  const output = outputs[0];
+  const output = primaryOutput ?? outputs[0];
 
   // The canvas's room is made once, after the first workspaces: it is never one of the numbers.
   const making = useRef(false);
@@ -594,7 +594,8 @@ export function CanvasWindows() {
 
   const boxOf = (id: number): Rectangle => along?.get(id) ?? boxes.get(id)!;
   for (const id of members) shownBoxes.set(id, boxOf(id));
-  const output = outputs[0];
+  const { primaryOutput } = useMeta();
+  const output = primaryOutput ?? outputs[0];
   const empty = on && members.length === 0 && !anyOpen;
 
   return (

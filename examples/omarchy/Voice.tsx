@@ -67,10 +67,10 @@ const closeEase: [number, number, number, number] = [0.4, 0, 1, 1];
 function stateWeights(phase: VoicePhase): StateVec {
   switch (phase) {
     case "listening":
+    case "connecting":
     case "demo":
       return [1, 0, 0, 0];
     case "thinking":
-    case "connecting":
       return [0.15, 1, 0, 0];
     case "speaking":
       return [0, 0, 1, 0];
@@ -85,8 +85,6 @@ function statusLabel(voice: VoiceState): string {
   if (voice.muted && voice.open) return "Muted";
   if (voice.worker?.running && voice.phase !== "error") return "Working";
   switch (voice.phase) {
-    case "connecting":
-      return "Connecting…";
     case "thinking":
       return "Thinking…";
     case "speaking":
@@ -107,7 +105,7 @@ function statusColor(phase: VoicePhase, muted: boolean, working: boolean, look: 
   if (muted) return look.color.dim;
   if (working || phase === "acting") return look.color.green;
   if (phase === "speaking") return look.color.magenta;
-  if (phase === "thinking" || phase === "connecting") return look.color.cyan;
+  if (phase === "thinking") return look.color.cyan;
   return look.color.accent;
 }
 
@@ -586,7 +584,6 @@ function SpokenHud({
   const showHeader =
     voice.error !== null ||
     headerBadge !== null ||
-    voice.phase === "connecting" ||
     voice.phase === "thinking";
   const hasVisibleContent = (hasRichUi && richReady) || hasTranscriptAbove || showHeader || Boolean(voice.worker);
 
@@ -1091,7 +1088,6 @@ export function Voice() {
       actionBadge !== null ||
       voice.userTranscript !== "" ||
       voice.assistantTranscript !== "" ||
-      voice.phase === "connecting" ||
       voice.phase === "thinking");
 
   const accentDot = statusColor(voice.phase, voice.muted, workerRunning, look);

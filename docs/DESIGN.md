@@ -20,8 +20,9 @@ renders it with GLES and routes input.
   one while it draws, at most two ahead of the screen. Fences order each side's
   GL work before the other reads it. A frame drawing web pages, a checked frame
   and a capture draw while the main thread waits. `PROSCENIUM_RENDER_THREAD=0`
-  draws on the main thread instead, as do output buffers that are not dma-bufs
-  and a context that cannot share wlroots' or make the renderer.
+  draws on the main thread instead, as do `freedreno` (Qualcomm Adreno) unless
+  `PROSCENIUM_RENDER_THREAD=1` is set, output buffers that are not dma-bufs, and
+  a context that cannot share wlroots' or make the renderer.
 - **Media worker** thread: decodes images and rasterizes text with Pango/Cairo,
   returning results through an eventfd the event loop watches.
 - **Screencast** thread: the desktop portal's ScreenCast backend over D-Bus and
@@ -154,3 +155,41 @@ drawn for:
 
 Panning with the paper out costs what it does with the paper put away: 77–82 ms of
 CPU and 172 ms of GPU a second, against 67–78 and 150.
+
+### Qualcomm Adreno (`freedreno` / `msm`) rendering path
+
+Desktop GPUs (`amdgpu`, `i915`, NVIDIA) are immediate-mode (or hide tiling behind
+mature driver paths) and place the pointer on a DRM hardware cursor plane.
+Qualcomm Adreno (`freedreno` + `msm_dpu`) behaves differently in three ways:
+
+- **Tile-based GMEM + UBWC compression**: Adreno bins draws into on-chip tile
+  memory (GMEM) and resolves pixels and UBWC metadata out to memory when a render
+  pass finishes. Calling `glFlush()` mid-pass (`render_submit`) or accessing the
+  same UBWC scanout buffer across two shared EGL contexts (`render_thread` plus
+  wlroots' main context) forces extra resolves and exposes coherency issues.
+- **Newer cross-context sync & partial scanout stack**: cross-context client
+  buffer sync (`eglWaitSyncKHR`), 2-deep frame pipelining, `GL_EXT_disjoint_timer_query`,
+  and `FB_DAMAGE_CLIPS` on `msm_dpu` can produce stale-frame typing flicker or
+  screen blinks if scanout resolves or syncs race.
+- **Software cursors on `msm`**: `msm`'s hardware cursor plane can disappear
+  at screen edges or return `EBUSY` right after flips, so `msm` locks software
+  cursors (overridable via `PROSCENIUM_HARDWARE_CURSOR=1`). Previously, hiding
+  the cursor while typing attached a 64×64 transparent `clear_cursor` buffer,
+  triggering an extra main-context pass over the scanout buffer and 65×65 cursor
+  damage on every frame while typing.
+
+What Proscenium does on `freedreno` / `msm`:
+
+- **Single-context main-thread rendering by default** (`main.c`): skips creating
+  `render_thread` when `GL_VENDOR` contains `"freedreno"` unless
+  `PROSCENIUM_RENDER_THREAD=1` is explicitly set.
+- **Clean pass boundaries & scanout completion** (`render.c`, `display.c`,
+  `content.c`, `output.c`): skips mid-pass `render_submit()` `glFlush()`,
+  `gpu_timer_create()`, sliced row-0 `glFinish()`, and out-of-frame
+  `display_upload()` scratch FBOs on `freedreno`, and calls `glFinish()` in
+  `draw_frame()` before `drmModeAtomicCommit` so tiled resolves never race scanout.
+- **Software cursor & damage-clip handling on `msm`** (`output.c`, `input.c`):
+  omits `wlr_output_state_set_damage` (`FB_DAMAGE_CLIPS`) on `msm` outputs, skips
+  the per-frame software cursor pass in `commit_frame()` unless a software
+  cursor is actually visible, and uses `wlr_cursor_unset_image()` instead of the
+  64×64 `clear_cursor` buffer when all outputs use software cursors.

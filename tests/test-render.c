@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wayland-server-protocol.h>
+#include <wlr/util/box.h>
+#include <wlr/util/transform.h>
 
 #include "core/geometry.h"
 #include "render/gl.h"
@@ -654,6 +657,29 @@ static void test_instancing(struct renderer *renderer) {
     instance_buffer_unref(big);
 }
 
+static void test_output_buffer_transform(void) {
+    const int bw = 1920, bh = 1200;
+    for (int tr = WL_OUTPUT_TRANSFORM_NORMAL; tr <= WL_OUTPUT_TRANSFORM_FLIPPED_270; tr++) {
+        bool swapped = tr == WL_OUTPUT_TRANSFORM_90 || tr == WL_OUTPUT_TRANSFORM_270 ||
+                       tr == WL_OUTPUT_TRANSFORM_FLIPPED_90 ||
+                       tr == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+        int lw = swapped ? bh : bw;
+        int lh = swapped ? bw : bh;
+        struct mat3 m = output_buffer_transform(lw, lh, bw, bh, tr);
+        int inv = wlr_output_transform_invert(tr);
+        struct wlr_box pts[] = {{100, 200, 0, 0}, {350, 700, 0, 0}, {lw - 40, lh - 30, 0, 0}};
+        for (size_t i = 0; i < ARRAY_LENGTH(pts); i++) {
+            struct wlr_box expected = pts[i];
+            wlr_box_transform(&expected, &expected, inv, lw, lh);
+            double bx, by;
+            mat3_apply(m, pts[i].x, pts[i].y, &bx, &by);
+            CHECK(fabs(bx - expected.x) < 1e-6 && fabs(by - expected.y) < 1e-6,
+                  "transform %d mismatch at (%d,%d): got (%.2f,%.2f), expected (%d,%d)", tr,
+                  pts[i].x, pts[i].y, bx, by, expected.x, expected.y);
+        }
+    }
+}
+
 int main(void) {
     if (!make_context()) {
         fprintf(stderr, "No headless EGL context\n");
@@ -678,6 +704,7 @@ int main(void) {
     test_filter(renderer);
     test_effect(renderer);
     test_instancing(renderer);
+    test_output_buffer_transform();
     CHECK(glGetError() == GL_NO_ERROR, "GL error");
     gl_restore_binding(&binding);
     render_target_destroy(target);

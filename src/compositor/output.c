@@ -1084,7 +1084,8 @@ static void add_software_cursor_damage(struct output *output, pixman_region32_t 
         pixman_region32_union_rect(&cursor_damage, &cursor_damage, box.x, box.y, box.width,
                                    box.height);
     }
-    pixman_region32_intersect_rect(&cursor_damage, &cursor_damage, 0, 0, width, height);
+    pixman_region32_intersect_rect(&cursor_damage, &cursor_damage, 0, 0, wlr_output->width,
+                                   wlr_output->height);
     if (pixman_region32_not_empty(&cursor_damage)) {
         pixman_region32_union(damage, damage, &cursor_damage);
         display_add_damage(output, &cursor_damage);

@@ -853,7 +853,7 @@ function DisplaysModal() {
                   key={rot.value}
                   label={rot.label}
                   active={rotationDegrees(selected.transform) === rot.label}
-                  onPress={() => updateSelectedOutput({ transform: rot.value }, false)}
+                  onPress={() => updateSelectedOutput({ transform: rot.value }, true)}
                 />
               ))}
             </Box>

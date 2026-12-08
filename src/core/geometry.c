@@ -188,16 +188,16 @@ void transform_normalized(int transform, double u, double v, double *out_u, doub
         *out_v = v;
         break;
     case WL_OUTPUT_TRANSFORM_FLIPPED_90:
-        *out_u = 1 - v;
-        *out_v = 1 - u;
+        *out_u = v;
+        *out_v = u;
         break;
     case WL_OUTPUT_TRANSFORM_FLIPPED_180:
         *out_u = u;
         *out_v = 1 - v;
         break;
     case WL_OUTPUT_TRANSFORM_FLIPPED_270:
-        *out_u = v;
-        *out_v = u;
+        *out_u = 1 - v;
+        *out_v = 1 - u;
         break;
     default:
         *out_u = u;
@@ -208,10 +208,15 @@ void transform_normalized(int transform, double u, double v, double *out_u, doub
 
 struct mat3 output_buffer_transform(double logical_width, double logical_height, int buffer_width,
                                     int buffer_height, int transform) {
+    /* Output transforms rotate/flip from logical coordinates to physical buffer coordinates using
+     * the inverse of the display's Wayland transform (matching wlr_box_transform(..., inv, ...)). */
+    int inv = transform == WL_OUTPUT_TRANSFORM_90    ? WL_OUTPUT_TRANSFORM_270
+              : transform == WL_OUTPUT_TRANSFORM_270 ? WL_OUTPUT_TRANSFORM_90
+                                                     : transform;
     double u0, v0, u1, v1, u2, v2;
-    transform_normalized(transform, 0, 0, &u0, &v0);
-    transform_normalized(transform, 1, 0, &u1, &v1);
-    transform_normalized(transform, 0, 1, &u2, &v2);
+    transform_normalized(inv, 0, 0, &u0, &v0);
+    transform_normalized(inv, 1, 0, &u1, &v1);
+    transform_normalized(inv, 0, 1, &u2, &v2);
     double x0 = u0 * buffer_width, y0 = v0 * buffer_height;
     double x1 = u1 * buffer_width, y1 = v1 * buffer_height;
     double x2 = u2 * buffer_width, y2 = v2 * buffer_height;

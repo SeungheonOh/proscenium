@@ -567,7 +567,7 @@ export function Keys() {
         const here = roomBoxes(activeRoom!);
         const next = focused !== null && here.has(focused) ? neighbour(here, focused, [-Math.sign(dx), 0]) : null;
         if (meta.area.width < 720 && next !== null) focus(next);
-        else stepNumber(Math.sign(dx));
+        else stepNumber(-Math.sign(dx));
         return;
       }
       if (dy > 0) toggle({ kind: "menu" });
@@ -577,7 +577,8 @@ export function Keys() {
       if (cancelled || Math.max(Math.abs(dx), Math.abs(dy)) < swipeThreshold || focused === null) return;
       if (Math.abs(dx) > Math.abs(dy)) {
         const at = workspaces.list.find((each) => each.active)?.number;
-        if (at !== undefined && at + Math.sign(dx) >= 1) send(focused, at + Math.sign(dx));
+        const next = at !== undefined ? at - Math.sign(dx) : 0;
+        if (next >= 1) send(focused, next);
       } else if (dy > 0) toggleFullscreen(focused);
     },
     "escape:paper": paperEscape,

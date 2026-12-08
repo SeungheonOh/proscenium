@@ -90,6 +90,8 @@ struct gpu_timer {
 };
 
 static struct gpu_timer *gpu_timer_create(void) {
+    const char *vendor = (const char *)glGetString(GL_VENDOR);
+    if (vendor && strstr(vendor, "freedreno")) return NULL;
     const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
     if (!extensions || !strstr(extensions, "GL_EXT_disjoint_timer_query")) return NULL;
     struct gpu_timer *timer = xcalloc(1, sizeof *timer);
@@ -907,6 +909,16 @@ static bool is_msm_drm_output(struct wlr_output *wlr_output) {
     return strcmp(name, "msm") == 0;
 }
 
+static bool has_visible_software_cursor(struct wlr_output *wlr_output) {
+    struct wlr_output_cursor *c;
+    wl_list_for_each(c, &wlr_output->cursors, link) {
+        if (c->enabled && c->visible && c != wlr_output->hardware_cursor && c->width &&
+            c->height)
+            return true;
+    }
+    return false;
+}
+
 static void add_software_cursor_damage(struct output *output, pixman_region32_t *damage) {
     struct wlr_output *wlr_output = output->wlr_output;
     int width, height;
@@ -1003,7 +1015,8 @@ static bool commit_frame(struct output *output) {
         /* Once, whatever tries follow: a cursor drawn again where it moved meanwhile would
          * show twice. */
         pending->tried = now;
-        if (wlr_output->software_cursor_locks > 0 || !wlr_output->hardware_cursor) {
+        if ((wlr_output->software_cursor_locks > 0 || !wlr_output->hardware_cursor) &&
+            has_visible_software_cursor(wlr_output)) {
             /* Cursors without a plane are drawn over the frame, as wlroots tracks them.
              * Draw unclipped (NULL damage) so a cursor that moved or fell back while the frame
              * was in flight is never clipped out, and record its rect for DRM + next-frame repair. */
@@ -1023,7 +1036,7 @@ static bool commit_frame(struct output *output) {
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     wlr_output_state_set_buffer(&state, buffer);
-    wlr_output_state_set_damage(&state, &damage);
+    if (!output->is_msm) wlr_output_state_set_damage(&state, &damage);
     bool injected = fail_commit();
     errno = 0;
     bool committed = !injected && wlr_output_commit_state(wlr_output, &state);
@@ -1509,8 +1522,9 @@ static void handle_new_output(struct wl_listener *listener, void *data) {
             camera_apply_node(output, *camera, server_time(server));
     }
     wlr_xcursor_manager_load(server->xcursor_manager, wlr_output->scale);
+    output->is_msm = is_msm_drm_output(wlr_output);
     const char *hw_cursor = getenv("PROSCENIUM_HARDWARE_CURSOR");
-    if ((!hw_cursor || strcmp(hw_cursor, "1") != 0) && is_msm_drm_output(wlr_output)) {
+    if ((!hw_cursor || strcmp(hw_cursor, "1") != 0) && output->is_msm) {
         wlr_output_lock_software_cursors(wlr_output, true);
         wlr_log(WLR_INFO,
                 "output %s: using software cursors (msm; set PROSCENIUM_HARDWARE_CURSOR=1 to "

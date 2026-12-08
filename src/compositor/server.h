@@ -238,6 +238,8 @@ struct output {
     int frame_count;
     /* Going: frames drawn now are freed, not shown. */
     bool closing;
+    /* True on Qualcomm msm DRM outputs (software cursor locks, no FB_DAMAGE_CLIPS). */
+    bool is_msm;
     /* Powered off (DPMS): disabled, its mode, place and size kept, so nothing lays out anew.
      * A commit that fails to make it so is tried again by POWER_TIMER, backing off. */
     bool power_off;

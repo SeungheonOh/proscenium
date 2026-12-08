@@ -3928,11 +3928,25 @@ static const struct wlr_buffer_impl clear_cursor_impl = {
     .end_data_ptr_access = clear_cursor_end_access,
 };
 
-/* Hide the cursor. It shows an image of nothing rather than no image: a cursor plane left
- * disabled goes into every atomic commit disabled, and msm reports such a plane busy for a
- * moment after each page flip (its fake commit completes late), failing commits with EBUSY. */
+/* Hide the cursor. When all outputs use software cursors, unsetting the image marks the cursor
+ * hidden without drawing a transparent quad or damaging the frame. On outputs with a hardware
+ * cursor plane, show an image of nothing instead: a cursor plane left disabled goes into every
+ * atomic commit disabled, and msm reports such a plane busy for a moment after each page flip,
+ * failing commits with EBUSY. */
 static void hide_cursor(struct server *server) {
     struct input *in = input_of(server);
+    bool needs_clear = false;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->wlr_output->software_cursor_locks == 0) {
+            needs_clear = true;
+            break;
+        }
+    }
+    if (!needs_clear) {
+        wlr_cursor_unset_image(server->cursor);
+        return;
+    }
     if (!in->clear_cursor) {
         struct clear_cursor *cursor = xcalloc(1, sizeof *cursor);
         wlr_buffer_init(&cursor->base, &clear_cursor_impl, 64, 64);

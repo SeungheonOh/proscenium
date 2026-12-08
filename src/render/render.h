@@ -135,6 +135,8 @@ bool render_shader_ready(const struct render_shader *shader);
 void render_shader_start(struct renderer *renderer, struct render_shader *shader);
 /* Whether the driver builds programs on threads of its own; fixed once RENDERER is made. */
 bool render_parallel_compile(const struct renderer *renderer);
+/* Whether the GLES driver is freedreno (Qualcomm Adreno). */
+bool render_is_freedreno(const struct renderer *renderer);
 
 /* What became of the shader a draw asked for. */
 struct render_report {

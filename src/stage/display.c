@@ -3177,11 +3177,10 @@ static void draw_frame(void *data) {
         /* Unbind the scanout FBO before finishing and sweeps so tiled GPUs finish the render pass
          * cleanly and later jobs never touch the scanned-out buffer. */
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        /* Wait on the render thread for the scanout buffer's GPU work to finish before the main
-         * thread commits it to DRM: eglWaitSyncKHR only orders main-context GL commands, not
-         * drmModeAtomicCommit, so without glFinish() here tiled GPUs (freedreno/msm) can scan out
-         * an unfinished DMA-BUF and blink on heavy full-screen shaders. */
-        if (server->render_thread) glFinish();
+        /* Wait for the scanout buffer's GPU work to finish before the main thread commits it to
+         * DRM: eglWaitSyncKHR only orders main-context GL commands, not drmModeAtomicCommit, and
+         * on freedreno/msm an unfinished DMA-BUF can scan out mid-resolve and blink. */
+        if (server->render_thread || render_is_freedreno(renderer)) glFinish();
         if (frame->tap) {
             glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             frame->tap(framebuffer, frame->width, frame->height, frame->time, frame->tap_data);
@@ -3337,23 +3336,19 @@ static void uploads_done(void *data) {
 
 void display_upload(struct server *server, struct vec *uploads) {
     if (!uploads->length) return;
-    struct upload_job *job = xcalloc(1, sizeof *job);
-    job->server = server;
-    job->uploads = *uploads;
-    vec_init(uploads, sizeof(struct content_upload));
     if (server->render_thread) {
+        struct upload_job *job = xcalloc(1, sizeof *job);
+        job->server = server;
+        job->uploads = *uploads;
+        vec_init(uploads, sizeof(struct content_upload));
         render_thread_queue(server->render_thread, run_uploads, uploads_done, job);
         return;
     }
-    if (server_gl_current(server)) {
-        run_uploads(job);
-    } else {
-        /* No context now: the next frame puts them in place first. */
-        VEC_FOR(&job->uploads, struct content_upload, upload)
-            *(struct content_upload *)vec_push(&server->pending_uploads) = *upload;
-        vec_clear(&job->uploads);
-    }
-    uploads_done(job);
+    /* Without a render thread, defer uploads into the next frame so no out-of-frame
+     * scratch FBO runs (which stalls freedreno). */
+    VEC_FOR(uploads, struct content_upload, upload)
+        *(struct content_upload *)vec_push(&server->pending_uploads) = *upload;
+    vec_clear(uploads);
 }
 
 void display_draw(struct display_frame *frame,

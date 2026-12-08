@@ -548,7 +548,7 @@ export function CanvasWindows() {
   const look = useLook();
   const session = useSession();
   const selected = useSelected();
-  const { focused, outputs, windowsOf, reveal } = useMeta();
+  const { focused, outputs, primaryOutput, windowsOf, reveal } = useMeta();
   const { room, on, boxes } = canvas;
   // Only on the canvas does what opens matter here.
   const anyOpen = useSurfaceIs((surface) => on && surface !== null);
@@ -594,7 +594,6 @@ export function CanvasWindows() {
 
   const boxOf = (id: number): Rectangle => along?.get(id) ?? boxes.get(id)!;
   for (const id of members) shownBoxes.set(id, boxOf(id));
-  const { primaryOutput } = useMeta();
   const output = primaryOutput ?? outputs[0];
   const empty = on && members.length === 0 && !anyOpen;
 

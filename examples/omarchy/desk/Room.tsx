@@ -208,10 +208,20 @@ export interface RoomProps {
   live: boolean;
   going: (Going & { dx: number; dy: number }) | null;
   held: { dx: number; dy: number } | null;
-  outputOverride?: { output: OutputInfo; origin: { x: number; y: number } } | null;
+  secondaryOutput?: OutputInfo | null;
+  secondaryOriginY?: number | null;
 }
 
-export const Room = memo(function Room({ room, shown, fading, live, going, held, outputOverride = null }: RoomProps) {
+export const Room = memo(function Room({
+  room,
+  shown,
+  fading,
+  live,
+  going,
+  held,
+  secondaryOutput = null,
+  secondaryOriginY = null,
+}: RoomProps) {
   const meta = useMeta();
   const look = useLook();
   const session = useSession();
@@ -219,11 +229,11 @@ export const Room = memo(function Room({ room, shown, fading, live, going, held,
   const { offset } = useCanvas();
   const { size: metaSize, area: metaArea, env: metaEnv, outputs, present, focused, bumped, keyRoom, windows: infos } = meta;
   const { rectOf, enteredRoom, worldOf, windowsOf, act, reveal } = meta;
-  const size = outputOverride ? { width: outputOverride.output.width, height: outputOverride.output.height, gap: metaSize.gap } : metaSize;
-  const area = outputOverride ? outputOverride.output.workArea : metaArea;
+  const size = secondaryOutput ? { width: secondaryOutput.width, height: secondaryOutput.height, gap: metaSize.gap } : metaSize;
+  const area = secondaryOutput ? secondaryOutput.workArea : metaArea;
   const env = useMemo(
-    () => (outputOverride ? { ...metaEnv, room: outputOverride.output, outputs: [outputOverride.output] } : metaEnv),
-    [outputOverride, metaEnv],
+    () => (secondaryOutput ? { ...metaEnv, room: secondaryOutput, outputs: [secondaryOutput] } : metaEnv),
+    [secondaryOutput, metaEnv],
   );
   const [lifted, setLifted] = useState<number | null>(null);
   const dragStart = useRef({ x: 0, y: 0 });
@@ -238,16 +248,17 @@ export const Room = memo(function Room({ room, shown, fading, live, going, held,
   const [settling, setSettling] = useState<number | null>(null);
   const homing = useRef(false);
 
-  const rect = outputOverride
-    ? {
-        x: outputOverride.origin.x - offset.x,
-        y: outputOverride.origin.y - offset.y,
-        width: outputOverride.output.width,
-        height: outputOverride.output.height,
-      }
-    : rectOf(room);
+  const rect =
+    secondaryOutput && secondaryOriginY !== null
+      ? {
+          x: -offset.x,
+          y: secondaryOriginY - offset.y,
+          width: secondaryOutput.width,
+          height: secondaryOutput.height,
+        }
+      : rectOf(room);
   const origin = { x: rect.x + offset.x, y: rect.y + offset.y };
-  const entered = outputs.some((output) => enteredRoom(output) === room);
+  const entered = outputs.some((output) => output.enabled && enteredRoom(output) === room);
   const saved = worldOf(room);
   const world = drag?.world ?? saved;
   const strip = stripOf(world);
@@ -326,7 +337,7 @@ export const Room = memo(function Room({ room, shown, fading, live, going, held,
     const to = meta.state.roomOf[id];
     if (!away || !box || members.includes(id) || to === undefined || to === minimizedRoom || to === room || !present.has(id)) continue;
     if (workspaceMotion() === "none") continue;
-    if (carried.has(id) || outputs.some((output) => enteredRoom(output) === to)) continue;
+    if (carried.has(id) || outputs.some((output) => output.enabled && enteredRoom(output) === to)) continue;
     const there = rectOf(to);
     const [dx, dy] = [Math.sign(there.x - rect.x), Math.sign(there.y - rect.y)];
     const framed = (!floatsIn(saved, id) || saved.kind === "niri") && config.border > 0 && id !== full;
@@ -720,12 +731,12 @@ export const Room = memo(function Room({ room, shown, fading, live, going, held,
       >
         <Wallpaper name={String(room)} width={rect.width} height={rect.height} radius={0} />
       </Group>
-      {outputOverride && (
+      {secondaryOutput && (
         <Rect
           width={rect.width}
           height={rect.height}
           fill={alpha(look.color.background, 0)}
-          onPointerDown={() => meta.dispatch({ type: "activate", output: outputOverride.output.name })}
+          onPointerDown={() => meta.dispatch({ type: "activate", output: secondaryOutput.name })}
         />
       )}
       <Group width={rect.width} height={rect.height} clip={clipped}>

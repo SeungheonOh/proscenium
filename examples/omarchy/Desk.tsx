@@ -81,7 +81,7 @@ function Arrange() {
     laidOut.current = `${key}:${roomsKey}`;
   }, [size.width, size.height, meta.primaryOutput?.name, focusOutput?.name, roomsKey]);
 
-  const shownRooms = meta.outputs.map((output) => meta.enteredRoom(output));
+  const shownRooms = meta.outputs.filter((o) => o.enabled).map((output) => meta.enteredRoom(output));
   const extra = rooms.slice(config.workspaces);
   const lastKept = extra.findLastIndex(({ id }) => meta.windowsOf(id).length > 0 || shownRooms.includes(id));
   const emptyKey = extra
@@ -214,6 +214,44 @@ function MinimizedWindows({ children }: { children: ReactNode }) {
   return <MinimizedContext.Provider value={value}>{children}</MinimizedContext.Provider>;
 }
 
+type SecondaryCameraPlan =
+  | { kind: "mirror-primary"; output: OutputInfo }
+  | { kind: "mirror-stage"; output: OutputInfo; target: OutputInfo; originY: number }
+  | { kind: "stage"; output: OutputInfo; originY: number };
+
+function resolveSecondaryStages(
+  outputs: readonly OutputInfo[],
+  primary: OutputInfo,
+  primaryRoom: number | null,
+  mirror: boolean,
+  enteredRoom: (output: OutputInfo) => number | null,
+): {
+  cameras: SecondaryCameraPlan[];
+  stageByRoom: Map<number, { output: OutputInfo; originY: number }>;
+} {
+  const secondary = outputs.filter((each) => each.enabled && each.name !== primary.name);
+  const stageByRoom = new Map<number, { output: OutputInfo; originY: number }>();
+  const cameras: SecondaryCameraPlan[] = [];
+  secondary.forEach((sec, secIndex) => {
+    const secRoom = enteredRoom(sec);
+    if (mirror || (secRoom !== null && secRoom === primaryRoom)) {
+      cameras.push({ kind: "mirror-primary", output: sec });
+      return;
+    }
+    if (secRoom !== null) {
+      const existing = stageByRoom.get(secRoom);
+      if (existing) {
+        cameras.push({ kind: "mirror-stage", output: sec, target: existing.output, originY: existing.originY });
+        return;
+      }
+    }
+    const originY = secondaryStageOrigin(secIndex).y;
+    if (secRoom !== null) stageByRoom.set(secRoom, { output: sec, originY });
+    cameras.push({ kind: "stage", output: sec, originY });
+  });
+  return { cameras, stageByRoom };
+}
+
 /** The camera, and the ground under everything. */
 export function DeskCamera() {
   const { outputs, enteredRoom } = useMeta();
@@ -223,10 +261,8 @@ export function DeskCamera() {
   const output = resolvePrimaryOutput(outputs, displayState.primaryName);
   if (!output) return null;
   const primaryRoom = enteredRoom(output);
-  const secondary = outputs.filter((each) => each.enabled && each.name !== output.name);
   const mirror = displayState.mode === "mirror";
-  const claimedRooms = new Set<number>();
-  if (primaryRoom !== null) claimedRooms.add(primaryRoom);
+  const { cameras } = resolveSecondaryStages(outputs, output, primaryRoom, mirror, enteredRoom);
   return (
     <>
       <Camera
@@ -238,16 +274,13 @@ export function DeskCamera() {
         maxZoom={canvasZoom.max}
         transition={transition}
       />
-      {secondary.map((sec, secIndex) => {
-        const secRoom = enteredRoom(sec);
-        const shared = secRoom !== null && claimedRooms.has(secRoom);
-        if (secRoom !== null && !shared) claimedRooms.add(secRoom);
-        if (mirror || (secRoom !== null && secRoom === primaryRoom)) {
-          const mirrorZoom = (camera?.zoom ?? 1) * Math.min(sec.width / output.width, sec.height / output.height);
+      {cameras.map((entry) => {
+        if (entry.kind === "mirror-primary") {
+          const mirrorZoom = (camera?.zoom ?? 1) * Math.min(entry.output.width / output.width, entry.output.height / output.height);
           return (
             <Camera
-              key={sec.name}
-              output={sec.name}
+              key={entry.output.name}
+              output={entry.output.name}
               x={camera?.x}
               y={camera?.y}
               zoom={mirrorZoom}
@@ -255,13 +288,25 @@ export function DeskCamera() {
             />
           );
         }
-        const secOrigin = secondaryStageOrigin(secIndex);
+        if (entry.kind === "mirror-stage") {
+          const mirrorZoom = Math.min(entry.output.width / entry.target.width, entry.output.height / entry.target.height);
+          return (
+            <Camera
+              key={entry.output.name}
+              output={entry.output.name}
+              x={entry.target.width / 2}
+              y={entry.originY + entry.target.height / 2}
+              zoom={mirrorZoom}
+              transition={instant}
+            />
+          );
+        }
         return (
           <Camera
-            key={sec.name}
-            output={sec.name}
-            x={secOrigin.x + sec.width / 2}
-            y={secOrigin.y + sec.height / 2}
+            key={entry.output.name}
+            output={entry.output.name}
+            x={entry.output.width / 2}
+            y={entry.originY + entry.output.height / 2}
             zoom={1}
             transition={instant}
           />
@@ -287,16 +332,9 @@ export const DeskRooms = memo(function DeskRooms() {
   const displayState = useDisplayState();
   const primary = resolvePrimaryOutput(outputs, displayState.primaryName);
   const primaryRoom = primary ? enteredRoom(primary) : null;
-  const secondaryByRoom = new Map<number, { output: OutputInfo; origin: { x: number; y: number } }>();
-  if (displayState.mode !== "mirror") {
-    const secondary = outputs.filter((o) => o.enabled && o.name !== primary?.name);
-    secondary.forEach((sec, secIndex) => {
-      const r = enteredRoom(sec);
-      if (r !== null && r !== primaryRoom && !secondaryByRoom.has(r)) {
-        secondaryByRoom.set(r, { output: sec, origin: secondaryStageOrigin(secIndex) });
-      }
-    });
-  }
+  const secondaryByRoom = primary
+    ? resolveSecondaryStages(outputs, primary, primaryRoom, displayState.mode === "mirror", enteredRoom).stageByRoom
+    : new Map<number, { output: OutputInfo; originY: number }>();
   const going = new Map(change.going.map((each) => [each.room, each]));
   const inSight = (rect: Rectangle) => sweep !== null && overlaps(sweep, { ...rect, x: rect.x + offset.x, y: rect.y + offset.y });
 
@@ -336,7 +374,8 @@ export const DeskRooms = memo(function DeskRooms() {
               live={(!onCanvas && room.id === shown && room.id === activeRoom && !leaving) || secEntry !== null}
               going={leaving && over ? { ...leaving, dx: over.x - rect.x, dy: over.y - rect.y } : null}
               held={change.held?.room === room.id ? change.held : null}
-              outputOverride={secEntry}
+              secondaryOutput={secEntry?.output ?? null}
+              secondaryOriginY={secEntry?.originY ?? null}
             />
           );
         })}

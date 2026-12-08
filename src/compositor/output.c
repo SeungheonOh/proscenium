@@ -291,16 +291,48 @@ struct output *output_at(struct server *server, double x, double y) {
     return found ? found : nearest_output(server, x, y, false);
 }
 
+static struct output *output_from_wlr(struct server *server, struct wlr_output *wlr_output) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->wlr_output == wlr_output) return output;
+    }
+    return NULL;
+}
+
+static void output_mode_info(struct wlr_output *wlr_output, int *width, int *height,
+                             int32_t *refresh) {
+    struct wlr_output_mode *cur = wlr_output->current_mode;
+    struct wlr_output_mode *pref = cur ? NULL : wlr_output_preferred_mode(wlr_output);
+    int w = 0, h = 0;
+    if (cur) {
+        w = cur->width;
+        h = cur->height;
+    } else if (wlr_output->width > 0 && wlr_output->height > 0) {
+        /* Custom modes leave current_mode NULL and store pixels directly on wlr_output. */
+        w = wlr_output->width;
+        h = wlr_output->height;
+    } else if (pref) {
+        w = pref->width;
+        h = pref->height;
+    }
+    *width = MAX(w, 1);
+    *height = MAX(h, 1);
+    int32_t r = cur && cur->refresh > 0 ? cur->refresh
+              : wlr_output->refresh > 0 ? wlr_output->refresh
+              : pref && pref->refresh > 0 ? pref->refresh
+              : 60000;
+    *refresh = r;
+}
+
 static void refresh_size(struct output *output) {
     struct wlr_output *wlr_output = output->wlr_output;
     int width = 0, height = 0;
     if (wlr_output->enabled) {
         wlr_output_effective_resolution(wlr_output, &width, &height);
     } else {
-        struct wlr_output_mode *mode =
-            wlr_output->current_mode ? wlr_output->current_mode : wlr_output_preferred_mode(wlr_output);
-        int pw = mode ? mode->width : MAX(wlr_output->width, 1);
-        int ph = mode ? mode->height : MAX(wlr_output->height, 1);
+        int pw = 0, ph = 0;
+        int32_t unused_refresh = 0;
+        output_mode_info(wlr_output, &pw, &ph, &unused_refresh);
         double scale = wlr_output->scale > 0 ? wlr_output->scale : 1.0;
         if (wlr_output->transform & WL_OUTPUT_TRANSFORM_90) {
             int tmp = pw;
@@ -317,15 +349,19 @@ static void refresh_size(struct output *output) {
 static void outputs_layout(struct server *server) {
     double next_x = 0;
     struct output *output;
-    /* First place enabled outputs with explicit 2D coordinates. */
+    /* Place enabled outputs with explicit 2D coordinates; drop disabled ones from layout. */
     wl_list_for_each(output, &server->outputs, link) {
         refresh_size(output);
-        if (output->manually_disabled || !output->custom_position) continue;
+        if (output->manually_disabled) {
+            wlr_output_layout_remove(server->output_layout, output->wlr_output);
+            continue;
+        }
+        if (!output->custom_position) continue;
         wlr_output_layout_add(server->output_layout, output->wlr_output,
                               (int)lround(output->offset_x), (int)lround(output->offset_y));
         next_x = fmax(next_x, output->offset_x + output->width);
     }
-    /* Next append auto-placed enabled outputs horizontally to the right. */
+    /* Append auto-placed enabled outputs horizontally to the right. */
     wl_list_for_each(output, &server->outputs, link) {
         if (output->manually_disabled || output->custom_position) continue;
         output->offset_x = next_x;
@@ -333,11 +369,6 @@ static void outputs_layout(struct server *server) {
         wlr_output_layout_add(server->output_layout, output->wlr_output,
                               (int)lround(output->offset_x), 0);
         next_x += output->width;
-    }
-    /* Disabled outputs are removed from the active coordinate space. */
-    wl_list_for_each(output, &server->outputs, link) {
-        if (output->manually_disabled)
-            wlr_output_layout_remove(server->output_layout, output->wlr_output);
     }
 }
 
@@ -380,13 +411,25 @@ static struct box output_work_area(struct output *output) {
                         fmax(0, output->height - top - output->reserve_bottom)};
 }
 
+static void write_output_mode(struct json_writer *w, int width, int height, int32_t refresh,
+                              bool preferred) {
+    json_object_begin(w);
+    json_key(w, "width");
+    json_int(w, width);
+    json_key(w, "height");
+    json_int(w, height);
+    json_key(w, "refresh");
+    json_int(w, refresh);
+    json_key(w, "preferred");
+    json_bool(w, preferred);
+    json_object_end(w);
+}
+
 void output_describe(struct output *output, struct json_writer *w) {
     struct wlr_output *wlr_output = output->wlr_output;
-    struct wlr_output_mode *cur =
-        wlr_output->current_mode ? wlr_output->current_mode : wlr_output_preferred_mode(wlr_output);
-    int mode_w = cur ? cur->width : MAX(wlr_output->width, 1);
-    int mode_h = cur ? cur->height : MAX(wlr_output->height, 1);
-    int32_t mode_refresh = cur ? cur->refresh : (wlr_output->refresh > 0 ? wlr_output->refresh : 60000);
+    int mode_w = 0, mode_h = 0;
+    int32_t mode_refresh = 0;
+    output_mode_info(wlr_output, &mode_w, &mode_h, &mode_refresh);
     struct box area = output_work_area(output);
     json_object_begin(w);
     json_key(w, "name");
@@ -433,29 +476,11 @@ void output_describe(struct output *output, struct json_writer *w) {
     json_key(w, "modes");
     json_array_begin(w);
     if (wl_list_empty(&wlr_output->modes)) {
-        json_object_begin(w);
-        json_key(w, "width");
-        json_int(w, mode_w);
-        json_key(w, "height");
-        json_int(w, mode_h);
-        json_key(w, "refresh");
-        json_int(w, mode_refresh);
-        json_key(w, "preferred");
-        json_bool(w, true);
-        json_object_end(w);
+        write_output_mode(w, mode_w, mode_h, mode_refresh, true);
     } else {
         struct wlr_output_mode *mode;
         wl_list_for_each(mode, &wlr_output->modes, link) {
-            json_object_begin(w);
-            json_key(w, "width");
-            json_int(w, mode->width);
-            json_key(w, "height");
-            json_int(w, mode->height);
-            json_key(w, "refresh");
-            json_int(w, mode->refresh);
-            json_key(w, "preferred");
-            json_bool(w, mode->preferred);
-            json_object_end(w);
+            write_output_mode(w, mode->width, mode->height, mode->refresh, mode->preferred);
         }
     }
     json_array_end(w);
@@ -1446,6 +1471,19 @@ static int power_timer_fired(void *data) {
     return 0;
 }
 
+static void output_stop_frames(struct output *output) {
+    output->frame_requested = output->next_frame = false;
+    output->awaiting_frame = false;
+    if (output->commit_due) {
+        output->commit_due = false;
+        if (output->commit_fd >= 0) {
+            struct itimerspec disarm = {0};
+            timerfd_settime(output->commit_fd, 0, &disarm, NULL);
+        }
+    }
+    commit_ready(output);
+}
+
 static void apply_power(struct output *output) {
     struct wlr_output *wlr_output = output->wlr_output;
     if (output->manually_disabled) {
@@ -1467,17 +1505,7 @@ static void apply_power(struct output *output) {
         output->power_failures = 0;
         /* Off, nothing stays wanted, and frames drawn are dropped now rather than shown
          * stale at power on; on, the commit event asks for a whole new frame. */
-        if (!on) {
-            output->frame_requested = output->next_frame = false;
-            if (output->commit_due) {
-                output->commit_due = false;
-                if (output->commit_fd >= 0) {
-                    struct itimerspec disarm = {0};
-                    timerfd_settime(output->commit_fd, 0, &disarm, NULL);
-                }
-            }
-            commit_ready(output);
-        }
+        if (!on) output_stop_frames(output);
         return;
     }
     int delay = MIN(50 << MIN(output->power_failures, 5), 1000);
@@ -1648,6 +1676,50 @@ static bool parse_output_cfg_entry(struct server *server, const struct json_valu
     return true;
 }
 
+static void outputs_finish_configure(struct server *server, bool notify_remote) {
+    outputs_layout(server);
+    input_clamp_pointer(server);
+    invalidate_displays(server);
+    struct output *each;
+    wl_list_for_each(each, &server->outputs, link) {
+        if (!each->wlr_output->enabled) each->awaiting_frame = false;
+        else camera_center_unplaced(each);
+    }
+    outputs_report(server);
+    cameras_report(server);
+    output_manager_sync(server);
+    wl_list_for_each(each, &server->outputs, link) {
+        if (notify_remote) remote_output_changed(server, each);
+        if (!each->manually_disabled) {
+            display_damage_whole(each);
+            output_request_frame(each);
+        }
+    }
+    scene_changed(server);
+}
+
+static void build_parsed_output_state(struct output *output, const struct parsed_output_cfg *cfg,
+                                      struct wlr_output_state *state) {
+    struct wlr_output *wlr_output = output->wlr_output;
+    wlr_output_state_init(state);
+    if (cfg->has_enabled) wlr_output_state_set_enabled(state, cfg->enabled);
+    bool will_enable = cfg->has_enabled ? cfg->enabled : !output->manually_disabled;
+    if (will_enable && cfg->has_mode) {
+        struct wlr_output_mode *found =
+            match_output_mode(wlr_output, (int)cfg->mode_w, (int)cfg->mode_h,
+                              (int)cfg->mode_refresh);
+        if (found) wlr_output_state_set_mode(state, found);
+        else wlr_output_state_set_custom_mode(state, (int)cfg->mode_w, (int)cfg->mode_h,
+                                              (int)cfg->mode_refresh);
+    } else if (will_enable && !wlr_output->current_mode &&
+               !wl_list_empty(&wlr_output->modes)) {
+        struct wlr_output_mode *pref = wlr_output_preferred_mode(wlr_output);
+        if (pref) wlr_output_state_set_mode(state, pref);
+    }
+    if (cfg->has_scale) wlr_output_state_set_scale(state, (float)cfg->scale);
+    if (cfg->has_transform) wlr_output_state_set_transform(state, cfg->transform);
+}
+
 static bool apply_parsed_output_cfg(struct server *server, const struct parsed_output_cfg *cfg,
                                     struct protocol_error *error) {
     struct output *output = cfg->output;
@@ -1657,23 +1729,7 @@ static bool apply_parsed_output_cfg(struct server *server, const struct parsed_o
         cfg->has_enabled || cfg->has_mode || cfg->has_scale || cfg->has_transform;
     if (state_change) {
         struct wlr_output_state state;
-        wlr_output_state_init(&state);
-        if (cfg->has_enabled) wlr_output_state_set_enabled(&state, cfg->enabled);
-        bool will_enable = cfg->has_enabled ? cfg->enabled : !output->manually_disabled;
-        if (will_enable && cfg->has_mode) {
-            struct wlr_output_mode *found =
-                match_output_mode(wlr_output, (int)cfg->mode_w, (int)cfg->mode_h,
-                                  (int)cfg->mode_refresh);
-            if (found) wlr_output_state_set_mode(&state, found);
-            else wlr_output_state_set_custom_mode(&state, (int)cfg->mode_w, (int)cfg->mode_h,
-                                                  (int)cfg->mode_refresh);
-        } else if (will_enable && !wlr_output->current_mode &&
-                   !wl_list_empty(&wlr_output->modes)) {
-            struct wlr_output_mode *pref = wlr_output_preferred_mode(wlr_output);
-            if (pref) wlr_output_state_set_mode(&state, pref);
-        }
-        if (cfg->has_scale) wlr_output_state_set_scale(&state, (float)cfg->scale);
-        if (cfg->has_transform) wlr_output_state_set_transform(&state, cfg->transform);
+        build_parsed_output_state(output, cfg, &state);
         bool ok = wlr_output_commit_state(wlr_output, &state);
         wlr_output_state_finish(&state);
         if (!ok)
@@ -1682,6 +1738,7 @@ static bool apply_parsed_output_cfg(struct server *server, const struct parsed_o
         if (cfg->has_enabled) {
             output->manually_disabled = !cfg->enabled;
             if (cfg->enabled) output->power_off = false;
+            else output_stop_frames(output);
         }
         if (cfg->has_scale) wlr_xcursor_manager_load(server->xcursor_manager, wlr_output->scale);
     }
@@ -1696,28 +1753,27 @@ static bool apply_parsed_output_cfg(struct server *server, const struct parsed_o
 bool output_configure(struct server *server, const struct json_value *message,
                       struct protocol_error *error) {
     const struct json_value *list = json_given(message, "outputs");
-    struct parsed_output_cfg *cfgs = NULL;
+    struct parsed_output_cfg cfgs[32];
     size_t count = 0;
     if (list) {
         if (list->type != JSON_ARRAY || list->array.count == 0)
             return protocol_fail(error, "configure-output outputs must be a non-empty array.");
-        if (list->array.count > 32)
+        if (list->array.count > ARRAY_LENGTH(cfgs))
             return protocol_fail(error, "Too many outputs in configure-output.");
         count = list->array.count;
-        cfgs = xcalloc(count, sizeof *cfgs);
         for (size_t i = 0; i < count; i++) {
-            if (!parse_output_cfg_entry(server, &list->array.items[i], false, &cfgs[i], error)) {
-                free(cfgs);
+            if (!parse_output_cfg_entry(server, &list->array.items[i], false, &cfgs[i], error))
                 return false;
+            for (size_t j = 0; j < i; j++) {
+                if (cfgs[j].output && cfgs[j].output == cfgs[i].output)
+                    return protocol_fail(error, "Duplicate output %s in configure-output.",
+                                         output_name(cfgs[i].output));
             }
         }
     } else {
         count = 1;
-        cfgs = xcalloc(1, sizeof *cfgs);
-        if (!parse_output_cfg_entry(server, message, true, &cfgs[0], error)) {
-            free(cfgs);
+        if (!parse_output_cfg_entry(server, message, true, &cfgs[0], error))
             return false;
-        }
     }
 
     /* Safety guard: ensure at least one connected output remains enabled. */
@@ -1730,12 +1786,25 @@ bool output_configure(struct server *server, const struct json_value *message,
         }
         if (en) remaining_enabled++;
     }
-    if (remaining_enabled == 0 && !wl_list_empty(&server->outputs)) {
-        free(cfgs);
+    if (remaining_enabled == 0 && !wl_list_empty(&server->outputs))
         return protocol_fail(error, "At least one output must remain enabled.");
+
+    /* Validate all state-changing entries before mutating any output. */
+    for (size_t i = 0; i < count; i++) {
+        if (!cfgs[i].output) continue;
+        if (!(cfgs[i].has_enabled || cfgs[i].has_mode || cfgs[i].has_scale || cfgs[i].has_transform))
+            continue;
+        struct wlr_output_state state;
+        build_parsed_output_state(cfgs[i].output, &cfgs[i], &state);
+        bool ok = wlr_output_test_state(cfgs[i].output->wlr_output, &state);
+        wlr_output_state_finish(&state);
+        if (!ok)
+            return protocol_fail(error, "Output %s rejected requested configuration.",
+                                 output_name(cfgs[i].output));
     }
 
     bool ok = true;
+    server->configuring_outputs = true;
     /* Pass 1: enable/reconfigure active outputs before disabling any output. */
     for (size_t i = 0; i < count && ok; i++) {
         if (cfgs[i].has_enabled && !cfgs[i].enabled) continue;
@@ -1746,22 +1815,23 @@ bool output_configure(struct server *server, const struct json_value *message,
         if (!cfgs[i].has_enabled || cfgs[i].enabled) continue;
         ok = apply_parsed_output_cfg(server, &cfgs[i], error);
     }
-    free(cfgs);
+    server->configuring_outputs = false;
 
-    outputs_layout(server);
-    input_clamp_pointer(server);
-    invalidate_displays(server);
-    outputs_report(server);
-    cameras_report(server);
-    output_manager_sync(server);
-    wl_list_for_each(each, &server->outputs, link) {
-        if (!each->manually_disabled) {
-            display_damage_whole(each);
-            output_request_frame(each);
-        }
-    }
-    scene_changed(server);
+    outputs_finish_configure(server, true);
     return ok;
+}
+
+static bool test_manager_heads(struct wlr_output_configuration_v1 *config) {
+    struct wlr_output_configuration_head_v1 *head;
+    wl_list_for_each(head, &config->heads, link) {
+        struct wlr_output_state state;
+        wlr_output_state_init(&state);
+        wlr_output_head_v1_state_apply(&head->state, &state);
+        bool ok = wlr_output_test_state(head->state.output, &state);
+        wlr_output_state_finish(&state);
+        if (!ok) return false;
+    }
+    return true;
 }
 
 static bool test_or_apply_manager_config(struct server *server,
@@ -1773,54 +1843,40 @@ static bool test_or_apply_manager_config(struct server *server,
     }
     if (enabled_count == 0) return false;
 
+    if (!test_manager_heads(config)) return false;
+    if (!apply) return true;
+
     bool ok = true;
-    /* Pass 1 (or single pass for test): test all heads; if applying, commit enabled first. */
-    for (int pass = 0; pass < (apply ? 2 : 1) && ok; pass++) {
+    bool committed_any = false;
+    server->configuring_outputs = true;
+    /* Commit enabled/reconfigured heads before disabling any output. */
+    for (int pass = 0; pass < 2 && ok; pass++) {
         wl_list_for_each(head, &config->heads, link) {
-            if (apply) {
-                if (pass == 0 && !head->state.enabled) continue;
-                if (pass == 1 && head->state.enabled) continue;
-            }
+            if (pass == 0 && !head->state.enabled) continue;
+            if (pass == 1 && head->state.enabled) continue;
             struct wlr_output_state state;
             wlr_output_state_init(&state);
             wlr_output_head_v1_state_apply(&head->state, &state);
-            ok = apply ? wlr_output_commit_state(head->state.output, &state)
-                       : wlr_output_test_state(head->state.output, &state);
+            ok = wlr_output_commit_state(head->state.output, &state);
             wlr_output_state_finish(&state);
             if (!ok) break;
-            if (apply) {
-                struct output *each;
-                wl_list_for_each(each, &server->outputs, link) {
-                    if (each->wlr_output != head->state.output) continue;
-                    each->manually_disabled = !head->state.enabled;
-                    if (head->state.enabled) {
-                        each->power_off = false;
-                        each->offset_x = head->state.x;
-                        each->offset_y = head->state.y;
-                        each->custom_position = true;
-                    }
-                    wlr_xcursor_manager_load(server->xcursor_manager,
-                                             each->wlr_output->scale);
-                }
+            committed_any = true;
+            struct output *each = output_from_wlr(server, head->state.output);
+            if (!each) continue;
+            each->manually_disabled = !head->state.enabled;
+            if (head->state.enabled) {
+                each->power_off = false;
+                each->offset_x = head->state.x;
+                each->offset_y = head->state.y;
+                each->custom_position = true;
+            } else {
+                output_stop_frames(each);
             }
+            wlr_xcursor_manager_load(server->xcursor_manager, each->wlr_output->scale);
         }
     }
-    if (apply && ok) {
-        outputs_layout(server);
-        input_clamp_pointer(server);
-        invalidate_displays(server);
-        outputs_report(server);
-        cameras_report(server);
-        output_manager_sync(server);
-        struct output *each;
-        wl_list_for_each(each, &server->outputs, link) {
-            if (!each->manually_disabled) {
-                display_damage_whole(each);
-                output_request_frame(each);
-            }
-        }
-        scene_changed(server);
-    }
+    server->configuring_outputs = false;
+    if (committed_any) outputs_finish_configure(server, true);
     return ok;
 }
 
@@ -1846,12 +1902,9 @@ static void handle_output_manager_test(struct wl_listener *listener, void *data)
 static void handle_output_power_set_mode(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, output_power_set_mode);
     const struct wlr_output_power_v1_set_mode_event *event = data;
-    struct output *output;
-    wl_list_for_each(output, &server->outputs, link) {
-        if (output->wlr_output == event->output)
-            outputs_set_power(server, output, event->mode == ZWLR_OUTPUT_POWER_V1_MODE_ON,
-                              true);
-    }
+    struct output *output = output_from_wlr(server, event->output);
+    if (output)
+        outputs_set_power(server, output, event->mode == ZWLR_OUTPUT_POWER_V1_MODE_ON, true);
 }
 
 static void handle_request_state(struct wl_listener *listener, void *data) {
@@ -1863,6 +1916,7 @@ static void handle_request_state(struct wl_listener *listener, void *data) {
 
 static void handle_commit(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, commit);
+    if (output->server->configuring_outputs) return;
     const struct wlr_output_event_commit *event = data;
     uint32_t geometry = WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE |
                         WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_ENABLED;
@@ -1923,16 +1977,8 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
     free(output);
     /* Safety net: if all remaining outputs were manually disabled (e.g. external monitor
      * unplugged while in External Only mode), re-enable the first remaining output. */
-    struct output *first_enabled = NULL;
-    struct output *other;
-    wl_list_for_each(other, &server->outputs, link) {
-        if (!other->manually_disabled) {
-            first_enabled = other;
-            break;
-        }
-    }
-    if (!first_enabled && !wl_list_empty(&server->outputs)) {
-        struct output *fallback = output_first(server);
+    struct output *fallback = output_first(server);
+    if (fallback && fallback->manually_disabled) {
         struct wlr_output_state state;
         wlr_output_state_init(&state);
         wlr_output_state_set_enabled(&state, true);
@@ -1940,7 +1986,11 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
             struct wlr_output_mode *pref = wlr_output_preferred_mode(fallback->wlr_output);
             if (pref) wlr_output_state_set_mode(&state, pref);
         }
-        if (wlr_output_commit_state(fallback->wlr_output, &state)) {
+        server->configuring_outputs = true;
+        bool reenabled = wlr_output_commit_state(fallback->wlr_output, &state);
+        server->configuring_outputs = false;
+        wlr_output_state_finish(&state);
+        if (reenabled) {
             fallback->manually_disabled = false;
             fallback->power_off = false;
             fallback->offset_x = 0;
@@ -1948,16 +1998,8 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
             wlr_log(WLR_INFO, "output %s: re-enabled after last active output was removed",
                     output_name(fallback));
         }
-        wlr_output_state_finish(&state);
     }
-    outputs_layout(server);
-    input_clamp_pointer(server);
-    outputs_report(server);
-    output_manager_sync(server);
-    wl_list_for_each(other, &server->outputs, link) {
-        if (!other->manually_disabled) display_damage_whole(other);
-    }
-    scene_changed(server);
+    outputs_finish_configure(server, false);
 }
 
 static void handle_new_output(struct wl_listener *listener, void *data) {

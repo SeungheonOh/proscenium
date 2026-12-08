@@ -35,12 +35,12 @@ export type { Modifier, StageBubblingEvent, StageDragEvent, StageElement,
   StageWheelEvent } from "./events.js";
 export type { CameraInfo, OutputInfo, OutputMode, PeerInfo, Rectangle, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
 import type { CameraInfo } from "./store.js";
-export type { CameraMove, InputSettings, OutputConfig, RemoteIdentity, ScrollSettings, Screenshot, ShareSource } from "./session.js";
-export type { Feature, InjectedPointer, OutputTransform, RemotePosture, RemoteTouchMode } from "./protocol.js";
+export type { CameraMove, InputSettings, RemoteIdentity, ScrollSettings, Screenshot, ShareSource } from "./session.js";
+export type { Feature, InjectedPointer, OutputConfig, OutputTransform, RemotePosture, RemoteTouchMode } from "./protocol.js";
 export { encodePng } from "./png.js";
 import type { Motion } from "./motion.js";
-import { currentSession, type CameraMove, type InputSettings, type OutputConfig, type Screenshot, type ShareSource } from "./session.js";
-import type { Feature, InjectedPointer } from "./protocol.js";
+import { currentSession, type CameraMove, type InputSettings, type Screenshot, type ShareSource } from "./session.js";
+import type { Feature, InjectedPointer, OutputConfig } from "./protocol.js";
 
 /** Give keyboard focus to WINDOW on the first seat, or clear it with null. */
 export function focus(window: number | null): void {

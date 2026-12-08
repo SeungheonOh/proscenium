@@ -10,22 +10,13 @@ import type { ReactNode } from "react";
 import { Connection } from "./connection.js";
 import { Container, createRoot, reconciler } from "./host.js";
 import type { StageInputEvent, StageKeyEvent } from "./events.js";
-import type { InjectedPointer, Op, OutputTransform, ServerMessage, TextQuery, TextQueryResult, WireProps, WireScroll, WireValue } from "./protocol.js";
+import type { InjectedPointer, Op, OutputConfig, ServerMessage, TextQuery, TextQueryResult, WireProps, WireScroll, WireValue } from "./protocol.js";
 import { type Motion, wireMotion } from "./motion.js";
 import { parseChord, resolveAsset } from "./props.js";
 import { Store, type Rectangle } from "./store.js";
 import { traceNote, traceThreshold } from "./trace.js";
 
-/** Display configuration for one output passed to `configureOutputs` / `configureOutput`. */
-export interface OutputConfig {
-  output: string;
-  enabled?: boolean;
-  x?: number;
-  y?: number;
-  mode?: { width: number; height: number; refresh?: number };
-  scale?: number;
-  transform?: OutputTransform;
-}
+export type { OutputConfig } from "./protocol.js";
 
 export interface CameraMove {
   x?: number;

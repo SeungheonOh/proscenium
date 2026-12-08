@@ -31,6 +31,7 @@ import { useCanvas } from "./Canvas.js";
 import { useWorkspaces } from "./Desk.js";
 import { useSession } from "./session.js";
 import { alpha, mouseButton, useLook, type Look } from "./style.js";
+import { fitRectsInBox } from "./system/displays.js";
 import { Card, cardBorderWidth, cardInnerSize, controlPaint, Icon, innerRadius, Label, type GlyphName } from "./ui.js";
 
 const pulseAnimation = {
@@ -48,7 +49,6 @@ type ShareChoice =
       key: string;
       icon: GlyphName;
       label: string;
-      detail: string;
       badge: string;
       output: string;
       width: number;
@@ -60,7 +60,6 @@ type ShareChoice =
       key: string;
       icon: GlyphName;
       label: string;
-      detail: string;
       badge: string;
     }
   | {
@@ -69,9 +68,7 @@ type ShareChoice =
       icon: GlyphName;
       label: string;
       appName: string;
-      detail: string;
       badge: string;
-      focused: boolean;
       windowId: number;
       width: number;
       height: number;
@@ -248,39 +245,17 @@ function AreaPicker({
               {activeOnOut ? (
                 <>
                   {/* 4-rect spotlight scrim so the selected region stays at full brightness */}
-                  {activeOnOut.y > 0 && <Rect position="absolute" x={0} y={0} width={out.width} height={activeOnOut.y} fill={scrim} interactive={false} />}
-                  {activeOnOut.y + activeOnOut.height < out.height && (
-                    <Rect
-                      position="absolute"
-                      x={0}
-                      y={activeOnOut.y + activeOnOut.height}
-                      width={out.width}
-                      height={out.height - (activeOnOut.y + activeOnOut.height)}
-                      fill={scrim}
-                      interactive={false}
-                    />
-                  )}
-                  {activeOnOut.x > 0 && (
-                    <Rect
-                      position="absolute"
-                      x={0}
-                      y={activeOnOut.y}
-                      width={activeOnOut.x}
-                      height={activeOnOut.height}
-                      fill={scrim}
-                      interactive={false}
-                    />
-                  )}
-                  {activeOnOut.x + activeOnOut.width < out.width && (
-                    <Rect
-                      position="absolute"
-                      x={activeOnOut.x + activeOnOut.width}
-                      y={activeOnOut.y}
-                      width={out.width - (activeOnOut.x + activeOnOut.width)}
-                      height={activeOnOut.height}
-                      fill={scrim}
-                      interactive={false}
-                    />
+                  {(
+                    [
+                      [0, 0, out.width, activeOnOut.y],
+                      [0, activeOnOut.y + activeOnOut.height, out.width, out.height - (activeOnOut.y + activeOnOut.height)],
+                      [0, activeOnOut.y, activeOnOut.x, activeOnOut.height],
+                      [activeOnOut.x + activeOnOut.width, activeOnOut.y, out.width - (activeOnOut.x + activeOnOut.width), activeOnOut.height],
+                    ] as const
+                  ).map(([sx, sy, sw, sh], idx) =>
+                    sw > 0 && sh > 0 ? (
+                      <Rect key={idx} position="absolute" x={sx} y={sy} width={sw} height={sh} fill={scrim} interactive={false} />
+                    ) : null,
                   )}
                   <Rect
                     position="absolute"
@@ -447,23 +422,10 @@ function PreviewPane({
       .filter(Boolean)
       .join(" · ");
     if (outputs.length > 1) {
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const out of outputs) {
-        minX = Math.min(minX, out.x);
-        minY = Math.min(minY, out.y);
-        maxX = Math.max(maxX, out.x + out.width);
-        maxY = Math.max(maxY, out.y + out.height);
-      }
-      const totalW = Math.max(1, maxX - minX);
-      const totalH = Math.max(1, maxY - minY);
-      const boxMaxW = innerW - look.px(16);
-      const boxMaxH = stageH - look.px(16);
-      const scaleF = Math.min(boxMaxW / totalW, boxMaxH / totalH);
-      const layoutW = Math.max(40, Math.round(totalW * scaleF));
-      const layoutH = Math.max(30, Math.round(totalH * scaleF));
+      const fitted = fitRectsInBox(outputs, innerW - look.px(16), stageH - look.px(16));
+      const { minX, minY, scaleF } = fitted;
+      const layoutW = Math.max(40, fitted.layoutW);
+      const layoutH = Math.max(30, fitted.layoutH);
       visual = (
         <Box width={layoutW} height={layoutH} position="relative" interactive={false}>
           {outputs.map((out) => {
@@ -579,19 +541,20 @@ function PreviewPane({
 function ShareCard({
   pending,
   pendingCount,
+  outputs,
   width,
   height,
   onPickArea,
 }: {
   pending: ShareInfo;
   pendingCount: number;
+  outputs: readonly OutputInfo[];
   width: number;
   height: number;
   onPickArea: () => void;
 }) {
   const look = useLook();
   const { color } = look;
-  const outputs = useOutputs();
   const windows = useWindows();
   const meta = useMeta();
   const workspaces = useWorkspaces();
@@ -611,7 +574,6 @@ function ShareCard({
               key: `output:${out.name}`,
               icon: "monitor" as const,
               label: outputs.length === 1 ? "Entire screen" : out.name,
-              detail: `${out.width}×${out.height}`,
               badge: `${out.width}×${out.height}`,
               output: out.name,
               width: out.width,
@@ -623,7 +585,6 @@ function ShareCard({
               key: "area",
               icon: "square" as const,
               label: "Select an area…",
-              detail: "Drag region",
               badge: "Region",
             },
           ]
@@ -644,7 +605,6 @@ function ShareCard({
           const rawApp = win.appId.trim();
           const appName = rawApp ? formatAppName(rawApp) : "";
           const label = title || appName || "Untitled window";
-          const detail = title && appName && appName.toLowerCase() !== title.toLowerCase() ? appName : "";
           const roomId = meta.state.roomOf[win.id];
           const ws = roomId !== undefined ? wsByRoom.get(roomId) : undefined;
           const onCanvas = roomId !== undefined && roomId === canvas.room;
@@ -659,9 +619,7 @@ function ShareCard({
               icon: "window",
               label,
               appName,
-              detail,
               badge,
-              focused,
               windowId: win.id,
               width: Math.max(1, Math.round(box?.width ?? win.width)),
               height: Math.max(1, Math.round(box?.height ?? win.height)),
@@ -690,7 +648,7 @@ function ShareCard({
     }
     if (wins.length > 0) {
       if (screens.length > 0) y += rowGap;
-      if (showSections) y += (screens.length > 0 ? sectionGap : 0) + sectionHeight + rowGap;
+      if (showSections) y += sectionGap + sectionHeight + rowGap;
       for (let i = 0; i < wins.length; i++) {
         offsets.push(y);
         y += rowHeight + (i < wins.length - 1 ? rowGap : 0);
@@ -1033,15 +991,18 @@ export function Share() {
     setPickingArea(false);
   }, [pendingId]);
 
+  const enabledOutputs = outputs.filter((o) => o.enabled);
+  const activeOutputs = enabledOutputs.length > 0 ? enabledOutputs : outputs;
+
   if (!pending) return null;
 
   if (pickingArea && pending.types.includes("screen")) {
-    return <AreaPicker pending={pending} outputs={outputs} onDone={() => setPickingArea(false)} />;
+    return <AreaPicker pending={pending} outputs={activeOutputs} onDone={() => setPickingArea(false)} />;
   }
 
   return (
     <>
-      {outputs.map((out) => (
+      {activeOutputs.map((out) => (
         <Screen key={out.name} output={out.name}>
           <Box
             x={0}
@@ -1062,6 +1023,7 @@ export function Share() {
               <ShareCard
                 pending={pending}
                 pendingCount={pendingList.length}
+                outputs={activeOutputs}
                 width={out.width}
                 height={out.height}
                 onPickArea={() => setPickingArea(true)}

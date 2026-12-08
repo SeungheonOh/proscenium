@@ -365,6 +365,8 @@ struct server {
     /* PROSCENIUM_CHECK: compare every frame with a full redraw. */
     bool check;
     bool screen_sharing;
+    /* Suppresses intermediate handle_commit -> output_changed work while applying a batch. */
+    bool configuring_outputs;
 
     struct wl_listener new_output, output_power_set_mode, output_manager_apply, output_manager_test,
         new_input, new_xdg_toplevel,

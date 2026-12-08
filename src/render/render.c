@@ -1753,8 +1753,8 @@ void render_set_clip_rounds(struct renderer *renderer, const struct render_round
 void render_clear(struct renderer *renderer, double red, double green, double blue, double alpha) {
     flush_batch(renderer);
     glClearColor((float)red, (float)green, (float)blue, (float)alpha);
-    bool full = renderer->scissor_set && renderer->gl_scissor[0] <= 0 &&
-                renderer->gl_scissor[1] <= 0 &&
+    bool full = renderer->effect_depth == 0 && renderer->scissor_set &&
+                renderer->gl_scissor[0] <= 0 && renderer->gl_scissor[1] <= 0 &&
                 renderer->gl_scissor[0] + renderer->gl_scissor[2] >= renderer->viewport_width &&
                 renderer->gl_scissor[1] + renderer->gl_scissor[3] >= renderer->viewport_height;
     if (full) {

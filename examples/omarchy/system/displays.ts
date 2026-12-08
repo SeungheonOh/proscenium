@@ -12,6 +12,51 @@ import { createProcessStore } from "./store.js";
 export type DisplayLayoutMode = "extend" | "mirror" | "external-only" | "builtin-only";
 export type ArrangementPreset = "right" | "left" | "above" | "below" | "mirror" | "external-only" | "builtin-only";
 
+export const DISPLAY_MODE_LABELS: Record<DisplayLayoutMode, string> = {
+  extend: "Extend",
+  mirror: "Mirror",
+  "external-only": "External only",
+  "builtin-only": "Built-in only",
+};
+
+export interface LayoutRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Computes bounding box and uniform fit scale/dimensions for a set of layout rectangles. */
+export function fitRectsInBox(
+  rects: readonly LayoutRect[],
+  maxW: number,
+  maxH: number,
+): { minX: number; minY: number; width: number; height: number; scaleF: number; layoutW: number; layoutH: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const r of rects) {
+    minX = Math.min(minX, r.x);
+    minY = Math.min(minY, r.y);
+    maxX = Math.max(maxX, r.x + r.width);
+    maxY = Math.max(maxY, r.y + r.height);
+  }
+  const hasRects = Number.isFinite(minX);
+  const width = hasRects ? Math.max(1, maxX - minX) : 1920;
+  const height = hasRects ? Math.max(1, maxY - minY) : 1080;
+  const scaleF = Math.min(maxW / width, maxH / height);
+  return {
+    minX: hasRects ? minX : 0,
+    minY: hasRects ? minY : 0,
+    width,
+    height,
+    scaleF,
+    layoutW: Math.round(width * scaleF),
+    layoutH: Math.round(height * scaleF),
+  };
+}
+
 export interface SavedOutputEntry {
   x: number;
   y: number;
@@ -186,7 +231,11 @@ export function saveTopologyProfile(
 ): void {
   if (outputs.length === 0) return;
   const byName = new Map(overrides?.map((o) => [o.output, o]));
-  const primary = resolvePrimaryOutput(outputs, primaryName);
+  const effectiveEnabled = outputs.filter((o) => byName.get(o.name)?.enabled ?? o.enabled);
+  const primary =
+    (primaryName ? effectiveEnabled.find((o) => o.name === primaryName) : undefined) ??
+    effectiveEnabled[0] ??
+    outputs[0];
   const profileOutputs: Record<string, SavedOutputEntry> = {};
   for (const out of outputs) {
     const ov = byName.get(out.name);
@@ -251,10 +300,15 @@ export function computeArrangement(
   outputs: readonly OutputInfo[],
   primaryName: string | null,
   preset: ArrangementPreset,
+  scales?: ReadonlyMap<string, number>,
 ): { configs: OutputConfig[]; mode: DisplayLayoutMode; primaryName: string | null } {
   const builtin = outputs.find(isBuiltinOutput) ?? outputs[0];
   const external = outputs.find((o) => o !== builtin) ?? outputs[1] ?? outputs[0];
   const anchor = resolvePrimaryOutput(outputs, primaryName) ?? builtin ?? outputs[0];
+  const sizeOf = (out: OutputInfo) => {
+    const scale = scales?.get(out.name);
+    return logicalSizeFor(out, scale !== undefined ? { scale } : undefined);
+  };
 
   if (!anchor || outputs.length < 2) {
     return {
@@ -264,31 +318,22 @@ export function computeArrangement(
     };
   }
 
-  if (preset === "external-only" && external) {
+  const exclusive = (target: OutputInfo, mode: DisplayLayoutMode) => {
+    const targetW = sizeOf(target).width;
     return {
       configs: outputs.map((out) => ({
         output: out.name,
-        enabled: out.name === external.name,
-        x: out.name === external.name ? 0 : external.width,
+        enabled: out.name === target.name,
+        x: out.name === target.name ? 0 : targetW,
         y: 0,
       })),
-      mode: "external-only",
-      primaryName: external.name,
+      mode,
+      primaryName: target.name,
     };
-  }
+  };
 
-  if (preset === "builtin-only" && builtin) {
-    return {
-      configs: outputs.map((out) => ({
-        output: out.name,
-        enabled: out.name === builtin.name,
-        x: out.name === builtin.name ? 0 : builtin.width,
-        y: 0,
-      })),
-      mode: "builtin-only",
-      primaryName: builtin.name,
-    };
-  }
+  if (preset === "external-only" && external) return exclusive(external, "external-only");
+  if (preset === "builtin-only" && builtin) return exclusive(builtin, "builtin-only");
 
   // Extend / Mirror keep outputs arranged cleanly without overlap in the compositor layout;
   // mirror synchronizes all secondary cameras in DeskCamera.
@@ -298,27 +343,25 @@ export function computeArrangement(
   if (preset === "right" || preset === "mirror") {
     let curX = 0;
     for (const out of ordered) {
-      const size = logicalSizeFor(out);
       configs.push({ output: out.name, enabled: true, x: curX, y: 0 });
-      curX += size.width;
+      curX += sizeOf(out).width;
     }
   } else if (preset === "left") {
     const rest = ordered.slice(1);
-    const totalRestW = rest.reduce((sum, out) => sum + logicalSizeFor(out).width, 0);
+    const totalRestW = rest.reduce((sum, out) => sum + sizeOf(out).width, 0);
     let curX = 0;
     for (const out of rest) {
-      const size = logicalSizeFor(out);
       configs.push({ output: out.name, enabled: true, x: curX, y: 0 });
-      curX += size.width;
+      curX += sizeOf(out).width;
     }
     configs.push({ output: anchor.name, enabled: true, x: totalRestW, y: 0 });
   } else if (preset === "above") {
     const rest = ordered.slice(1);
-    const totalRestH = rest.reduce((sum, out) => sum + logicalSizeFor(out).height, 0);
-    const anchorW = logicalSizeFor(anchor).width;
+    const totalRestH = rest.reduce((sum, out) => sum + sizeOf(out).height, 0);
+    const anchorW = sizeOf(anchor).width;
     let curY = 0;
     for (const out of rest) {
-      const size = logicalSizeFor(out);
+      const size = sizeOf(out);
       configs.push({
         output: out.name,
         enabled: true,
@@ -329,11 +372,11 @@ export function computeArrangement(
     }
     configs.push({ output: anchor.name, enabled: true, x: 0, y: totalRestH });
   } else if (preset === "below") {
-    const anchorSize = logicalSizeFor(anchor);
+    const anchorSize = sizeOf(anchor);
     configs.push({ output: anchor.name, enabled: true, x: 0, y: 0 });
     let curY = anchorSize.height;
     for (const out of ordered.slice(1)) {
-      const size = logicalSizeFor(out);
+      const size = sizeOf(out);
       configs.push({
         output: out.name,
         enabled: true,
@@ -351,12 +394,12 @@ export function computeArrangement(
   };
 }
 
-let revertTimer: ReturnType<typeof setTimeout> | null = null;
+const timerRoot = globalThis as typeof globalThis & { __omarchyDisplayRevertTimer?: ReturnType<typeof setTimeout> | null };
 
 function clearRevertTimer(): void {
-  if (revertTimer) {
-    clearTimeout(revertTimer);
-    revertTimer = null;
+  if (timerRoot.__omarchyDisplayRevertTimer) {
+    clearTimeout(timerRoot.__omarchyDisplayRevertTimer);
+    timerRoot.__omarchyDisplayRevertTimer = null;
   }
 }
 
@@ -395,9 +438,10 @@ export function applyDisplayConfig(
     revertState,
   });
 
-  if (opts.withRevert) {
-    revertTimer = setTimeout(() => {
-      revertTimer = null;
+  if (revertState) {
+    timerRoot.__omarchyDisplayRevertTimer = setTimeout(() => {
+      timerRoot.__omarchyDisplayRevertTimer = null;
+      if (displayStore.get().revertState !== revertState) return;
       revertDisplayChanges();
     }, 12_000);
   }
@@ -452,9 +496,10 @@ export function setHotplugPrompt(prompt: HotplugPrompt | null): void {
 export function syncInferredDisplayState(outputs: readonly OutputInfo[]): void {
   const cur = displayStore.get();
   const inferred = inferMode(outputs, cur.mode);
-  const validPrimary = cur.primaryName && outputs.some((o) => o.name === cur.primaryName)
-    ? cur.primaryName
-    : (resolvePrimaryOutput(outputs, null)?.name ?? null);
+  const validPrimary =
+    cur.primaryName && outputs.some((o) => o.name === cur.primaryName && o.enabled)
+      ? cur.primaryName
+      : (resolvePrimaryOutput(outputs, null)?.name ?? null);
   if (inferred !== cur.mode || validPrimary !== cur.primaryName) {
     displayStore.update({ mode: inferred, primaryName: validPrimary });
   }

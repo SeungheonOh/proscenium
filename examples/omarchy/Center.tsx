@@ -30,7 +30,7 @@ import { nightKelvin } from "./session.js";
 import { after, alpha, iconSize, measureMonospace, useLook } from "./style.js";
 import { setBluetoothPower, useBluetooth } from "./system/bluetooth.js";
 import { setDisplayBrightness, setOutputMuted, setOutputVolume, useDisplayBrightness, useOutputVolume } from "./system/levels.js";
-import { useDisplayState } from "./system/displays.js";
+import { DISPLAY_MODE_LABELS, useDisplayState } from "./system/displays.js";
 import { setWifiEnabled, useNetwork } from "./system/network.js";
 import { formatBytes } from "./system/store.js";
 import { useUsage } from "./system/usage.js";
@@ -563,14 +563,7 @@ function SoundPart() {
   const displayState = useDisplayState();
   const volume = useOutputVolume();
   const brightness = useDisplayBrightness();
-  const modeLabel =
-    displayState.mode === "mirror"
-      ? "Mirror"
-      : displayState.mode === "external-only"
-        ? "External only"
-        : displayState.mode === "builtin-only"
-          ? "Built-in only"
-          : "Extend";
+  const modeLabel = DISPLAY_MODE_LABELS[displayState.mode];
   const displayDetail = outputs.length > 1 ? `${outputs.length} displays · ${modeLabel}` : `${outputs[0]?.width ?? 0}×${outputs[0]?.height ?? 0}`;
   return (
     <Part order={2}>

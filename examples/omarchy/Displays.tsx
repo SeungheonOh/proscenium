@@ -3,10 +3,9 @@
  * floating bar, and Identify HUD badges.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Box,
-  Rect,
   scale,
   Screen,
   useKeyboardGrab,
@@ -25,6 +24,7 @@ import {
   computeSmartScale,
   displayLabel,
   findSavedProfile,
+  fitRectsInBox,
   getDisplayState,
   isBuiltinOutput,
   keepDisplayChanges,
@@ -38,6 +38,9 @@ import {
   syncInferredDisplayState,
   useDisplayState,
   type ArrangementPreset,
+  type DisplayLayoutMode,
+  type HotplugPrompt,
+  type LayoutRect,
 } from "./system/displays.js";
 import {
   Button,
@@ -60,6 +63,28 @@ const ROTATION_OPTIONS: { label: string; value: OutputTransform }[] = [
   { label: "270°", value: "270" },
 ];
 
+const MODE_OPTIONS: { label: string; mode: DisplayLayoutMode; preset: ArrangementPreset }[] = [
+  { label: "Extend", mode: "extend", preset: "right" },
+  { label: "Mirror", mode: "mirror", preset: "mirror" },
+  { label: "External Only", mode: "external-only", preset: "external-only" },
+  { label: "Built-in Only", mode: "builtin-only", preset: "builtin-only" },
+];
+
+const QUICK_PLACE_OPTIONS: { label: string; preset: ArrangementPreset }[] = [
+  { label: "Left", preset: "left" },
+  { label: "Right", preset: "right" },
+  { label: "Above", preset: "above" },
+  { label: "Below", preset: "below" },
+];
+
+const HOTPLUG_OPTIONS: { label: string; preset: ArrangementPreset; activeMode?: DisplayLayoutMode }[] = [
+  { label: "Extend Right", preset: "right", activeMode: "extend" },
+  { label: "Extend Left", preset: "left" },
+  { label: "Extend Above", preset: "above" },
+  { label: "Mirror", preset: "mirror", activeMode: "mirror" },
+  { label: "External Only", preset: "external-only", activeMode: "external-only" },
+];
+
 function rotationDegrees(transform: OutputTransform): string {
   if (transform.includes("90")) return "90°";
   if (transform.includes("180")) return "180°";
@@ -76,61 +101,57 @@ function formatResKey(width: number, height: number): string {
   return `${width}×${height}`;
 }
 
-interface PlacedRect {
-  name: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-function rectsOverlapStrict(a: PlacedRect, b: PlacedRect): boolean {
+function rectsOverlapStrict(a: LayoutRect, b: LayoutRect): boolean {
   return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
 }
 
 function snapAndResolvePosition(
-  target: PlacedRect,
-  others: readonly PlacedRect[],
+  target: LayoutRect,
+  others: readonly LayoutRect[],
   snapDist: number,
 ): { x: number; y: number } {
-  let x = Math.round(target.x);
-  let y = Math.round(target.y);
+  const baseX = Math.round(target.x);
+  const baseY = Math.round(target.y);
+  let snappedX = baseX;
+  let snappedY = baseY;
   let bestDx = snapDist + 1;
   let bestDy = snapDist + 1;
 
   for (const other of others) {
     const xCandidates: [number, number][] = [
-      [x, other.x + other.width],
-      [x + target.width, other.x],
-      [x, other.x],
-      [x + target.width, other.x + other.width],
+      [baseX, other.x + other.width],
+      [baseX + target.width, other.x],
+      [baseX, other.x],
+      [baseX + target.width, other.x + other.width],
     ];
     for (const [edge, snapEdge] of xCandidates) {
       const d = Math.abs(edge - snapEdge);
       if (d < bestDx) {
         bestDx = d;
-        x = Math.round(x + (snapEdge - edge));
+        snappedX = Math.round(baseX + (snapEdge - edge));
       }
     }
 
     const yCandidates: [number, number][] = [
-      [y, other.y + other.height],
-      [y + target.height, other.y],
-      [y, other.y],
-      [y + target.height, other.y + other.height],
+      [baseY, other.y + other.height],
+      [baseY + target.height, other.y],
+      [baseY, other.y],
+      [baseY + target.height, other.y + other.height],
     ];
     for (const [edge, snapEdge] of yCandidates) {
       const d = Math.abs(edge - snapEdge);
       if (d < bestDy) {
         bestDy = d;
-        y = Math.round(y + (snapEdge - edge));
+        snappedY = Math.round(baseY + (snapEdge - edge));
       }
     }
   }
 
+  let x = snappedX;
+  let y = snappedY;
   // Resolve any overlap by pushing along the axis of minimum penetration.
   for (const other of others) {
-    const cur: PlacedRect = { ...target, x, y };
+    const cur: LayoutRect = { x, y, width: target.width, height: target.height };
     if (!rectsOverlapStrict(cur, other)) continue;
     const pushLeft = other.x - target.width - x;
     const pushRight = other.x + other.width - x;
@@ -191,13 +212,12 @@ export function DisplayHotplugWatcher() {
       } else {
         const curState = getDisplayState();
         const target = added[0]!;
-        const smartScale = computeSmartScale(target);
-        const arranged = computeArrangement(outputs, curState.primaryName, "right");
-        const configs = arranged.configs.map((cfg) =>
-          added.some((a) => a.name === cfg.output) && Math.abs(smartScale - 1) > 0.01
-            ? { ...cfg, scale: smartScale }
-            : cfg,
-        );
+        const addedScales = new Map(added.map((a) => [a.name, computeSmartScale(a)]));
+        const arranged = computeArrangement(outputs, curState.primaryName, "right", addedScales);
+        const configs = arranged.configs.map((cfg) => {
+          const smartScale = addedScales.get(cfg.output);
+          return smartScale !== undefined && Math.abs(smartScale - 1) > 0.01 ? { ...cfg, scale: smartScale } : cfg;
+        });
         applyDisplayConfig(outputs, configs, {
           mode: arranged.mode,
           primaryName: arranged.primaryName,
@@ -239,6 +259,71 @@ export function DisplayHotplugWatcher() {
   return null;
 }
 
+function HotplugBar({
+  prompt,
+  primary,
+  mode,
+  onChoosePreset,
+  onConfigure,
+}: {
+  prompt: HotplugPrompt;
+  primary: OutputInfo;
+  mode: DisplayLayoutMode;
+  onChoosePreset: (preset: ArrangementPreset) => void;
+  onConfigure: () => void;
+}) {
+  const look = useLook();
+  const [hovered, setHovered] = useState(false);
+
+  useEffect(() => {
+    if (hovered) return;
+    const timer = setTimeout(() => setHotplugPrompt(null), 12_000);
+    return () => clearTimeout(timer);
+  }, [prompt, hovered]);
+
+  const barWidth = Math.min(look.px(660), primary.width - 2 * look.size.edgeMargin);
+  return (
+    <Screen output={primary.name}>
+      <Box
+        x={Math.round(Math.max(look.size.edgeMargin, (primary.width - barWidth) / 2))}
+        y={look.barHeight + look.size.edgeMargin}
+        width={barWidth}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+      >
+        <Card
+          variant="popup"
+          padding={look.space.lg}
+          flexDirection="column"
+          gap={look.space.md}
+          initial={{ opacity: 0, transform: scale(0.97) }}
+          exit={{ opacity: 0, transform: scale(0.97), transition: look.motion.popupOut }}
+          transition={{ default: look.motion.popupIn }}
+        >
+          <Box flexDirection="row" alignItems="center" gap={look.space.md}>
+            <Icon icon="monitor" size={16} tone="accent" />
+            <Label weight={600} tone="bright" flexGrow={1} maxLines={1}>
+              {`${prompt.label} connected (${prompt.outputName})`}
+            </Label>
+            <IconButton icon="close" size="sm" onPress={() => setHotplugPrompt(null)} />
+          </Box>
+          <Box flexDirection="row" flexWrap="wrap" gap={look.space.sm}>
+            {HOTPLUG_OPTIONS.map((opt) => (
+              <Button
+                key={opt.preset}
+                label={opt.label}
+                onPress={() => onChoosePreset(opt.preset)}
+                active={opt.activeMode !== undefined && mode === opt.activeMode}
+              />
+            ))}
+            <Button label="Configure…" primary onPress={onConfigure} />
+          </Box>
+        </Card>
+      </Box>
+    </Screen>
+  );
+}
+
 /**
  * Floating Hotplug Quick-Setup bar at top-center + fullscreen Identify HUD badges
  * shown across every enabled output.
@@ -250,7 +335,6 @@ export function DisplayQuickSetup() {
   const look = useLook();
   const { color } = look;
   const modalOpen = useSurfaceIs((s) => s?.kind === "displays");
-  const [hovered, setHovered] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
   const identifying = displayState.identifyUntil > now;
@@ -262,12 +346,6 @@ export function DisplayQuickSetup() {
     const timer = setTimeout(() => setNow(Date.now()), left + 20);
     return () => clearTimeout(timer);
   }, [identifying, displayState.identifyUntil]);
-
-  useEffect(() => {
-    if (!prompt || hovered) return;
-    const timer = setTimeout(() => setHotplugPrompt(null), 12_000);
-    return () => clearTimeout(timer);
-  }, [prompt, hovered]);
 
   const primary = resolvePrimaryOutput(outputs, displayState.primaryName);
   const enabledOutputs = outputs.filter((o) => o.enabled);
@@ -284,7 +362,7 @@ export function DisplayQuickSetup() {
   return (
     <>
       {identifying &&
-        enabledOutputs.map((out, index) => (
+        enabledOutputs.map((out) => (
           <Screen key={`identify:${out.name}`} output={out.name}>
             <Box width={out.width} height={out.height} alignItems="center" justifyContent="center" interactive={false}>
               <Card
@@ -309,7 +387,7 @@ export function DisplayQuickSetup() {
                   interactive={false}
                 >
                   <Label role="title" color={color.onAccent} weight={700}>
-                    {String(index + 1)}
+                    {String(outputs.indexOf(out) + 1)}
                   </Label>
                 </Box>
                 <Box flexDirection="column" interactive={false}>
@@ -326,48 +404,16 @@ export function DisplayQuickSetup() {
         ))}
 
       {prompt && primary && outputs.length > 1 && (
-        <Screen output={primary.name}>
-          <Box
-            x={Math.round(Math.max(look.size.edgeMargin, (primary.width - Math.min(look.px(660), primary.width - 2 * look.size.edgeMargin)) / 2))}
-            y={look.barHeight + look.size.edgeMargin}
-            width={Math.min(look.px(660), primary.width - 2 * look.size.edgeMargin)}
-            onPointerEnter={() => setHovered(true)}
-            onPointerLeave={() => setHovered(false)}
-          >
-            <Card
-              variant="popup"
-              padding={look.space.lg}
-              flexDirection="column"
-              gap={look.space.md}
-              initial={{ opacity: 0, transform: scale(0.97) }}
-              exit={{ opacity: 0, transform: scale(0.97), transition: look.motion.popupOut }}
-              transition={{ default: look.motion.popupIn }}
-            >
-              <Box flexDirection="row" alignItems="center" gap={look.space.md}>
-                <Icon icon="monitor" size={16} tone="accent" />
-                <Label weight={600} tone="bright" flexGrow={1} maxLines={1}>
-                  {`${prompt.label} connected (${prompt.outputName})`}
-                </Label>
-                <IconButton icon="close" size="sm" onPress={() => setHotplugPrompt(null)} />
-              </Box>
-              <Box flexDirection="row" flexWrap="wrap" gap={look.space.sm}>
-                <Button label="Extend Right" onPress={() => choosePreset("right")} active={displayState.mode === "extend"} />
-                <Button label="Extend Left" onPress={() => choosePreset("left")} />
-                <Button label="Extend Above" onPress={() => choosePreset("above")} />
-                <Button label="Mirror" onPress={() => choosePreset("mirror")} active={displayState.mode === "mirror"} />
-                <Button label="External Only" onPress={() => choosePreset("external-only")} active={displayState.mode === "external-only"} />
-                <Button
-                  label="Configure…"
-                  primary
-                  onPress={() => {
-                    setHotplugPrompt(null);
-                    session.open({ kind: "displays" });
-                  }}
-                />
-              </Box>
-            </Card>
-          </Box>
-        </Screen>
+        <HotplugBar
+          prompt={prompt}
+          primary={primary}
+          mode={displayState.mode}
+          onChoosePreset={choosePreset}
+          onConfigure={() => {
+            setHotplugPrompt(null);
+            session.open({ kind: "displays" });
+          }}
+        />
       )}
     </>
   );
@@ -390,6 +436,18 @@ interface DragState {
   scaleF: number;
 }
 
+function SettingRow({ label, children }: { label: string; children: ReactNode }) {
+  const look = useLook();
+  return (
+    <Box flexDirection="row" alignItems="center" gap={look.space.sm} flexWrap="wrap">
+      <Label role="caption" tone="dim" width={look.px(74)}>
+        {label}
+      </Label>
+      {children}
+    </Box>
+  );
+}
+
 function DisplaysModal() {
   const session = useSession();
   const outputs = useOutputs();
@@ -401,6 +459,7 @@ function DisplaysModal() {
   const [selectedName, setSelectedName] = useState<string>(() => output.name);
   const [hoveredName, setHoveredName] = useState<string | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const dragRef = useRef<DragState | null>(null);
   const [countdownNow, setCountdownNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -443,51 +502,44 @@ function DisplaysModal() {
     let disabledCursor = maxRight + 120;
     return outputs.map((o) => {
       if (drag && drag.name === o.name) {
-        return { name: o.name, x: drag.curX, y: drag.curY, width: o.width, height: o.height };
+        return { output: o, x: drag.curX, y: drag.curY, width: o.width, height: o.height };
       }
       if (!o.enabled) {
         const x = disabledCursor;
         disabledCursor += o.width + 80;
-        return { name: o.name, x, y: 0, width: o.width, height: o.height };
+        return { output: o, x, y: 0, width: o.width, height: o.height };
       }
-      return { name: o.name, x: o.x, y: o.y, width: o.width, height: o.height };
+      return { output: o, x: o.x, y: o.y, width: o.width, height: o.height };
     });
   }, [outputs, drag]);
 
-  const bounds = useMemo(() => {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const r of previewRects) {
-      minX = Math.min(minX, r.x);
-      minY = Math.min(minY, r.y);
-      maxX = Math.max(maxX, r.x + r.width);
-      maxY = Math.max(maxY, r.y + r.height);
-    }
-    if (!Number.isFinite(minX)) return { minX: 0, minY: 0, width: 1920, height: 1080 };
-    return {
-      minX,
-      minY,
-      width: Math.max(1, maxX - minX),
-      height: Math.max(1, maxY - minY),
-    };
-  }, [previewRects]);
-
   const stagePad = look.px(22);
-  const scaleF = Math.min(
-    (innerWidth - stagePad * 2) / bounds.width,
-    (stageHeight - stagePad * 2) / bounds.height,
+  const fitted = useMemo(
+    () => fitRectsInBox(previewRects, innerWidth - stagePad * 2, stageHeight - stagePad * 2),
+    [previewRects, innerWidth, stagePad, stageHeight],
   );
-  const layoutW = Math.round(bounds.width * scaleF);
-  const layoutH = Math.round(bounds.height * scaleF);
+  const { minX, minY, scaleF, layoutW, layoutH } = fitted;
   const originX = Math.round((innerWidth - layoutW) / 2);
   const originY = Math.round((stageHeight - layoutH) / 2);
+
+  function computeDraggedPosition(cur: DragState, event: StagePointerEvent): { x: number; y: number } | null {
+    const targetOut = outputs.find((o) => o.name === cur.name);
+    if (!targetOut) return null;
+    const dx = (event.screenX - cur.startScreenX) / cur.scaleF;
+    const dy = (event.screenY - cur.startScreenY) / cur.scaleF;
+    const others = outputs.filter((o) => o.enabled && o.name !== cur.name);
+    const snapDist = Math.round(14 / Math.max(0.01, cur.scaleF));
+    return snapAndResolvePosition(
+      { x: cur.origX + dx, y: cur.origY + dy, width: targetOut.width, height: targetOut.height },
+      others,
+      snapDist,
+    );
+  }
 
   function startDrag(out: OutputInfo, event: StagePointerEvent) {
     setSelectedName(out.name);
     if (!multi || !out.enabled || displayState.mode === "mirror") return;
-    setDrag({
+    const next: DragState = {
       name: out.name,
       startScreenX: event.screenX,
       startScreenY: event.screenY,
@@ -496,31 +548,30 @@ function DisplaysModal() {
       curX: out.x,
       curY: out.y,
       scaleF,
-    });
+    };
+    dragRef.current = next;
+    setDrag(next);
   }
 
   function moveDrag(event: StagePointerEvent) {
-    if (!drag) return;
-    const dx = (event.screenX - drag.startScreenX) / drag.scaleF;
-    const dy = (event.screenY - drag.startScreenY) / drag.scaleF;
-    const targetOut = outputs.find((o) => o.name === drag.name);
-    if (!targetOut) return;
-    const others: PlacedRect[] = previewRects.filter((r) => r.name !== drag.name);
-    const snapDist = Math.round(14 / Math.max(0.01, drag.scaleF));
-    const resolved = snapAndResolvePosition(
-      { name: drag.name, x: drag.origX + dx, y: drag.origY + dy, width: targetOut.width, height: targetOut.height },
-      others,
-      snapDist,
-    );
-    setDrag({ ...drag, curX: resolved.x, curY: resolved.y });
+    const cur = dragRef.current;
+    if (!cur) return;
+    const resolved = computeDraggedPosition(cur, event);
+    if (!resolved) return;
+    const next: DragState = { ...cur, curX: resolved.x, curY: resolved.y };
+    dragRef.current = next;
+    setDrag(next);
   }
 
-  function endDrag() {
-    if (!drag) return;
-    const finalX = Math.round(drag.curX);
-    const finalY = Math.round(drag.curY);
-    const moved = Math.abs(finalX - drag.origX) > 2 || Math.abs(finalY - drag.origY) > 2;
-    const draggedName = drag.name;
+  function endDrag(event?: StagePointerEvent) {
+    const cur = dragRef.current;
+    if (!cur) return;
+    const resolved = event ? computeDraggedPosition(cur, event) : null;
+    const finalX = Math.round(resolved?.x ?? cur.curX);
+    const finalY = Math.round(resolved?.y ?? cur.curY);
+    const moved = Math.abs(finalX - cur.origX) > 2 || Math.abs(finalY - cur.origY) > 2;
+    const draggedName = cur.name;
+    dragRef.current = null;
     setDrag(null);
     if (!moved) return;
 
@@ -586,280 +637,278 @@ function DisplaysModal() {
     return unique.length > 0 ? unique : [selected.refresh];
   }, [selected]);
 
-  const modalWidth = cardWidth;
-  const approxHeight = multi ? look.px(630) : look.px(470);
-  const modalX = Math.round((output.width - modalWidth) / 2);
-  const modalY = Math.round(Math.max(look.barHeight + look.size.edgeMargin, (output.height - approxHeight) / 2));
-
   const revertSecsLeft = displayState.revertState
     ? Math.max(0, Math.ceil((displayState.revertState.deadline - countdownNow) / 1000))
     : 0;
 
   return (
     <Screen output={output.name}>
-      <Rect
+      <Box
         x={0}
         y={0}
         width={output.width}
         height={output.height}
         fill={alpha(color.background, 0.4)}
-        onPointerDown={session.close}
-      />
-      <Card
-        variant="menu"
-        x={modalX}
-        y={modalY}
-        width={modalWidth}
-        padding={pad}
-        flexDirection="column"
-        gap={look.space.lg}
-        initial={{ opacity: 0, transform: scale(0.97) }}
-        exit={{ opacity: 0, transform: scale(0.97), transition: look.motion.popupOut }}
-        transition={{ default: look.motion.popupIn }}
-        onPointerDown={() => {}}
-        onPointerMove={moveDrag}
-        onPointerUp={endDrag}
+        alignItems="center"
+        justifyContent="center"
+        paddingTop={look.barHeight}
+        onPointerMove={drag ? moveDrag : undefined}
+        onPointerUp={drag ? endDrag : undefined}
+        onPointerDown={() => {
+          if (!dragRef.current) session.close();
+        }}
       >
-        {/* Header */}
-        <Box flexDirection="row" alignItems="center" gap={look.space.md}>
-          <Icon icon="monitor" size={18} tone="accent" />
-          <Label role="title" tone="bright" weight={600}>
-            Displays
-          </Label>
-          <Label role="small" tone="dim">
-            {`${outputs.length} ${outputs.length === 1 ? "display" : "displays"}`}
-          </Label>
-          <Box flexGrow={1} />
-          {multi && <Button label="Identify" icon="eye" onPress={() => showDisplayIdentify(2500)} />}
-          <IconButton icon="close" onPress={session.close} />
-        </Box>
-
-        {/* Safety Revert Banner */}
-        {displayState.revertState && (
-          <Box
-            padding={look.space.md}
-            radius={innerRadius(look)}
-            fill={alpha(color.accent, 0.14)}
-            border={{ width: 1, color: alpha(color.accent, 0.5) }}
-            flexDirection="row"
-            alignItems="center"
-            gap={look.space.md}
-          >
-            <Icon icon="alert" tone="accent" />
-            <Label role="small" tone="bright" flexGrow={1}>
-              {`Keep display changes? Reverting in ${revertSecsLeft}s`}
+        <Card
+          variant="menu"
+          width={cardWidth}
+          padding={pad}
+          flexDirection="column"
+          gap={look.space.lg}
+          initial={{ opacity: 0, transform: scale(0.97) }}
+          exit={{ opacity: 0, transform: scale(0.97), transition: look.motion.popupOut }}
+          transition={{ default: look.motion.popupIn }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {/* Header */}
+          <Box flexDirection="row" alignItems="center" gap={look.space.md}>
+            <Icon icon="monitor" size={18} tone="accent" />
+            <Label role="title" tone="bright" weight={600}>
+              Displays
             </Label>
-            <Button label="Revert" onPress={revertDisplayChanges} />
-            <Button label="Keep" primary onPress={() => keepDisplayChanges(outputs)} />
+            <Label role="small" tone="dim">
+              {`${outputs.length} ${outputs.length === 1 ? "display" : "displays"}`}
+            </Label>
+            <Box flexGrow={1} />
+            {multi && <Button label="Identify" icon="eye" focusable onPress={() => showDisplayIdentify(2500)} />}
+            <IconButton icon="close" focusable onPress={session.close} />
           </Box>
-        )}
 
-        {/* Mode Switcher when multiple monitors are connected */}
-        {multi && (
-          <Box flexDirection="column" gap={look.space.sm}>
-            <SectionHeader marginBottom={0}>Mode</SectionHeader>
-            <Box flexDirection="row" gap={look.space.sm}>
-              <Button label="Extend" flexGrow={1} active={displayState.mode === "extend"} onPress={() => applyModePreset("right")} />
-              <Button label="Mirror" flexGrow={1} active={displayState.mode === "mirror"} onPress={() => applyModePreset("mirror")} />
-              <Button label="External Only" flexGrow={1} active={displayState.mode === "external-only"} onPress={() => applyModePreset("external-only")} />
-              <Button label="Built-in Only" flexGrow={1} active={displayState.mode === "builtin-only"} onPress={() => applyModePreset("builtin-only")} />
-            </Box>
-          </Box>
-        )}
-
-        {/* Interactive 2D Arrangement Stage */}
-        <Box flexDirection="column" gap={look.space.sm}>
-          <SectionHeader
-            trailing={
-              <Label role="caption" tone="dim">
-                {multi ? (displayState.mode === "mirror" ? "Mirrored desktop" : "Drag to arrange") : "Single display"}
+          {/* Safety Revert Banner */}
+          {displayState.revertState && (
+            <Box
+              padding={look.space.md}
+              radius={innerRadius(look)}
+              fill={alpha(color.accent, 0.14)}
+              border={{ width: 1, color: alpha(color.accent, 0.5) }}
+              flexDirection="row"
+              alignItems="center"
+              gap={look.space.md}
+            >
+              <Icon icon="alert" tone="accent" />
+              <Label role="small" tone="bright" flexGrow={1}>
+                {`Keep display changes? Reverting in ${revertSecsLeft}s`}
               </Label>
-            }
-            marginBottom={0}
-          >
-            Arrangement
-          </SectionHeader>
-          <Box
-            width={innerWidth}
-            height={stageHeight}
-            radius={innerRadius(look)}
-            fill={color.fill}
-            border={{ width: 1, color: color.line }}
-            position="relative"
-            clip
-          >
-            {previewRects.map((rect, idx) => {
-              const out = outputs.find((o) => o.name === rect.name)!;
-              const isSelected = selected?.name === out.name;
-              const isHovered = hoveredName === out.name;
-              const isPrimary = resolvePrimaryOutput(outputs, displayState.primaryName)?.name === out.name;
-              const tileX = originX + Math.round((rect.x - bounds.minX) * scaleF);
-              const tileY = originY + Math.round((rect.y - bounds.minY) * scaleF);
-              const tileW = Math.max(46, Math.round(rect.width * scaleF) - 2);
-              const tileH = Math.max(34, Math.round(rect.height * scaleF) - 2);
-              return (
-                <Box
-                  key={out.name}
-                  position="absolute"
-                  x={tileX}
-                  y={tileY}
-                  width={tileW}
-                  height={tileH}
-                  radius={innerRadius(look)}
-                  fill={
-                    !out.enabled
-                      ? alpha(color.text, 0.04)
-                      : isSelected
-                        ? alpha(color.accent, 0.22)
-                        : isHovered
-                          ? alpha(color.text, 0.12)
-                          : alpha(color.text, 0.07)
-                  }
-                  border={{
-                    width: isSelected ? 2 : 1,
-                    color: isSelected ? color.accent : out.enabled ? color.lineHover : color.line,
-                  }}
-                  opacity={out.enabled ? 1 : 0.55}
-                  cursor={multi && out.enabled && displayState.mode !== "mirror" ? "grab" : "pointer"}
-                  alignItems="center"
-                  justifyContent="center"
-                  padding={look.space.xs}
-                  onPointerEnter={() => setHoveredName(out.name)}
-                  onPointerLeave={() => setHoveredName((cur) => (cur === out.name ? null : cur))}
-                  onPointerDown={(e) => startDrag(out, e)}
-                >
-                  <Label role="small" tone={isSelected ? "bright" : "text"} weight={600} maxLines={1}>
-                    {`${idx + 1} · ${out.name}${isPrimary && multi ? " ★" : ""}`}
-                  </Label>
-                  <Label role="caption" tone="dim" maxLines={1}>
-                    {out.enabled ? `${out.width}×${out.height}` : "Disabled"}
-                  </Label>
-                </Box>
-              );
-            })}
-          </Box>
-
-          {/* Quick relative placement pills */}
-          {multi && displayState.mode === "extend" && enabledCount >= 2 && (
-            <Box flexDirection="row" alignItems="center" gap={look.space.sm}>
-              <Label role="caption" tone="dim">
-                Quick place:
-              </Label>
-              <Button label="Left" onPress={() => applyModePreset("left")} />
-              <Button label="Right" onPress={() => applyModePreset("right")} />
-              <Button label="Above" onPress={() => applyModePreset("above")} />
-              <Button label="Below" onPress={() => applyModePreset("below")} />
+              <Button label="Revert" focusable onPress={revertDisplayChanges} />
+              <Button label="Keep" primary focusable onPress={() => keepDisplayChanges(outputs)} />
             </Box>
           )}
-        </Box>
 
-        <Divider margin={0} />
-
-        {/* Selected Display Inspector */}
-        {selected && (
-          <Box flexDirection="column" gap={look.space.md}>
-            <Box flexDirection="row" alignItems="center" gap={look.space.md}>
-              <Box flexDirection="column" flexGrow={1}>
-                <Label role="subtitle" tone="bright" weight={600} maxLines={1}>
-                  {`${displayLabel(selected)} (${selected.name})`}
-                </Label>
-                <Label role="caption" tone="dim" maxLines={1}>
-                  {selected.physicalWidth > 0 && selected.physicalHeight > 0
-                    ? `${selected.physicalWidth}×${selected.physicalHeight} mm · ${Math.round(selected.scale * 100)}% scale`
-                    : `${Math.round(selected.scale * 100)}% scale`}
-                </Label>
+          {/* Mode Switcher when multiple monitors are connected */}
+          {multi && (
+            <Box flexDirection="column" gap={look.space.sm}>
+              <SectionHeader marginBottom={0}>Mode</SectionHeader>
+              <Box flexDirection="row" gap={look.space.sm}>
+                {MODE_OPTIONS.map((opt) => (
+                  <Button
+                    key={opt.mode}
+                    label={opt.label}
+                    flexGrow={1}
+                    focusable
+                    active={displayState.mode === opt.mode}
+                    onPress={() => applyModePreset(opt.preset)}
+                  />
+                ))}
               </Box>
-              {multi && (
-                <>
-                  <Button
-                    label={resolvePrimaryOutput(outputs, displayState.primaryName)?.name === selected.name ? "Primary ★" : "Set Primary"}
-                    active={resolvePrimaryOutput(outputs, displayState.primaryName)?.name === selected.name}
-                    onPress={() => setPrimaryDisplay(outputs, selected.name)}
-                  />
-                  <Button
-                    label={selected.enabled ? "Enabled" : "Disabled"}
-                    active={selected.enabled}
-                    disabled={selected.enabled && enabledCount <= 1}
-                    onPress={() => updateSelectedOutput({ enabled: !selected.enabled }, selected.enabled)}
-                  />
-                </>
-              )}
+            </Box>
+          )}
+
+          {/* Interactive 2D Arrangement Stage */}
+          <Box flexDirection="column" gap={look.space.sm}>
+            <SectionHeader
+              trailing={
+                <Label role="caption" tone="dim">
+                  {multi ? (displayState.mode === "mirror" ? "Mirrored desktop" : "Drag to arrange") : "Single display"}
+                </Label>
+              }
+              marginBottom={0}
+            >
+              Arrangement
+            </SectionHeader>
+            <Box
+              width={innerWidth}
+              height={stageHeight}
+              radius={innerRadius(look)}
+              fill={color.fill}
+              border={{ width: 1, color: color.line }}
+              position="relative"
+              clip
+            >
+              {previewRects.map((rect, idx) => {
+                const out = rect.output;
+                const isSelected = selected?.name === out.name;
+                const isHovered = hoveredName === out.name;
+                const isPrimary = output.name === out.name;
+                const tileX = originX + Math.round((rect.x - minX) * scaleF);
+                const tileY = originY + Math.round((rect.y - minY) * scaleF);
+                const tileW = Math.max(46, Math.round(rect.width * scaleF) - 2);
+                const tileH = Math.max(34, Math.round(rect.height * scaleF) - 2);
+                return (
+                  <Box
+                    key={out.name}
+                    position="absolute"
+                    x={tileX}
+                    y={tileY}
+                    width={tileW}
+                    height={tileH}
+                    radius={innerRadius(look)}
+                    fill={
+                      !out.enabled
+                        ? alpha(color.text, 0.04)
+                        : isSelected
+                          ? alpha(color.accent, 0.22)
+                          : isHovered
+                            ? alpha(color.text, 0.12)
+                            : alpha(color.text, 0.07)
+                    }
+                    border={{
+                      width: isSelected ? 2 : 1,
+                      color: isSelected ? color.accent : out.enabled ? color.lineHover : color.line,
+                    }}
+                    opacity={out.enabled ? 1 : 0.55}
+                    cursor={multi && out.enabled && displayState.mode !== "mirror" ? "grab" : "pointer"}
+                    alignItems="center"
+                    justifyContent="center"
+                    padding={look.space.xs}
+                    onPointerEnter={() => setHoveredName(out.name)}
+                    onPointerLeave={() => setHoveredName((cur) => (cur === out.name ? null : cur))}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      startDrag(out, e);
+                    }}
+                  >
+                    <Label role="small" tone={isSelected ? "bright" : "text"} weight={600} maxLines={1}>
+                      {`${idx + 1} · ${out.name}${isPrimary && multi ? " ★" : ""}`}
+                    </Label>
+                    <Label role="caption" tone="dim" maxLines={1}>
+                      {out.enabled ? `${out.width}×${out.height}` : "Disabled"}
+                    </Label>
+                  </Box>
+                );
+              })}
             </Box>
 
-            {/* Resolution */}
-            {resolutions.length > 0 && (
-              <Box flexDirection="row" alignItems="center" gap={look.space.sm} flexWrap="wrap">
-                <Label role="caption" tone="dim" width={look.px(74)}>
-                  Resolution
+            {/* Quick relative placement pills */}
+            {multi && displayState.mode === "extend" && enabledCount >= 2 && (
+              <Box flexDirection="row" alignItems="center" gap={look.space.sm}>
+                <Label role="caption" tone="dim">
+                  Quick place:
                 </Label>
-                {resolutions.slice(0, 6).map((res) => {
-                  const key = formatResKey(res.width, res.height);
-                  const active = selected.currentMode.width === res.width && selected.currentMode.height === res.height;
-                  return (
-                    <Button
-                      key={key}
-                      label={res.preferred ? `${key} ★` : key}
-                      active={active}
-                      onPress={() =>
-                        updateSelectedOutput({ mode: { width: res.width, height: res.height, refresh: res.bestRefresh } }, true)
-                      }
-                    />
-                  );
-                })}
+                {QUICK_PLACE_OPTIONS.map((opt) => (
+                  <Button key={opt.preset} label={opt.label} focusable onPress={() => applyModePreset(opt.preset)} />
+                ))}
               </Box>
             )}
-
-            {/* Refresh Rate */}
-            <Box flexDirection="row" alignItems="center" gap={look.space.sm} flexWrap="wrap">
-              <Label role="caption" tone="dim" width={look.px(74)}>
-                Refresh
-              </Label>
-              {refreshes.map((hz) => (
-                <Button
-                  key={hz}
-                  label={formatHz(hz)}
-                  active={Math.abs(selected.refresh - hz) < 500}
-                  onPress={() =>
-                    updateSelectedOutput(
-                      { mode: { width: selected.currentMode.width, height: selected.currentMode.height, refresh: hz } },
-                      true,
-                    )
-                  }
-                />
-              ))}
-            </Box>
-
-            {/* Scale & Rotation */}
-            <Box flexDirection="row" alignItems="center" gap={look.space.sm} flexWrap="wrap">
-              <Label role="caption" tone="dim" width={look.px(74)}>
-                Scale
-              </Label>
-              {SCALE_OPTIONS.map((sc) => (
-                <Button
-                  key={sc}
-                  label={`${sc}×`}
-                  active={Math.abs(selected.scale - sc) < 0.02}
-                  onPress={() => updateSelectedOutput({ scale: sc }, false)}
-                />
-              ))}
-            </Box>
-
-            <Box flexDirection="row" alignItems="center" gap={look.space.sm} flexWrap="wrap">
-              <Label role="caption" tone="dim" width={look.px(74)}>
-                Rotation
-              </Label>
-              {ROTATION_OPTIONS.map((rot) => (
-                <Button
-                  key={rot.value}
-                  label={rot.label}
-                  active={rotationDegrees(selected.transform) === rot.label}
-                  onPress={() => updateSelectedOutput({ transform: rot.value }, true)}
-                />
-              ))}
-            </Box>
           </Box>
-        )}
-      </Card>
+
+          <Divider margin={0} />
+
+          {/* Selected Display Inspector */}
+          {selected && (
+            <Box flexDirection="column" gap={look.space.md}>
+              <Box flexDirection="row" alignItems="center" gap={look.space.md}>
+                <Box flexDirection="column" flexGrow={1}>
+                  <Label role="subtitle" tone="bright" weight={600} maxLines={1}>
+                    {`${displayLabel(selected)} (${selected.name})`}
+                  </Label>
+                  <Label role="caption" tone="dim" maxLines={1}>
+                    {selected.physicalWidth > 0 && selected.physicalHeight > 0
+                      ? `${selected.physicalWidth}×${selected.physicalHeight} mm · ${Math.round(selected.scale * 100)}% scale`
+                      : `${Math.round(selected.scale * 100)}% scale`}
+                  </Label>
+                </Box>
+                {multi && (
+                  <>
+                    <Button
+                      label={output.name === selected.name ? "Primary ★" : "Set Primary"}
+                      active={output.name === selected.name}
+                      focusable
+                      onPress={() => setPrimaryDisplay(outputs, selected.name)}
+                    />
+                    <Button
+                      label={selected.enabled ? "Enabled" : "Disabled"}
+                      active={selected.enabled}
+                      disabled={selected.enabled && enabledCount <= 1}
+                      focusable
+                      onPress={() => updateSelectedOutput({ enabled: !selected.enabled }, selected.enabled)}
+                    />
+                  </>
+                )}
+              </Box>
+
+              {resolutions.length > 0 && (
+                <SettingRow label="Resolution">
+                  {resolutions.slice(0, 6).map((res) => {
+                    const key = formatResKey(res.width, res.height);
+                    const active = selected.currentMode.width === res.width && selected.currentMode.height === res.height;
+                    return (
+                      <Button
+                        key={key}
+                        label={res.preferred ? `${key} ★` : key}
+                        active={active}
+                        focusable
+                        onPress={() =>
+                          updateSelectedOutput({ mode: { width: res.width, height: res.height, refresh: res.bestRefresh } }, true)
+                        }
+                      />
+                    );
+                  })}
+                </SettingRow>
+              )}
+
+              <SettingRow label="Refresh">
+                {refreshes.map((hz) => (
+                  <Button
+                    key={hz}
+                    label={formatHz(hz)}
+                    active={Math.abs(selected.refresh - hz) < 500}
+                    focusable
+                    onPress={() =>
+                      updateSelectedOutput(
+                        { mode: { width: selected.currentMode.width, height: selected.currentMode.height, refresh: hz } },
+                        true,
+                      )
+                    }
+                  />
+                ))}
+              </SettingRow>
+
+              <SettingRow label="Scale">
+                {SCALE_OPTIONS.map((sc) => (
+                  <Button
+                    key={sc}
+                    label={`${sc}×`}
+                    active={Math.abs(selected.scale - sc) < 0.02}
+                    focusable
+                    onPress={() => updateSelectedOutput({ scale: sc }, false)}
+                  />
+                ))}
+              </SettingRow>
+
+              <SettingRow label="Rotation">
+                {ROTATION_OPTIONS.map((rot) => (
+                  <Button
+                    key={rot.value}
+                    label={rot.label}
+                    active={rotationDegrees(selected.transform) === rot.label}
+                    focusable
+                    onPress={() => updateSelectedOutput({ transform: rot.value }, true)}
+                  />
+                ))}
+              </SettingRow>
+            </Box>
+          )}
+        </Card>
+      </Box>
     </Screen>
   );
 }

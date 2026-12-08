@@ -289,6 +289,17 @@ export type Op =
  */
 export type InjectedPointer = { motion: [number, number] } | { button: number; pressed: boolean } | { wheel: number };
 
+/** Display configuration for one output passed to `configureOutputs` / `configure-output`. */
+export interface OutputConfig {
+  output: string;
+  enabled?: boolean;
+  x?: number;
+  y?: number;
+  mode?: { width: number; height: number; refresh?: number };
+  scale?: number;
+  transform?: OutputTransform;
+}
+
 export type ClientMessage =
   | { type: "hello"; protocol: number; client: string }
   | { type: "commit"; ops: Op[] }
@@ -310,18 +321,7 @@ export type ClientMessage =
   | { type: "idle-watch"; seconds: number[] }
   | { type: "idle-inhibit"; inhibit: boolean }
   | { type: "output-power"; output: string | null; on: boolean; "wake-on-input": boolean }
-  | {
-      type: "configure-output";
-      outputs: {
-        output: string;
-        enabled?: boolean;
-        x?: number;
-        y?: number;
-        mode?: { width: number; height: number; refresh?: number };
-        scale?: number;
-        transform?: OutputTransform;
-      }[];
-    }
+  | { type: "configure-output"; outputs: OutputConfig[] }
   | { type: "inject"; window: number; events: readonly InjectedPointer[] }
   /** While GRAB, keys no shortcut takes come as `key` messages instead of reaching clients. */
   | { type: "grab-keyboard"; grab: boolean }

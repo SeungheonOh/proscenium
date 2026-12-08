@@ -209,46 +209,37 @@ function toWindow(window: WireWindow): WindowInfo {
 }
 
 function toOutput(output: WireOutput): OutputInfo {
-  const {
-    "work-area": workArea,
-    power,
-    y,
-    enabled,
-    refresh,
-    transform,
-    make,
-    model,
-    serial,
-    description,
-    "physical-width": physicalWidth,
-    "physical-height": physicalHeight,
-    "current-mode": currentMode,
-    modes,
-    ...rest
-  } = output;
-  const resolvedRefresh = refresh ?? 60000;
-  const fallbackMode = {
-    width: Math.max(1, Math.round(output.width * output.scale)),
-    height: Math.max(1, Math.round(output.height * output.scale)),
-    refresh: resolvedRefresh,
-  };
+  const refresh = output.refresh ?? 60000;
+  const cur = output["current-mode"];
   return Object.freeze({
-    ...rest,
-    y: y ?? 0,
-    workArea: Object.freeze({ ...workArea }),
-    power: power ?? true,
-    enabled: enabled ?? true,
-    refresh: resolvedRefresh,
-    transform: transform ?? "normal",
-    make: make ?? "",
-    model: model ?? "",
-    serial: serial ?? "",
-    description: description ?? output.name,
-    physicalWidth: physicalWidth ?? 0,
-    physicalHeight: physicalHeight ?? 0,
-    currentMode: Object.freeze(currentMode ? { ...currentMode } : fallbackMode),
+    name: output.name,
+    x: output.x,
+    y: output.y ?? 0,
+    width: output.width,
+    height: output.height,
+    scale: output.scale,
+    workArea: Object.freeze({ ...output["work-area"] }),
+    power: output.power ?? true,
+    enabled: output.enabled ?? true,
+    refresh,
+    transform: output.transform ?? "normal",
+    make: output.make ?? "",
+    model: output.model ?? "",
+    serial: output.serial ?? "",
+    description: output.description ?? output.name,
+    physicalWidth: output["physical-width"] ?? 0,
+    physicalHeight: output["physical-height"] ?? 0,
+    currentMode: Object.freeze(
+      cur
+        ? { ...cur }
+        : {
+            width: Math.max(1, Math.round(output.width * output.scale)),
+            height: Math.max(1, Math.round(output.height * output.scale)),
+            refresh,
+          },
+    ),
     modes: Object.freeze(
-      (modes ?? []).map((mode) =>
+      (output.modes ?? []).map((mode) =>
         Object.freeze({
           width: mode.width,
           height: mode.height,

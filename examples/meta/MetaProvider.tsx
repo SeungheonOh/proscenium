@@ -299,7 +299,7 @@ export function MetaProvider({ children, gap, primaryOutput, tiling, rules }: Me
     (window: number) => {
       const room = state.roomOf[window];
       if (room === undefined) return;
-      if (!outputs.some((output) => enteredRoom(output) === room)) enter(room);
+      if (!outputs.some((output) => output.enabled && enteredRoom(output) === room)) enter(room);
       // Its world brings it forward: niri's view goes to it, the deck plays its card.
       const world = worldOf(state, room);
       if (world.kind === "niri") act(room, { kind: "niri", action: { type: "activate", window } });

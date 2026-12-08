@@ -466,7 +466,8 @@ function takenUp(at: number): number {
 }
 
 export function SwitchEffects() {
-  const { focusOutput } = useMeta();
+  const { outputs, primaryOutput } = useMeta();
+  const targetOutput = primaryOutput ?? outputs[0];
   const look = useLook();
   const { notify } = useSession();
   const { play } = useChange();
@@ -490,12 +491,12 @@ export function SwitchEffects() {
         : undefined,
     [live, kind, from, seconds, count],
   );
-  if (!focusOutput || uses.length === 0) return null;
+  if (!targetOutput || uses.length === 0) return null;
   return (
-    <Screen output={focusOutput.name}>
+    <Screen output={targetOutput.name}>
       <Rect
-        width={focusOutput.width}
-        height={focusOutput.height}
+        width={targetOutput.width}
+        height={targetOutput.height}
         interactive={false}
         shaders={uses}
         animate={animate}

@@ -23,18 +23,18 @@ export default defineConfig({
     },
 
     editLink: {
-      pattern: "https://github.com/seungheonoh/proscenium/edit/master/docs/:path",
+      pattern: "https://github.com/SeungheonOh/proscenium/edit/master/docs/:path",
       text: "Edit this page on GitHub",
     },
 
     socialLinks: [
-      { icon: "github", link: "https://github.com/seungheonoh/proscenium" },
+      { icon: "github", link: "https://github.com/SeungheonOh/proscenium" },
     ],
 
     nav: [
       { text: "Get Started", link: "/getting-started/installation" },
       { text: "Omarchy Desktop", link: "/omarchy/overview" },
-      { text: "Writing Worlds", link: "/GUIDE" },
+      { text: "Writing Stages", link: "/GUIDE" },
       {
         text: "Reference",
         items: [
@@ -54,7 +54,7 @@ export default defineConfig({
         items: [
           { text: "Installation", link: "/getting-started/installation" },
           { text: "Running Proscenium", link: "/getting-started/running" },
-          { text: "Quickstart & First World", link: "/getting-started/quickstart" },
+          { text: "Quickstart & First Stage", link: "/getting-started/quickstart" },
           { text: "Troubleshooting & Hardware", link: "/getting-started/troubleshooting" },
         ],
       },
@@ -70,7 +70,7 @@ export default defineConfig({
       {
         text: "Developer Guides",
         items: [
-          { text: "Writing Worlds (SDK Guide)", link: "/GUIDE" },
+          { text: "Writing Stages (SDK Guide)", link: "/GUIDE" },
           { text: "Generated UI & Assistant", link: "/GENUI" },
           { text: "Generated UI Design", link: "/GENUI-DESIGN" },
         ],
@@ -87,8 +87,8 @@ export default defineConfig({
     ],
 
     footer: {
-      message: "Released under the MIT License.",
-      copyright: "Proscenium",
+      message: "Released under the BSD 3-Clause License.",
+      copyright: "Copyright © 2026 Seungheon Oh",
     },
   },
 });

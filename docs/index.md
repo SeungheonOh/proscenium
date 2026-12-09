@@ -14,13 +14,13 @@ hero:
       link: /omarchy/overview
     - theme: alt
       text: View on GitHub
-      link: https://github.com/seungheonoh/proscenium
+      link: https://github.com/SeungheonOh/proscenium
 
 features:
-  - title: React/TSX Worlds with Live Hot-Reload
+  - title: React/TSX Stages with Live Hot-Reload
     details: Declare windows, text, images, layout boxes, and input bindings in TypeScript. Edit and save while running—client windows stay alive, and crashes fall back safely.
   - title: Omarchy Desktop + Infinite Canvas
-    details: Ships with a full Omarchy desktop world featuring dwindle tiling, scrolling strips, and an infinite pan-and-zoom canvas workspace.
+    details: Ships with a full Omarchy desktop stage featuring dwindle tiling, scrolling strips, and an infinite pan-and-zoom canvas workspace.
   - title: Multi-Display & Hotplug
     details: Automatic external monitor detection, quick-setup presets, drag-to-arrange layouts, rotation, scaling, and saved per-topology profiles.
   - title: Remote Browser Access
@@ -33,20 +33,20 @@ features:
 
 ## Showcase
 
-Every desktop look and window manager on Proscenium is just a React/TSX world using the same compositor and SDK—from a Balatro-inspired 3D card-hand switcher ([`examples/deck.tsx`](https://github.com/SeungheonOh/proscenium/blob/master/examples/deck.tsx)) to a full tiling and infinite-canvas desktop shell ([`examples/omarchy.tsx`](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy.tsx)):
+Every desktop look and window manager on Proscenium is just a React/TSX **stage** using the same compositor and SDK—from a Balatro-inspired 3D card-hand switcher ([`examples/deck.tsx`](https://github.com/SeungheonOh/proscenium/blob/master/examples/deck.tsx)) to a full tiling and infinite-canvas desktop shell ([`examples/omarchy.tsx`](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy.tsx)):
 
-![Deck world arranging live Wayland windows as a fanned hand of 3D foil cards](/images/deck-world.png)
+![Deck stage arranging live Wayland windows as a fanned hand of 3D foil cards](/images/deck-stage.png)
 
-![Omarchy Desktop tiled workspace running on Proscenium](/images/omarchy-desktop.png)
+![Omarchy desktop stage with tiled windows running on Proscenium](/images/omarchy-desktop.png)
 
 ## At a Glance
 
-A complete Proscenium world is a plain TypeScript file. Save changes while the compositor is running and the scene updates live without restarting Wayland clients:
+A complete Proscenium stage is a plain TypeScript file. Save changes while the compositor is running and the scene updates live without restarting Wayland clients:
 
 ```tsx
 import { Background, Window, useWindows } from "proscenium";
 
-export default function World() {
+export default function Stage() {
   const windows = useWindows();
   return (
     <>
@@ -77,7 +77,8 @@ meson setup build/meson && ninja -C build/meson
 # 2. Optional: fetch Omarchy wallpapers, mark, and JetBrainsMono Nerd Font
 scripts/fetch-omarchy --install-fonts
 
-# 3. Try the Omarchy desktop world nested in your current session
+# 3. Try the Deck card stage or Omarchy desktop stage nested in your session
+build/meson/proscenium --script examples/deck.tsx
 build/meson/proscenium --script examples/omarchy.tsx
 ```
 

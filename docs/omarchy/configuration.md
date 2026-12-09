@@ -1,6 +1,6 @@
 # Configuring Omarchy
 
-Omarchy is configured directly in TypeScript via [`examples/omarchy/config.ts`](https://github.com/seungheonoh/proscenium/blob/master/examples/omarchy/config.ts)—and because Proscenium hot-reloads TSX sources while running, editing and saving `config.ts` updates your live desktop immediately.
+Omarchy is configured directly in TypeScript via [`examples/omarchy/config.ts`](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy/config.ts)—and because Proscenium hot-reloads TSX sources while running, editing and saving `config.ts` updates your live desktop immediately.
 
 ## Live Config (`examples/omarchy/config.ts`)
 

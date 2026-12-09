@@ -4,13 +4,15 @@ Proscenium can run **nested** inside an existing desktop window, on a **bare TTY
 
 ## 1. Try It Nested (Safest First Run)
 
-Inside your current Wayland or X11 desktop session, run the compositor with a world file:
+Inside your current Wayland or X11 desktop session, run the compositor with a stage file:
 
 ```sh
+build/meson/proscenium --script examples/deck.tsx
+# or:
 build/meson/proscenium --script examples/omarchy.tsx
 ```
 
-Proscenium opens a host window, starts its Node director (`node sdk/bin/proscenium.mjs`), renders the world, and binds a new Wayland display socket (`WAYLAND_DISPLAY`). Close the host window (or press `Super+Escape` inside Omarchy → Power) to exit.
+Proscenium opens a host window, starts its Node director (`node sdk/bin/proscenium.mjs`), renders the stage, and binds a new Wayland display socket (`WAYLAND_DISPLAY`). Close the host window (or press `Super+Escape` inside Omarchy → Power) to exit.
 
 To launch an application inside a nested session from another terminal, check the startup log line for `WAYLAND_DISPLAY=wayland-N`:
 
@@ -23,7 +25,7 @@ WAYLAND_DISPLAY=wayland-1 foot
 To select **Proscenium (Omarchy)** directly from your display manager login screen, use `scripts/install-session`:
 
 ```sh
-sudo scripts/install-session --world examples/omarchy.tsx
+sudo scripts/install-session --stage examples/omarchy.tsx
 ```
 
 This installs:
@@ -37,8 +39,9 @@ Run `scripts/install-session --help` for custom `--name`, `--prefix`, or `--unin
 `proscenium-session` automatically sources `${XDG_CONFIG_HOME:-$HOME/.config}/proscenium/env` if present, so you can customize options without reinstalling:
 
 ```sh
+```sh
 # ~/.config/proscenium/env
-PROSCENIUM_WORLD=/path/to/proscenium/examples/omarchy.tsx
+PROSCENIUM_STAGE=/path/to/proscenium/examples/omarchy.tsx
 PROSCENIUM_REMOTE=127.0.0.1:8080
 PROSCENIUM_REMOTE_TOKEN=your-secret-token
 WLR_RENDERER=gles2
@@ -79,7 +82,7 @@ When Proscenium owns a physical seat (not nested or headless), it automatically 
 - Exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=proscenium`, `XDG_SESSION_TYPE=wayland`, and `XDG_DESKTOP_PORTAL_DIR` to `dbus-update-activation-environment --systemd` (and calls `uwsm finalize` if launched under UWSM).
 - Routes `ScreenCast` requests to Proscenium's built-in portal and routes standard GTK dialogs/file choosers to `xdg-desktop-portal-gtk`.
 
-When an application requests screen sharing (for example in Chromium or OBS), Proscenium opens the world's interactive Share picker instead of silently capturing the whole screen.
+When an application requests screen sharing (for example in Chromium or OBS), Proscenium opens the stage's interactive Share picker instead of silently capturing the whole screen.
 
 ## 5. Headless Mode
 
@@ -93,7 +96,7 @@ build/meson/proscenium --headless --size 1280x720 --outputs 2 --script examples/
 
 | Flag | Description |
 | --- | --- |
-| `-s`, `--script WORLD.tsx` | World file to load via the director (`node sdk/bin/proscenium.mjs`) |
+| `-s`, `--script STAGE.tsx` | Stage file to load via the director (`node sdk/bin/proscenium.mjs`) |
 | `--socket PATH` | Override Wayland socket name/path |
 | `--headless` | Run with headless backend + virtual input devices |
 | `--size WxH` | Output resolution in headless mode (default `1280x720`) |

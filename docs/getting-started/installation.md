@@ -62,7 +62,7 @@ sudo dnf install -y \
 ## 2. Clone & Build
 
 ```sh
-git clone https://github.com/seungheonoh/proscenium.git
+git clone https://github.com/SeungheonOh/proscenium.git
 cd proscenium
 
 # Build the C compositor (set PKG_CONFIG_PATH if wlroots-0.20 is in a custom prefix)
@@ -72,7 +72,7 @@ ninja -C build/meson
 # Build the React/TSX SDK and director runtime
 (cd sdk && npm ci && npm run build)
 
-# Install dependencies for example worlds (Omarchy, Canvas, Herdr, Agents)
+# Install dependencies for example stages (Deck, Omarchy, Canvas, Herdr, Agents)
 (cd examples && npm ci)
 ```
 
@@ -80,7 +80,7 @@ ninja -C build/meson
 
 ### Omarchy Assets & Fonts (Recommended)
 
-The Omarchy desktop world (`examples/omarchy.tsx`) works out of the box using system fonts and a fallback geometric wallpaper, or you can fetch Omarchy's official wallpapers, mark, `fastfetch` config, and `JetBrainsMono Nerd Font`:
+The Omarchy desktop stage (`examples/omarchy.tsx`) works out of the box using system fonts and a fallback geometric wallpaper, or you can fetch Omarchy's official wallpapers, mark, `fastfetch` config, and `JetBrainsMono Nerd Font`:
 
 ```sh
 scripts/fetch-omarchy --install-fonts
@@ -90,7 +90,7 @@ If Omarchy is already installed on your machine (`/usr/share/omarchy`), `fetch-o
 
 ### Chromium `<Web>` Helper (Optional)
 
-Worlds that render embedded `<Web>` pages (such as `examples/html.tsx`, `examples/canvas.tsx`, or rich Voice Assistant math/diagram cards) use a Chromium Embedded Framework (CEF) helper built via CMake:
+Stages that render embedded `<Web>` pages (such as `examples/html.tsx`, `examples/canvas.tsx`, or rich Voice Assistant math/diagram cards) use a Chromium Embedded Framework (CEF) helper built via CMake:
 
 ```sh
 scripts/fetch-cef
@@ -103,7 +103,7 @@ sudo scripts/install-web-sandbox
 
 ### Persona 3 Reload Assets (Optional)
 
-To run the `examples/persona.tsx` showcase world:
+To run the `examples/persona.tsx` showcase stage:
 
 ```sh
 scripts/fetch-persona

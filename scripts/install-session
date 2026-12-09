@@ -5,7 +5,7 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 compositor_bin="$repo_root/build/meson/proscenium"
-world_path="$repo_root/examples/omarchy.tsx"
+stage_path="$repo_root/examples/omarchy.tsx"
 session_name="Proscenium (Omarchy)"
 prefix="/usr/local"
 wayland_sessions_dir="/usr/share/wayland-sessions"
@@ -18,23 +18,23 @@ Usage: scripts/install-session [OPTIONS]
 Install a portable Wayland session entry for display managers (GDM, SDDM, greetd).
 
 Options:
-  --world PATH    TSX world file to run by default (default: examples/omarchy.tsx)
+  --stage PATH    TSX stage file to run by default (default: examples/omarchy.tsx)
   --name NAME     Session display name in the login screen (default: "Proscenium (Omarchy)")
   --prefix DIR    Installation prefix for proscenium-session (default: /usr/local)
   --uninstall     Remove proscenium-session and the .desktop session entry
   -h, --help      Show this help text and exit
 
 The generated launcher sources ~/.config/proscenium/env if readable, so you can
-override PROSCENIUM_WORLD, PROSCENIUM_REMOTE, WLR_RENDERER, OMARCHY_THEME, or
+override PROSCENIUM_STAGE, PROSCENIUM_REMOTE, WLR_RENDERER, OMARCHY_THEME, or
 GEMINI_API_KEY without reinstalling.
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --world)
-      [ "$#" -ge 2 ] || { echo "install-session: --world requires a path" >&2; exit 2; }
-      world_path=$(realpath -m "$2")
+    --stage|--world)
+      [ "$#" -ge 2 ] || { echo "install-session: $1 requires a path" >&2; exit 2; }
+      stage_path=$(realpath -m "$2")
       shift 2
       ;;
     --name)
@@ -99,8 +99,8 @@ if [ ! -x "$compositor_bin" ]; then
   exit 1
 fi
 
-if [ ! -f "$world_path" ]; then
-  echo "install-session: world file not found: $world_path" >&2
+if [ ! -f "$stage_path" ]; then
+  echo "install-session: stage file not found: $stage_path" >&2
   exit 1
 fi
 
@@ -113,14 +113,14 @@ tmp_launcher=$(mktemp)
 tmp_desktop=$(mktemp)
 trap 'rm -f "$tmp_launcher" "$tmp_desktop"' EXIT
 
-printf -v quoted_world '%q' "$world_path"
+printf -v quoted_stage '%q' "$stage_path"
 printf -v quoted_bin '%q' "$compositor_bin"
 
 cat >"$tmp_launcher" <<EOF
 #!/bin/bash
 set -euo pipefail
 
-# Load optional user overrides (PROSCENIUM_WORLD, PROSCENIUM_REMOTE, theme, API keys).
+# Load optional user overrides (PROSCENIUM_STAGE, PROSCENIUM_REMOTE, theme, API keys).
 env_file="\${XDG_CONFIG_HOME:-\$HOME/.config}/proscenium/env"
 if [ -r "\$env_file" ]; then
   set -a
@@ -129,12 +129,13 @@ if [ -r "\$env_file" ]; then
   set +a
 fi
 
-export PROSCENIUM_WORLD="\${PROSCENIUM_WORLD:-$quoted_world}"
+stage_path="\${PROSCENIUM_STAGE:-\${PROSCENIUM_WORLD:-$quoted_stage}}"
+export PROSCENIUM_STAGE="\$stage_path"
 export PROSCENIUM_REMOTE="\${PROSCENIUM_REMOTE:-127.0.0.1:8080}"
 export WLR_RENDERER="\${WLR_RENDERER:-gles2}"
 
 cd "\${HOME:-/}"
-exec $quoted_bin --script "\$PROSCENIUM_WORLD" "\$@"
+exec $quoted_bin --script "\$stage_path" "\$@"
 EOF
 
 cat >"$tmp_desktop" <<EOF
@@ -154,10 +155,10 @@ cat <<EOF
 Installed Proscenium session:
   Launcher: $launcher_path
   Session:  $desktop_path
-  World:    $world_path
+  Stage:    $stage_path
 
 Customize per-user environment overrides in ~/.config/proscenium/env, e.g.:
-  PROSCENIUM_WORLD=$world_path
+  PROSCENIUM_STAGE=$stage_path
   PROSCENIUM_REMOTE=off
   WLR_RENDERER=gles2
 EOF

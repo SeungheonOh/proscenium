@@ -1,6 +1,6 @@
 # Omarchy Desktop (`examples/omarchy.tsx`)
 
-Proscenium ships with a full implementation of the [Omarchy](https://omarchy.org) desktop environment built as a TypeScript world, combining Hyprland-style tiling with an infinite canvas, shaders, control center, lock screen, multi-display management, remote browser access, and a Gemini Live voice assistant.
+Proscenium ships with a full implementation of the [Omarchy](https://omarchy.org) desktop environment built as a TypeScript stage, combining Hyprland-style tiling with an infinite canvas, shaders, control center, lock screen, multi-display management, remote browser access, and a Gemini Live voice assistant.
 
 ```sh
 # Optional: fetch Omarchy wallpapers, mark, fastfetch config, and Nerd Font

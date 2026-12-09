@@ -10,10 +10,14 @@ scripts/fetch-omarchy --install-fonts
 build/meson/proscenium --script examples/omarchy.tsx
 ```
 
+![Omarchy Desktop tiled workspace running on Proscenium](/images/omarchy-desktop.png)
+
 ## Workspaces & the Infinite Canvas
 
 - **Numbered Workspaces (`Super+1..0`)**: Tile windows using dwindle tiling (`Super+L` switches any workspace live between **tiling**, **floating**, and **scrolling strip** layouts without closing windows).
 - **The Infinite Canvas (`Super+S`)**: One workspace is a boundless spatial canvas where windows float at arbitrary coordinates, trackpad pinch/pan or `Super+0` zooms over everything, and `Super+Alt+S` sends the focused window to or from the canvas. Draw a selection box on the canvas to gather windows into a workspace, or press `Super+P` to sketch directly on the canvas ground.
+
+![Omarchy infinite canvas workspace](/images/omarchy-canvas.png)
 
 ## Desktop Surfaces & Tools
 

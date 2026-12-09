@@ -6,6 +6,10 @@ A TSX **world** declares windows, text, images, web pages, GLSL shaders, cameras
 
 **[Documentation Site](https://seungheonoh.github.io/proscenium/)** · **[Installation](docs/getting-started/installation.md)** · **[Running & Session Setup](docs/getting-started/running.md)** · **[Omarchy Desktop](docs/omarchy/overview.md)** · **[Writing Worlds](docs/GUIDE.md)**
 
+![Omarchy Desktop tiled workspace running on Proscenium](docs/public/images/omarchy-desktop.png)
+
+![Omarchy infinite canvas workspace](docs/public/images/omarchy-canvas.png)
+
 ```tsx
 import { Background, Window, useWindows } from "proscenium";
 

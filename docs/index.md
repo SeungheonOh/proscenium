@@ -31,6 +31,14 @@ features:
     details: Window and full-screen effects are custom GLSL shaders. Includes headless virtual input testing, pixel-exact damage checks, and DPMS-aware idle power gating.
 ---
 
+## Showcase
+
+Omarchy Desktop (`examples/omarchy.tsx`) running live on Proscenium—dwindle tiling with translucent terminals on numbered workspaces (`Super+1..6`), and the infinite pan-and-zoom canvas (`Super+S`):
+
+![Omarchy Desktop tiled workspace running on Proscenium](/images/omarchy-desktop.png)
+
+![Omarchy infinite canvas workspace zoomed out over live terminals](/images/omarchy-canvas.png)
+
 ## At a Glance
 
 A complete Proscenium world is a plain TypeScript file. Save changes while the compositor is running and the scene updates live without restarting Wayland clients:

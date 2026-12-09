@@ -7,3 +7,5 @@ node_modules/
 .claude/worktrees/
 examples/genui/.build/
 examples/omarchy/assets/
+docs/.vitepress/cache/
+docs/.vitepress/dist/

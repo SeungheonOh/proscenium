@@ -1,0 +1,163 @@
+#!/bin/bash
+# Install or remove a Proscenium Wayland display-manager session entry
+# (/usr/share/wayland-sessions/proscenium.desktop and <prefix>/bin/proscenium-session).
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+compositor_bin="$repo_root/build/meson/proscenium"
+world_path="$repo_root/examples/omarchy.tsx"
+session_name="Proscenium (Omarchy)"
+prefix="/usr/local"
+wayland_sessions_dir="/usr/share/wayland-sessions"
+uninstall=0
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/install-session [OPTIONS]
+
+Install a portable Wayland session entry for display managers (GDM, SDDM, greetd).
+
+Options:
+  --world PATH    TSX world file to run by default (default: examples/omarchy.tsx)
+  --name NAME     Session display name in the login screen (default: "Proscenium (Omarchy)")
+  --prefix DIR    Installation prefix for proscenium-session (default: /usr/local)
+  --uninstall     Remove proscenium-session and the .desktop session entry
+  -h, --help      Show this help text and exit
+
+The generated launcher sources ~/.config/proscenium/env if readable, so you can
+override PROSCENIUM_WORLD, PROSCENIUM_REMOTE, WLR_RENDERER, OMARCHY_THEME, or
+GEMINI_API_KEY without reinstalling.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --world)
+      [ "$#" -ge 2 ] || { echo "install-session: --world requires a path" >&2; exit 2; }
+      world_path=$(realpath -m "$2")
+      shift 2
+      ;;
+    --name)
+      [ "$#" -ge 2 ] || { echo "install-session: --name requires a value" >&2; exit 2; }
+      session_name="$2"
+      shift 2
+      ;;
+    --prefix)
+      [ "$#" -ge 2 ] || { echo "install-session: --prefix requires a directory" >&2; exit 2; }
+      prefix=$(realpath -m "$2")
+      shift 2
+      ;;
+    --uninstall)
+      uninstall=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "install-session: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+bin_dir="$prefix/bin"
+launcher_path="$bin_dir/proscenium-session"
+desktop_path="$wayland_sessions_dir/proscenium.desktop"
+
+check_writable_dir() {
+  local dir="$1"
+  local probe="$dir"
+  while [ ! -e "$probe" ] && [ "$probe" != "/" ]; do
+    probe=$(dirname "$probe")
+  done
+  if [ ! -w "$probe" ]; then
+    echo "install-session: $dir is not writable (re-run with sudo)" >&2
+    exit 1
+  fi
+}
+
+if [ "$uninstall" -eq 1 ]; then
+  if [ -e "$launcher_path" ]; then
+    check_writable_dir "$bin_dir"
+    rm -f "$launcher_path"
+    echo "Removed $launcher_path"
+  fi
+  if [ -e "$desktop_path" ]; then
+    check_writable_dir "$wayland_sessions_dir"
+    rm -f "$desktop_path"
+    echo "Removed $desktop_path"
+  fi
+  exit 0
+fi
+
+if [ ! -x "$compositor_bin" ]; then
+  echo "install-session: compositor binary not found or not executable: $compositor_bin" >&2
+  echo "Build it first with: meson setup build/meson && ninja -C build/meson" >&2
+  exit 1
+fi
+
+if [ ! -f "$world_path" ]; then
+  echo "install-session: world file not found: $world_path" >&2
+  exit 1
+fi
+
+check_writable_dir "$bin_dir"
+check_writable_dir "$wayland_sessions_dir"
+
+install -d -m 0755 "$bin_dir" "$wayland_sessions_dir"
+
+tmp_launcher=$(mktemp)
+tmp_desktop=$(mktemp)
+trap 'rm -f "$tmp_launcher" "$tmp_desktop"' EXIT
+
+printf -v quoted_world '%q' "$world_path"
+printf -v quoted_bin '%q' "$compositor_bin"
+
+cat >"$tmp_launcher" <<EOF
+#!/bin/bash
+set -euo pipefail
+
+# Load optional user overrides (PROSCENIUM_WORLD, PROSCENIUM_REMOTE, theme, API keys).
+env_file="\${XDG_CONFIG_HOME:-\$HOME/.config}/proscenium/env"
+if [ -r "\$env_file" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "\$env_file"
+  set +a
+fi
+
+export PROSCENIUM_WORLD="\${PROSCENIUM_WORLD:-$quoted_world}"
+export PROSCENIUM_REMOTE="\${PROSCENIUM_REMOTE:-127.0.0.1:8080}"
+export WLR_RENDERER="\${WLR_RENDERER:-gles2}"
+
+cd "\${HOME:-/}"
+exec $quoted_bin --script "\$PROSCENIUM_WORLD" "\$@"
+EOF
+
+cat >"$tmp_desktop" <<EOF
+[Desktop Entry]
+Name=$session_name
+Comment=Proscenium Wayland compositor
+Exec=$launcher_path
+TryExec=$compositor_bin
+DesktopNames=proscenium
+Type=Application
+EOF
+
+install -m 0755 "$tmp_launcher" "$launcher_path"
+install -m 0644 "$tmp_desktop" "$desktop_path"
+
+cat <<EOF
+Installed Proscenium session:
+  Launcher: $launcher_path
+  Session:  $desktop_path
+  World:    $world_path
+
+Customize per-user environment overrides in ~/.config/proscenium/env, e.g.:
+  PROSCENIUM_WORLD=$world_path
+  PROSCENIUM_REMOTE=off
+  WLR_RENDERER=gles2
+EOF

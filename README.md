@@ -1,13 +1,10 @@
 # Proscenium
 
-A Wayland compositor whose scene is a React program. A TSX "world" declares
-windows, text, images, web pages, shaders, cameras and input bindings; the
-compositor animates and renders them itself and routes input to them, so
-motion stays smooth whatever the director is doing. It grew from the Stage idea
-of [Ataxia](../ataxia/docs/STAGE-WORLD.md), built directly in C on wlroots 0.20
-with nothing between the Wayland objects and the scene. Everything a node shows
-beyond its content, from fills and shadows to whole-screen effects, is a shader
-the world defines.
+A Wayland compositor whose scene is a React program.
+
+A TSX **world** declares windows, text, images, web pages, GLSL shaders, cameras, and input bindings. The C compositor (built directly on `wlroots 0.20` and GLES2) drives all animations, damage tracking, rendering, and input routing itself—so motion stays locked to display refresh regardless of what the TypeScript director is doing. Save any TSX file while the desktop runs and the scene updates live without restarting client windows.
+
+**[Documentation Site](https://seungheonoh.github.io/proscenium/)** · **[Installation](docs/getting-started/installation.md)** · **[Running & Session Setup](docs/getting-started/running.md)** · **[Omarchy Desktop](docs/omarchy/overview.md)** · **[Writing Worlds](docs/GUIDE.md)**
 
 ```tsx
 import { Background, Window, useWindows } from "proscenium";
@@ -18,90 +15,87 @@ export default function World() {
     <>
       <Background fill="#1f2328" grid={{ kind: "dots" }} pan />
       {windows.map((window, index) => (
-        <Window key={window.id} window={window.id} x={80 + index * 40} y={80 + index * 40}
-                movable resizable />
+        <Window
+          key={window.id}
+          window={window.id}
+          x={80 + index * 40}
+          y={80 + index * 40}
+          movable
+          resizable
+        />
       ))}
     </>
   );
 }
 ```
 
-## Build
+## Quick Start
 
-wlroots 0.20 with Xwayland and the GLES2 renderer, plus pixman, xkbcommon,
-libinput, Pango/Cairo, gdk-pixbuf, PipeWire and GLib. `scripts/fetch-deps`
-unpacks development headers a system lacks under `build/deps` without
-installing anything.
+Install native dependencies (`wlroots-0.20`, Wayland, `libinput`, Pango/Cairo, PipeWire, FFmpeg, OpenSSL, Meson >= 1.3, Node.js >= 22—see [Installation](docs/getting-started/installation.md) for Arch, Ubuntu/Debian, and Fedora commands), then build:
 
 ```sh
-meson setup build/meson          # PKG_CONFIG_PATH must find wlroots-0.20
+meson setup build/meson
 ninja -C build/meson
 (cd sdk && npm ci && npm run build)
-(cd examples && npm ci)          # packages the examples' pages bundle: Excalidraw
+(cd examples && npm ci)
 ```
 
-Web nodes need the Chromium helper, built with CMake against CEF:
-`scripts/fetch-cef` downloads the pinned distribution, `meson configure
-build/meson -Dweb=enabled` builds the helper with the compositor, and
-`sudo scripts/install-web-sandbox` lets Chromium sandbox its renderers on
-Ubuntu (without it the helper cannot start its sandbox).
-
-## Run
+Try the flagship **Omarchy Desktop** world nested inside your current session:
 
 ```sh
-build/meson/proscenium --script examples/deck.tsx             # nested in a session, or on a tty
-build/meson/proscenium --headless --size 1280x720 --script examples/hypr.tsx
-scripts/run-session examples/meta.tsx                         # as the desktop, a systemd user unit
+scripts/fetch-omarchy --install-fonts              # optional: wallpapers, mark, Nerd Font
+build/meson/proscenium --script examples/omarchy.tsx
 ```
 
-The compositor starts the director (`node sdk/bin/proscenium.mjs WORLD.tsx`),
-which reloads the world whenever its sources change; a crashing or missing
-director leaves windows in a fallback cascade rather than hiding them. Options:
-`--socket PATH`, `--no-xwayland`, `--no-screen-sharing`, `--run-for SECONDS`,
-`--once` (no hot reload), `--dev` (React's development build and DevTools),
-`--damage-debug`, `--remote [ADDRESS:]PORT` (stream the session to browsers as
-low-latency H.264, hardware-encoded where the GPU can, with their input driving
-it; see [Remote access](docs/GUIDE.md#remote-access)). On a seat it owns, the compositor points the desktop portals at
-itself (`scripts/setup-desktop-session`), so screen sharing reaches the world's
-share picker.
+Install as a Display Manager session (GDM / SDDM / greetd) or run directly on a TTY:
 
-Examples: `hypr` (tiling workspaces), `niri` (niri's scrollable tiling),
-`deck` (windows as playing cards), `shelf` (windows as books), `cube`
-(workspaces on a turning cube), `meta` (rooms on an infinite canvas, each
-tiling as hypr, niri or the deck does), `canvas` (a zoomable canvas with a
-minimap, and paper to draw on with
-[Excalidraw](https://github.com/excalidraw/excalidraw), MIT), `herdr` ([herdr](https://herdr.dev)'s
-sessions, workspaces, tabs and agent panes as tree tabs; each pane shows its
-live terminal beside its project in
-[CodeMirror](https://codemirror.net) (MIT) in
-[Modus Operandi](https://protesilaos.com/emacs/modus-themes)'s colours, with diffs against HEAD, markdown
-rendered with [Mermaid](https://mermaid.js.org) (MIT),
-[Graphviz](https://github.com/mdaines/viz-js) (MIT) and
-[KaTeX](https://katex.org) (MIT) diagrams and math, a Projectile-style finder
-over files and ripgrep, windows such as a browser attached to a pane, and a
-notification center for agents that need you or finish), `persona` (a
-Persona 3 Reload shell after Persona-Quickshell; `scripts/fetch-persona`
-fetches its art first).
+```sh
+sudo scripts/install-session --world examples/omarchy.tsx   # login screen entry
+# or on a free TTY:
+scripts/run-session examples/omarchy.tsx                    # systemd user unit
+```
+
+## Highlights
+
+- **Live TSX Worlds & Safety**: Hot-reloads worlds cleanly while keeping Wayland clients alive. A crashing or missing director automatically falls back to a built-in cascade layout so windows remain usable.
+- **[Omarchy Desktop + Infinite Canvas](docs/omarchy/overview.md)**: Complete [Omarchy](https://omarchy.org) environment with live tiling/floating/scrolling switching (`Super+L`), an infinite pan-and-zoom canvas workspace (`Super+S`), bar, dock, control center (`Super+N`), lock screen, and screen-share picker.
+- **[Multi-Display & Hotplug](docs/omarchy/displays-and-remote.md)**: External monitor hotplug quick-setup bar, drag-to-arrange display modal (`Super+Shift+D`), per-output scaling/rotation/modes, and per-topology profiles in `~/.config/proscenium/displays.json`.
+- **[Remote Browser Access](docs/omarchy/displays-and-remote.md#remote-browser-access)**: Built-in HTTPS H.264 streaming server (`--remote [ADDRESS:]PORT`) with hardware encoding (`VA-API`, `NVENC`, `V4L2`) and desktop/tablet/phone browser controls.
+- **[Built-in Voice Assistant](docs/omarchy/voice.md)**: Gemini Live voice & vision overlay (`Super+Shift+V`) with interruption handling, rich visual cards, and desktop automation tools.
+- **Embedded `<Web>` Nodes (Optional)**: Build Chromium Embedded Framework support with `scripts/fetch-cef`, `meson configure build/meson -Dweb=enabled`, and `sudo scripts/install-web-sandbox`.
+
+## Example Worlds
+
+| World | Description |
+| --- | --- |
+| [`examples/omarchy.tsx`](examples/omarchy.tsx) | Full Omarchy desktop shell with tiling, scrolling strip, infinite canvas, displays, remote access & voice |
+| [`examples/hypr.tsx`](examples/hypr.tsx) | Hyprland-style tiling workspaces |
+| [`examples/niri.tsx`](examples/niri.tsx) | Scrollable horizontal window strip |
+| [`examples/deck.tsx`](examples/deck.tsx) | Windows arranged as playing cards |
+| [`examples/shelf.tsx`](examples/shelf.tsx) | Windows arranged as books on a shelf |
+| [`examples/cube.tsx`](examples/cube.tsx) | Workspaces on a rotating 3D cube |
+| [`examples/meta.tsx`](examples/meta.tsx) | Rooms on an infinite canvas mixing Hypr, Niri, and Deck layouts |
+| [`examples/canvas.tsx`](examples/canvas.tsx) | Zoomable canvas with minimap and [Excalidraw](https://github.com/excalidraw/excalidraw) paper |
+| [`examples/herdr.tsx`](examples/herdr.tsx) | Tree-tab coding workspace with terminals, CodeMirror, Markdown/Mermaid/KaTeX, diffs, and ripgrep finder |
+| [`examples/persona.tsx`](examples/persona.tsx) | Persona 3 Reload–styled shell (run `scripts/fetch-persona` first) |
 
 ## Documentation
 
-- [docs/GUIDE.md](docs/GUIDE.md): writing worlds, the SDK, animation, shaders,
-  input, web pages, rendering and energy.
-- [docs/PROTOCOL.md](docs/PROTOCOL.md): the director protocol.
-- [docs/GENUI.md](docs/GENUI.md): generated interfaces, the UI socket programs use, apps, and the assistant;
-  [docs/GENUI-DESIGN.md](docs/GENUI-DESIGN.md) goes over their design.
-- [docs/SHADERS.md](docs/SHADERS.md): shaders as the only decoration (design under review).
-- [docs/MOTION.md](docs/MOTION.md): every motion as two response curves (proposed, not implemented).
-- [docs/DESIGN.md](docs/DESIGN.md): threads, modules, style and performance rules.
+Preview the full documentation site locally with VitePress:
+
+```sh
+(cd docs && npm ci && npm run dev)
+```
+
+- **Getting Started**: [Installation](docs/getting-started/installation.md) · [Running Proscenium](docs/getting-started/running.md) · [Quickstart & First World](docs/getting-started/quickstart.md) · [Troubleshooting & Hardware](docs/getting-started/troubleshooting.md)
+- **Omarchy Desktop**: [Overview & Keybindings](docs/omarchy/overview.md) · [Displays & Remote Access](docs/omarchy/displays-and-remote.md) · [Voice Assistant](docs/omarchy/voice.md) · [Configuration](docs/omarchy/configuration.md)
+- **Developer Guides**: [Writing Worlds (SDK Guide)](docs/GUIDE.md) · [Generated UI & Assistant](docs/GENUI.md) · [Generated UI Design](docs/GENUI-DESIGN.md)
+- **Architecture & Specs**: [Director Protocol](docs/PROTOCOL.md) · [Compositor Design](docs/DESIGN.md) · [Shader Decorations](docs/SHADERS.md) · [Motion System](docs/MOTION.md)
 
 ## Testing
 
-`(cd sdk && npm test)` runs the SDK's tests; `meson test -C build/meson` the
-renderer's and media worker's. Whole sessions run headless: with `--headless`
-the compositor offers virtual pointers and keyboards, and
-`build/meson/proscenium-drive` plays scripted input through them (see
-`tests/drive.c`), so a session can be driven like a desktop. With
-`PROSCENIUM_CHECK=1` every frame is compared with a full redraw, which damage
-tracking must reproduce pixel for pixel; mismatches are logged.
-`tests/headless.sh examples/hypr.tsx tests/hypr.drive` runs such a session on a
-private bus and scratch directories and reports the check.
+```sh
+meson test -C build/meson                             # renderer, media worker & portal bridge
+(cd sdk && npm test)                                  # React/TSX SDK unit & layout tests
+tests/headless.sh examples/hypr.tsx tests/hypr.drive  # virtual input + pixel-exact damage check
+```

@@ -1,47 +1,48 @@
 ---
-layout: home
-
-hero:
-  name: Proscenium
-  text: A Wayland compositor whose scene is a React program.
-  tagline: Built directly in C on wlroots 0.20. Declare windows, shaders, cameras, web views, and desktop shells in TSX with live hot-reload.
-  actions:
-    - theme: brand
-      text: Get Started
-      link: /getting-started/installation
-    - theme: alt
-      text: Omarchy Desktop
-      link: /omarchy/overview
-    - theme: alt
-      text: View on GitHub
-      link: https://github.com/SeungheonOh/proscenium
-
-features:
-  - title: React/TSX Stages with Live Hot-Reload
-    details: Declare windows, text, images, layout boxes, and input bindings in TypeScript. Edit and save while running—client windows stay alive, and crashes fall back safely.
-  - title: Omarchy Desktop + Infinite Canvas
-    details: Ships with a full Omarchy desktop stage featuring dwindle tiling, scrolling strips, and an infinite pan-and-zoom canvas workspace.
-  - title: Multi-Display & Hotplug
-    details: Automatic external monitor detection, quick-setup presets, drag-to-arrange layouts, rotation, scaling, and saved per-topology profiles.
-  - title: Remote Browser Access
-    details: Stream your desktop over HTTPS to any desktop, tablet, or phone browser as low-latency H.264 with full remote pointer, touch, and keyboard input.
-  - title: Built-in Gemini Voice Assistant
-    details: Speak with your desktop over Gemini Live, push live markdown/math/code visual cards, toggle live vision sharing, and delegate tasks to agents.
-  - title: Shaders, Testing & Power Efficiency
-    details: Window and full-screen effects are custom GLSL shaders. Includes headless virtual input testing, pixel-exact damage checks, and DPMS-aware idle power gating.
+title: What is Proscenium
 ---
 
-## Showcase
+# Proscenium
 
-Every desktop look and window manager on Proscenium is just a React/TSX **stage** using the same compositor and SDK—from a Balatro-inspired 3D card-hand switcher ([`examples/deck.tsx`](https://github.com/SeungheonOh/proscenium/blob/master/examples/deck.tsx)) to a full tiling and infinite-canvas desktop shell ([`examples/omarchy.tsx`](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy.tsx)):
+Proscenium is a Wayland compositor whose scene graph is a React program. A TSX **stage** declares windows, layouts, text, images, embedded web views, GLSL shaders, cameras, and input bindings; the C compositor runs animations, damage tracking, rendering, and input routing itself.
+
+[Install Proscenium](/getting-started/installation) to get started.
 
 ![Deck stage arranging live Wayland windows as a fanned hand of 3D foil cards](/images/deck-stage.png)
 
+*`examples/deck.tsx` — windows arranged on a table and fanned in 3D.*
+
 ![Omarchy desktop stage with tiled windows running on Proscenium](/images/omarchy-desktop.png)
 
-## At a Glance
+*`examples/omarchy.tsx` — a full tiling and infinite-canvas desktop shell built with the same SDK.*
 
-A complete Proscenium stage is a plain TypeScript file. Save changes while the compositor is running and the scene updates live without restarting Wayland clients:
+## What Proscenium Does
+
+**Nothing restarts when you edit the shell.** Save a TSX or stylesheet module while Proscenium is running and the director compiles the update, diffs the scene, and animates open windows to their new geometry. Running Wayland and Xwayland clients keep their buffers and state.
+
+**Motion and shaders stay in C.** Keyframes, springs, decay physics, blur, and custom GLSL paint/filter/effect shaders execute inside the C compositor on `wlroots 0.20` and GLES2, paced to the output refresh regardless of JavaScript garbage collection or event-loop work.
+
+**A crashing director does not drop your windows.** If the Node director exits, fails to compile an edit, or throws during reconciliation, the compositor falls back to a built-in cascade layout so windows remain visible and interactive until a working stage reconnects.
+
+**Multi-display, screen sharing, and remote access are built in.** External monitor hotplug, per-topology saved layouts, an interactive `xdg-desktop-portal` ScreenCast picker, and an HTTPS H.264 remote browser viewer live inside the same binary.
+
+**Sessions can be driven headlessly and verified pixel-for-pixel.** Running with `--headless` exposes virtual pointer and keyboard protocols for scripted input (`proscenium-drive`), while `PROSCENIUM_CHECK=1` compares every partial-damage frame against a full redraw.
+
+## The Compositor and the Director
+
+Proscenium runs as two cooperating processes connected over a Unix socket (`PROSCENIUM_SOCKET`):
+
+- **The compositor (`build/meson/proscenium`)** owns DRM/KMS, `libinput`, Wayland/Xwayland client surfaces, scene geometry, animations, GLES2 shader rendering, PipeWire screen casting, and the `--remote` HTTPS H.264 stream.
+- **The director (`node sdk/bin/proscenium.mjs STAGE.tsx`)** loads a TypeScript/JSX stage, computes Yoga flex layouts, reconciles changes over NDJSON commits, and watches imported files for hot-reload.
+
+See [Architecture & Compositor Design](/DESIGN) and [Director Protocol](/PROTOCOL) for wire details.
+
+## Stages, Nodes, and Shaders
+
+- A **stage** is a TSX module exported as default. It describes the entire desktop scene, keybindings, workspaces, bars, and overlays using Proscenium's React components.
+- A **node** is an element in the retained scene tree: `Window`, `Group`, `Box`, `Rect`, `Text`, `Image`, `Web`, `Screen`, `Viewport`, or `Mirror`.
+- A **shader** is GLSL ES 1.0 attached to a node (`paintShader`, `filterShader`, or `effectShader`) with typed uniforms animated inside the compositor.
+- An **output** is a physical monitor, nested window, headless surface, or `--remote` stream configured independently for mode, scale, transform, and DPMS power.
 
 ```tsx
 import { Background, Window, useWindows } from "proscenium";
@@ -65,21 +66,3 @@ export default function Stage() {
   );
 }
 ```
-
-## Quick Install & Run
-
-```sh
-# 1. Build the C compositor and TypeScript SDK
-meson setup build/meson && ninja -C build/meson
-(cd sdk && npm ci && npm run build)
-(cd examples && npm ci)
-
-# 2. Optional: fetch Omarchy wallpapers, mark, and JetBrainsMono Nerd Font
-scripts/fetch-omarchy --install-fonts
-
-# 3. Try the Deck card stage or Omarchy desktop stage nested in your session
-build/meson/proscenium --script examples/deck.tsx
-build/meson/proscenium --script examples/omarchy.tsx
-```
-
-Next: read the [Installation Guide](/getting-started/installation) for distro dependencies, or jump straight to [Running Proscenium](/getting-started/running) to install a login session or TTY launcher.

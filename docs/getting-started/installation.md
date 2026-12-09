@@ -1,26 +1,19 @@
 # Installation
 
-Proscenium builds from source on Linux with Meson, Ninja, GCC or Clang, `wlroots-0.20`, and Node.js 22+.
+Proscenium builds from source on Linux with Meson, Ninja, a C17 compiler, `wlroots-0.20`, and Node.js 22 or newer.
 
-## System Requirements
+## Requirements
 
-- **OS / Graphics**: Linux with DRM/KMS and OpenGL ES 2 (`WLR_RENDERER=gles2`). Runs nested inside an existing Wayland/X11 desktop, on a TTY via DRM, or headless for automated tests.
-- **Compiler & Build Tools**: `meson >= 1.3`, `ninja`, `pkgconf`, C17 compiler, `python3`.
-- **Node.js**: `>= 22.0.0` with `npm`.
-- **Native Libraries**:
-  - `wlroots-0.20` (with Xwayland and GLES2 renderer), `wayland-server`, `wayland-client`, `wayland-scanner`
-  - `xkbcommon`, `libinput`, `pixman-1`, `egl`, `glesv2`, `xcb`, `xcb-icccm`
-  - `glib-2.0`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0`
-  - `pangocairo`, `cairo`, `gdk-pixbuf-2.0`
-  - `libpipewire-0.3`
-  - `libavcodec`, `libavutil`, `libswscale`, `openssl`
-  - Optional test/session tools: `dbus-run-session` (`meson test`), `xdg-desktop-portal-gtk` (seat screen sharing fallback)
+- **OS & GPU**: Linux with DRM/KMS and OpenGL ES 2 (`WLR_RENDERER=gles2`). Runs nested inside Wayland/X11, on a TTY via DRM, or headless.
+- **Build tools**: `meson >= 1.3`, `ninja`, `pkgconf`, C17 compiler (`gcc` or `clang`), `python3`, `node >= 22`, `npm`.
+- **Native libraries**: `wlroots-0.20` (with Xwayland and GLES2 renderer), `wayland-server`, `wayland-client`, `wayland-scanner`, `xkbcommon`, `libinput`, `pixman-1`, `egl`, `glesv2`, `xcb`, `xcb-icccm`, `glib-2.0`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0`, `pangocairo`, `cairo`, `gdk-pixbuf-2.0`, `libpipewire-0.3`, `libavcodec`, `libavutil`, `libswscale`, `openssl`.
+- **Optional runtime/test tools**: `dbus-run-session` (`meson test`), `xdg-desktop-portal-gtk` (seat portal fallback).
 
-## 1. Install Dependencies
+## System Packages
 
-::: code-group
+### Arch Linux / Omarchy
 
-```sh [Arch Linux / Omarchy]
+```sh
 sudo pacman -S --needed \
   base-devel meson ninja pkgconf python nodejs npm \
   wlroots wayland wayland-protocols libxkbcommon libinput pixman \
@@ -29,7 +22,9 @@ sudo pacman -S --needed \
   xorg-xwayland xdg-desktop-portal-gtk
 ```
 
-```sh [Ubuntu / Debian]
+### Ubuntu / Debian
+
+```sh
 sudo apt-get update
 sudo apt-get install -y \
   build-essential meson ninja-build pkg-config python3 \
@@ -40,7 +35,11 @@ sudo apt-get install -y \
   xwayland xdg-desktop-portal-gtk
 ```
 
-```sh [Fedora]
+If your Debian/Ubuntu system lacks `libpango1.0-dev`, `libcairo2-dev`, `libgdk-pixbuf-2.0-dev`, or `libpipewire-0.3-dev` globally, `scripts/fetch-deps` unpacks their development headers under `build/deps/root` without modifying system packages; Meson uses them when system packages are absent.
+
+### Fedora
+
+```sh
 sudo dnf install -y \
   gcc meson ninja-build pkgconf-pkg-config python3 nodejs npm \
   wlroots-devel wayland-devel wayland-protocols-devel \
@@ -51,77 +50,60 @@ sudo dnf install -y \
   xorg-x11-server-Xwayland xdg-desktop-portal-gtk
 ```
 
-:::
+Meson requires `wlroots-0.20` (`wlroots-0.20.pc`). If your distribution packages an older version, build wlroots 0.20 into `/usr/local` and pass `PKG_CONFIG_PATH` to `meson setup`. Check `node -v` as well and upgrade to Node 22+ if needed.
 
-::: tip `wlroots-0.20` and Missing Headers
-- **wlroots version**: Meson requires `wlroots-0.20` (`wlroots-0.20.pc`). If your distro ships an older wlroots or installs `wlroots-0.20` under `/usr/local`, build/install wlroots 0.20 and point `PKG_CONFIG_PATH` at it before running `meson setup`.
-- **Debian / Ubuntu fallback headers**: If you don't want to install Pango/Cairo/gdk-pixbuf/PipeWire `-dev` packages globally, `scripts/fetch-deps` unpacks their development headers locally under `build/deps/root` without modifying system packages. Meson detects and uses them automatically when system headers are absent.
-- **Node.js 22+**: Check `node -v`. If your distro repository carries an older Node release, install Node 22+ via [NodeSource](https://github.com/nodesource/distributions), `nvm`, or `fnm`.
-:::
-
-## 2. Clone & Build
+## Build
 
 ```sh
 git clone https://github.com/SeungheonOh/proscenium.git
 cd proscenium
 
-# Build the C compositor (set PKG_CONFIG_PATH if wlroots-0.20 is in a custom prefix)
 meson setup build/meson
 ninja -C build/meson
 
-# Build the React/TSX SDK and director runtime
 (cd sdk && npm ci && npm run build)
-
-# Install dependencies for example stages (Deck, Omarchy, Canvas, Herdr, Agents)
 (cd examples && npm ci)
 ```
 
-## 3. Optional Components
+## Optional Components
 
-### Omarchy Assets & Fonts (Recommended)
+### Omarchy Assets and Fonts
 
-The Omarchy desktop stage (`examples/omarchy.tsx`) works out of the box using system fonts and a fallback geometric wallpaper, or you can fetch Omarchy's official wallpapers, mark, `fastfetch` config, and `JetBrainsMono Nerd Font`:
+`examples/omarchy.tsx` runs without downloaded assets (using system monospace fonts and a generated fallback wallpaper). To fetch Omarchy's wallpapers, mark, `fastfetch` config, and `JetBrainsMono Nerd Font`:
 
 ```sh
 scripts/fetch-omarchy --install-fonts
 ```
 
-If Omarchy is already installed on your machine (`/usr/share/omarchy`), `fetch-omarchy` automatically skips downloading theme wallpapers that are already present locally.
+If `/usr/share/omarchy` is already present, `scripts/fetch-omarchy` skips wallpapers already installed there.
 
-### Chromium `<Web>` Helper (Optional)
+### Chromium `<Web>` Helper
 
-Stages that render embedded `<Web>` pages (such as `examples/html.tsx`, `examples/canvas.tsx`, or rich Voice Assistant math/diagram cards) use a Chromium Embedded Framework (CEF) helper built via CMake:
+Stages that embed `<Web>` views (`examples/html.tsx`, `examples/canvas.tsx`, rich Voice Assistant cards) require the CMake + Chromium Embedded Framework helper:
 
 ```sh
 scripts/fetch-cef
 meson configure build/meson -Dweb=enabled
 ninja -C build/meson
 
-# Required on Ubuntu / Debian systems with unprivileged userns restrictions:
+# Needed on Ubuntu 24.04+ and AppArmor userns-restricted kernels:
 sudo scripts/install-web-sandbox
 ```
 
-### Persona 3 Reload Assets (Optional)
+### Persona 3 Reload Assets
 
-To run the `examples/persona.tsx` showcase stage:
+For `examples/persona.tsx`:
 
 ```sh
 scripts/fetch-persona
 ```
 
-## 4. Verify the Build
-
-Run the native compositor unit tests and SDK tests:
+## Verify
 
 ```sh
 meson test -C build/meson
 (cd sdk && npm test)
-```
-
-You can also verify headless frame rendering and pixel-exact damage tracking:
-
-```sh
 tests/headless.sh examples/hypr.tsx tests/hypr.drive
 ```
 
-If all checks pass, continue to [Running Proscenium](/getting-started/running) to launch your first session.
+Next: [Running Proscenium](/getting-started/running).

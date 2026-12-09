@@ -1,68 +1,52 @@
-# Displays & Remote Access
+# Displays and Remote Access
 
-## Multi-Monitor & External Display Workflow
+Multi-monitor arrangement, hotplug presets, persistent display profiles, and built-in HTTPS H.264 remote desktop access.
 
-Proscenium supports hotplugging HDMI, DisplayPort, and USB-C monitors with interactive arrangement and persistent per-topology profiles.
+## External Displays and Hotplug
 
-### Hotplug Quick Setup
-
-When you connect a new external monitor while using the built-in display, Omarchy automatically displays a compact floating quick-setup bar along the bottom edge with one-click presets:
+Connecting an HDMI, DisplayPort, or USB-C monitor while using the built-in display opens a bottom quick-setup bar:
 
 - **Extend Right** / **Extend Left** / **Extend Above**
 - **Mirror**
 - **External Only**
-- **More…** (opens the full Displays modal)
+- **More…** (opens the Displays modal)
 
-### Full Display Manager (`Super+Shift+D`)
+### Display Manager (`Super+Shift+D`)
 
-Press `Super+Shift+D` (or click **Displays** in the Control Center or System Menu) to configure all outputs:
+Press `Super+Shift+D` (or open **Displays** from the Control Center or System Menu) to configure monitors:
 
-- **Interactive Canvas**: Drag monitor rectangles directly to match your desk layout. Edges snap cleanly near neighboring outputs, and intentional overlap is preserved if you overlap rectangles manually.
-- **Modes**: Switch between `Extend`, `Mirror`, `External Only`, and `Built-in Only`.
-- **Per-Monitor Settings**:
-  - **Resolution & Refresh Rate**: Pick from every mode advertised by the monitor (`Hz`).
-  - **Scale**: `1x`, `1.25x`, `1.5x`, `1.75x`, `2x`.
-  - **Rotation**: `0°`, `90°`, `180°`, `270°` (pointer coordinates, hit-testing, and window rendering all stay aligned with the rotated output).
-  - **Primary / Enable Toggle / Identify**: Click **Identify** to flash output labels across physical screens.
-- **Safety Revert**: Risky changes (such as `External Only` or disabling a display) prompt a timed confirmation banner and automatically revert if you don't confirm.
+- **Arrangement canvas**: Drag output rectangles to position monitors. Edges snap when close; overlapping outputs remain valid if arranged intentionally.
+- **Modes**: `Extend`, `Mirror`, `External Only`, `Built-in Only`.
+- **Per-output settings**: Resolution and refresh rate (`Hz`), scale (`1x`–`2x`), rotation (`0°`, `90°`, `180°`, `270°`), primary output selection, enable toggle, and **Identify** overlay badges.
+- **Timed revert**: Changes that disable outputs (`External Only`, `Built-in Only`, disabling a display) prompt a confirmation countdown and revert automatically if unconfirmed.
 
-### Saved Topology Profiles
+### Topology Profiles
 
-Monitor layouts are saved per connected monitor set in `~/.config/proscenium/displays.json`. When you unplug and later reconnect the same desk monitor setup, Proscenium restores your saved positions, resolutions, scales, and rotations automatically.
+Layouts persist per set of connected monitors in `~/.config/proscenium/displays.json`. Reconnecting a previously configured set restores positions, modes, scales, and rotations automatically.
 
 ---
 
 ## Remote Browser Access
 
-Proscenium includes an HTTPS + H.264 remote streaming server built directly into the C compositor—no VNC server or external streaming daemon required.
+The compositor serves an HTTPS H.264 stream with interactive input directly from C.
 
-### Enabling Remote Access
-
-Start Proscenium with `--remote` or set `PROSCENIUM_REMOTE` in `~/.config/proscenium/env`:
+### Start with `--remote`
 
 ```sh
-# Listen only on loopback (recommended with Tailscale or SSH port forwarding)
+# Loopback only (pair with SSH port forwarding or Tailscale)
 PROSCENIUM_REMOTE=127.0.0.1:8080 build/meson/proscenium --script examples/omarchy.tsx
 
-# Listen on all interfaces with a required access token
-PROSCENIUM_REMOTE=0.0.0.0:8080 PROSCENIUM_REMOTE_TOKEN=my-secret \
-  build/meson/proscenium --script examples/omarchy.tsx
+# Network interface with required access token
+build/meson/proscenium --remote 0.0.0.0:8080 --remote-token replace-with-a-secret \
+  --script examples/omarchy.tsx
 ```
 
-Or pass flags directly on the command line:
+`scripts/run-session` and `scripts/install-session` default `PROSCENIUM_REMOTE` to `127.0.0.1:8080`. Set `PROSCENIUM_REMOTE=off` in `~/.config/proscenium/env` to disable it.
 
-```sh
-build/meson/proscenium --remote 127.0.0.1:8080 --remote-token my-secret --script examples/omarchy.tsx
-```
+### Browser Client
 
-::: tip Disabling Remote Access
-If you use `scripts/run-session` or `scripts/install-session`, loopback remote access defaults to `127.0.0.1:8080`. Set `PROSCENIUM_REMOTE=off` in `~/.config/proscenium/env` to turn the server off completely.
-:::
+Open `https://<host>:8080` (accepting the self-signed certificate, and appending `?token=...` or entering the token when enabled):
 
-### Connecting from Desktop, Tablet, or Phone
-
-Open `https://<host>:8080` in any modern browser and accept the self-signed certificate prompt (or append `?token=...` / enter the token when prompted):
-
-- **Low-Latency H.264 Encoding**: Uses hardware encoders (`VA-API`, `NVENC`, `V4L2`) where available, falling back smoothly to `libx264`.
-- **Full Input**: Mouse clicks, scroll, relative/touch gestures, clipboard paste, and keyboard shortcuts are forwarded to the compositor.
-- **Phone Layout**: When connected from a phone-sized viewport, Omarchy adapts with touch-friendly dock and navigation controls, and exposes viewer count and token controls in the Remote top-bar popup.
+- **Encoding**: Uses `VA-API`, `NVENC`, or `V4L2` hardware H.264 encoding where available, falling back to `libx264`.
+- **Input**: Forwards pointer, scroll, multi-touch gestures, clipboard paste, and keyboard chords.
+- **Phone viewport**: Switches to a touch dock and mobile navigation chrome, with connected viewer status and token controls in the Remote top-bar popup.

@@ -1,8 +1,9 @@
 import { defineConfig } from "vitepress";
+import { emitPlainTextDocs } from "./plainText";
 
 export default defineConfig({
   title: "Proscenium",
-  description: "A Wayland compositor whose scene is a React program.",
+  description: "A Wayland compositor whose scene graph is a React program.",
   base: "/proscenium/",
   cleanUrls: true,
   ignoreDeadLinks: true,
@@ -17,7 +18,11 @@ export default defineConfig({
     },
   },
 
+  buildEnd: emitPlainTextDocs,
+
   themeConfig: {
+    outline: [2, 3],
+
     search: {
       provider: "local",
     },
@@ -32,8 +37,8 @@ export default defineConfig({
     ],
 
     nav: [
-      { text: "Get Started", link: "/getting-started/installation" },
-      { text: "Omarchy Desktop", link: "/omarchy/overview" },
+      { text: "Docs", link: "/" },
+      { text: "Getting Started", link: "/getting-started/installation" },
       { text: "Writing Stages", link: "/GUIDE" },
       {
         text: "Reference",
@@ -46,9 +51,14 @@ export default defineConfig({
           { text: "Motion System", link: "/MOTION" },
         ],
       },
+      { text: "llms.txt", link: "/llms.txt", target: "_self" },
     ],
 
     sidebar: [
+      {
+        text: "Introduction",
+        items: [{ text: "What is Proscenium", link: "/" }],
+      },
       {
         text: "Getting Started",
         items: [
@@ -59,7 +69,7 @@ export default defineConfig({
         ],
       },
       {
-        text: "Omarchy Desktop",
+        text: "Omarchy Stage",
         items: [
           { text: "Overview & Keybindings", link: "/omarchy/overview" },
           { text: "Displays & Remote Access", link: "/omarchy/displays-and-remote" },
@@ -68,7 +78,7 @@ export default defineConfig({
         ],
       },
       {
-        text: "Developer Guides",
+        text: "Guides",
         items: [
           { text: "Writing Stages (SDK Guide)", link: "/GUIDE" },
           { text: "Generated UI & Assistant", link: "/GENUI" },
@@ -76,7 +86,7 @@ export default defineConfig({
         ],
       },
       {
-        text: "Architecture & Specs",
+        text: "Reference",
         items: [
           { text: "Director Protocol", link: "/PROTOCOL" },
           { text: "Compositor Design", link: "/DESIGN" },

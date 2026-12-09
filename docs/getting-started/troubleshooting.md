@@ -1,16 +1,18 @@
 # Troubleshooting & Hardware Notes
 
+Build fixes, log locations, GPU defaults, and compositor diagnostic environment variables.
+
 ## Build Issues
 
 ### `wlroots-0.20` not found during `meson setup`
 
-Proscenium targets `wlroots-0.20` specifically. Check whether `pkg-config` can see it:
+Check that `pkg-config` resolves `wlroots-0.20`:
 
 ```sh
 pkg-config --modversion wlroots-0.20
 ```
 
-If you built wlroots 0.20 into `/usr/local` or another prefix, pass `PKG_CONFIG_PATH` when setting up Meson:
+If wlroots 0.20 is installed under `/usr/local` or a custom prefix, set `PKG_CONFIG_PATH`:
 
 ```sh
 PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig \
@@ -19,59 +21,63 @@ PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconf
 
 ### Missing Pango, Cairo, gdk-pixbuf, or PipeWire headers on Debian/Ubuntu
 
-Run `scripts/fetch-deps` to unpack the missing `.deb` development headers into `build/deps/root` without installing anything system-wide, then re-run `meson setup --wipe build/meson`.
+Run `scripts/fetch-deps` to unpack `.deb` headers under `build/deps/root`, then reconfigure Meson:
+
+```sh
+scripts/fetch-deps
+meson setup --wipe build/meson
+```
 
 ### Chromium `<Web>` helper fails to start its sandbox
 
-On Ubuntu 24.04+ and similar AppArmor-restricted kernels, Chromium's SUID/userns sandbox must be installed so `<Web>` pages can render safely:
+On Ubuntu 24.04+ and other kernels with unprivileged userns restrictions, install the sandbox binary:
 
 ```sh
 sudo scripts/install-web-sandbox
 ```
 
-## Runtime & Session Issues
+## Runtime Issues
 
-### Where are logs written?
+### Log locations
 
-- When started via `scripts/run-session`: `~/.local/state/proscenium/run.log` and `journalctl --user -u proscenium-compositor.service`.
-- When started via a Display Manager (`scripts/install-session`): check your display manager's session log or `journalctl --user`.
-- For verbose compositor diagnostics, launch with `PROSCENIUM_DEBUG=1`.
+- `scripts/run-session`: `~/.local/state/proscenium/run.log` and `journalctl --user -u proscenium-compositor.service`.
+- Display Manager (`scripts/install-session`): display manager logs or `journalctl --user`.
+- Verbose logs: run with `PROSCENIUM_DEBUG=1`.
 
-### Screen sharing doesn't list windows or fails in browsers
+### Screen sharing does not show windows in browsers
 
-1. Ensure you are running on a seat session (or headless disabled `--screen-sharing` was not passed) and `xdg-desktop-portal` + `xdg-desktop-portal-gtk` are installed.
-2. Check that `XDG_CURRENT_DESKTOP=proscenium` and `XDG_DESKTOP_PORTAL_DIR` reached the user systemd/D-Bus environment:
+1. Verify `xdg-desktop-portal` and `xdg-desktop-portal-gtk` are installed and you did not pass `--no-screen-sharing` (or `--headless` without `--screen-sharing`).
+2. Confirm the activation environment received Proscenium's desktop variables:
    ```sh
    systemctl --user show-environment | grep -E 'WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_DESKTOP_PORTAL_DIR'
    ```
-3. Restart the portal if needed:
+3. Restart the portal service if needed:
    ```sh
    systemctl --user restart xdg-desktop-portal.service
    ```
 
-### External display not lighting up or layout behaves strangely
+### External display does not appear or has an unwanted saved layout
 
-1. Press `Super+Shift+D` in Omarchy to open the **Displays** modal and verify the output is detected and enabled.
-2. If you previously saved an undesired layout for a monitor combination, inspect or reset `~/.config/proscenium/displays.json`.
-3. Look for `output` / `atomic` messages in `PROSCENIUM_DEBUG=1` logs.
+1. Press `Super+Shift+D` in `examples/omarchy.tsx` to check whether the output is detected and enabled.
+2. Remove stale topology entries in `~/.config/proscenium/displays.json` to reset to defaults.
+3. Inspect DRM/atomic commit output with `PROSCENIUM_DEBUG=1`.
 
-## GPU & Qualcomm Adreno (`freedreno` / `msm`) Notes
+## Qualcomm Adreno (`freedreno` / `msm`)
 
-Proscenium automatically detects Qualcomm Adreno (`freedreno` / `msm`) DRM/Mesa drivers at startup and adjusts two defaults to prevent tearing, cursor offset bugs, and multi-thread EGL timeline glitches:
+At startup, Proscenium automatically adjusts two defaults when it detects `freedreno` / `msm` drivers:
 
-1. **Main-thread rendering on `freedreno`**: The render thread is disabled automatically on `freedreno` (equivalent to `PROSCENIUM_RENDER_THREAD=0`) so EGL commands and KMS commits stay synchronized on one context. Override with `PROSCENIUM_RENDER_THREAD=1` if benchmarking.
-2. **Software cursors on `msm`**: Hardware DRM cursor planes are disabled by default on `msm` (equivalent to `PROSCENIUM_HARDWARE_CURSOR=0`) so rotated/scaled outputs and damage tracking stay pixel-accurate. Override with `PROSCENIUM_HARDWARE_CURSOR=1`.
-3. **Renderer backend**: Keep `WLR_RENDERER=gles2` (set automatically by `proscenium-session`).
+- **Main-thread rendering on `freedreno`**: Disables the render thread (`PROSCENIUM_RENDER_THREAD=0` equivalent) so EGL rendering and KMS commits share one thread and timeline. Override with `PROSCENIUM_RENDER_THREAD=1`.
+- **Software cursors on `msm`**: Disables hardware DRM cursor planes (`PROSCENIUM_HARDWARE_CURSOR=0` equivalent) so rotated/scaled outputs and damage tracking stay consistent. Override with `PROSCENIUM_HARDWARE_CURSOR=1`.
+- Keep `WLR_RENDERER=gles2`.
 
 ## Diagnostic Environment Variables
 
-| Variable | Effect |
+| Variable | Behavior |
 | --- | --- |
-| `PROSCENIUM_DEBUG=1` | Enable `WLR_DEBUG` verbose compositor logging |
-| `PROSCENIUM_FRAME_LOG=1` | Log per-frame render cost and frame pacing intervals |
-| `PROSCENIUM_CHECK=1` | Pixel-compare partial damage against full redraw on every frame |
-| `PROSCENIUM_TRACE_STALLS=MS` | Log main-loop or render-thread turns exceeding `MS` milliseconds |
+| `PROSCENIUM_DEBUG=1` | Enable `WLR_DEBUG` compositor logs |
+| `PROSCENIUM_FRAME_LOG=1` | Log frame render duration and interval timing |
+| `PROSCENIUM_CHECK=1` | Compare every partial-damage frame pixel-for-pixel against full redraw |
+| `PROSCENIUM_TRACE_STALLS=MS` | Log main-loop or render-thread turns slower than `MS` ms |
 | `PROSCENIUM_RENDER_THREAD=0 \| 1` | Force main-thread (`0`) or dedicated render-thread (`1`) rendering |
-| `PROSCENIUM_HARDWARE_CURSOR=0 \| 1` | Force software (`0`) or DRM hardware (`1`) cursor planes |
-| `PROSCENIUM_FLIP_SETTLE=NS` | Override post-pageflip settle delay before next commit |
-| `--damage-debug` | CLI flag highlighting damaged regions on screen |
+| `PROSCENIUM_HARDWARE_CURSOR=0 \| 1` | Force software (`0`) or hardware DRM (`1`) cursor planes |
+| `PROSCENIUM_FLIP_SETTLE=NS` | Override post-pageflip settle nanoseconds before commit |

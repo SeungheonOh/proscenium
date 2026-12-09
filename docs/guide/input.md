@@ -2,6 +2,8 @@
 
 Input routing executes synchronously inside the C compositor against the currently presented scene so interactions never stall on Node.js.
 
+![Synchronous compositor input routing](/diagrams/input-routing.svg)
+
 ## Routing Order
 
 1. Matching `<Shortcut>` components consume key events before any client sees them. Remaining keys go to the active `useKeyboardGrab` handler, then to the focused `<Web>` page, then to the focused `<Window>`.

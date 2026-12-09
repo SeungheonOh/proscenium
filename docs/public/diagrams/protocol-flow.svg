@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 420" width="100%" role="img" aria-label="Protocol v3 handshake and lifecycle sequence">
+  <defs>
+    <marker id="seq-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#181d16"/>
+    </marker>
+    <marker id="seq-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#c9512b"/>
+    </marker>
+    <style>
+      .bg { fill: #fafaf9; }
+      .actor { fill: #ffffff; stroke: #d4d4d0; stroke-width: 1.25; }
+      .title { font: 600 13px -apple-system, BlinkMacSystemFont, "Inter", sans-serif; fill: #181d16; }
+      .sub { font: 400 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif; fill: #575a55; }
+      .mono { font: 500 11px ui-monospace, "SF Mono", Menlo, monospace; fill: #181d16; }
+      .accent { font: 600 11px ui-monospace, "SF Mono", Menlo, monospace; fill: #c9512b; }
+      .lifeline { stroke: #d4d4d0; stroke-width: 1.5; stroke-dasharray: 4 4; }
+      .line { stroke: #181d16; stroke-width: 1.4; fill: none; }
+      .line-accent { stroke: #c9512b; stroke-width: 1.6; fill: none; }
+      .box { fill: #ffffff; stroke: #d4d4d0; stroke-width: 1.15; }
+      .warn-box { fill: #fff7f4; stroke: #c9512b; stroke-width: 1.15; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="820" height="420" rx="10"/>
+
+  <!-- Actors -->
+  <rect class="actor" x="88" y="22" width="180" height="44" rx="6"/>
+  <text class="title" x="178" y="42" text-anchor="middle">Director (Node SDK)</text>
+  <text class="sub" x="178" y="57" text-anchor="middle">PROSCENIUM_SOCKET</text>
+
+  <rect class="actor" x="552" y="22" width="180" height="44" rx="6"/>
+  <text class="title" x="642" y="42" text-anchor="middle">Compositor (C)</text>
+  <text class="sub" x="642" y="57" text-anchor="middle">wlroots + scene graph</text>
+
+  <line class="lifeline" x1="178" y1="66" x2="178" y2="352"/>
+  <line class="lifeline" x1="642" y1="66" x2="642" y2="352"/>
+
+  <!-- 1: hello -->
+  <line class="line-accent" x1="178" y1="98" x2="636" y2="98" marker-end="url(#seq-accent)"/>
+  <text class="accent" x="410" y="90" text-anchor="middle">{ "type": "hello", "protocol": 3, "client": "proscenium-sdk" }</text>
+
+  <!-- 2: welcome -->
+  <line class="line" x1="642" y1="138" x2="184" y2="138" marker-end="url(#seq-arr)"/>
+  <text class="mono" x="410" y="130" text-anchor="middle">welcome { instance, outputs, windows, cameras, features[15], locked }</text>
+
+  <!-- 3: measure -->
+  <line class="line" x1="178" y1="176" x2="636" y2="176" marker-end="url(#seq-arr)"/>
+  <text class="mono" x="410" y="168" text-anchor="middle">measure / text-query (sync unmeasured text with Pango)</text>
+  <line class="line" x1="642" y1="202" x2="184" y2="202" marker-end="url(#seq-arr)"/>
+  <text class="mono" x="410" y="195" text-anchor="middle">measured / text-queried (cached in director)</text>
+
+  <!-- 4: commit -->
+  <line class="line-accent" x1="178" y1="240" x2="636" y2="240" marker-end="url(#seq-accent)"/>
+  <text class="accent" x="410" y="232" text-anchor="middle">commit { ops: [reset, shader, create, insert, set, ...] }</text>
+
+  <!-- 5: compositor frame clock loop -->
+  <rect class="box" x="526" y="256" width="232" height="44" rx="6"/>
+  <text class="title" x="642" y="275" text-anchor="middle">C Frame Clock (60–120 Hz)</text>
+  <text class="sub" x="642" y="291" text-anchor="middle">Springs, keyframes &amp; shaders run in C (0 IPC)</text>
+
+  <!-- 6: telemetry & events -->
+  <line class="line" x1="642" y1="326" x2="184" y2="326" marker-end="url(#seq-arr)"/>
+  <text class="mono" x="410" y="318" text-anchor="middle">window, output, focus, camera (coalesced), subscribed events</text>
+
+  <!-- Bottom: fallback cascade -->
+  <rect class="warn-box" x="40" y="356" width="740" height="44" rx="6"/>
+  <text class="title" x="410" y="375" text-anchor="middle">Disconnect / Hot-Reload / Crash Resilience</text>
+  <text class="sub" x="410" y="391" text-anchor="middle">New hello replaces prior director with reset • If no director is attached, compositor cascades mapped windows automatically</text>
+</svg>

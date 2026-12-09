@@ -1,35 +1,46 @@
 # Hooks, Actions & Events (`proscenium`)
 
-## React Hooks
+Compositor state mirrors into the director's topic-scoped `Store`, replacing snapshots atomically only when individual topics change so unrelated re-renders are skipped automatically.
 
-All hooks subscribe selectively via per-topic stores so unrelated compositor events do not re-render unaffected components.
+![Synchronous compositor input routing](/diagrams/input-routing.svg)
 
-| Signature | Topic / Return | Behavior |
-| --- | --- | --- |
-| `useWindows(): readonly WindowInfo[]` | `"windows"` | Mapped windows in creation order |
-| `useWindowIds(): readonly number[]` | `"windows"` | Array identity changes only when windows map or unmap |
-| `useWindow(id: number): WindowInfo \| undefined` | `"windows"` | Metadata for one window ID |
-| `useOutputs(): readonly OutputInfo[]` | `"outputs"` | Connected outputs ordered left-to-right with `workArea`, modes, scale, transform, and power |
-| `useCamera(output?: string): CameraInfo \| undefined` | `"camera"` | Current camera target (`x`, `y`, `zoom`, `rotation`) for `output` or first output |
-| `useClipboard(): { history: readonly string[]; copy(text: string): void; clear(): void }` | `"clipboard"` | In-memory session clipboard history, newest first |
-| `useShares(): readonly ShareInfo[]` | `"shares"` | Pending ScreenCast requests (`source: null`) and active shares |
-| `usePeers(): readonly PeerInfo[]` | `"peers"` | Connected collaborative remote viewers and live cursor state |
-| `useRemote(): RemoteViewerInfo` | `"remote"` | Active remote viewer's posture, touch mode, and soft-keyboard height |
-| `useIdle(seconds: number): boolean` | `"idle"` | Registers threshold watch in compositor; `true` after `seconds` without seat input while uninhibited |
-| `useIdleInhibit(active: boolean): void` | — | Holds compositor idle inhibitor while `active` is `true` (requires `"idle-inhibit"`) |
-| `useIdleInhibited(): boolean` | `"idleInhibited"` | `true` while any shown client surface holds an idle inhibitor |
-| `useFeature(feature: Feature): boolean` | `"features"` | Runtime capability check against compositor's `welcome.features` |
-| `useSessionLock(locked: boolean \| undefined): void` | — | Locks or unlocks session before scene commit; `undefined` and unmount leave lock untouched |
-| `useSessionLocked(): boolean` | `"locked"` | Current compositor session lock state |
-| `useFocusedWindow(seat?: string): number \| null` | `"focus"` | Focused window ID on `seat` (default `"seat0"`) |
-| `useCompositorInstance(): string \| null` | `"features"` | Compositor process UUID; resets when compositor restarts (`null` before welcome) |
-| `useModifiers(seat?: string): readonly Modifier[]` | `"modifiers"` | Currently held modifiers on `seat` |
-| `usePersistentState<T>(key: string, initial: T \| (() => T))` | persistent store | Serializable state saved in `$XDG_STATE_HOME/proscenium/<stage>.json` across hot reloads and restarts |
-| `usePersistentReducer<S, A>(key, reducer, initial)` | persistent store | Reducer variant of `usePersistentState` |
-| `useInput(handler \| null \| undefined): void` | — | Passively observes all key, button, wheel, and gesture starts (`StageInputEvent`) |
-| `useKeyboardGrab(handler \| null \| undefined): void` | — | Grabs non-shortcut key events (`StageKeyEvent`) while active; latest mounted grab wins |
+## Subscribing to State (Hooks)
 
-## Store Data Types
+### Windows & Focus
+
+- **`useWindows()`** → `readonly WindowInfo[]`: Returns all mapped Wayland and Xwayland clients in creation order.
+- **`useWindowIds()`** → `readonly number[]`: Returns mapped window IDs; array reference stays stable across title, geometry, and focus changes, preventing parent re-renders when mapping/unmapping hasn't changed.
+- **`useWindow(id)`** → `WindowInfo | undefined`: Reads current state for a single window ID.
+- **`useFocusedWindow(seat?)`** → `number | null`: ID of keyboard-focused window on `seat` (defaults `"seat0"`).
+- **`useModifiers(seat?)`** → `readonly Modifier[]`: Currently depressed modifiers (`"shift" | "control" | "alt" | "logo"`), commonly used to close switchers on `Super` release.
+
+### Outputs, Camera & Shares
+
+- **`useOutputs()`** → `readonly OutputInfo[]`: Connected displays ordered left-to-right with geometry, scale, `workArea`, physical dimensions, EDID names, modes, transform, and DPMS `power`.
+- **`useCamera(output?)`** → `CameraInfo | undefined`: Current camera target (`x`, `y`, `zoom`, `rotation` in degrees). **Read-only telemetry**: do not feed `useCamera()` values back into controlled `<Camera>` props—use `getCamera()` + `moveCamera()` for imperative camera choreography.
+- **`useShares()`** → `readonly ShareInfo[]`: Pending ScreenCast requests (`source === null`) alongside running PipeWire shares.
+
+### Remote Access, Idle, Lock & Persistence
+
+- **`usePeers()`** → `readonly PeerInfo[]`: Connected collaborative `--remote` browser cursors (`x`, `y`, `normX`, `normY`, `pressing`, `isController`, posture).
+- **`useRemote()`** → `RemoteViewerInfo`: Active viewer's device posture (`"desktop" | "mobile-cover" | "mobile-unfolded" | "fold-tabletop" | "fold-book"`), `touchMode`, and `keyboardHeight`—stable across pointer moves so stages do not re-render at 60 Hz during cursor motion.
+- **`useIdle(seconds)`** → `boolean`: Registers an idle threshold in the compositor and returns `true` once `seconds` elapse with zero seat input and zero active idle inhibitors. Zero wakeups occur while counting.
+- **`useIdleInhibit(active)`**: Asserts compositor idle inhibition while `active` is `true` (requires `"idle-inhibit"`).
+- **`useIdleInhibited()`** → `boolean`: Reports whether any visible client surface is inhibiting idle (for example, media playback).
+- **`useSessionLock(locked)`**: Locks or unlocks the compositor session inside `useLayoutEffect` (before the commit drawing the lock screen leaves the director). Passing `undefined` or unmounting never unlocks a locked session; only a lock-holding director setting `locked = false` unlocks it.
+- **`useSessionLocked()`** → `boolean`: Mirrors compositor lock state (remains `true` after hot reloads or director crashes until unlocked).
+- **`useClipboard()`** → `{ history, copy, clear }`: In-memory clipboard text history for the active session, newest first.
+- **`usePersistentState(key, initial)`** / **`usePersistentReducer(key, reducer, initial)`**: JSON-serializable state stored in `$XDG_STATE_HOME/proscenium/<stage>.json`, surviving hot reloads and restarts.
+- **`useFeature(feature)`** → `boolean` & **`useCompositorInstance()`** → `string | null`: Probe runtime protocol capabilities (`welcome.features`) and compositor restarts (clear cached window-ID maps when `instance` changes).
+
+### Input Capture & Passive Observation
+
+- **`useKeyboardGrab(handler | null)`**: Routes all non-shortcut key events (`StageKeyEvent`) exclusively to `handler` while mounted, removing keyboard focus from client windows and `<Web>` views. The most recently mounted grab wins; pass `null` or unmount to release.
+- **`useInput(handler | null)`**: Passively observes every key press, button click, wheel tick, and gesture start (`StageInputEvent`) while letting events continue to their normal destinations.
+
+---
+
+## Core State Structures
 
 ```ts
 export interface WindowInfo {
@@ -39,18 +50,14 @@ export interface WindowInfo {
   readonly mapped: boolean;
   readonly width: number;
   readonly height: number;
-  readonly parent: number | null;
+  readonly parent: number | null; // parent window for dialogs
   readonly minWidth: number;
   readonly minHeight: number;
   readonly maxWidth: number;
   readonly maxHeight: number;
-  readonly pid: number;
+  readonly pid: number;           // requires "window-pid"
   readonly xwayland: boolean;
 }
-
-export interface Rectangle { readonly x: number; readonly y: number; readonly width: number; readonly height: number; }
-export interface OutputMode { readonly width: number; readonly height: number; readonly refresh: number; readonly preferred: boolean; }
-export type OutputTransform = "normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" | "flipped-270";
 
 export interface OutputInfo {
   readonly name: string;
@@ -60,9 +67,9 @@ export interface OutputInfo {
   readonly height: number;
   readonly scale: number;
   readonly workArea: Rectangle;
-  readonly power: boolean;
-  readonly enabled: boolean;
-  readonly refresh: number; // mHz, e.g. 60000
+  readonly power: boolean;        // DPMS power state ("output-power")
+  readonly enabled: boolean;      // false when disabled via configureOutputs
+  readonly refresh: number;       // mHz (e.g. 60000)
   readonly transform: OutputTransform;
   readonly make: string;
   readonly model: string;
@@ -73,134 +80,52 @@ export interface OutputInfo {
   readonly currentMode: { readonly width: number; readonly height: number; readonly refresh: number };
   readonly modes: readonly OutputMode[];
 }
-
-export interface CameraInfo {
-  readonly output: string;
-  readonly x: number;
-  readonly y: number;
-  readonly zoom: number;
-  readonly rotation: number; // degrees
-}
-
-export type RemotePosture = "desktop" | "mobile-cover" | "mobile-unfolded" | "fold-tabletop" | "fold-book";
-export type RemoteTouchMode = "direct" | "trackpad";
-
-export type Feature =
-  | "resize-border" | "exit-transition" | "set-input" | "idle" | "warp-window"
-  | "window-pid" | "key-codes" | "session-lock" | "send-keys" | "idle-inhibit"
-  | "output-power" | "output-config" | "image-preload" | "scroll-settings" | "frame-fit";
 ```
+
+- **`OutputTransform`**: `"normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" | "flipped-270"`.
+- **`Feature`**: `"resize-border" | "exit-transition" | "set-input" | "idle" | "warp-window" | "window-pid" | "key-codes" | "session-lock" | "send-keys" | "idle-inhibit" | "output-power" | "output-config" | "image-preload" | "scroll-settings" | "frame-fit"`.
+
+---
 
 ## Imperative Actions
 
-| Signature | Behavior |
+| Function | Preconditions & Behavior |
 | --- | --- |
-| `focus(window: number \| null): void` | Focuses `window` on primary seat, or clears focus |
-| `close(window: number): void` | Sends polite close request (`xdg_toplevel.close` / `WM_DELETE_WINDOW`) |
-| `crossfade(window: number, seconds: number): void` | Holds current buffer under client's next commit and fades over `seconds` (`0 < seconds <= 10`) |
-| `launch(command: string \| readonly string[]): void` | Starts a client inheriting compositor `WAYLAND_DISPLAY` (strings execute via `/bin/sh`) |
-| `getCamera(output?: string): CameraInfo \| undefined` | Non-subscribing snapshot read of current camera target |
-| `moveCamera(move: CameraMove, options?: { output?: string; transition?: Motion }): void` | Animates camera on `output` (or all outputs) even if declared props match |
-| `copyToClipboard(text: string): void` | Writes UTF-8 string to compositor clipboard |
-| `copyData(mime: string, data: Uint8Array): Promise<void>` | Offers arbitrary bytes (e.g. `"image/png"`) via compositor clipboard |
-| `acceptShare(id: number, source: ShareSource): void` | Approves ScreenCast request `id` with `{ window }` or `{ output?, region? }` |
-| `cancelShare(id: number): void` | Cancels pending or running ScreenCast `id` |
-| `screenshot(source?: ShareSource): Promise<Screenshot>` | Captures `{ width, height, pixels }` (straight-alpha RGBA) from window, output, or sub-region |
-| `encodePng(shot: Screenshot): Promise<Uint8Array>` | Encodes captured RGBA pixels to PNG off the main loop |
-| `setOutputPower(output: string \| undefined, on: boolean, options?: { wakeOnInput?: boolean }): boolean` | Toggles DPMS power (`wakeOnInput` defaults `true`); returns `false` without `"output-power"` |
-| `configureOutputs(configs: readonly OutputConfig[]): boolean` | Applies layout/mode/scale/transform/enable batch (`false` without `"output-config"`) |
-| `configureOutput(config: OutputConfig): boolean` | Single-output convenience wrapper for `configureOutputs` |
-| `warpPointer(window: number): void` / `warpPointer(output: string, x: number, y: number): void` | Moves pointer with synthetic enter/leave (`warped: true`), without firing `onPointerMove` |
-| `setSessionLocked(locked: boolean): void` | Imperatively locks or unlocks session outside React |
-| `sendKeys(chord: string, window?: number): Promise<boolean>` | Synthesizes chord (e.g. `"Shift+Insert"`) after current turn messages; resolves `false` on failure |
-| `hasFeature(feature: Feature): boolean` | Synchronous probe of `welcome.features` |
-| `setInput(settings: InputSettings): void` | Updates keyboard repeat, `hideCursorOnKey`, `numlock`, touchpad/mouse scroll & click behavior |
-| `injectPointer(window: number, events: readonly InjectedPointer[]): void` | Sends `{ motion: [x, y] }`, `{ button, pressed }`, or `{ wheel }` directly to `window` |
+| `focus(window \| null)` | Sets keyboard focus on the primary seat, or clears focus |
+| `close(window)` | Sends polite XDG/X11 close request to client |
+| `crossfade(window, seconds)` | Holds `window`'s current frame behind its next client commit for `seconds` (`0 < s <= 10`) |
+| `launch(cmd)` | Spawns client inheriting `WAYLAND_DISPLAY` (string runs under `/bin/sh`) |
+| `getCamera(output?)` | Reads current `CameraInfo` without subscribing |
+| `moveCamera(move, opts?)` | Animates `{ x?, y?, zoom?, rotation? }` with optional `{ output?, transition? }` |
+| `copyToClipboard(text)` | Writes plain text without subscribing to clipboard history |
+| `copyData(mime, data)` | Writes binary payload (e.g. PNG screenshot) to Wayland clipboard |
+| `screenshot(source?)` | Captures `{ width, height, pixels }` (`{ window }` or `{ output?, region? }`) asynchronously |
+| `encodePng(shot)` | Encodes raw RGBA pixels to PNG off the compositor loop |
+| `acceptShare(id, source)` / `cancelShare(id)` | Approves ScreenCast request `id` or stops an active stream |
+| `setOutputPower(output \| undefined, on, opts?)` | Sets DPMS power state (`wakeOnInput` defaults `true`); returns `false` without `"output-power"` |
+| `configureOutputs(configs)` / `configureOutput(cfg)` | Configures output positions, resolution/refresh modes, scale, rotation, and enable state |
+| `warpPointer(window)` / `warpPointer(output, x, y)` | Warps pointer with synthetic hover (`warped: true`), suppressing `onPointerMove` |
+| `setSessionLocked(locked)` | Imperatively toggles compositor lock outside React |
+| `sendKeys(chord, window?)` | Synthesizes chord (e.g. `"Shift+Insert"`) after current turn flushes; resolves `boolean` |
+| `hasFeature(feature)` | Synchronous runtime check against `welcome.features` |
+| `setInput(settings)` | Updates `repeatRate`, `repeatDelay`, `hideCursorOnKey`, `numlock`, `touchpad`, and `mouse` |
+| `injectPointer(window, events)` | Injects `{ motion: [x, y] }`, `{ button, pressed }`, or `{ wheel }` directly to client |
 
-```ts
-export interface CameraMove { x?: number; y?: number; zoom?: number; rotation?: number; }
-export type ShareSource = { window: number } | { output?: string; region?: Rectangle };
-export interface Screenshot { width: number; height: number; pixels: Uint8Array; }
+---
 
-export interface RemoteIdentity {
-  name: string;
-  shortName?: string;
-  icon?: string | readonly string[]; // square PNG(s) 32..1024px (e.g. 192 and 512)
-}
+## Event Model & Interfaces
 
-export interface ScrollSettings { naturalScroll?: boolean; scrollFactor?: number; }
-export interface InputSettings {
-  repeatRate?: number; repeatDelay?: number; hideCursorOnKey?: boolean;
-  naturalScroll?: boolean; scrollFactor?: number;
-  touchpad?: ScrollSettings; mouse?: ScrollSettings;
-  tapToClick?: boolean; clickfinger?: boolean; numlock?: boolean;
-}
+Pointer events bubble from the hit `target` up through ancestors via `currentTarget`, halting cleanly on `stopPropagation()`. Pressing a node captures pointer delivery until all buttons release.
 
-export interface OutputConfig {
-  output: string; enabled?: boolean; x?: number; y?: number;
-  mode?: { width: number; height: number; refresh?: number };
-  scale?: number; transform?: OutputTransform;
-}
-
-export type InjectedPointer =
-  | { motion: [number, number] }
-  | { button: number; pressed: boolean }
-  | { wheel: number };
-```
-
-## Events
-
-Compositor wire events (kebab-case) translate automatically to camelCase properties on the interfaces below:
-
-```ts
-export type Modifier = "shift" | "control" | "alt" | "logo";
-
-export interface StageElement {
-  readonly id: number;
-  readonly type: string;
-  readonly layout: LayoutBox | null;
-}
-
-export interface StageBubblingEvent {
-  target: StageElement;
-  currentTarget: StageElement;
-  stopPropagation(): void;
-}
-
-export interface StagePointerEvent extends StageBubblingEvent {
-  output: string;
-  screenX: number; screenY: number; // output logical pixels
-  worldX: number; worldY: number;   // stage space through output camera
-  x: number; y: number;             // parent space
-  localX: number; localY: number;   // node local space
-  modifiers: Modifier[];
-  button?: number;                  // Linux evdev code (272 left, 273 right, 274 middle)
-  clickCount?: number;
-  window?: number | null;
-  relatedTarget?: StageElement | null;
-  warped?: boolean;
-  instance?: number;                // <Instances> hit index, or -1
-}
-
-export interface StageWheelEvent extends StagePointerEvent {
-  orientation: "vertical" | "horizontal";
-  delta: number; discrete: number;
-  source: "wheel" | "finger" | "continuous" | "wheel-tilt";
-}
-
-export interface StageGestureEvent extends Partial<StagePointerEvent> {
-  fingers: number; dx: number; dy: number; scale: number; rotation: number; cancelled: boolean;
-}
-
-export interface StageRequestEvent extends Partial<StagePointerEvent> {
-  value?: boolean; edges?: number; // top 1, bottom 2, left 4, right 8
-}
-
-export interface StageInputEvent { kind: "key" | "button" | "wheel" | "gesture"; key?: string; button?: number; }
-export interface StageKeyEvent { key: string; text: string; code: number; pressed: boolean; repeat: boolean; modifiers: Modifier[]; }
-export interface StageDragEvent { x: number; y: number; grabX?: number; grabY?: number; }
-export interface StageResizeEvent extends StageDragEvent { width: number; height: number; edges?: number; }
-export interface StageMeasureEvent { width: number; height: number; }
-export type StageLoadEvent = StageMeasureEvent;
-export interface StageErrorEvent { message: string; }
-```
+| Event Type | Delivered To | Key Fields |
+| --- | --- | --- |
+| `StagePointerEvent` | Nodes, `<PointerBinding>` | `output`, `screenX/Y`, `worldX/Y`, `x/y`, `localX/Y`, `modifiers`, `button`, `clickCount`, `window`, `relatedTarget`, `warped`, `instance` |
+| `StageWheelEvent` | Nodes, `<WheelBinding>` | Extends `StagePointerEvent` with `orientation`, `delta`, `discrete`, `source` |
+| `StageGestureEvent` | `<GestureBinding>` | `fingers`, `dx`, `dy`, `scale`, `rotation`, `cancelled` |
+| `StageRequestEvent` | `<Window>` client requests | `value` (`fullscreen`/`maximize`/`minimize`), `edges` (`top=1, bottom=2, left=4, right=8`) |
+| `StageKeyEvent` | `useKeyboardGrab` | `key` (keysym), `text`, `code` (evdev), `pressed`, `repeat`, `modifiers` |
+| `StageInputEvent` | `useInput` | `kind` (`"key" \| "button" \| "wheel" \| "gesture"`), `key`, `button` |
+| `StageDragEvent` | `draggable` / `movable` nodes | `x`, `y` (parent coords), optional `grabX`, `grabY` |
+| `StageResizeEvent` | `<Window resizable>` | Extends `StageDragEvent` with `width`, `height`, `edges` |
+| `StageMeasureEvent` / `StageLoadEvent` | `<Text>`, `<Image>` | `width`, `height` |
+| `StageErrorEvent` | `<Image>`, `shaders` | `message` |

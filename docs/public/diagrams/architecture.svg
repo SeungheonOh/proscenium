@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 380" width="100%" role="img" aria-label="Proscenium three-process runtime architecture">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#575a55"/>
+    </marker>
+    <marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#c9512b"/>
+    </marker>
+    <style>
+      .bg { fill: #fafaf9; }
+      .panel { fill: #ffffff; stroke: #d4d4d0; stroke-width: 1.25; }
+      .subpanel { fill: #f5f5f4; stroke: #d4d4d0; stroke-width: 1; }
+      .accent-box { fill: #fff7f4; stroke: #c9512b; stroke-width: 1.25; }
+      .title { font: 600 13px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #181d16; }
+      .sub { font: 500 11px ui-monospace, "SF Mono", Menlo, monospace; fill: #575a55; }
+      .label { font: 600 11.5px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #181d16; }
+      .body { font: 400 11px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #575a55; }
+      .mono { font: 500 10.5px ui-monospace, "SF Mono", Menlo, monospace; fill: #181d16; }
+      .wire { stroke: #575a55; stroke-width: 1.5; fill: none; }
+      .wire-accent { stroke: #c9512b; stroke-width: 1.75; fill: none; }
+      .tag { font: 600 10px ui-monospace, "SF Mono", Menlo, monospace; fill: #c9512b; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="820" height="380" rx="10"/>
+
+  <!-- Left: Director Process -->
+  <rect class="panel" x="20" y="24" width="225" height="332" rx="8"/>
+  <text class="title" x="36" y="48">Director Process</text>
+  <text class="sub" x="36" y="65">node sdk/bin/proscenium.mjs</text>
+
+  <rect class="subpanel" x="36" y="82" width="193" height="58" rx="6"/>
+  <text class="label" x="48" y="102">Stage Module (*.tsx)</text>
+  <text class="body" x="48" y="118">React components, shortcuts,</text>
+  <text class="body" x="48" y="132">layouts, system integrations</text>
+
+  <line class="wire" x1="132" y1="140" x2="132" y2="156" marker-end="url(#arr)"/>
+
+  <rect class="subpanel" x="36" y="160" width="193" height="62" rx="6"/>
+  <text class="label" x="48" y="180">Reconciler + Yoga Flex</text>
+  <text class="body" x="48" y="196">Diffs tree, normalizes props,</text>
+  <text class="body" x="48" y="210">computes Box x/y/w/h</text>
+
+  <line class="wire" x1="132" y1="222" x2="132" y2="238" marker-end="url(#arr)"/>
+
+  <rect class="subpanel" x="36" y="242" width="193" height="98" rx="6"/>
+  <text class="label" x="48" y="262">Store &amp; Hot Reload</text>
+  <text class="body" x="48" y="278">Topic store mirrors windows,</text>
+  <text class="body" x="48" y="292">outputs, focus, shares, peers.</text>
+  <text class="body" x="48" y="310">esbuild + inotify rebuilds</text>
+  <text class="body" x="48" y="324">stage without dropping clients.</text>
+
+  <!-- Socket bridge Director <-> Compositor -->
+  <line class="wire-accent" x1="250" y1="158" x2="316" y2="158" marker-end="url(#arr-accent)" marker-start="url(#arr-accent)"/>
+  <text class="tag" x="283" y="142" text-anchor="middle">NDJSON</text>
+  <text class="body" x="283" y="176" text-anchor="middle">0600 socket</text>
+
+  <!-- Center: Compositor Process -->
+  <rect class="panel" x="322" y="24" width="290" height="332" rx="8"/>
+  <text class="title" x="338" y="48">Compositor Process</text>
+  <text class="sub" x="338" y="65">C · wlroots 0.20 + GLES2</text>
+
+  <rect class="accent-box" x="338" y="82" width="258" height="128" rx="6"/>
+  <text class="label" x="350" y="102">Main Thread Event Loop</text>
+  <text class="body" x="350" y="120">• Wayland &amp; Xwayland client surfaces</text>
+  <text class="body" x="350" y="136">• Scene graph, springs &amp; keyframes</text>
+  <text class="body" x="350" y="152">• Synchronous input routing &amp; grabs</text>
+  <text class="body" x="350" y="168">• GLES2 shaders, blur &amp; damage ring</text>
+  <text class="body" x="350" y="184">• Display list cache &amp; H.264 remote stream</text>
+  <text class="body" x="350" y="200">• Fallback window cascade if unattached</text>
+
+  <line class="wire" x1="398" y1="212" x2="398" y2="238" marker-end="url(#arr)" marker-start="url(#arr)"/>
+  <text class="mono" x="406" y="229">eventfd</text>
+
+  <line class="wire" x1="536" y1="212" x2="536" y2="238" marker-end="url(#arr)" marker-start="url(#arr)"/>
+  <text class="mono" x="544" y="229">eventfd</text>
+
+  <rect class="subpanel" x="338" y="242" width="124" height="98" rx="6"/>
+  <text class="label" x="348" y="262">Media Worker</text>
+  <text class="body" x="348" y="280">Pango layout &amp;</text>
+  <text class="body" x="348" y="294">glyph raster,</text>
+  <text class="body" x="348" y="308">image decode,</text>
+  <text class="body" x="348" y="322">PNG encode</text>
+
+  <rect class="subpanel" x="472" y="242" width="124" height="98" rx="6"/>
+  <text class="label" x="482" y="262">Screencast</text>
+  <text class="body" x="482" y="280">D-Bus portal</text>
+  <text class="body" x="482" y="294">ScreenCast &amp;</text>
+  <text class="body" x="482" y="308">PipeWire video</text>
+  <text class="body" x="482" y="322">frame pump</text>
+
+  <!-- Right: Web Helper -->
+  <line class="wire" x1="616" y1="148" x2="660" y2="148" marker-end="url(#arr)" marker-start="url(#arr)"/>
+  <text class="body" x="638" y="132" text-anchor="middle">dma-buf</text>
+  <text class="body" x="638" y="164" text-anchor="middle">&amp; msgs</text>
+
+  <rect class="panel" x="666" y="82" width="134" height="148" rx="8"/>
+  <text class="title" x="680" y="106">Web Helper</text>
+  <text class="sub" x="680" y="122">Chromium CEF</text>
+  <text class="body" x="680" y="144">On-demand child</text>
+  <text class="body" x="680" y="158">for &lt;Web&gt; nodes.</text>
+  <text class="body" x="680" y="180">Renders React DOM</text>
+  <text class="body" x="680" y="194">pages; SIGSTOP</text>
+  <text class="body" x="680" y="208">when hidden.</text>
+
+  <!-- Right bottom: Outputs & Clients -->
+  <rect class="subpanel" x="666" y="242" width="134" height="98" rx="8"/>
+  <text class="label" x="680" y="264">Wayland / X11</text>
+  <text class="body" x="680" y="280">Terminals, browsers,</text>
+  <text class="body" x="680" y="294">DRM/KMS outputs,</text>
+  <text class="body" x="680" y="308">HTTPS remote</text>
+  <text class="body" x="680" y="322">viewers</text>
+  <line class="wire" x1="616" y1="184" x2="662" y2="274" marker-end="url(#arr)"/>
+</svg>

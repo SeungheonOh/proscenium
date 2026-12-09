@@ -321,6 +321,10 @@ a {
   border: 1px solid var(--rule);
 }
 
+.doc-content img[src$=".svg"] {
+  background: #fafaf9;
+}
+
 .doc-content p + p > em:only-child,
 .doc-content img + em {
   color: var(--soft);
@@ -386,6 +390,7 @@ a {
   margin: 0;
   padding: 0.9rem 1.05rem;
   overflow-x: auto;
+  scrollbar-width: thin;
   font-family: var(--font-mono);
   font-size: 0.82rem;
   line-height: 1.55;

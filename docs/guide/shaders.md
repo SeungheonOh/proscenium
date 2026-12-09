@@ -2,6 +2,8 @@
 
 Everything drawn around or over a node—fills, borders, shadows, frosted glass blur, dimming, and screen transitions—is a GLSL ES 1.0 shader. Custom stage shaders use the exact same pipeline.
 
+![Per-node GLES2 shader and compositing pipeline](/diagrams/shader-pipeline.svg)
+
 ## Shader Stages
 
 | Helper | Function Signature | Cost |

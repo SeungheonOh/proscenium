@@ -2,24 +2,7 @@
 
 ## Process Model
 
-```text
-  Compositor Process (C on wlroots 0.20 + GLES2)
-  ├── Main thread: Wayland event loop, wlroots state, scene graph,
-  │                animations, input routing, display list, remote stream
-  ├── Media worker thread (eventfd): Pango text rasters & image decode
-  └── Screencast thread (eventfd): D-Bus ScreenCast portal & PipeWire
-         ▲
-         │ NDJSON over $XDG_RUNTIME_DIR/proscenium-<pid>.sock (0600)
-         ▼
-  Director Process (Node.js)
-  ├── esbuild + inotify hot reload
-  ├── React reconciler + Yoga layout -> Store
-  └── Stage module (stage.tsx) + React DOM page bundles
-         ▲
-         │ Commands + dma-buf frames
-         ▼
-  Web Helper Process (Chromium via CEF, on demand)
-```
+![Proscenium three-process runtime architecture](/diagrams/architecture.svg)
 
 The compositor owns mechanism; the director owns policy. Nothing on the compositor's main loop blocks on disk, network, child processes, or JavaScript. See [Protocol v3](/protocol/overview) for wire framing, messages, and scene ops.
 

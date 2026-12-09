@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 270" width="100%" role="img" aria-label="Per-node GLES2 shader and rendering pipeline">
+  <defs>
+    <marker id="pipe-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#575a55"/>
+    </marker>
+    <style>
+      .bg { fill: #fafaf9; }
+      .stage { fill: #ffffff; stroke: #d4d4d0; stroke-width: 1.25; }
+      .stage-accent { fill: #fff7f4; stroke: #c9512b; stroke-width: 1.25; }
+      .title { font: 600 13px -apple-system, BlinkMacSystemFont, "Inter", sans-serif; fill: #181d16; }
+      .label { font: 600 11.5px ui-monospace, "SF Mono", Menlo, monospace; fill: #181d16; }
+      .accent { font: 600 11.5px ui-monospace, "SF Mono", Menlo, monospace; fill: #c9512b; }
+      .body { font: 400 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif; fill: #575a55; }
+      .wire { stroke: #575a55; stroke-width: 1.4; fill: none; }
+      .note { fill: #f5f5f4; stroke: #d4d4d0; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="820" height="270" rx="10"/>
+  <text class="title" x="24" y="34">Node Shader &amp; Compositing Order (GLES2)</text>
+
+  <!-- Row 1: 4 stages -->
+  <rect class="stage" x="24" y="54" width="174" height="82" rx="6"/>
+  <text class="label" x="36" y="76">1. Backdrop Blur</text>
+  <text class="body" x="36" y="95">Dual Kawase over</text>
+  <text class="body" x="36" y="109">drawn items behind</text>
+  <text class="body" x="36" y="123">when blur / backdrop</text>
+
+  <line class="wire" x1="198" y1="95" x2="218" y2="95" marker-end="url(#pipe-arr)"/>
+
+  <rect class="stage-accent" x="224" y="54" width="174" height="82" rx="6"/>
+  <text class="accent" x="236" y="76">2. paintShader</text>
+  <text class="body" x="236" y="95">layer: "under"</text>
+  <text class="body" x="236" y="109">boxShadow, boxPaint</text>
+  <text class="body" x="236" y="123">or custom SDF paint</text>
+
+  <line class="wire" x1="398" y1="95" x2="418" y2="95" marker-end="url(#pipe-arr)"/>
+
+  <rect class="stage-accent" x="424" y="54" width="174" height="82" rx="6"/>
+  <text class="accent" x="436" y="76">3. Content + filter</text>
+  <text class="body" x="436" y="95">Window, Text, Image,</text>
+  <text class="body" x="436" y="109">or Web drawn with</text>
+  <text class="body" x="436" y="123">fused filterShader</text>
+
+  <line class="wire" x1="598" y1="95" x2="618" y2="95" marker-end="url(#pipe-arr)"/>
+
+  <rect class="stage-accent" x="624" y="54" width="172" height="82" rx="6"/>
+  <text class="accent" x="636" y="76">4. paintShader</text>
+  <text class="body" x="636" y="95">layer: "over"</text>
+  <text class="body" x="636" y="109">Highlights &amp; rings</text>
+  <text class="body" x="636" y="123">under children</text>
+
+  <!-- Connector row 1 -> row 2 -->
+  <path class="wire" d="M 710 136 L 710 156 L 110 156 L 110 168" marker-end="url(#pipe-arr)"/>
+
+  <!-- Row 2 -->
+  <rect class="stage" x="24" y="174" width="236" height="74" rx="6"/>
+  <text class="label" x="36" y="196">5. Children</text>
+  <text class="body" x="36" y="214">Recursive traversal in tree order;</text>
+  <text class="body" x="36" y="229">clipped if clip=true on box</text>
+
+  <line class="wire" x1="260" y1="211" x2="282" y2="211" marker-end="url(#pipe-arr)"/>
+
+  <rect class="stage-accent" x="288" y="174" width="244" height="74" rx="6"/>
+  <text class="accent" x="300" y="196">6. effectShader (1 per node)</text>
+  <text class="body" x="300" y="214">Draws steps 2–5 into pooled FBO,</text>
+  <text class="body" x="300" y="229">then shades content(position)</text>
+
+  <line class="wire" x1="532" y1="211" x2="554" y2="211" marker-end="url(#pipe-arr)"/>
+
+  <rect class="note" x="560" y="174" width="236" height="74" rx="6"/>
+  <text class="label" x="572" y="196">7. Gating &amp; Damage</text>
+  <text class="body" x="572" y="214">Zero-cost skip when gate &lt;= 0;</text>
+  <text class="body" x="572" y="229">opaque &amp; hole tighten repair rects</text>
+</svg>

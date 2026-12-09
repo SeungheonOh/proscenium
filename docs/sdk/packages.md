@@ -1,85 +1,70 @@
 # Subpath Packages (`proscenium/*`)
 
+Beyond the core `"proscenium"` renderer, the SDK ships specialized subpath packages for themed UI widgets, `<Web>` page runtimes, streaming generated interfaces, standalone runtime embedding, and browser remote access.
+
 ## `proscenium/ui`
 
-Themed UI primitives built on compositor scene nodes (`Box`, `Rect`, `Text`), `StyleSheet` rules, and compositor-driven `transition`s. Styles resolve once per theme; hover and press states stay localized to each control without triggering parent re-renders.
+High-level desktop controls built directly over `<Box>`, `<Rect>`, and `<Text>` with theme-cached `StyleSheet` rules and localized hover/press states (interactions animate in C and never trigger parent stage re-renders).
 
-### Theme & Styling
+### Styling & Themes
 
-- `ThemeProvider`, `useTheme()`, `createTheme(overrides?)`, `withDensity(theme, density)`
-- Built-in themes: `darkTheme`, `lightTheme`, `obsidianTheme`, `paperTheme`, `slateTheme`, `crispLightTheme`
-- Tokens & helpers: `colors`, `font`, `radii`, `shadows`, `space`, `type`, `motion`, `breathe`, `glassBorder`, `makeStyles`, `StyleSheet`, `variants`, `resolveStyle`
+- **`ThemeProvider` / `useTheme()`**: Injects and reads `Theme` tokens (`colors`, `space`, `type`, `radii`, `shadows`, `motion`, `font`).
+- **Built-in presets**: `darkTheme`, `lightTheme`, `obsidianTheme`, `paperTheme`, `slateTheme`, `crispLightTheme`.
+- **Customization**: `createTheme(overrides?)`, `withDensity(theme, density)`, `makeStyles(fn)`, `StyleSheet.create(...)`, `variants(...)`, `resolveStyle(...)`, `glassBorder`, `breathe`.
 
-### Views & Controls
+### Controls, Focus & Containers
 
-- **Layout & typography**: `Surface` (`SurfaceVariant`), `Row`, `Column`, `Divider`, `Label` (`LabelVariant`), `Badge`, `Pill`, `Icon`, `Kbd`, `Spacer`
-- **Interactive controls**: `Pressable` (`PressState`), `Button` (`ButtonVariant`), `IconButton`, `Switch`, `Checkbox`, `Slider`, `SegmentedControl`, `ProgressBar`
-- **Focus**: `FocusScope`, `useFocusable`, `focusNext()`, `focusPrevious()`, `blurAll()`
-
-### Text, Scrolling & Virtualization
-
-- `TextField` (`TextFieldHandle`, `TextFieldProps`, cursor/selection/undo backed by Pango `text-query`), `blurTextFields()`
-- `SelectableText`
-- `ScrollView` (`ScrollViewHandle`, momentum + rubber-band wheel/touchpad scroll)
-- `VirtualList` (`VirtualListHandle`), `computeVirtualWindow()`
-
-### Overlays, Menus & Desktop Shells
-
-- `Menu`, `Dialog`, `Tooltip`, `CommandPalette`, `fuzzyMatchCommand()`
-- `Toast`, `useToast()`, `useRetained()`
-- `StatusBar`, `StatusBarItem`
-- `SplitPane`, `computeSplitRects()`
-- `TabBar`, `DockLayout`, and pure dock-tree transforms (`createPane`, `layoutDockTree`, `addDockTab`, `dropDockTab`, `removeDockTab`, `reorderDockTab`, `findDockPane`, `findTabPane`, `listDockPanes`, `setDockActiveTab`, `setDockSplitRatio`, `toggleDockSplitOrientation`, `mergeAllDockPanes`, `computeDockDropZone`)
-- `DragProvider`, `DragOverlay`, `useDraggable`, `useDropZone`, `useDragContext`
+| Category | Exports |
+| --- | --- |
+| Layout & display | `Surface`, `Row`, `Column`, `Divider`, `Label`, `Badge`, `Pill`, `Icon`, `Kbd`, `Spacer` |
+| Interactive inputs | `Pressable`, `Button`, `IconButton`, `Switch`, `Checkbox`, `Slider`, `SegmentedControl`, `ProgressBar` |
+| Focus engine | `FocusScope`, `useFocusable`, `focusNext()`, `focusPrevious()`, `blurAll()` |
+| Text & lists | `TextField` (Pango `text-query` caret/selection/undo), `blurTextFields()`, `SelectableText`, `ScrollView`, `VirtualList`, `computeVirtualWindow()` |
+| Overlays | `Menu`, `Dialog`, `Tooltip`, `CommandPalette`, `fuzzyMatchCommand()`, `Toast`, `useToast()`, `useRetained()` |
+| Desktop shell chrome | `StatusBar`, `StatusBarItem`, `TabBar`, `SplitPane`, `computeSplitRects()` |
+| Dock tree & DnD | `DockLayout` + pure tree helpers (`createPane`, `layoutDockTree`, `addDockTab`, `dropDockTab`, `removeDockTab`, `reorderDockTab`, `findDockPane`, `findTabPane`, `listDockPanes`, `setDockActiveTab`, `setDockSplitRatio`, `toggleDockSplitOrientation`, `mergeAllDockPanes`, `computeDockDropZone`), `DragProvider`, `DragOverlay`, `useDraggable`, `useDropZone`, `useDragContext` |
 
 ---
 
 ## `proscenium/page`
 
-Browser-side runtime bundled automatically into React DOM modules loaded via `<Web src="./panel.tsx" />`:
+Lightweight runtime bundled automatically into React DOM `.tsx` modules rendered inside `<Web>` nodes:
 
-```ts
-export function mount(Page: ComponentType<Record<string, unknown>>): void;
-export function send(name: string, value?: unknown): void; // delivers to <Web onMessage>
-export function tagFrames(tag: number): void;             // sync frame tag 1..4095 for <Web frameTag>
-export const webBaseCss: string;                          // CSS reset matching html.ts scene defaults
+```tsx
+import { send, tagFrames, webBaseCss } from "proscenium/page";
 ```
+
+| Export | Purpose |
+| --- | --- |
+| `mount(Page)` | Mounts root React DOM component receiving live `props` updates from `<Web props={...} />` |
+| `send(name, value?)` | Posts structured event to the host stage's `<Web onMessage={(name, value) => ...} />` |
+| `tagFrames(tag)` | Writes a hidden 2×2 pixel sync header (`1..4095`) synchronizing Web frame swaps with `<Web frameTag={tag} />` moves |
+| `webBaseCss` | Baseline reset aligning browser typography/box defaults with `sdk/src/html.ts` |
 
 ---
 
 ## `proscenium/genui`
 
-Renders structured streaming UI specs from [`@json-render/core`](https://github.com/vercel-labs/json-render) directly onto compositor nodes:
+Renders structured `@json-render/core` UI specifications natively onto `proscenium/ui` primitives:
 
-- `catalog`, `catalogPrompt()`, `schema`, `componentNames`
-- `Surface`, `SurfaceState`, `parsePointer()`, `ownStatePath`
-- `GeneratedView`, `MarkdownView`
-- `inlineMarkup()`, `markdownBlocks()`, `diffLines()`, `diffTexts()`, `hunksOf()`, `parsePatch()`
+- **Schema & prompt**: `catalog`, `catalogPrompt()`, `schema`, `componentNames`.
+- **State & views**: `Surface`, `SurfaceState`, `parsePointer()`, `ownStatePath`, `GeneratedView`, `MarkdownView`.
+- **Formatting utilities**: `inlineMarkup()`, `markdownBlocks()`, `diffLines()`, `diffTexts()`, `hunksOf()`, `parsePatch()`.
 
 ---
 
 ## `proscenium/runtime`
 
-Executes stages with esbuild bundling, `inotify` watching, hot-reload preservation, and crash/syntax fallback isolation:
+Drives `sdk/bin/proscenium.mjs` and allows embedding the director lifecycle programmatically:
 
-```ts
-export interface RunOptions {
-  entry: string;   // stage module whose default export is the root component
-  socket?: string; // defaults to $PROSCENIUM_SOCKET
-  watch?: boolean; // hot-reload on file changes (default true)
-}
-```
-
-CLI entrypoint (`sdk/bin/proscenium.mjs`): spawned automatically when `proscenium --script STAGE.tsx` runs, or invoked standalone with `--socket PATH`, `--once`, or `--dev`.
+- Bundles stage entrypoints with `esbuild`, intercepts workspace edits via `inotify` for live hot-reload without restarting clients, isolates runtime throws with React error boundaries, and stops the background esbuild service automatically once builds settle.
+- `RunOptions`: `{ entry: string; socket?: string; watch?: boolean }`.
 
 ---
 
 ## `proscenium/remote`
 
-Browser client bundle and TypeScript primitives driving Proscenium's HTTPS `--remote` desktop viewer:
+Powers Proscenium's built-in HTTPS H.264 remote viewer:
 
-- `ProsceniumRemoteElement`, `registerRemoteElement()` (`<proscenium-remote>` Web Component auto-registered in browsers)
-- `client.ts`: WebCodecs H.264 decoder, WebSocket framing, adaptive bitrate stepping, multi-viewer session state
-- `input.ts` & `ime.ts`: Desktop + mobile direct/trackpad pointer controller, multi-touch promotion, modifier deck, soft-keyboard IME diffing
-- `viewport.ts` & `hud.ts`: Foldable/tablet posture detection (`desktop`, `mobile-cover`, `mobile-unfolded`, `fold-tabletop`, `fold-book`), viewport scaling, HUD positioning
-- `connection-ui.ts` & `protocol.ts`: Connection state visuals and binary/text remote wire codecs
+- Auto-registers the `<proscenium-remote>` Web Component (`ProsceniumRemoteElement`, `registerRemoteElement`) in browser contexts.
+- Exports `client` (WebCodecs video decoder, adaptive bitrate, multi-viewer session tracking), `input` & `ime` (trackpad/direct multi-touch pointer synthesis, modifier deck, soft keyboard diffing), `viewport` & `hud` (foldable/mobile posture detection & HUD snapping), `connection-ui`, and wire `protocol` codecs.

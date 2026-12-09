@@ -1,137 +1,120 @@
 # Motion, Transforms, Shaders & Layouts (`proscenium`)
 
+All animations and GLSL shaders run inside the C compositor against output refresh intervals. Once declared in a commit, curves and uniform interpolations require zero per-frame IPC from Node.js.
+
 ## Motion & Keyframes
 
-```ts
-export type CubicBezier = [number, number, number, number];
-export type EasingFunction = (progress: number) => number;
-export type Easing = "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | CubicBezier | EasingFunction;
+### Transition Builders
 
-export type Motion =
-  | { type: "spring"; stiffness: number; damping: number; mass: number; delay?: number; velocity?: number }
-  | { type: "tween"; duration: number; ease: CubicBezier | null; delay?: number; repeat?: number | "forever" }
-  | { type: "curve"; duration: number; points: number[]; delay?: number; repeat?: number | "forever" }
-  | { type: "decay"; duration: number; delay?: number; rest?: number }
-  | { type: "instant" };
+| Builder | Parameters & Semantics |
+| --- | --- |
+| `spring(options?)` | Physics spring defaulting to `stiffness = 170`, `damping = 26`, `mass = 1`. Passing `duration` (seconds) + `bounce` (`-1..1`) computes matching stiffness and damping. `velocity` overrides initial speed (for pointer flings—omit after the fling commits). |
+| `tween(duration, ease?, opts?)` | Timed curve in seconds (`duration <= 0` returns `instant`). Accepts `"linear"`, `"ease"`, `"ease-in"`, `"ease-out"`, `"ease-in-out"`, `[x1, y1, x2, y2]`, or progress function (sampled at 120 Hz up to `511` points). `opts.repeat = Infinity` loops continuously. |
+| `decay(timeConstant?, opts?)` | Exponential deceleration (`0.325` s default) settling within `opts.rest` units. |
+| `instant` | Snaps immediately (`{ type: "instant" }`). |
+| `ease` | Built-in functions: `anticipate(overshoot?)`, `back(overshoot?)`, `bounce`, `elastic(period?)`, `steps(count)`. |
+
+Pass either one `Motion` for all animated props or a map targeting individual channels (`default`, `x`, `y`, `width`, `height`, `transform`, `opacity`, `radius`, `fill`, `color`, `border`, `shadow`, `grid`, `blur`, `dim`, `borderAngle`, `fillAngle`, or `shaders`):
+
+```tsx
+<Window
+  window={id}
+  transition={{
+    default: spring(),
+    opacity: tween(0.15, "ease-out"),
+    borderAngle: tween(4, "linear", { repeat: Infinity }),
+    shaders: spring({ duration: 0.25 }),
+  }}
+/>
 ```
 
-### Builders
+### Mount, Unmount & Keyframe Tracks
 
-- **`spring(options?: SpringOptions): Motion`**: Defaults `stiffness = 170, damping = 26, mass = 1`. Passing `duration` (plus optional `bounce` in `-1..1`) computes matching `stiffness` and `damping`. `velocity` overrides starting speed; `delay` holds before start.
-- **`tween(duration: number, ease?: Easing, options?: { delay?: number; repeat?: number }): Motion`**: `duration <= 0` returns `instant`. Passing an `EasingFunction` samples it into a `"curve"` at 120 Hz (`16..511` samples). `repeat: Infinity` converts to `"forever"`.
-- **`decay(timeConstant = 0.325, options?: { delay?: number; rest?: number }): Motion`**: Exponential momentum decay settling within `rest`.
-- **`instant`**: Immediate snap (`{ type: "instant" }`).
-- **`ease`**: Presets `{ anticipate(overshoot?), back(overshoot?), bounce, elastic(period?), steps(count) }`.
+- **`initial`**: Props the node starts from on creation before animating to its declared state.
+- **`exit`**: Props the node animates toward before destruction, optionally carrying its own `transition` (`exit={{ opacity: 0, transition: tween(0.12) }}`). Windows with `exit` stay alive visually until settled even after the Wayland client disconnects.
+- **`layoutId`**: Nodes sharing the same `layoutId` across a single commit hand over their in-flight displayed state to the incoming node (windows implicitly carry `window:<id>`).
+- **`animate`**: Plays keyframe tracks (`duration`, `delay`, `ease`, `iterations`, `direction`, `offsets`, `composite: "replace" | "add"`, and `key` to restart). Use `"add"` for transient offsets such as nudges or shakes relative to layout coordinates.
 
-### Keyframes (`Animation`)
-
-```ts
-export interface AnimatableValues {
-  x: number; y: number; width: number; height: number;
-  transform: Transform;
-  opacity: number; radius: number; blur: number; dim: number;
-  fill: Color; color: Color;
-  borderWidth: number; borderColor: Color; borderAngle: number; fillAngle: number;
-  shadowColor: Color; shadowBlur: number; shadowX: number; shadowY: number; shadowSpread: number;
-}
-
-export type Keyframes<V> = readonly V[] | ((progress: number) => V);
-
-export interface AnimationTiming {
-  duration?: number; // seconds (default 0.5)
-  delay?: number;
-  ease?: Easing;
-  iterations?: number; // Infinity loops continuously
-  direction?: "normal" | "reverse" | "alternate" | "alternate-reverse";
-  composite?: "replace" | "add";
-  offsets?: readonly number[];
-  key?: string | number; // change to replay
-}
+```tsx
+<Window
+  window={id}
+  animate={{
+    x: [0, -14, 8, 0],
+    composite: "add",
+    duration: 0.32,
+    key: nudgeCount,
+  }}
+/>
 ```
+
+---
 
 ## 3D Transforms
 
-```ts
-export type TransformFunction = readonly [name: string, ...parameters: number[]];
-export type Transform = TransformFunction | readonly TransformFunction[];
+| Helper | Output & Units |
+| --- | --- |
+| `translate(x, y?, z?)` / `translateZ(z)` | Translation in parent logical pixels |
+| `scale(x, y?, z?)` | Axis scale (`y` defaults to `x`, `z` to `1`) |
+| `rotate(deg)` / `rotateZ(deg)` | In-plane rotation (degrees converted to wire radians) |
+| `rotateX(deg)` / `rotateY(deg)` | 3D pitch/yaw (`+rotateX` tilts top edge away; `+rotateY` right edge away) |
+| `rotate3d(x, y, z, deg)` | Axis-angle 3D rotation |
+| `skew(xDeg, yDeg?)` | Planar shear in degrees |
+| `perspective(distance)` | Perspective projection distance (`0` disables) |
+| `matrix3d(...values)` | Arbitrary column-major 4×4 matrix (requires 16 numbers) |
 
-translate(x: number, y?: number, z?: number): TransformFunction
-translateZ(z: number): TransformFunction
-scale(x: number, y?: number, z?: number): TransformFunction
-rotate(degrees: number): TransformFunction            // Z rotation
-rotateZ(degrees: number): TransformFunction
-rotateX(degrees: number): TransformFunction
-rotateY(degrees: number): TransformFunction
-rotate3d(x: number, y: number, z: number, degrees: number): TransformFunction
-skew(x: number, y?: number): TransformFunction
-perspective(distance: number): TransformFunction
-matrix3d(...values: number[]): TransformFunction      // requires 16 values
-```
+Transform lists apply **last entry first** around `(originX, originY)` and compose multiplicatively through ancestor `<Group>` and `<Box>` nodes.
 
-Angles in helper arguments are degrees and convert to radians on the wire. Lists apply last function first around `(originX, originY)` and compose as 4×4 matrices down the scene tree.
+---
 
 ## Shaders (`paintShader`, `filterShader`, `effectShader`)
 
-```ts
-export type Sides = readonly [number, number, number, number]; // left, top, right, bottom
-export type UniformValue = number | readonly [number, number] | readonly [number, number, number, number] | Color;
-export type UniformComponent = string | { uniform: string; component?: number };
+![Per-node GLES2 shader and compositing pipeline](/diagrams/shader-pipeline.svg)
 
-export interface BoundForm {
-  pad?: number | Sides;
-  pixel?: number | Sides;
-  radius?: number | Sides;
-  uniforms?: Record<string, number | Sides | readonly Sides[]>;
-  floor?: Record<string, number>;
-}
-export type Bound = BoundForm | readonly BoundForm[];
+Every shader writes GLSL ES 1.0 targeting one of three compositor stages:
 
-export interface Region { inset?: Bound; when?: UniformComponent | readonly UniformComponent[]; }
+| Helper | GLSL Entrypoint | Execution & Cost |
+| --- | --- | --- |
+| `paintShader(def)` | `vec4 paint(vec2 position)` | Draws premultiplied RGBA under (`layer: "under"`) or over (`layer: "over"`) node content |
+| `filterShader(def)` | `vec4 filter(vec4 color, vec2 position)` | Fuses directly into content draw with zero offscreen passes |
+| `effectShader(def)` | `vec4 effect(vec2 position)` | Renders subtree into pooled offscreen FBO, reading pixels via `content(position)` |
+
+### Built-In Shader Environment
+
+- **Coordinates**: `size` (box `[w, h]` in local units), `radius` (corner radius), `pixel` (local units per output pixel).
+- **Optional reads (`reads`)**:
+  - `time`: Seconds clock (continuous repaint while `time !== false`).
+  - `pointer`: Live local cursor coordinate tracked in C without director IPC.
+  - `output`: Enables `to_output(p)`, `from_output(p)`, and `output_size`.
+  - `backdrop`: Enables `backdrop(p)` behind the node (paints support `{ blur: "uniformName" }` dual Kawase blur).
+  - `local`: Declares an `effectShader` reads `content(p)` only at `p`, keeping damage localized.
+- **Bounds, gating & occlusion**: `extent` bounds shader quads and damage (`pad`, `pixel`, `radius`, `uniforms`, `floor`); `opaque` lets the renderer cull nodes hidden behind solid fills; `hole` punches out unshaded interiors (e.g. hollow border rings); `gate` skips shader evaluation at zero cost whenever listed uniform components are `<= 0`.
+
+```tsx
+const ring = paintShader({
+  uniforms: { tint: 4, width: 1 },
+  extent: { pixel: 2, uniforms: { width: 2 } },
+  gate: "width",
+  source: `vec4 paint(vec2 p) {
+    vec2 q = abs(p - size * 0.5) - size * 0.5 + radius;
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    float a = clamp(0.5 - abs(d) / pixel + 2.0 * width, 0.0, 1.0);
+    return vec4(tint.rgb * tint.a, tint.a) * a;
+  }`,
+});
 ```
 
-### Stage Definitions
+Built-in shaders `boxPaint`, `boxShadow`, `backdropBlur`, `dimFilter`, and `planePaint` are exported directly from `"proscenium"`.
 
-- **`paintShader(definition: PaintDefinition): Shader`**: Requires `vec4 paint(vec2 position)` returning premultiplied RGBA. Optional `reads`: `{ time?: boolean; pointer?: boolean; output?: boolean; backdrop?: boolean | { blur: string } }`, `extent?: Bound`, `opaque?: Region`, `hole?: Region`, `uniforms?: Record<string, 1 | 2 | 4>`, `gate?: UniformComponent | readonly UniformComponent[]`.
-- **`filterShader(definition: FilterDefinition): Shader`**: Requires `vec4 filter(vec4 color, vec2 position)` modifying node content color. Optional `reads`: `{ time?: boolean; pointer?: boolean; output?: boolean }`, `opaque?: true | { when?: ... }`.
-- **`effectShader(definition: EffectDefinition): Shader`**: Requires `vec4 effect(vec2 position)` sampling offscreen subtree via `content(position)`. Optional `reads`: `{ time?: boolean; pointer?: boolean; output?: boolean; backdrop?: boolean; local?: boolean }`, `extent?: Bound`.
+---
 
-**Shading use object** (`shaders={[...]}`):
+## Pure Tiling Layouts
 
-```ts
-export interface Shading {
-  id: string;
-  shader: Shader;
-  uniforms?: Record<string, UniformValue>;
-  transition?: Motion | { default?: Motion; [uniform: string]: Motion | undefined };
-  layer?: "under" | "over"; // paintShader only (default "under")
-  area?: "box" | "output";  // paintShader / effectShader
-  time?: boolean;           // false pauses shader clock
-}
-```
+Pure layout utilities compute `{ key, x, y, width, height }[]` placements from an ordered key array and bounding `Area`:
 
-Built-in standard shaders exported for composition: `boxPaint`, `boxShadow`, `backdropBlur`, `dimFilter`, `planePaint`.
-
-## Pure Layout Functions
-
-```ts
-export interface Area { x: number; y: number; width: number; height: number; }
-export interface Placement<K> extends Area { key: K; }
-export interface GapOptions { gap?: number; outer?: number; }
-
-export interface MasterOptions extends GapOptions {
-  ratio?: number;   // default 0.55
-  masters?: number; // default 1
-  side?: "left" | "right" | "top" | "bottom";
-}
-
-export interface ColumnOptions extends GapOptions {
-  width?: number;   // fraction <= 1 of area, or pixels (default 0.5)
-  scroll?: number;
-}
-
-inset(area: Area, amount: number): Area
-dwindle<K>(keys: readonly K[], area: Area, options?: GapOptions & { ratio?: number }): Placement<K>[]
-masterStack<K>(keys: readonly K[], area: Area, options?: MasterOptions): Placement<K>[]
-columns<Key>(keys: readonly Key[], area: Area, options?: ColumnOptions & { focused?: Key }): { placements: Placement<Key>[]; scroll: number }
-grid<K>(keys: readonly K[], area: Area, options?: GapOptions): Placement<K>[]
-```
+| Function | Algorithm & Options |
+| --- | --- |
+| `inset(area, amount)` | Shrinks `area` evenly on all four sides (clamped at `0`) |
+| `dwindle(keys, area, opts?)` | Hyprland-style BSP splits along each remaining rectangle's longest axis (`gap`, `outer`, `ratio = 0.5`) |
+| `masterStack(keys, area, opts?)` | Places `masters` (default `1`) on `side` (`"left" \| "right" \| "top" \| "bottom"`, `ratio = 0.55`), stacking remaining keys opposite |
+| `columns(keys, area, opts?)` | Niri-style full-height columns returning `{ placements, scroll }`, minimally scrolling to keep `focused` visible (`width <= 1` fraction or pixels) |
+| `grid(keys, area, opts?)` | Balanced 2D overview grid matching container aspect ratio |

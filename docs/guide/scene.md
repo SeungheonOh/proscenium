@@ -2,6 +2,8 @@
 
 A stage module exports a React component as `default`. Instead of DOM elements, its JSX emits Proscenium scene nodes synced to the C compositor over the director socket.
 
+![Retained scene tree and pointer coordinate spaces](/diagrams/scene-coordinates.svg)
+
 ```tsx
 import { Background, Camera, Window, scale, spring, useWindows } from "proscenium";
 

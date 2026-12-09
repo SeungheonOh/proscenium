@@ -32,6 +32,8 @@ Proscenium is a Wayland compositor whose scene graph is a React program. A TSX *
 
 Proscenium runs as two cooperating processes connected over a Unix socket (`PROSCENIUM_SOCKET`):
 
+![Proscenium three-process architecture](/diagrams/architecture.svg)
+
 - **The compositor (`build/meson/proscenium`)** owns DRM/KMS, `libinput`, Wayland/Xwayland client surfaces, scene geometry, animations, GLES2 shader rendering, PipeWire screen casting, and the `--remote` HTTPS H.264 stream.
 - **The director (`node sdk/bin/proscenium.mjs STAGE.tsx`)** loads a TypeScript/JSX stage, computes Yoga flex layouts, reconciles changes over NDJSON commits, and watches imported files for hot-reload.
 
@@ -40,7 +42,7 @@ See [Architecture & Testing](/guide/architecture) and [Protocol v3](/protocol/ov
 ## Stages, Nodes, and Shaders
 
 - A **stage** is a TSX module exported as default. It describes the entire desktop scene, keybindings, workspaces, bars, and overlays using Proscenium's React components.
-- A **node** is an element in the retained scene tree: `Window`, `Group`, `Box`, `Rect`, `Text`, `Image`, `Web`, `Screen`, `Viewport`, or `Mirror`.
+- A **node** is an element in the retained scene tree: `Window`, `Group`, `Box`, `Rect`, `Text`, `Image`, `Instances`, `Web`, `Screen`, `Background`, `Camera`, `Reserve`, or `Mirror`.
 - A **shader** is GLSL ES 1.0 attached to a node (`paintShader`, `filterShader`, or `effectShader`) with typed uniforms animated inside the compositor.
 - An **output** is a physical monitor, nested window, headless surface, or `--remote` stream configured independently for mode, scale, transform, and DPMS power.
 

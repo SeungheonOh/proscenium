@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 340" width="100%" role="img" aria-label="Retained scene tree and coordinate spaces">
+  <defs>
+    <style>
+      .bg { fill: #fafaf9; }
+      .panel { fill: #ffffff; stroke: #d4d4d0; stroke-width: 1.25; }
+      .node { fill: #f5f5f4; stroke: #d4d4d0; stroke-width: 1; }
+      .accent-node { fill: #fff7f4; stroke: #c9512b; stroke-width: 1.15; }
+      .title { font: 600 13px -apple-system, BlinkMacSystemFont, "Inter", sans-serif; fill: #181d16; }
+      .label { font: 600 11.5px ui-monospace, "SF Mono", Menlo, monospace; fill: #181d16; }
+      .body { font: 400 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif; fill: #575a55; }
+      .accent { font: 600 11px ui-monospace, "SF Mono", Menlo, monospace; fill: #c9512b; }
+      .edge { stroke: #9ca099; stroke-width: 1.25; fill: none; }
+      .space { fill: none; stroke: #a8aba5; stroke-width: 1.25; stroke-dasharray: 4 3; }
+      .space-solid { fill: #f5f5f4; stroke: #575a55; stroke-width: 1.25; }
+      .space-accent { fill: #fff7f4; stroke: #c9512b; stroke-width: 1.4; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="820" height="340" rx="10"/>
+
+  <!-- Left: Scene Tree -->
+  <rect class="panel" x="20" y="20" width="380" height="300" rx="8"/>
+  <text class="title" x="38" y="45">Retained Scene Tree</text>
+
+  <rect class="node" x="38" y="60" width="94" height="28" rx="5"/>
+  <text class="label" x="85" y="78" text-anchor="middle">root (0)</text>
+
+  <!-- Branches from root -->
+  <path class="edge" d="M 62 88 L 62 292"/>
+  <path class="edge" d="M 62 110 L 92 110"/>
+  <path class="edge" d="M 62 146 L 92 146"/>
+  <path class="edge" d="M 62 184 L 92 184"/>
+  <path class="edge" d="M 62 260 L 92 260"/>
+  <path class="edge" d="M 62 292 L 92 292"/>
+
+  <rect class="node" x="92" y="96" width="160" height="28" rx="5"/>
+  <text class="label" x="102" y="114">Camera</text>
+  <text class="body" x="158" y="114">x, y, zoom, rot</text>
+
+  <rect class="node" x="92" y="132" width="180" height="28" rx="5"/>
+  <text class="label" x="102" y="150">Background</text>
+  <text class="body" x="184" y="150">infinite plane</text>
+
+  <rect class="accent-node" x="92" y="170" width="196" height="28" rx="5"/>
+  <text class="accent" x="102" y="188">Group / Box</text>
+  <text class="body" x="190" y="188">4×4 transform</text>
+
+  <!-- Sub-branches under Group -->
+  <path class="edge" d="M 118 198 L 118 228 L 146 228"/>
+  <rect class="node" x="146" y="214" width="234" height="28" rx="5"/>
+  <text class="label" x="156" y="232">Window / Text / Image / Web</text>
+
+  <rect class="node" x="92" y="246" width="250" height="28" rx="5"/>
+  <text class="label" x="102" y="264">Screen + Reserve</text>
+  <text class="body" x="220" y="264">output px, workArea</text>
+
+  <rect class="node" x="92" y="278" width="270" height="28" rx="5"/>
+  <text class="label" x="102" y="296">Shortcut / Pointer / Gesture</text>
+
+  <!-- Right: Coordinate Spaces -->
+  <rect class="panel" x="420" y="20" width="380" height="300" rx="8"/>
+  <text class="title" x="438" y="45">Pointer &amp; Layout Coordinate Spaces</text>
+
+  <!-- screenX/Y -->
+  <rect class="space-solid" x="440" y="64" width="340" height="236" rx="6"/>
+  <text class="label" x="454" y="84">screenX / screenY</text>
+  <text class="body" x="596" y="84">Output logical pixels</text>
+
+  <!-- worldX/Y -->
+  <rect class="space" x="460" y="98" width="300" height="184" rx="6"/>
+  <text class="label" x="474" y="118">worldX / worldY</text>
+  <text class="body" x="598" y="118">Through Camera</text>
+
+  <!-- Parent x/y -->
+  <rect class="space-solid" x="480" y="132" width="260" height="132" rx="6"/>
+  <text class="label" x="494" y="152">x / y</text>
+  <text class="body" x="546" y="152">Parent node space (Box/Group)</text>
+
+  <!-- localX/Y -->
+  <rect class="space-accent" x="502" y="170" width="216" height="76" rx="6"/>
+  <text class="accent" x="516" y="194">localX / localY</text>
+  <text class="body" x="516" y="212">Target node's local box</text>
+  <text class="body" x="516" y="228">Inverse 4×4 hit-test exact</text>
+</svg>

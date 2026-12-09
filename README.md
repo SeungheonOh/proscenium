@@ -108,9 +108,11 @@ Build or preview locally with VitePress (emits raw `.md` pages, `llms.txt`, `llm
 ```
 
 - **Getting Started**: [Overview](docs/index.md) · [Installation](docs/getting-started/installation.md) · [Running](docs/getting-started/running.md) · [Quickstart](docs/getting-started/quickstart.md) · [Troubleshooting](docs/getting-started/troubleshooting.md)
-- **Build a Stage**: [Scene & Components](docs/guide/scene.md) · [Layout & HTML](docs/guide/layout.md) · [Animation & Motion](docs/guide/animation.md) · [Shaders](docs/guide/shaders.md) · [Input & Session](docs/guide/input.md) · [Web, Sharing & Remote](docs/guide/web-and-remote.md) · [Architecture & Testing](docs/guide/architecture.md)
+- **Guides**: [Scene & Components](docs/guide/scene.md) · [Layout & HTML](docs/guide/layout.md) · [Animation & Motion](docs/guide/animation.md) · [Shaders](docs/guide/shaders.md) · [Input & Locking](docs/guide/input.md) · [Web, Sharing & Remote](docs/guide/web-and-remote.md) · [Architecture & Testing](docs/guide/architecture.md)
+- **SDK Reference**: [Components & Props](docs/sdk/components.md) · [Hooks, Actions & Events](docs/sdk/hooks-and-actions.md) · [Motion, Shaders & Layouts](docs/sdk/motion-shaders-layouts.md) · [Subpath Packages](docs/sdk/packages.md)
+- **Protocol v3**: [Transport & Features](docs/protocol/overview.md) · [Client & Server Messages](docs/protocol/messages.md) · [Scene Ops, Props & Events](docs/protocol/scene-ops.md)
 - **Omarchy Stage**: [Overview & Keys](docs/omarchy/overview.md) · [Displays & Remote](docs/omarchy/displays-and-remote.md) · [Voice](docs/omarchy/voice.md) · [Configuration](docs/omarchy/configuration.md)
-- **Reference**: [Protocol](docs/PROTOCOL.md) · [Generated UI](docs/GENUI.md) · [Generated UI Design](docs/GENUI-DESIGN.md) · [Design](docs/DESIGN.md) · [Shaders](docs/SHADERS.md) · [Motion](docs/MOTION.md)
+- **Design Notes**: [Generated UI](docs/GENUI.md) · [Generated UI Design](docs/GENUI-DESIGN.md) · [Compositor Design](docs/DESIGN.md) · [Shader Spec](docs/SHADERS.md) · [Motion Spec](docs/MOTION.md)
 
 ## Testing
 

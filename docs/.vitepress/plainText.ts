@@ -23,7 +23,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     ],
   },
   {
-    title: "Build a Stage",
+    title: "Guides",
     pages: [
       "guide/scene.md",
       "guide/layout.md",
@@ -32,6 +32,23 @@ export const DOC_SECTIONS: readonly DocSection[] = [
       "guide/input.md",
       "guide/web-and-remote.md",
       "guide/architecture.md",
+    ],
+  },
+  {
+    title: "SDK Reference",
+    pages: [
+      "sdk/components.md",
+      "sdk/hooks-and-actions.md",
+      "sdk/motion-shaders-layouts.md",
+      "sdk/packages.md",
+    ],
+  },
+  {
+    title: "Protocol v3",
+    pages: [
+      "protocol/overview.md",
+      "protocol/messages.md",
+      "protocol/scene-ops.md",
     ],
   },
   {
@@ -44,9 +61,8 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     ],
   },
   {
-    title: "Reference",
+    title: "Design Notes",
     pages: [
-      "PROTOCOL.md",
       "GENUI.md",
       "GENUI-DESIGN.md",
       "DESIGN.md",

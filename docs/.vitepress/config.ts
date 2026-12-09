@@ -10,7 +10,7 @@ export default defineConfig({
   base: "/proscenium/",
   cleanUrls: true,
   ignoreDeadLinks: true,
-  srcExclude: ["GUIDE.md"],
+  srcExclude: ["GUIDE.md", "PROTOCOL.md"],
 
   transformHead({ pageData }) {
     const rel = pageData.relativePath;
@@ -66,7 +66,7 @@ export default defineConfig({
         ],
       },
       {
-        text: "Build a Stage",
+        text: "Guides",
         items: [
           { text: "Scene & Components", link: "/guide/scene" },
           { text: "Layout & HTML", link: "/guide/layout" },
@@ -75,6 +75,23 @@ export default defineConfig({
           { text: "Input & Locking", link: "/guide/input" },
           { text: "Web, Sharing & Remote", link: "/guide/web-and-remote" },
           { text: "Architecture & Testing", link: "/guide/architecture" },
+        ],
+      },
+      {
+        text: "SDK Reference",
+        items: [
+          { text: "Components & Props", link: "/sdk/components" },
+          { text: "Hooks, Actions & Events", link: "/sdk/hooks-and-actions" },
+          { text: "Motion, Shaders & Layouts", link: "/sdk/motion-shaders-layouts" },
+          { text: "Subpath Packages", link: "/sdk/packages" },
+        ],
+      },
+      {
+        text: "Protocol v3",
+        items: [
+          { text: "Transport & Features", link: "/protocol/overview" },
+          { text: "Client & Server Messages", link: "/protocol/messages" },
+          { text: "Scene Ops, Props & Events", link: "/protocol/scene-ops" },
         ],
       },
       {
@@ -87,9 +104,8 @@ export default defineConfig({
         ],
       },
       {
-        text: "Reference",
+        text: "Design Notes",
         items: [
-          { text: "Director Protocol", link: "/PROTOCOL" },
           { text: "Generated UI", link: "/GENUI" },
           { text: "Generated UI Design", link: "/GENUI-DESIGN" },
           { text: "Compositor Design", link: "/DESIGN" },

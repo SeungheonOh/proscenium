@@ -21,7 +21,7 @@
   Web Helper Process (Chromium via CEF, on demand)
 ```
 
-The compositor owns mechanism; the director owns policy. Nothing on the compositor's main loop blocks on disk, network, child processes, or JavaScript.
+The compositor owns mechanism; the director owns policy. Nothing on the compositor's main loop blocks on disk, network, child processes, or JavaScript. See [Protocol v3](/protocol/overview) for wire framing, messages, and scene ops.
 
 ## Rendering and Damage Tracking
 

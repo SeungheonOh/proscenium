@@ -86,4 +86,4 @@ Press `Super+Return` to spawn `foot`, drag the window, and pan the background.
 - **Fallback cascade**: If the director crashes or fails to compile on save, the C compositor keeps running Wayland clients visible and interactive in a default cascade until a valid TSX stage reconnects.
 - **Error boundaries (`Guard`)**: Components like `<Guard>` in `examples/omarchy.tsx` isolate render exceptions so a widget bug does not take down the lock screen or core window management.
 
-Continue to [Writing Stages (SDK Guide)](/GUIDE) for layout, cameras, shaders, animations, and tiling helpers.
+Continue to [Scene & Components](/guide/scene) for host components and hooks, or read [Layout & HTML](/guide/layout), [Animation & Motion](/guide/animation), and [Shaders](/guide/shaders).

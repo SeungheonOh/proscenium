@@ -1,13 +1,7 @@
-import { h } from "vue";
-import DefaultTheme from "vitepress/theme";
-import PlainTextBar from "./PlainTextBar.vue";
+import type { Theme } from "vitepress";
+import Layout from "./Layout.vue";
 import "./custom.css";
 
 export default {
-  extends: DefaultTheme,
-  Layout() {
-    return h(DefaultTheme.Layout, null, {
-      "doc-before": () => h(PlainTextBar),
-    });
-  },
-};
+  Layout,
+} satisfies Theme;

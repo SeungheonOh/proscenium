@@ -108,8 +108,9 @@ Build or preview locally with VitePress (emits raw `.md` pages, `llms.txt`, `llm
 ```
 
 - **Getting Started**: [Overview](docs/index.md) · [Installation](docs/getting-started/installation.md) · [Running](docs/getting-started/running.md) · [Quickstart](docs/getting-started/quickstart.md) · [Troubleshooting](docs/getting-started/troubleshooting.md)
+- **Build a Stage**: [Scene & Components](docs/guide/scene.md) · [Layout & HTML](docs/guide/layout.md) · [Animation & Motion](docs/guide/animation.md) · [Shaders](docs/guide/shaders.md) · [Input & Session](docs/guide/input.md) · [Web, Sharing & Remote](docs/guide/web-and-remote.md) · [Architecture & Testing](docs/guide/architecture.md)
 - **Omarchy Stage**: [Overview & Keys](docs/omarchy/overview.md) · [Displays & Remote](docs/omarchy/displays-and-remote.md) · [Voice](docs/omarchy/voice.md) · [Configuration](docs/omarchy/configuration.md)
-- **Reference**: [Writing Stages](docs/GUIDE.md) · [Protocol](docs/PROTOCOL.md) · [Generated UI](docs/GENUI.md) · [Design](docs/DESIGN.md) · [Shaders](docs/SHADERS.md) · [Motion](docs/MOTION.md)
+- **Reference**: [Protocol](docs/PROTOCOL.md) · [Generated UI](docs/GENUI.md) · [Generated UI Design](docs/GENUI-DESIGN.md) · [Design](docs/DESIGN.md) · [Shaders](docs/SHADERS.md) · [Motion](docs/MOTION.md)
 
 ## Testing
 

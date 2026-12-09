@@ -3,6 +3,8 @@ import { dirname, join } from "node:path";
 import type { SiteConfig } from "vitepress";
 
 export const SITE_ORIGIN = "https://seungheonoh.github.io/proscenium";
+const REPO_BLOB = "https://github.com/SeungheonOh/proscenium/blob/master";
+const REPO_REL = /\.\.\/((?:src|sdk|examples|scripts|tests|data)(?:\/[^)#?\s]*)?|README\.md)([^)\s]*)/g;
 
 interface DocSection {
   title: string;
@@ -11,16 +13,25 @@ interface DocSection {
 
 export const DOC_SECTIONS: readonly DocSection[] = [
   {
-    title: "Overview",
-    pages: ["index.md"],
-  },
-  {
     title: "Getting Started",
     pages: [
+      "index.md",
       "getting-started/installation.md",
       "getting-started/running.md",
       "getting-started/quickstart.md",
       "getting-started/troubleshooting.md",
+    ],
+  },
+  {
+    title: "Build a Stage",
+    pages: [
+      "guide/scene.md",
+      "guide/layout.md",
+      "guide/animation.md",
+      "guide/shaders.md",
+      "guide/input.md",
+      "guide/web-and-remote.md",
+      "guide/architecture.md",
     ],
   },
   {
@@ -33,12 +44,15 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     ],
   },
   {
-    title: "Guides",
-    pages: ["GUIDE.md", "GENUI.md", "GENUI-DESIGN.md"],
-  },
-  {
     title: "Reference",
-    pages: ["PROTOCOL.md", "DESIGN.md", "SHADERS.md", "MOTION.md"],
+    pages: [
+      "PROTOCOL.md",
+      "GENUI.md",
+      "GENUI-DESIGN.md",
+      "DESIGN.md",
+      "SHADERS.md",
+      "MOTION.md",
+    ],
   },
 ];
 
@@ -69,6 +83,10 @@ function stripFrontmatter(raw: string): { title?: string; body: string } {
     title: titleMatch?.[1],
     body: raw.slice(end + 5).replace(/^\n+/, ""),
   };
+}
+
+function normalizeLinks(md: string): string {
+  return md.replace(REPO_REL, (_match, pathPart: string, rest: string) => `${REPO_BLOB}/${pathPart}${rest}`);
 }
 
 function slugifyHeading(heading: string): string {
@@ -127,7 +145,8 @@ function extractSummary(body: string): string {
 
 function parseDoc(srcDir: string, relPath: string): ParsedDoc {
   const raw = readFileSync(join(srcDir, relPath), "utf8");
-  const { title: fmTitle, body } = stripFrontmatter(raw);
+  const { title: fmTitle, body: rawBody } = stripFrontmatter(raw);
+  const body = normalizeLinks(rawBody);
   const h1 = body.match(/^#\s+(.+)$/m)?.[1];
   const title = (fmTitle ?? h1 ?? relPath.replace(/\.md$/, "")).replace(/`([^`]+)`/g, "$1").trim();
   const routePath = relPath === "index.md" ? "" : relPath.replace(/\.md$/, "");
@@ -208,9 +227,7 @@ export function emitPlainTextDocs(siteConfig: SiteConfig): void {
   ];
 
   for (const section of DOC_SECTIONS) {
-    if (section.title !== "Overview") {
-      llmsLines.push(`## ${section.title}`, "");
-    }
+    llmsLines.push(`## ${section.title}`, "");
     for (const relPath of section.pages) {
       const doc = parsedByPath.get(relPath)!;
       const suffix = doc.summary ? `: ${doc.summary}` : "";

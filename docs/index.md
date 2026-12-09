@@ -35,7 +35,7 @@ Proscenium runs as two cooperating processes connected over a Unix socket (`PROS
 - **The compositor (`build/meson/proscenium`)** owns DRM/KMS, `libinput`, Wayland/Xwayland client surfaces, scene geometry, animations, GLES2 shader rendering, PipeWire screen casting, and the `--remote` HTTPS H.264 stream.
 - **The director (`node sdk/bin/proscenium.mjs STAGE.tsx`)** loads a TypeScript/JSX stage, computes Yoga flex layouts, reconciles changes over NDJSON commits, and watches imported files for hot-reload.
 
-See [Architecture & Compositor Design](/DESIGN) and [Director Protocol](/PROTOCOL) for wire details.
+See [Architecture & Testing](/guide/architecture) and [Director Protocol](/PROTOCOL) for wire details, or [Scene & Components](/guide/scene) to start building a stage.
 
 ## Stages, Nodes, and Shaders
 

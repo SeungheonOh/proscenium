@@ -134,8 +134,9 @@ meson test -C build/meson
 tests/headless.sh examples/hypr.tsx tests/hypr.drive
 ```
 
-## Contributing and Security
+## Changelog, Contributing, and Security
 
+- [CHANGELOG.md](CHANGELOG.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 - [SECURITY.md](SECURITY.md)
 - [BSD 3-Clause License](LICENSE)

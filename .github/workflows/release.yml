@@ -184,6 +184,11 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -196,7 +201,7 @@ jobs:
           (cd release && sha256sum proscenium-*.tar.gz > SHA256SUMS.txt)
           cat release/SHA256SUMS.txt
 
-      - name: Create or update GitHub Release
+      - name: Generate release notes and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -207,31 +212,13 @@ jobs:
             TAG="${{ inputs.tag }}"
           fi
 
-          cat > notes.md <<EOF
-          ## Proscenium $TAG (Omarchy 4.6)
-
-          Prebuilt self-contained binaries for Omarchy 4.6 (\`x86_64\` and \`aarch64\`).
-
-          ### One-Stop Install
-
-          \`\`\`sh
-          curl -fsSL https://raw.githubusercontent.com/SeungheonOh/proscenium/master/install.sh | bash
-          \`\`\`
-
-          Install this exact version:
-
-          \`\`\`sh
-          curl -fsSL https://raw.githubusercontent.com/SeungheonOh/proscenium/master/install.sh | bash -s -- --version $TAG
-          \`\`\`
-
-          ### Verification
-
-          Verify downloads against \`SHA256SUMS.txt\`:
-
-          \`\`\`sh
-          sha256sum -c SHA256SUMS.txt --ignore-missing
-          \`\`\`
-          EOF
+          python3 scripts/release-notes \
+            --tag "$TAG" \
+            --changelog CHANGELOG.md \
+            --artifacts-dir release \
+            --repo "${{ github.repository }}" \
+            --out notes.md
+          cat notes.md
 
           prerelease_flag=()
           if [ "${{ inputs.prerelease }}" = "true" ] || [[ "$TAG" == *-* ]]; then
@@ -240,6 +227,7 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release/* --clobber
+            gh release edit "$TAG" --title "Proscenium $TAG" --notes-file notes.md
           else
             gh release create "$TAG" release/* \
               --title "Proscenium $TAG" \

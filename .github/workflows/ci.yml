@@ -33,7 +33,8 @@ jobs:
           npm --prefix docs ci
           npm --prefix docs run build
 
-      - name: Validate shell scripts
+      - name: Validate shell and release scripts
         run: |
           bash -n install.sh scripts/package-release scripts/install-session
           sh -n scripts/run-session scripts/setup-desktop-session scripts/fetch-deps scripts/install-web-sandbox
+          python3 -m py_compile scripts/release-notes

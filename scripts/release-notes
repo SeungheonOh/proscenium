@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Generate authentic GitHub Release notes from CHANGELOG.md and release artifacts."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import pathlib
+import re
+import subprocess
+import sys
+
+DEFAULT_REPO = "SeungheonOh/proscenium"
+DOCS_URL = "https://seungheonoh.github.io/proscenium"
+
+
+def extract_changelog_section(changelog_path: pathlib.Path, tag: str) -> str:
+    """Return the body under `## [<tag>]` (matching with or without leading 'v')."""
+    if not changelog_path.is_file():
+        return ""
+    lines = changelog_path.read_text(encoding="utf-8").splitlines()
+    bare = tag.lstrip("v")
+    candidates = {tag, f"v{bare}", bare}
+
+    heading_re = re.compile(r"^##\s+\[?([^\]\s]+)\]?(?:\s|$)")
+    ref_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+
+    start = None
+    for idx, line in enumerate(lines):
+        m = heading_re.match(line.strip())
+        if m and m.group(1) in candidates:
+            start = idx + 1
+            break
+    if start is None:
+        return ""
+
+    body: list[str] = []
+    for line in lines[start:]:
+        if line.startswith("## ") or ref_re.match(line.strip()):
+            break
+        body.append(line)
+
+    return "\n".join(body).strip()
+
+
+def format_size(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def infer_target(archive_name: str, tag: str) -> str:
+    stem = archive_name.removesuffix(".tar.gz")
+    prefix = f"proscenium-{tag}-"
+    if stem.startswith(prefix):
+        return stem[len(prefix) :]
+    parts = stem.split("-")
+    return "-".join(parts[-2:]) if len(parts) >= 2 else stem
+
+
+def load_checksums(artifacts_dir: pathlib.Path) -> dict[str, str]:
+    sums: dict[str, str] = {}
+    sums_file = artifacts_dir / "SHA256SUMS.txt"
+    if sums_file.is_file():
+        for line in sums_file.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                sums[pathlib.Path(parts[-1]).name] = parts[0]
+    return sums
+
+
+def file_sha256(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def find_previous_tag(tag: str) -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "tag", "--list", "v*", "--sort=-v:refname"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+    tags = [line.strip() for line in out.splitlines() if line.strip()]
+    if tag not in tags:
+        return tags[0] if tags else None
+    idx = tags.index(tag)
+    return tags[idx + 1] if idx + 1 < len(tags) else None
+
+
+def render_notes(
+    tag: str,
+    repo: str,
+    changelog_path: pathlib.Path,
+    artifacts_dir: pathlib.Path | None,
+) -> str:
+    sections: list[str] = []
+
+    changelog_body = extract_changelog_section(changelog_path, tag)
+    if changelog_body:
+        sections.append(changelog_body)
+    else:
+        sections.append(f"## Proscenium {tag}\n\nPrebuilt self-contained release for Omarchy 4.6 (`x86_64` and `aarch64`).")
+
+    sections.append(
+        "\n".join(
+            [
+                "### Quick Install (Omarchy 4.6)",
+                "",
+                "```sh",
+                f"curl -fsSL https://raw.githubusercontent.com/{repo}/master/install.sh | bash",
+                "```",
+                "",
+                f"Pin this exact release (`{tag}`):",
+                "",
+                "```sh",
+                f"curl -fsSL https://raw.githubusercontent.com/{repo}/master/install.sh | bash -s -- --version {tag}",
+                "```",
+            ]
+        )
+    )
+
+    if artifacts_dir and artifacts_dir.is_dir():
+        archives = sorted(artifacts_dir.glob("*.tar.gz"))
+        if archives:
+            sums = load_checksums(artifacts_dir)
+            rows = [
+                "### Downloads & Checksums",
+                "",
+                "| Archive | Target | Size | SHA-256 |",
+                "| --- | --- | --- | --- |",
+            ]
+            for archive in archives:
+                sha = sums.get(archive.name) or file_sha256(archive)
+                target = infer_target(archive.name, tag)
+                size = format_size(archive.stat().st_size)
+                rows.append(f"| `{archive.name}` | `{target}` | {size} | `{sha}` |")
+            rows.extend(
+                [
+                    "",
+                    "Verify downloaded archives:",
+                    "",
+                    "```sh",
+                    "sha256sum -c SHA256SUMS.txt --ignore-missing",
+                    "```",
+                ]
+            )
+            sections.append("\n".join(rows))
+
+    prev_tag = find_previous_tag(tag)
+    if prev_tag:
+        compare_label = f"`{prev_tag}...{tag}`"
+        compare_url = f"https://github.com/{repo}/compare/{prev_tag}...{tag}"
+    else:
+        compare_label = f"`{tag}` commits"
+        compare_url = f"https://github.com/{repo}/commits/{tag}"
+
+    sections.append(
+        "\n".join(
+            [
+                "### Links",
+                "",
+                f"- **Documentation**: [{DOCS_URL.removeprefix('https://')}]({DOCS_URL}/)",
+                f"- **Agent / Plain-Text Docs**: [`llms.txt`]({DOCS_URL}/llms.txt)",
+                f"- **Changelog**: [`CHANGELOG.md`](https://github.com/{repo}/blob/{tag}/CHANGELOG.md)",
+                f"- **Full Changelog**: [{compare_label}]({compare_url})",
+            ]
+        )
+    )
+
+    return "\n\n".join(sections) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate Proscenium GitHub Release notes.")
+    parser.add_argument("--tag", required=True, help="Release tag (e.g. v0.1.0)")
+    parser.add_argument("--changelog", default="CHANGELOG.md", help="Path to CHANGELOG.md")
+    parser.add_argument("--artifacts-dir", default="", help="Directory containing release tarballs and SHA256SUMS.txt")
+    parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub repository slug (owner/name)")
+    parser.add_argument("--out", default="", help="Write output to FILE instead of stdout")
+    args = parser.parse_args()
+
+    artifacts = pathlib.Path(args.artifacts_dir) if args.artifacts_dir else None
+    notes = render_notes(
+        tag=args.tag,
+        repo=args.repo,
+        changelog_path=pathlib.Path(args.changelog),
+        artifacts_dir=artifacts,
+    )
+
+    if args.out:
+        pathlib.Path(args.out).write_text(notes, encoding="utf-8")
+    else:
+        sys.stdout.write(notes)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

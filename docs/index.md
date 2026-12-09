@@ -33,11 +33,11 @@ features:
 
 ## Showcase
 
-Omarchy Desktop (`examples/omarchy.tsx`) running live on Proscenium—dwindle tiling with translucent terminals on numbered workspaces (`Super+1..6`), and the infinite pan-and-zoom canvas (`Super+S`):
+Every desktop look and window manager on Proscenium is just a React/TSX world using the same compositor and SDK—from a Balatro-inspired 3D card-hand switcher ([`examples/deck.tsx`](https://github.com/SeungheonOh/proscenium/blob/master/examples/deck.tsx)) to a full tiling and infinite-canvas desktop shell ([`examples/omarchy.tsx`](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy.tsx)):
+
+![Deck world arranging live Wayland windows as a fanned hand of 3D foil cards](/images/deck-world.png)
 
 ![Omarchy Desktop tiled workspace running on Proscenium](/images/omarchy-desktop.png)
-
-![Omarchy infinite canvas workspace zoomed out over live terminals](/images/omarchy-canvas.png)
 
 ## At a Glance
 

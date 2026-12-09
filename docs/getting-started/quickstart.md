@@ -10,6 +10,8 @@ Run any example nested inside your current session:
 build/meson/proscenium --script examples/<name>.tsx
 ```
 
+![Deck world arranging live Wayland windows as a fanned hand of 3D foil cards](/images/deck-world.png)
+
 | World | What It Shows |
 | --- | --- |
 | [`examples/omarchy.tsx`](https://github.com/seungheonoh/proscenium/blob/master/examples/omarchy.tsx) | Full Omarchy desktop shell (tiling/floating/scrolling workspaces, infinite canvas, bar, dock, control center, displays, remote access, voice assistant) |

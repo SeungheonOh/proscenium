@@ -6,9 +6,11 @@ A TSX **world** declares windows, text, images, web pages, GLSL shaders, cameras
 
 **[Documentation Site](https://seungheonoh.github.io/proscenium/)** · **[Installation](docs/getting-started/installation.md)** · **[Running & Session Setup](docs/getting-started/running.md)** · **[Omarchy Desktop](docs/omarchy/overview.md)** · **[Writing Worlds](docs/GUIDE.md)**
 
-![Omarchy Desktop tiled workspace running on Proscenium](docs/public/images/omarchy-desktop.png)
+Two completely different worlds running on the same Proscenium compositor—[**Deck**](examples/deck.tsx) (windows as a 3D fanned hand of cards) and [**Omarchy**](examples/omarchy.tsx) (tiling workspaces + infinite canvas shell):
 
-![Omarchy infinite canvas workspace](docs/public/images/omarchy-canvas.png)
+![Deck world arranging live Wayland windows as a fanned hand of 3D foil cards](docs/public/images/deck-world.png)
+
+![Omarchy Desktop tiled workspace running on Proscenium](docs/public/images/omarchy-desktop.png)
 
 ```tsx
 import { Background, Window, useWindows } from "proscenium";

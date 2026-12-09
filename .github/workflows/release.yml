@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to publish (e.g. v0.1.0). Leave empty for a dry-run artifact build."
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            target: omarchy4.6
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: omarchy4.6
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            ver="${{ github.ref_name }}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            ver="${{ inputs.tag }}"
+          else
+            ver="dev-$(git rev-parse --short=7 HEAD)"
+          fi
+          echo "RELEASE_VERSION=$ver" >> "$GITHUB_ENV"
+
+      - name: Prepare Omarchy 4.6 build image
+        shell: bash
+        run: |
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            docker pull archlinux:base-devel
+            docker tag archlinux:base-devel proscenium-omarchy:build
+          else
+            rootfs=$(mktemp -d)
+            trap 'sudo rm -rf "$rootfs"' EXIT
+            curl -fL --retry 3 -o "$rootfs/rootfs.tar.gz" \
+              https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz || \
+            curl -fL --retry 3 -o "$rootfs/rootfs.tar.gz" \
+              http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+            sudo tar -xpf "$rootfs/rootfs.tar.gz" -C "$rootfs" \
+              --exclude='./etc/resolv.conf' \
+              --exclude='./boot/*' \
+              --exclude='./usr/lib/firmware/*'
+            rm -f "$rootfs/rootfs.tar.gz"
+            sudo tar -C "$rootfs" -cf - . | docker import - proscenium-omarchy:build
+          fi
+
+      - name: Build and package inside Omarchy 4.6 environment
+        shell: bash
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            -e RELEASE_VERSION="$RELEASE_VERSION" \
+            -e RELEASE_ARCH="${{ matrix.arch }}" \
+            -e RELEASE_TARGET="${{ matrix.target }}" \
+            proscenium-omarchy:build \
+            bash -euxo pipefail -c '
+              if [ "$RELEASE_ARCH" = "x86_64" ]; then
+                echo "Server = https://stable-mirror.omarchy.org/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
+                cat > /etc/pacman.conf <<PACCONF
+          [options]
+          HoldPkg = pacman glibc
+          Architecture = auto
+          CheckSpace
+          ParallelDownloads = 5
+          DisableSandbox
+          NoProgressBar
+          SigLevel = Never
+          LocalFileSigLevel = Optional
+          NoExtract = boot/* usr/lib/modules/* usr/lib/firmware/*
+
+          [omarchy]
+          Server = https://pkgs.omarchy.org/stable/\$arch
+
+          [core]
+          Include = /etc/pacman.d/mirrorlist
+
+          [extra]
+          Include = /etc/pacman.d/mirrorlist
+          PACCONF
+              else
+                echo "Server = https://arm-stable-mirror.omarchy.org/\$arch/\$repo" > /etc/pacman.d/mirrorlist
+                cat > /etc/pacman.conf <<PACCONF
+          [options]
+          HoldPkg = pacman glibc
+          Architecture = auto
+          CheckSpace
+          ParallelDownloads = 5
+          DisableSandbox
+          NoProgressBar
+          SigLevel = Never
+          LocalFileSigLevel = Optional
+          NoExtract = boot/* usr/lib/modules/* usr/lib/firmware/*
+
+          [omarchy]
+          Server = https://pkgs.omarchy.org/stable/\$arch
+
+          [core]
+          Include = /etc/pacman.d/mirrorlist
+
+          [extra]
+          Include = /etc/pacman.d/mirrorlist
+
+          [alarm]
+          Include = /etc/pacman.d/mirrorlist
+          PACCONF
+                pacman -Rdd --noconfirm linux-aarch64 linux-aarch64-headers 2>/dev/null || true
+              fi
+
+              pacman -Syu --noconfirm --overwrite "*"
+              pacman -S --noconfirm --needed \
+                base-devel meson ninja pkgconf python nodejs npm git \
+                wlroots0.20 wayland wayland-protocols libxkbcommon libinput pixman \
+                libxcb xcb-util-wm libglvnd \
+                glib2 pango cairo gdk-pixbuf2 pipewire ffmpeg openssl
+
+              echo "=== Omarchy 4.6 linked library versions ==="
+              pacman -Q wlroots0.20 ffmpeg openssl wayland nodejs
+
+              git config --global --add safe.directory /work
+
+              (cd sdk && npm ci && npm run build && npm test)
+
+              rm -rf build/meson
+              meson setup build/meson --buildtype=debugoptimized
+              ninja -C build/meson
+
+              ldd build/meson/proscenium
+              ! ldd build/meson/proscenium | grep -q "not found"
+              (./build/meson/proscenium --help 2>&1 || true) | grep -q "Usage: proscenium"
+
+              scripts/package-release \
+                --version "$RELEASE_VERSION" \
+                --arch "$RELEASE_ARCH" \
+                --target "$RELEASE_TARGET" \
+                --build-dir build/meson \
+                --out-dir dist
+
+              rm -rf /tmp/verify && mkdir -p /tmp/verify
+              (cd dist && sha256sum -c "proscenium-${RELEASE_VERSION}-${RELEASE_TARGET}-${RELEASE_ARCH}.tar.gz.sha256")
+              tar -xzf "dist/proscenium-${RELEASE_VERSION}-${RELEASE_TARGET}-${RELEASE_ARCH}.tar.gz" -C /tmp/verify
+              (/tmp/verify/proscenium-*/bin/proscenium --help 2>&1 || true) | grep -q "Usage: proscenium"
+              node /tmp/verify/proscenium-*/sdk/bin/proscenium.mjs --help 2>&1 | grep -q "Usage: proscenium"
+
+              chmod -R a+rX dist
+            '
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: proscenium-${{ matrix.target }}-${{ matrix.arch }}
+          path: |
+            dist/proscenium-*.tar.gz
+            dist/proscenium-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          (cd release && sha256sum proscenium-*.tar.gz > SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+
+          cat > notes.md <<EOF
+          ## Proscenium $TAG (Omarchy 4.6)
+
+          Prebuilt self-contained binaries for Omarchy 4.6 (\`x86_64\` and \`aarch64\`).
+
+          ### One-Stop Install
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/SeungheonOh/proscenium/master/install.sh | bash
+          \`\`\`
+
+          Install this exact version:
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/SeungheonOh/proscenium/master/install.sh | bash -s -- --version $TAG
+          \`\`\`
+
+          ### Verification
+
+          Verify downloads against \`SHA256SUMS.txt\`:
+
+          \`\`\`sh
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          \`\`\`
+          EOF
+
+          prerelease_flag=()
+          if [ "${{ inputs.prerelease }}" = "true" ] || [[ "$TAG" == *-* ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* \
+              --title "Proscenium $TAG" \
+              --notes-file notes.md \
+              "${prerelease_flag[@]}"
+          fi

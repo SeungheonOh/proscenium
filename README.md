@@ -1,6 +1,7 @@
 # Proscenium
 
 [![CI](https://github.com/SeungheonOh/proscenium/actions/workflows/ci.yml/badge.svg)](https://github.com/SeungheonOh/proscenium/actions/workflows/ci.yml)
+[![Release](https://github.com/SeungheonOh/proscenium/actions/workflows/release.yml/badge.svg)](https://github.com/SeungheonOh/proscenium/actions/workflows/release.yml)
 [![Docs](https://github.com/SeungheonOh/proscenium/actions/workflows/docs.yml/badge.svg)](https://seungheonoh.github.io/proscenium/)
 [![License](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](LICENSE)
 
@@ -52,6 +53,16 @@ export default function Stage() {
 ```
 
 Because frame pacing and animations run in C, editing or crashing the Node director falls back to a built-in window cascade without interrupting running Wayland clients.
+
+## Install (Omarchy 4.6)
+
+One-stop installer for Omarchy 4.6 (`x86_64` and `aarch64`): installs missing runtime dependencies, downloads and verifies the [GitHub Release](https://github.com/SeungheonOh/proscenium/releases), links `proscenium` into `~/.local/bin`, and registers the login session:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SeungheonOh/proscenium/master/install.sh | bash
+```
+
+Pass `--no-session`, `--system`, `--version vX.Y.Z`, `--from-source`, or `--uninstall` as arguments (`curl ... | bash -s -- ...`).
 
 ## Build and Run
 

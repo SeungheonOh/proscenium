@@ -4,7 +4,11 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
-compositor_bin="$repo_root/build/meson/proscenium"
+if [ -x "$repo_root/bin/proscenium" ]; then
+  compositor_bin="$repo_root/bin/proscenium"
+else
+  compositor_bin="$repo_root/build/meson/proscenium"
+fi
 stage_path="$repo_root/examples/omarchy.tsx"
 session_name="Proscenium (Omarchy)"
 prefix="/usr/local"
@@ -18,11 +22,13 @@ Usage: scripts/install-session [OPTIONS]
 Install a portable Wayland session entry for display managers (GDM, SDDM, greetd).
 
 Options:
-  --stage PATH    TSX stage file to run by default (default: examples/omarchy.tsx)
-  --name NAME     Session display name in the login screen (default: "Proscenium (Omarchy)")
-  --prefix DIR    Installation prefix for proscenium-session (default: /usr/local)
-  --uninstall     Remove proscenium-session and the .desktop session entry
-  -h, --help      Show this help text and exit
+  --stage PATH         TSX stage file to run by default (default: examples/omarchy.tsx)
+  --bin PATH           Compositor binary path (default: bin/proscenium or build/meson/proscenium)
+  --name NAME          Session display name in the login screen (default: "Proscenium (Omarchy)")
+  --prefix DIR         Installation prefix for proscenium-session (default: /usr/local)
+  --sessions-dir DIR   Wayland sessions directory (default: /usr/share/wayland-sessions)
+  --uninstall          Remove proscenium-session and the .desktop session entry
+  -h, --help           Show this help text and exit
 
 The generated launcher sources ~/.config/proscenium/env if readable, so you can
 override PROSCENIUM_STAGE, PROSCENIUM_REMOTE, WLR_RENDERER, OMARCHY_THEME, or
@@ -37,6 +43,11 @@ while [ "$#" -gt 0 ]; do
       stage_path=$(realpath -m "$2")
       shift 2
       ;;
+    --bin)
+      [ "$#" -ge 2 ] || { echo "install-session: --bin requires a path" >&2; exit 2; }
+      compositor_bin=$(realpath -m "$2")
+      shift 2
+      ;;
     --name)
       [ "$#" -ge 2 ] || { echo "install-session: --name requires a value" >&2; exit 2; }
       session_name="$2"
@@ -45,6 +56,11 @@ while [ "$#" -gt 0 ]; do
     --prefix)
       [ "$#" -ge 2 ] || { echo "install-session: --prefix requires a directory" >&2; exit 2; }
       prefix=$(realpath -m "$2")
+      shift 2
+      ;;
+    --sessions-dir)
+      [ "$#" -ge 2 ] || { echo "install-session: --sessions-dir requires a directory" >&2; exit 2; }
+      wayland_sessions_dir=$(realpath -m "$2")
       shift 2
       ;;
     --uninstall)
@@ -143,7 +159,7 @@ cat >"$tmp_desktop" <<EOF
 Name=$session_name
 Comment=Proscenium Wayland compositor
 Exec=$launcher_path
-TryExec=$compositor_bin
+TryExec=$launcher_path
 DesktopNames=proscenium
 Type=Application
 EOF

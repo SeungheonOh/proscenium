@@ -35,5 +35,5 @@ jobs:
 
       - name: Validate shell scripts
         run: |
-          bash -n scripts/install-session
+          bash -n install.sh scripts/package-release scripts/install-session
           sh -n scripts/run-session scripts/setup-desktop-session scripts/fetch-deps scripts/install-web-sandbox

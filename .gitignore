@@ -9,3 +9,4 @@ examples/genui/.build/
 examples/omarchy/assets/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
+/dist/

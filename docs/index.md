@@ -6,7 +6,13 @@ title: What is Proscenium
 
 Proscenium is a Wayland compositor whose scene graph is a React program. A TSX **stage** declares windows, layouts, text, images, embedded web views, GLSL shaders, cameras, and input bindings; the C compositor runs animations, damage tracking, rendering, and input routing itself.
 
-[Install Proscenium](/getting-started/installation) to get started.
+Install on Omarchy 4.6 (`x86_64` and `aarch64`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SeungheonOh/proscenium/master/install.sh | bash
+```
+
+See [Installation](/getting-started/installation) for flags, manual release archives, and source builds.
 
 ![Deck stage arranging live Wayland windows as a fanned hand of 3D foil cards](/images/deck-stage.png)
 

@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Package a self-contained Proscenium binary release tarball + SHA256 checksum.
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+version=""
+arch=$(uname -m)
+target="omarchy4.6"
+build_dir="build/meson"
+out_dir="dist"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/package-release [OPTIONS]
+
+Build a self-contained release tarball (`proscenium-<version>-<target>-<arch>.tar.gz`)
+and `.sha256` checksum from compiled C and SDK build artifacts.
+
+Options:
+  --version VER    Release version tag (default: exact git tag or v<meson.build version>)
+  --arch ARCH      Target architecture (default: $(uname -m))
+  --target NAME    Target OS label (default: omarchy4.6)
+  --build-dir DIR  Meson build directory (default: build/meson)
+  --out-dir DIR    Output directory for archives (default: dist)
+  -h, --help       Show this help text and exit
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version)
+      [ "$#" -ge 2 ] || { echo "package-release: --version requires a value" >&2; exit 2; }
+      version="$2"
+      shift 2
+      ;;
+    --arch)
+      [ "$#" -ge 2 ] || { echo "package-release: --arch requires a value" >&2; exit 2; }
+      arch="$2"
+      shift 2
+      ;;
+    --target)
+      [ "$#" -ge 2 ] || { echo "package-release: --target requires a value" >&2; exit 2; }
+      target="$2"
+      shift 2
+      ;;
+    --build-dir)
+      [ "$#" -ge 2 ] || { echo "package-release: --build-dir requires a directory" >&2; exit 2; }
+      build_dir="$2"
+      shift 2
+      ;;
+    --out-dir)
+      [ "$#" -ge 2 ] || { echo "package-release: --out-dir requires a directory" >&2; exit 2; }
+      out_dir="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "package-release: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$build_dir" in
+  /*) ;;
+  *) build_dir="$repo_root/$build_dir" ;;
+esac
+case "$out_dir" in
+  /*) ;;
+  *) out_dir="$repo_root/$out_dir" ;;
+esac
+
+if [ -z "$version" ]; then
+  if version=$(git -C "$repo_root" describe --tags --exact-match 2>/dev/null); then
+    :
+  else
+    meson_ver=$(sed -n "s/^[[:space:]]*version:[[:space:]]*'\([^']*\)'.*/\1/p" "$repo_root/meson.build" | head -n 1)
+    version="v${meson_ver:-0.1.0}"
+  fi
+fi
+
+# Validate prerequisites before staging.
+if [ ! -x "$build_dir/proscenium" ]; then
+  echo "package-release: compositor binary not found: $build_dir/proscenium" >&2
+  echo "Build it first with: meson setup build/meson && ninja -C build/meson" >&2
+  exit 1
+fi
+
+if [ ! -f "$repo_root/sdk/dist/runtime.js" ] || [ ! -f "$repo_root/sdk/bin/proscenium.mjs" ]; then
+  echo "package-release: built SDK missing under $repo_root/sdk/dist" >&2
+  echo "Build it first with: (cd sdk && npm ci && npm run build)" >&2
+  exit 1
+fi
+
+if [ ! -f "$repo_root/data/proscenium.portal" ]; then
+  echo "package-release: data/proscenium.portal not found under $repo_root/data" >&2
+  exit 1
+fi
+
+pkg_name="proscenium-${version}-${target}-${arch}"
+archive_name="${pkg_name}.tar.gz"
+tmp_root=$(mktemp -d)
+trap 'rm -rf "$tmp_root"' EXIT
+stage_dir="$tmp_root/$pkg_name"
+
+mkdir -p "$stage_dir/bin" "$stage_dir/data" "$stage_dir/scripts" "$stage_dir/sdk/bin" "$stage_dir/examples" "$out_dir"
+
+# Top-level metadata
+printf '%s\n' "$version" > "$stage_dir/VERSION"
+printf '%s-%s\n' "$target" "$arch" > "$stage_dir/TARGET"
+install -m 0644 "$repo_root/LICENSE" "$stage_dir/LICENSE"
+install -m 0644 "$repo_root/README.md" "$stage_dir/README.md"
+
+# Compiled compositor binaries (keep debug symbols for crash diagnostics)
+install -m 0755 "$build_dir/proscenium" "$stage_dir/bin/proscenium"
+if [ -x "$build_dir/proscenium-drive" ]; then
+  install -m 0755 "$build_dir/proscenium-drive" "$stage_dir/bin/proscenium-drive"
+fi
+
+# Portal and remote assets
+for file in proscenium.portal proscenium-portals.conf remote.html remote-client.js remote-icon-192.png remote-icon-512.png; do
+  install -m 0644 "$repo_root/data/$file" "$stage_dir/data/$file"
+done
+
+# Runtime and helper scripts
+for script in setup-desktop-session install-session run-session fetch-omarchy fetch-persona install-web-sandbox; do
+  install -m 0755 "$repo_root/scripts/$script" "$stage_dir/scripts/$script"
+done
+
+# SDK runtime + production dependencies (must keep postinstall for @esbuild/linux-<arch>)
+install -m 0644 "$repo_root/sdk/package.json" "$stage_dir/sdk/package.json"
+install -m 0644 "$repo_root/sdk/package-lock.json" "$stage_dir/sdk/package-lock.json"
+install -m 0755 "$repo_root/sdk/bin/proscenium.mjs" "$stage_dir/sdk/bin/proscenium.mjs"
+tar -C "$repo_root/sdk" -cf - dist | tar -C "$stage_dir/sdk" -xf -
+npm --prefix "$stage_dir/sdk" ci --omit=dev --no-audit --no-fund >/dev/null
+
+# Example stages (without 554 MB examples/node_modules or large fetched assets)
+tar -C "$repo_root/examples" \
+  --exclude='./node_modules' \
+  --exclude='./omarchy/assets' \
+  --exclude='./persona/assets' \
+  --exclude='./genui/.build' \
+  --exclude='./*.png' \
+  -cf - . | tar -C "$stage_dir/examples" -xf -
+
+# Pre-archive sanity checks matching src/compositor/main.c sdk_path() layout
+check_file() {
+  local kind="$1" path="$2"
+  if [ "$kind" = "x" ] && [ ! -x "$path" ]; then
+    echo "package-release: sanity check failed (not executable): $path" >&2
+    exit 1
+  elif [ "$kind" = "f" ] && [ ! -f "$path" ]; then
+    echo "package-release: sanity check failed (missing file): $path" >&2
+    exit 1
+  elif [ "$kind" = "d" ] && [ ! -d "$path" ]; then
+    echo "package-release: sanity check failed (missing dir): $path" >&2
+    exit 1
+  fi
+}
+
+check_file x "$stage_dir/bin/proscenium"
+check_file f "$stage_dir/sdk/bin/proscenium.mjs"
+check_file f "$stage_dir/sdk/dist/runtime.js"
+check_file d "$stage_dir/sdk/node_modules/esbuild"
+check_file f "$stage_dir/data/proscenium.portal"
+check_file x "$stage_dir/scripts/setup-desktop-session"
+check_file f "$stage_dir/examples/omarchy.tsx"
+check_file f "$stage_dir/examples/deck.tsx"
+
+# Create compressed archive and SHA256SUM file
+tar -C "$tmp_root" -czf "$out_dir/$archive_name" "$pkg_name"
+(cd "$out_dir" && sha256sum "$archive_name" > "$archive_name.sha256")
+
+size_human=$(du -h "$out_dir/$archive_name" | cut -f1)
+echo "Packaged $out_dir/$archive_name ($size_human)"
+cat "$out_dir/$archive_name.sha256"

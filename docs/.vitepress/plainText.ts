@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import type { SiteConfig } from "vitepress";
 
 export const SITE_ORIGIN = "https://seungheonoh.github.io/proscenium";
@@ -266,4 +266,9 @@ export function emitPlainTextDocs(siteConfig: SiteConfig): void {
 
   writeFileSync(join(outDir, "llms-full.txt"), fullParts.join("\n\n---\n\n") + "\n", "utf8");
   writeFileSync(join(outDir, "search.json"), JSON.stringify(searchEntries, null, 2) + "\n", "utf8");
+
+  const installer = resolve(srcDir, "..", "install.sh");
+  if (existsSync(installer)) {
+    copyFileSync(installer, join(outDir, "install.sh"));
+  }
 }

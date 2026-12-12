@@ -3,7 +3,9 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <wlr/util/log.h>
@@ -103,8 +105,24 @@ void render_target_bind_offset(const struct render_target *target, int x, int y,
 
 void gl_copy_framebuffer(const struct render_target *target, int x, int y, int width, int height,
                          int source_x, int source_y) {
+    /* The read buffer has no alpha when the output is (XRGB, as nested and most DRM outputs
+     * are): NVIDIA refuses to expand it into the RGBA target, "unable to up-convert the
+     * component count". Reading RGBA asks for the same pixels in the form every driver takes
+     * (alpha 1), and it is only paid where such an output is copied from. */
+    GLint read_format = GL_RGBA;
+    /* Both the format query and the readback that replaces the copy are ES3. */
+    if (gl_readback_supported()) glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &read_format);
     glBindTexture(GL_TEXTURE_2D, target->texture);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, y, source_x, source_y, width, height);
+    if (read_format == GL_RGBA) {
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, y, source_x, source_y, width, height);
+    } else {
+        size_t stride = (size_t)width * 4;
+        uint8_t *pixels = xmalloc(stride * height);
+        gl_read_pixels(source_x, source_y, width, height, pixels);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        free(pixels);
+    }
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 

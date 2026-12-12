@@ -21,6 +21,11 @@ Every `{ "type": "commit", "ops": [...] }` applies a deterministic sequence of r
 }
 ```
 
+With `effect-velocity`, set `reads.velocity` to the name of a four-component
+effect uniform. The compositor supplies the projected center's x and y
+velocity, speed in local units per second and the frame interval in seconds.
+Bind four zeros for fallback when the feature is absent.
+
 ### `create`, `set`, `insert` & `remove`
 
 Nodes use positive integer IDs (`id > 0`) under root `parent = 0`. Passing `null` for a property in `set` resets it to its default; omitting `before` (`before: null`) in `insert` appends at the end of `parent`'s children. Removing a node with an active `exit` target plays the exit transition before freeing it.
@@ -43,7 +48,7 @@ The shared **Transform** set comprises `x`, `y`, `transform`, `opacity`, `origin
 | Wire Type | Accepted Wire Properties |
 | --- | --- |
 | `group` | Transform, Box, `clip`, `draggable`, `interactive`, `cursor`, `scrollAxis` (SDK compiles `<Rect>` and `<Box>` into `group` + `boxPaint`) |
-| `text` | Transform, `width`, `text`, `markup`, `font`, `fontSize`, `fontWeight`, `italic`, `color`, `align`, `lineHeight`, `maxLines`, `draggable`, `interactive`, `cursor` |
+| `text` | Transform, `width`, `text`, `markup`, `font`, `fontSize`, `fontWeight`, `fontVariations`, `fontFeatures`, `opticalSize`, `letterSpacing`, `hinting`, `contrast`, `subpixel`, `italic`, `color`, `align`, `lineHeight`, `maxLines`, `draggable`, `interactive`, `cursor` |
 | `image` | Transform, Box, `src`, `fit`, `draggable`, `interactive`, `cursor`, `preload` |
 | `web` | Transform, Box, `src`, `data`, `revision`, `focusable`, `interactive`, `autoFocus`, `frameTag`, `cursor`, `scrollAxis` |
 | `window` | Transform, Box, `window`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`, `movable`, `resizable`, `resizeRequest`, `resizeBorder`, `scrollAxis`, `scrollTouchpad`, `scrollMouse`, `frameFit` |
@@ -84,6 +89,9 @@ The shared **Transform** set comprises `x`, `y`, `transform`, `opacity`, `origin
 | `gesture` | enum | no | `"swipe"` (`"swipe"`, `"pinch"`, `"hold"`) |
 | `action` | enum | no | `"none"` (`"none"`, `"move"`, `"resize"`, `"pan"`, `"zoom"`) |
 | `fontSize`, `fontWeight`, `lineHeight`, `revision`, `frameTag` | number | no | `fontSize: 14`, `fontWeight: 400` |
+| `fontVariations`, `fontFeatures` | comma-separated OpenType settings with four-character tags | no | font defaults |
+| `opticalSize`, `letterSpacing` | points (0 for auto), logical pixels | no | font default, 0 |
+| `hinting`, `contrast`, `subpixel` | `auto` / `slight` / `none`, number (0.5 to 2), boolean | no | `auto`, adaptive, false |
 | `align` | enum | no | `"start"` (`"start"`, `"center"`, `"end"`) |
 | `fit` | enum | no | `"fill"` (`"fill"`, `"contain"`, `"cover"`) |
 | `top`, `right`, `bottom`, `left` | number | no | `0` |
@@ -97,8 +105,10 @@ The shared **Transform** set comprises `x`, `y`, `transform`, `opacity`, `origin
 - **`shaders`**: Array (max `8` per node; at most 1 `filter` and 1 `effect`) of `{ id, shader, uniforms?, transition?, layer?, area?, time? }`.
 - **`transition`**: `Motion` or `{ default?: Motion, [channel]: Motion }`.
 - **`initial` / `exit`**: Initial or unmount property targets (`exit` accepts nested `{ transition }`).
-- **`layoutId`**: String (max `120` bytes) linking departing and entering nodes across a commit.
+- `layoutId` links departing and entering nodes across a commit. It carries position and velocity between parent spaces.
+- With `interactions`, a visual node's `interaction` object can hold `press`, `focus`, `hover` and `progress: { id, to }` targets in descending priority for each animated property. Optional `pressed` and `focused` booleans add keyboard state. On a gesture or pointer binding, `interaction: { id, axis, distance }` drives all matching progress targets. IDs are strings of 1–120 bytes. See [input-driven motion](/sdk/motion-shaders-layouts#input-driven-motion).
 - **`animate`**: Array of keyframe tracks `{ prop, from?, values, times?, ease?, duration, delay?, repeat?, alternate?, add?, key? }`.
+- With `progress-snap`, a driver accepts `interaction.snap` with optional `points` (increasing stops from 0 to 1), `threshold` (fraction between adjacent stops) and `projection` (seconds of momentum). The defaults are `[0, 1]`, `0.5` and `0.15`.
 - **`handlers`**: String array of subscribed event names from `EVENT_NAMES[]`.
 
 ### `<Instances>` Binary Stride (`data`)
@@ -114,7 +124,7 @@ The shared **Transform** set comprises `x`, `y`, `transform`, `opacity`, `origin
 The compositor emits `{ "type": "event", "node": id, "name": "...", ...fields }` only for event names subscribed in `handlers`:
 
 - **Pointer**: `pointerdown`, `pointermove`, `pointerup`, `pointerenter`, `pointerleave`, `wheel`
-- **Bindings**: `press`, `release`, `down`, `move`, `up`, `begin`, `update`, `end`
+- **Bindings**: `press`, `release`, `down`, `move`, `up`, `begin`, `update`, `end`, `snap` (with `progress-snap`, the release `value` and selected `destination` on a completed drag or gesture)
 - **Window requests**: `moverequest`, `resizerequest`, `fullscreenrequest`, `maximizerequest`, `minimizerequest`, `activaterequest`
 - **Direct manipulation**: `dragstart`, `drag`, `dragend`, `resizestart`, `resize`, `resizeend`
 - **Content lifecycle**: `measure`, `load`, `error`, `message`

@@ -35,6 +35,8 @@ bool box_overlaps(struct box a, struct box b);
 bool box_intersect(struct box a, struct box b, struct box *out);
 struct box box_union(struct box a, struct box b);
 struct box box_inflate(struct box b, double margin);
+/* Continuous rounded corners, becoming circular at half the shorter side. */
+bool box_contains_rounded(struct box b, double radius, double x, double y);
 
 /* Integer pixel bounds rounded outward and clipped to WIDTH x HEIGHT. */
 struct pixel_box {
@@ -70,6 +72,8 @@ void mat3_jacobian(struct mat3 m, double x, double y, double out[4]);
 double mat3_scale_factor(struct mat3 m, double x, double y);
 /* Local units per output pixel around (x, y). */
 double mat3_pixel_size(struct mat3 m, double x, double y);
+/* Conservative padding in local units for an antialiased edge anywhere in BOX. */
+double mat3_pixel_extent(struct mat3 m, struct box box);
 /* Local units per output pixel of the plane M places, where it shows at the centre of a
  * WIDTH x HEIGHT buffer. */
 double mat3_plane_pixel(struct mat3 m, double width, double height);
@@ -82,6 +86,15 @@ bool mat3_is_upright(struct mat3 m);
  */
 struct box mat3_box_bounds(struct mat3 m, struct box b, double margin);
 extern const struct box BOX_UNBOUNDED;
+
+/* A clip in its own local plane, intersected with every enclosing clip. */
+struct box_clip {
+    struct mat3 inverse;
+    double width, height, radius;
+    const struct box_clip *parent;
+};
+
+bool box_clip_contains(const struct box_clip *clip, double x, double y);
 
 /* A 4x4 matrix of homogeneous 3D points, row by row. */
 struct mat4 {

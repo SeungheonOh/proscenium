@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement as h } from "react";
-import { Background, Box, Group, Image, Instances, Mirror, Rect, Shortcut, Text, Window } from "../dist/components.js";
+import { Background, Box, GestureBinding, Group, Image, Instances, Mirror, Rect, Shortcut, Text, Window } from "../dist/components.js";
 import { Session } from "../dist/session.js";
 import { Container, createRoot, reconciler } from "../dist/host.js";
 import { encodeInstances, normalizeProps, packInstances, parseChord } from "../dist/props.js";
@@ -64,6 +64,56 @@ test("updates send only changes, and removed props restore their defaults", () =
   assert.equal(ops.length, 1);
   assert.equal(ops[0].op, "set");
   assert.deepEqual(ops[0].props, { x: 5, radius: null });
+});
+
+test("native interaction props reuse target encoding and install a paint even when only hovered", () => {
+  const { render } = mount();
+  const targets = { fill: "#f00", transform: scale(0.95) };
+  const ops = render(h(Rect, { whileHover: targets, whilePress: { opacity: 0.85 },
+    progress: { id: "shelf", to: { x: 200 } }, transition: spring() }));
+  const { props } = ops.find((op) => op.op === "create");
+  assert.equal(props.handlers, undefined);
+  assert.deepEqual(props.interaction, {
+    hover: { transform: [["scale", 0.95, 0.95, 1]], shaders: { box: { fill: [1, 0, 0, 1], fillEnd: [1, 0, 0, 1] } } },
+    press: { opacity: 0.85 }, progress: { id: "shelf", to: { x: 200 } },
+  });
+  assert.deepEqual(props.shaders[0].uniforms.fill, [0, 0, 0, 0]);
+  const update = render(h(Rect, { whileHover: { ...targets, fill: "#00f" }, transition: spring() }));
+  assert.deepEqual(Object.keys(update[0].props), ["interaction"]);
+  const binding = normalizeProps("gesture-binding", { gesture: "swipe", progress: "shelf",
+    axis: "y", distance: -200, transition: spring() }).wire;
+  assert.deepEqual(binding.interaction, { id: "shelf", axis: "y", distance: -200 });
+  assert.deepEqual(binding.transition, { default: spring() });
+  assert.throws(() => normalizeProps("pointer-binding", { progress: "shelf", distance: 0 }), /distance/);
+  assert.throws(() => normalizeProps("pointer-binding", { progress: "" }), /progress id/);
+  assert.throws(() => normalizeProps("rect", { progress: { id: "é".repeat(61), to: { x: 12 } } }), /progress id/);
+});
+
+test("a snap rule can change independently and serializes only its declared fields", () => {
+  const { render } = mount();
+  const binding = (snap) => h(GestureBinding, { gesture: "swipe", progress: "panel", snap });
+  const first = render(binding(undefined)).find(op => op.op === "create");
+  const rule = { points: [0, .38, 1], threshold: .45, projection: 0 };
+  const update = render(binding(rule))[0];
+  assert.equal(update.op, "set");
+  assert.deepEqual(update.props, { interaction: { ...first.props.interaction, snap: rule } });
+  assert.deepEqual(render(binding(undefined))[0].props, { interaction: first.props.interaction });
+  const drag = snap => normalizeProps("pointer-binding", { progress: "panel", snap }).wire.interaction;
+  assert.deepEqual(drag({ projection: 0 }).snap, { projection: 0 });
+  for (const snap of [{ points: [0] }, { points: [0, .6, .4, 1] }, { points: [0, .5] },
+    { points: [0, NaN, 1] }, { points: [0, .5, .5, 1] }, { threshold: 0 }, { threshold: 1 },
+    { projection: -1 }, { projection: Infinity }]) assert.throws(() => drag(snap), /snap/i);
+  assert.throws(() => normalizeProps("pointer-binding", { snap: { projection: 0 } }), /progress/);
+});
+
+test("the binding reports a release decision without subscribing to motion events", () => {
+  const { container, render } = mount();
+  const snaps = [];
+  const [op] = render(h(GestureBinding, { gesture: "swipe", progress: "panel",
+    onSnap: ({ value, destination }) => snaps.push([value, destination]) })).filter(op => op.op === "create");
+  assert.deepEqual(op.props.handlers, ["snap"]);
+  container.dispatch({ type: "event", node: op.id, name: "snap", value: .3, destination: .5 });
+  assert.deepEqual(snaps, [[.3, .5]]);
 });
 
 test("keyed reordering moves nodes without recreating them", () => {
@@ -549,6 +599,13 @@ test("ops leave out what a compositor without the feature would reject", () => {
                    { src: "/a.svg" }, "preload is left out where pictures cannot be kept");
   assert.deepEqual(session["supported"]([{ op: "set", id: 7, props: { width: 300, frameFit: "anchor" } }])[0].props,
                    { width: 300 }, "a frame fit is left out where frames are fitted as ever");
+  const feedback = [{ op: "set", id: 8, props: { x: 12, interaction: { hover: { x: 40 } } } }];
+  assert.deepEqual(session["supported"](feedback)[0].props, { x: 12 });
+  const typeset = [{ op: "set", id: 9, props: {
+    fontSize: 24, fontVariations: "wdth=80", fontFeatures: "tnum=1", letterSpacing: 2,
+    opticalSize: 0, hinting: "slight", contrast: 1.1, subpixel: true,
+  } }];
+  assert.deepEqual(session["supported"](typeset)[0].props, { fontSize: 24 });
   assert.deepEqual(old[0].props, { window: 3, exit: { opacity: 0 } });
   assert.deepEqual(old[1].props, { resizable: true });
   assert.equal(old[2], ops[2]);
@@ -557,7 +614,10 @@ test("ops leave out what a compositor without the feature would reject", () => {
   const fitted = [{ op: "set", id: 7, props: { frameFit: "anchor" } }];
   assert.deepEqual(session["supported"](fitted)[0].props, {}, "frame-fit has a feature of its own");
   session.store.apply({ ...welcome, features: ["resize-border", "exit-transition", "session-lock", "image-preload", "scroll-settings",
-                                               "frame-fit"] });
+                                               "frame-fit", "effect-velocity", "interactions", "typography",
+                                               "progress-snap", "box-geometry"] });
+  assert.equal(session["supported"](typeset), typeset);
+  assert.equal(session["supported"](feedback), feedback);
   assert.equal(session["supported"](ops), ops);
   assert.equal(session["supported"](fitted), fitted);
   session.stop();
@@ -573,6 +633,25 @@ function connectedSession(features, locked) {
                     shares: [], modifiers: [], windows: [], features, ...(locked === undefined ? {} : { locked }) });
   return { session, sent };
 }
+
+test("baseline queries opt in and fall back across v3 connections", async () => {
+  const props = Object.freeze({ text: "123", letterSpacing: .5, fontFeatures: "tnum=1" });
+  const query = Object.freeze({ lines: true, baselines: true });
+  for (const supported of [false, true]) {
+    const { session, sent } = connectedSession(supported ? ["typography"] : []);
+    try {
+      const pending = session.queryText(props, query);
+      const request = sent.at(-1);
+      assert.deepEqual(request, { type: "text-query", id: request.id, props: supported ? props : { text: "123" },
+        lines: true, ...(supported ? { baselines: true } : {}) });
+      session.receive({ type: "text-queried", id: request.id, width: 24, height: 16,
+        ...(supported ? { baseline: 12 } : {}) });
+      assert.equal((await pending).baseline, supported ? 12 : undefined);
+    } finally {
+      session.stop();
+    }
+  }
+});
 
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 

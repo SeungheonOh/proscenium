@@ -18,7 +18,7 @@ The first step, [paints](#history), made shadows a shader the director defines.
 This step finishes the job. The protocol now has no decoration at all: a node
 has its geometry and content, and everything else it shows comes from shaders
 the director defines and uses, with uniforms that animate like any property.
-Nothing in the compositor knows what a border, a shadow or a grid is.
+The compositor supplies the geometry. The SDK chooses the paint, colors and layers.
 
 The constraint was performance. Each built-in had been tuned: its quad was
 exactly as large as it drew, it repainted only what it changed, an opaque fill
@@ -87,6 +87,20 @@ running or understanding the GLSL:
 | `hole` | The ring: where a paint draws nothing, so it is drawn and damaged as the ring around it. |
 | `gate` | The free case: unless one of these components is above zero, the shader shows nothing and is skipped. |
 
+### Motion as an effect input
+
+An effect can declare `uniforms: { movement: 4 }` and
+`reads: { velocity: "movement" }`. Each output supplies the projected
+center's velocity in local units per second, its magnitude and the elapsed
+seconds. The compositor sets all four values to zero at rest, on first use
+and after an idle gap over 100 ms. The gate sees the current sample. Gating
+on component 2 skips the offscreen pass at rest. Bind four zeros on the use
+so an older compositor can draw it with the velocity read omitted.
+
+The [lens helper](../sdk/src/optics.ts) defines the sampling pattern,
+exposure and maximum blur distance. This keeps the artistic choices in the
+SDK and leaves the compositor responsible for measuring movement.
+
 ### Bounds
 
 `extent`, `opaque` and `hole` are bounds: four distances (left, top, right,
@@ -99,11 +113,12 @@ side.
 This is enough for every decoration, exactly, because their geometry is
 piecewise linear in their parameters:
 
-- A shadow reaches `1.5 × blur + spread` beyond the box, shifted by `x` and `y`,
-  and at least a pixel and a half for a sharp edge: a floor on `blur`.
+- A shadow reaches `1.5 × max(blur, 0) + spread` beyond the box, shifted by
+  `x` and `y`, plus one output pixel for antialiasing. At zero blur the shadow
+  has the same silhouette as a filled box.
 - A box with a border of `b` and corners of `r` has its fill (and, without a
   fill, its empty middle) inside an inset of `max(b, 0.7 b + 0.3 r)` plus a
-  pixel: a rounded corner reaches at most `0.29 r` into the inscribed
+  pixel. A rounded corner reaches at most `0.30 r` into the inscribed
   rectangle, so a maximum of two forms bounds it.
 
 The compositor evaluates bounds every frame from the values on screen, so a
@@ -111,6 +126,36 @@ quad, a ring or an opaque rectangle follows a shader exactly while it animates.
 
 Regions add a condition: `opaque` holds while every listed component is at
 least 1 (the fill's alpha), `hole` while every one is at most 0 (no fill).
+
+### Rounded geometry
+
+Paints and effects can share the geometry of instances, texture masks and
+clipping groups. For a point `p = position - size * 0.5` and half-size
+`hs = size * 0.5`, `stage_box_edge(p, hs, radius)` returns the outward normal
+in `.xy` and a signed distance estimate in `.z`, negative inside.
+`stage_box_distance(p, hs, radius)` returns just that distance.
+
+Use `stage_box_coverage(p, hs, radius, pixel)` to antialias a fill.
+`stage_box_layers(p, hs, radius, width, pixel)` gives the outer coverage
+and the coverage inside an inward stroke. Subtract the second from the first
+for the stroke's share. Both values apply to the visible part of the pixel
+so a coincident clip preserves the edge.
+
+When the compositor advertises `box-geometry`, the SDK omits its fallback
+helpers from shader definitions. On reconnect it checks the new welcome
+before replaying the scene. Older protocol v3 compositors receive the
+fallbacks, which use one local pixel width for both axes. Under nonuniform transforms
+the native helpers account for the pixel footprint on each axis separately.
+Both paths measure horizontal and vertical coverage before combining them,
+even when a corner or an entire rectangle falls inside one output pixel.
+The [rendering test](../sdk/test/render-visuals.mjs) compares both paths
+on the GPU at unit scale.
+
+Each clipping ancestor keeps its own local coordinates, including under
+rotation, nonuniform scale and perspective. Drawing and picking map points
+back through those same planes. Pixel-aligned rectangles use the scissor.
+Up to two remaining masks evaluate in the fragment shader. Longer chains
+use a temporary mask texture shared by consecutive draws.
 
 ## Using a shader
 
@@ -154,10 +199,10 @@ fill and border, the content, paints over it.
 
 | Where | What |
 | --- | --- |
-| [`shader.c`](../src/shader.c) | The registry: decoding definitions, evaluating bounds, regions and gates. |
-| [`scene.c`](../src/scene.c) | `struct shading`: a use's animated uniforms, motions per uniform, clock, area and layer; matching by id, fading in and out, `initial`/`exit`, hand-over, keyframe layers. |
-| [`display.c`](../src/display.c) | Emitting paints (quad, ring or plane; backdrop area; opaque rectangle; ring damage), recording a node's filter on its content items, effects; signatures over the values shown; error reporting; repainting while a program builds. |
-| [`render.c`](../src/render.c) | Programs: the prelude per stage, texture programs with a filter compiled in, the dual Kawase backdrop, ring and plane geometry, batched paints, and a cache of every program's uniform values. |
+| [`shader.c`](../src/ui/shader.c) | The registry: decoding definitions, evaluating bounds, regions and gates. |
+| [`scene.c`](../src/ui/scene.c) | `struct shading`: a use's animated uniforms, motions per uniform, clock, area and layer; matching by id, fading in and out, `initial`/`exit`, hand-over, keyframe layers. |
+| [`display.c`](../src/stage/display.c) | Emitting paints (quad, ring or plane; backdrop area; opaque rectangle; ring damage), recording a node's filter on its content items, effects; signatures over the values shown; error reporting; repainting while a program builds. |
+| [`render.c`](../src/render/render.c) | Programs: the prelude per stage, texture programs with a filter compiled in, the dual Kawase backdrop, ring and plane geometry, batched paints, and a cache of every program's uniform values. |
 
 The display list lost three item kinds (`RECT`, `BLUR` and `BACKGROUND`) and
 the effects' side table. Three kinds draw shaders: a paint, a content item

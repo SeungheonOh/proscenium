@@ -38,6 +38,12 @@ void stage_node_size(void *data, const struct node *node, double *width, double 
     node_size(data, node, width, height);
 }
 
+bool stage_screen_space(void *data, const char *name, struct mat3 *out) {
+    struct server *server = data;
+    struct output *output = name ? output_by_name(server, name) : output_first(server);
+    return output && mat3_invert(camera_transform(output), out);
+}
+
 void node_size(struct server *server, const struct node *node, double *width, double *height) {
     struct node *mutable = (struct node *)node;
     switch (node->kind) {
@@ -157,10 +163,12 @@ static int compare_nodes(const void *a, const void *b) {
 struct index_walk {
     struct server *server;
     struct vec webs;
+    struct vec *indexed;
 };
 
-static void index_node(struct node *node, void *data) {
-    struct index_walk *walk = data;
+/* Whether this kind participates in the per-commit pass, even if its
+ * current properties leave it off a particular list. */
+static bool index_node(struct node *node, struct index_walk *walk) {
     struct server *server = walk->server;
     struct vec *list = NULL;
     switch (node->kind) {
@@ -171,7 +179,7 @@ static void index_node(struct node *node, void *data) {
             node_ref(node);
             *(struct node **)vec_push(&window->nodes) = node;
         }
-        return;
+        return true;
     }
     case KIND_CAMERA: list = &server->cameras; break;
     case KIND_RESERVE: list = &server->reserves; break;
@@ -179,17 +187,23 @@ static void index_node(struct node *node, void *data) {
     case KIND_POINTER_BINDING:
     case KIND_WHEEL_BINDING:
     case KIND_GESTURE_BINDING: list = &server->bindings; break;
-    case KIND_TEXT: content_refresh_node(server, node); return;
+    case KIND_TEXT: content_refresh_node(server, node); return true;
     case KIND_IMAGE:
         content_refresh_node(server, node);
-        if (!node_bool(node, PROP_PRELOAD)) return;
+        if (!node_bool(node, PROP_PRELOAD)) return true;
         list = &server->preloads;
         break;
     case KIND_WEB: list = &walk->webs; break;
-    default: return;
+    default: return false;
     }
     node_ref(node);
     *(struct node **)vec_push(list) = node;
+    return true;
+}
+
+static void collect_node(struct node *node, void *data) {
+    struct index_walk *walk = data;
+    if (index_node(node, walk) && walk->indexed) *(struct node **)vec_push(walk->indexed) = node;
 }
 
 static void clear_list(struct vec *list) {
@@ -212,6 +226,10 @@ static struct node *camera_for(struct server *server, struct output *output) {
  * nodes, cameras, reserves, shortcuts, bindings, web pages, the fallback and
  * departed windows. */
 void stage_reindex(struct server *server) {
+    stage_commit(server, NULL, true);
+}
+
+void stage_commit(struct server *server, struct vec *indexed, bool structural) {
     struct window *window;
     wl_list_for_each(window, &server->windows, link) {
         VEC_FOR(&window->nodes, struct node *, node) node_unref(*node);
@@ -224,7 +242,13 @@ void stage_reindex(struct server *server) {
     clear_list(&server->bindings);
     struct index_walk walk = {.server = server};
     vec_init(&walk.webs, sizeof(struct node *));
-    scene_for_each(&server->scene, index_node, &walk);
+    if (structural) {
+        walk.indexed = indexed;
+        if (indexed) vec_clear(indexed);
+        scene_for_each(&server->scene, collect_node, &walk);
+    } else {
+        VEC_FOR(indexed, struct node *, slot) index_node(*slot, &walk);
+    }
     wl_list_for_each(window, &server->windows, link) {
         if (window->nodes.length)
             qsort(window->nodes.data, window->nodes.length, sizeof(struct node *), compare_nodes);

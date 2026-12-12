@@ -58,10 +58,9 @@ function over(event: StagePointerEvent): boolean {
 
 /**
  * A Box that can be pressed, as React Native's: `onPress` fires when a press is
- * let go of over it, so sliding off cancels. Hover and press state live here
- * alone, so only this control renders as they change, twice per hover and per
- * press, never on pointer motion; give `style` a `transition` and the
- * compositor animates between the states.
+ * let go of over it, so sliding off cancels. Use `whileHover` and `whilePress`
+ * for feedback on the compositor's clock, or a function for styles or children
+ * that need to render the state in React.
  *
  *     <Pressable onPress={save} style={({ hovered, pressed }) => [styles.button, hovered && styles.hover]}>
  */
@@ -90,6 +89,9 @@ export function Pressable({
   const [layout, setLayout] = useState<LayoutBox | null>(null);
   const holding = useRef(false);
   const keyHolding = useRef(false);
+  const renderState = typeof style === "function" || typeof children === "function";
+  // A render prop can disappear mid-interaction. Keep tracking through leave and release.
+  const trackHover = renderState || clearHoverOnPress || hovered;
 
   useEffect(() => {
     if (disabled) {
@@ -126,10 +128,17 @@ export function Pressable({
 
   const state: PressState = {
     hovered: hovered && !disabled,
-    pressed: (held === "over" || keyPressed) && !disabled,
+    pressed: (held === "over" || (keyPressed && focus.focused)) && !disabled,
     focused: focus.focused,
     focusVisible: focus.focusVisible,
   };
+
+  useEffect(() => {
+    if (!focus.focused && keyHolding.current) {
+      keyHolding.current = false;
+      setKeyPressed(false);
+    }
+  }, [focus.focused]);
 
   const hitStyle: GroupProps = hitSlop > 0 && layout
     ? { position: "absolute", x: -hitSlop, y: -hitSlop, width: layout.width + hitSlop * 2, height: layout.height + hitSlop * 2 }
@@ -138,6 +147,8 @@ export function Pressable({
   return (
     <Box
       {...box}
+      interactionState={{ disabled, focused: focus.focused, pressed: keyPressed && focus.focused,
+                          suppressHover: clearHoverOnPress && !hovered }}
       onLayout={hitSlop > 0 || onLayout
         ? (next) => {
             if (hitSlop > 0) setLayout(next);
@@ -150,14 +161,14 @@ export function Pressable({
       <Group
         style={hitStyle}
         cursor={disabled ? undefined : cursor}
-        onPointerEnter={() => {
-          setHovered(true);
+        onPointerEnter={trackHover || onHoverChange ? () => {
+          if (trackHover) setHovered(true);
           onHoverChange?.(true);
-        }}
-        onPointerLeave={() => {
-          setHovered(false);
+        } : undefined}
+        onPointerLeave={trackHover || onHoverChange ? () => {
+          if (trackHover) setHovered(false);
           onHoverChange?.(false);
-        }}
+        } : undefined}
         onPointerDown={(event) => {
           if (disabled) return;
           const button = event.button ?? leftButton;
@@ -170,7 +181,7 @@ export function Pressable({
           focus.markPressed();
           if (focusable) focus.focus("pointer");
           holding.current = true;
-          setHeld("over");
+          if (renderState) setHeld("over");
           if ((event.clickCount ?? 1) >= 2) onDoublePress?.();
         }}
         onPointerMove={
@@ -182,9 +193,9 @@ export function Pressable({
             : undefined
         }
         onPointerUp={(event) => {
-          if (!holding.current) return;
+          if (!holding.current || (event.button ?? leftButton) !== leftButton) return;
           holding.current = false;
-          setHeld(null);
+          if (renderState || held) setHeld(null);
           if (over(event) && !disabled) {
             if (clearHoverOnPress) {
               setHovered(false);

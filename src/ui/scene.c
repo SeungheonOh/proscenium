@@ -1,10 +1,69 @@
 #include "ui/scene.h"
 
+#include <glib.h>
 #include <math.h>
 #include <stdio.h>
 #include <wlr/util/log.h>
 
 static const struct prop_value NO_VALUE;
+
+/* Entrances, exits and each input state usually name only one or two
+ * properties. Only an exit with its own transition needs a motion table. */
+struct shading_target {
+    char shading[33];
+    struct uniform_value value;
+};
+
+struct property_target {
+    enum prop_key key;
+    struct prop_value value;
+};
+
+struct targets {
+    struct vec shadings; /* struct shading_target */
+    struct motion **motions, *default_motion;
+    int count;
+    struct property_target properties[];
+};
+
+enum condition { HOVER, FOCUS, PRESS, CONDITIONS };
+
+struct snap_rule {
+    double threshold, projection;
+    size_t count;
+    double points[];
+};
+
+static const struct snap_rule default_snap = {.threshold = 0.5, .projection = 0.15};
+
+struct progress_transfer {
+    char id[121];
+    struct channel channel;
+};
+
+/* A single channel on a binding drives all of its followers. The links are
+ * rebuilt when declarations change, so sampling only needs a multiply-add. */
+struct interpolation {
+    struct channel *channel;
+    double from, distance;
+    enum prop_key key;
+};
+
+struct interaction {
+    size_t index; /* in scene.interactions */
+    struct targets *states[CONDITIONS];
+    unsigned active, keyboard;
+    char id[121];
+    struct targets *to; /* a follower */
+    struct vec links;   /* struct interpolation */
+    /* The binding currently driving ID heads the chain of its followers. */
+    struct node *next_follower;
+    struct channel progress;
+    /* Only on a binding. A signed distance gives both direction and scale. */
+    struct snap_rule *snap;
+    double distance, last_time, origin;
+    bool vertical, dragging, driving;
+};
 
 /* Nodes. */
 
@@ -34,19 +93,50 @@ static bool channels_resize(struct prop_channels *channels, int count) {
 
 static void targets_free(struct targets *targets) {
     if (!targets) return;
-    for (int key = 0; key < PROP_COUNT; key++) {
-        prop_value_finish(key, &targets->values[key]);
-        motion_unref(targets->motions[key]);
+    for (int i = 0; i < targets->count; i++)
+        prop_value_finish(targets->properties[i].key, &targets->properties[i].value);
+    if (targets->motions) {
+        for (int key = 0; key < PROP_COUNT; key++) motion_unref(targets->motions[key]);
+        free(targets->motions);
     }
     motion_unref(targets->default_motion);
     vec_finish(&targets->shadings);
     free(targets);
 }
 
+static const struct prop_value *property_target(const struct targets *targets, enum prop_key key) {
+    if (!targets) return NULL;
+    for (int i = 0; i < targets->count; i++)
+        if (targets->properties[i].key == key) return &targets->properties[i].value;
+    return NULL;
+}
+
+static const struct prop_value *active_target(const struct interaction *input, enum prop_key key) {
+    if (!input) return NULL;
+    unsigned active = input->active | input->keyboard;
+    for (int i = CONDITIONS - 1; i >= 0; i--) {
+        if (!(active & (1u << i))) continue;
+        const struct prop_value *value = property_target(input->states[i], key);
+        if (value) return value;
+    }
+    return NULL;
+}
+
+static void interaction_free(struct interaction *interaction) {
+    if (!interaction) return;
+    for (int i = 0; i < CONDITIONS; i++) targets_free(interaction->states[i]);
+    targets_free(interaction->to);
+    vec_finish(&interaction->links);
+    channel_finish(&interaction->progress);
+    free(interaction->snap);
+    free(interaction);
+}
+
 static void shading_finish(struct shading *shading) {
     for (int i = 0; shading->channels && i < shading->shader->component_count; i++)
         channel_finish(&shading->channels[i]);
     free(shading->channels);
+    free(shading->declared);
     motion_unref(shading->motion);
     for (int u = 0; u < UNIFORMS_MAX; u++) motion_unref(shading->uniform_motions[u]);
     *shading = (struct shading){0};
@@ -72,6 +162,7 @@ static void node_free(struct node *node) {
     motion_unref(node->default_motion);
     targets_free(node->initial);
     targets_free(node->exit);
+    interaction_free(node->interaction);
     free(node->layout_id);
     free(node->web_failed);
     layers_free(&node->layers);
@@ -259,33 +350,6 @@ double node_target(const struct node *node, enum prop_key key, double fallback) 
                                          : fallback;
 }
 
-static bool layers_running(const struct node *node, bool finite_only) {
-    VEC_FOR(&node->layers, struct layer, layer) {
-        if (!layer->done && !(finite_only && track_endless(&layer->track))) return true;
-    }
-    return false;
-}
-
-static bool channel_runs(const struct channel *channel, bool finite_only) {
-    return channel_active(channel) && !(finite_only && motion_loops(channel->motion));
-}
-
-/* Whether anything of NODE animates; with FINITE_ONLY, anything that ends. */
-static bool node_running(const struct node *node, bool finite_only) {
-    if (layers_running(node, finite_only)) return true;
-    for (int key = 0; key < PROP_COUNT; key++) {
-        const struct prop_channels *channels = &node->channels[key];
-        for (int i = 0; i < channels->count; i++)
-            if (channel_runs(&channels->items[i], finite_only)) return true;
-    }
-    for (int p = 0; p < node->shading_count; p++) {
-        const struct shading *shading = &node->shadings[p];
-        for (int i = 0; i < shading->shader->component_count; i++)
-            if (channel_runs(&shading->channels[i], finite_only)) return true;
-    }
-    return false;
-}
-
 /* Shadings. */
 
 /* Whether ID can name a shading: 1 to 32 letters, digits, _ or -. */
@@ -347,8 +411,12 @@ static void prune_shadings(struct node *node) {
     int kept = 0;
     for (int i = 0; i < node->shading_count; i++) {
         struct shading *shading = &node->shadings[i];
-        if (shading->leaving && !shading_moving(shading)) shading_finish(shading);
-        else node->shadings[kept++] = *shading;
+        if (shading->leaving && !shading_moving(shading)) {
+            shading_finish(shading);
+        } else {
+            if (kept != i) node->shadings[kept] = *shading;
+            kept++;
+        }
     }
     node->shading_count = kept;
 }
@@ -421,6 +489,8 @@ void scene_init(struct scene *scene) {
     vec_init(&scene->exiting, sizeof(struct node *));
     vec_init(&scene->created, sizeof(struct node *));
     vec_init(&scene->removed, sizeof(struct node *));
+    vec_init(&scene->interactions, sizeof(struct node *));
+    vec_init(&scene->progress_transfers, sizeof(struct progress_transfer));
     vec_init(&scene->fresh, sizeof(struct node *));
     vec_init(&scene->begun, sizeof(struct begun));
 }
@@ -436,14 +506,48 @@ static bool node_clocked(const struct node *node) {
     return false;
 }
 
+/* Like sample_channel, but inspect all components without advancing them. */
+static bool channels_moving(const struct channel *items, int count, bool *finite) {
+    bool moving = false;
+    for (int i = 0; i < count; i++) {
+        if (!channel_active(&items[i])) continue;
+        moving = true;
+        if (!motion_loops(items[i].motion)) *finite = true;
+    }
+    return moving;
+}
+
 static void track_activity(struct scene *scene, struct node *node) {
-    bool moving = node->state != NODE_DEAD && node_running(node, false);
-    if (moving && !node->active) {
+    /* A channel can start only on retarget. Link the moving properties then so
+     * each frame samples just those, even on a node running only a keyframe. */
+    bool finite = false;
+    node->first_moving = PROP_COUNT;
+    for (int key = 0; key < PROP_COUNT; key++) {
+        struct prop_channels *channels = &node->channels[key];
+        if (!channels_moving(channels->items, channels->count, &finite)) continue;
+        channels->next_moving = node->first_moving;
+        node->first_moving = key;
+    }
+    bool moving = node->first_moving != PROP_COUNT;
+    if (node->interaction && channel_active(&node->interaction->progress)) moving = finite = true;
+    for (int p = 0; p < node->shading_count; p++) {
+        const struct shading *shading = &node->shadings[p];
+        if (channels_moving(shading->channels, shading->shader->component_count, &finite))
+            moving = true;
+    }
+    VEC_FOR(&node->layers, struct layer, layer) {
+        if (layer->done) continue;
+        moving = true;
+        if (!track_endless(&layer->track)) finite = true;
+    }
+    if (node->state == NODE_DEAD) moving = finite = false;
+    if (moving && !node->in_active_list) {
+        node->in_active_list = true;
         node_ref(node);
         *(struct node **)vec_push(&scene->active) = node;
     }
     node->active = moving;
-    node->settling = moving && node_running(node, true);
+    node->settling = finite;
     /* What it started now the next frame starts (scene_advance). */
     if ((moving || node_clocked(node)) && !node->fresh && node->state != NODE_DEAD) {
         node->fresh = true;
@@ -482,6 +586,15 @@ static void remove_from(struct vec *nodes, struct node *node) {
     }
 }
 
+static void unlist_interaction(struct scene *scene, struct node *node) {
+    if (!node->interaction) return;
+    if (node->interaction->id[0]) scene->progress_changed = true;
+    struct node **nodes = scene->interactions.data;
+    size_t index = node->interaction->index;
+    nodes[index] = nodes[--scene->interactions.length];
+    nodes[index]->interaction->index = index;
+}
+
 /* Kill NODE and its subtree: cut every link, so nothing reaches freed relatives. */
 static void kill_subtree(struct scene *scene, struct node *node) {
     struct node *child = node->first_child;
@@ -492,6 +605,7 @@ static void kill_subtree(struct scene *scene, struct node *node) {
     }
     node->state = NODE_DEAD;
     node->active = false;
+    unlist_interaction(scene, node);
     remove_from(&scene->exiting, node);
     node->parent = node->first_child = node->last_child = node->previous = node->next = NULL;
     if (scene->node_dead) scene->node_dead(scene->data, node);
@@ -513,6 +627,10 @@ void scene_finish(struct scene *scene) {
     }
     VEC_FOR(&scene->begun, struct begun, begun) node_unref(begun->node);
     vec_finish(&scene->begun);
+    vec_finish(&scene->interactions);
+    VEC_FOR(&scene->progress_transfers, struct progress_transfer, transfer)
+        channel_finish(&transfer->channel);
+    vec_finish(&scene->progress_transfers);
     idmap_finish(&scene->nodes);
     layers_free(&scene->root.layers);
 }
@@ -612,7 +730,8 @@ static void set_prop(struct scene *scene, struct node *node, enum prop_key key,
                      struct prop_value *value, bool reset, double time, bool creating) {
     const struct prop_spec *spec = &PROP_SPECS[key];
     node->revision++;
-    bool animated = spec->animated && kind_animates(node->kind) && !(node->held & (1u << key));
+    bool animated = spec->animated && kind_animates(node->kind) && !(node->held & (1u << key)) &&
+                    !active_target(node->interaction, key);
     if (reset) {
         prop_value_finish(key, &node->props[key]);
         if (animated) {
@@ -626,8 +745,9 @@ static void set_prop(struct scene *scene, struct node *node, enum prop_key key,
     bool have_from = false;
     if (animated) {
         if (creating) {
-            if (node->initial && node->initial->values[key].given) {
-                prop_value_copy(key, &from, &node->initial->values[key]);
+            const struct prop_value *initial = property_target(node->initial, key);
+            if (initial) {
+                prop_value_copy(key, &from, initial);
                 have_from = true;
             }
         } else if (node->channels[key].count) {
@@ -660,19 +780,23 @@ struct shading_decl {
     double values[SHADER_COMPONENTS_MAX];
 };
 
+struct pending_prop {
+    enum prop_key key;
+    struct prop_value value;
+    bool reset;
+};
+
 /* Decoded declarations, applied only when everything decoded. */
 struct pending {
-    struct {
-        enum prop_key key;
-        struct prop_value value;
-        bool reset;
-    } values[PROP_COUNT];
+    struct pending_prop *values;
     int value_count;
     bool has_motions;
     struct motion *motions[PROP_COUNT], *default_motion;
     struct targets *initial;
     bool has_exit;
     struct targets *exit;
+    bool has_interaction;
+    struct interaction *interaction;
     bool has_layout_id;
     char *layout_id;
     bool has_layers;
@@ -681,7 +805,7 @@ struct pending {
     uint32_t handlers;
     bool has_shadings;
     int shading_count;
-    struct shading_decl shadings[SHADINGS_MAX];
+    struct shading_decl *shadings;
 };
 
 static void pending_free(struct pending *pending) {
@@ -690,12 +814,16 @@ static void pending_free(struct pending *pending) {
         for (int u = 0; u < UNIFORMS_MAX; u++)
             motion_unref(pending->shadings[i].uniform_motions[u]);
     }
+    free(pending->shadings);
     for (int i = 0; i < pending->value_count; i++)
         prop_value_finish(pending->values[i].key, &pending->values[i].value);
-    for (int key = 0; key < PROP_COUNT; key++) motion_unref(pending->motions[key]);
+    if (pending->has_motions) {
+        for (int key = 0; key < PROP_COUNT; key++) motion_unref(pending->motions[key]);
+    }
     motion_unref(pending->default_motion);
     targets_free(pending->initial);
     targets_free(pending->exit);
+    interaction_free(pending->interaction);
     free(pending->layout_id);
     layers_free(&pending->layers);
 }
@@ -774,7 +902,9 @@ static bool decode_targets(const struct node *node, const struct json_value *obj
                            struct targets **out, struct protocol_error *error) {
     if (object->type != JSON_OBJECT)
         return protocol_fail(error, "Expected an object of property values.");
-    struct targets *targets = xcalloc(1, sizeof *targets);
+    if (object->object.count > PROP_COUNT + 2) return protocol_fail(error, "Too many targets.");
+    struct targets *targets =
+        xcalloc(1, sizeof *targets + object->object.count * sizeof(struct property_target));
     vec_init(&targets->shadings, sizeof(struct shading_target));
     for (size_t i = 0; i < object->object.count; i++) {
         const struct json_member *member = &object->object.members[i];
@@ -783,7 +913,7 @@ static bool decode_targets(const struct node *node, const struct json_value *obj
             continue;
         }
         if (json_is_string(&member->key, "transition")) {
-            targets->has_motions = true;
+            targets->motions = xcalloc(PROP_COUNT, sizeof *targets->motions);
             if (!decode_motion_table(node, &member->value, targets->motions,
                                      &targets->default_motion, error))
                 goto fail;
@@ -799,8 +929,9 @@ static bool decode_targets(const struct node *node, const struct json_value *obj
             protocol_fail(error, "Animation target %s needs a value.", PROP_SPECS[key].name);
             goto fail;
         }
-        prop_value_finish(key, &targets->values[key]);
-        if (!prop_decode(key, &member->value, &targets->values[key], error)) goto fail;
+        struct property_target *target = &targets->properties[targets->count++];
+        target->key = key;
+        if (!prop_decode(key, &member->value, &target->value, error)) goto fail;
     }
     *out = targets;
     return true;
@@ -814,6 +945,104 @@ static bool decode_motions(const struct node *node, const struct json_value *obj
     pending->has_motions = true;
     if (object->type == JSON_NULL) return true;
     return decode_motion_table(node, object, pending->motions, &pending->default_motion, error);
+}
+
+static bool decode_progress_id(const struct json_value *object, struct interaction *interaction,
+                               struct protocol_error *error) {
+    const struct json_value *id = json_get(object, "id");
+    if (!id || id->type != JSON_STRING || !id->string.length ||
+        id->string.length >= sizeof interaction->id ||
+        memchr(id->string.chars, 0, id->string.length))
+        return protocol_fail(error, "A progress id must be a string of 1 to 120 bytes.");
+    memcpy(interaction->id, id->string.chars, id->string.length);
+    return true;
+}
+
+static bool decode_snap(const struct json_value *object, struct interaction *input,
+                        struct protocol_error *error) {
+    if (object->type != JSON_OBJECT) return protocol_fail(error, "snap requires an object.");
+    const struct json_value *threshold = json_get(object, "threshold");
+    const struct json_value *projection = json_get(object, "projection");
+    const struct json_value *points = json_get(object, "points");
+    if (object->object.count !=
+        (size_t)(threshold != NULL) + (projection != NULL) + (points != NULL))
+        return protocol_fail(error, "snap takes threshold, projection and points.");
+    if (threshold &&
+        (threshold->type != JSON_NUMBER || !(threshold->number > 0 && threshold->number < 1)))
+        return protocol_fail(error, "Snap threshold must be strictly between 0 and 1.");
+    if (projection && (projection->type != JSON_NUMBER ||
+                       !(projection->number >= 0 && projection->number < 1e12)))
+        return protocol_fail(error, "Snap projection must be nonnegative seconds below 1e12.");
+    if (points &&
+        (points->type != JSON_ARRAY || points->array.count < 2 || points->array.count > 1024))
+        return protocol_fail(error, "Expected 2 to 1024 snap points.");
+    size_t count = points ? points->array.count : 0;
+    struct snap_rule *rule = input->snap = xmalloc(sizeof *rule + count * sizeof(double));
+    rule->threshold = threshold ? threshold->number : default_snap.threshold;
+    rule->projection = projection ? projection->number : default_snap.projection;
+    rule->count = count;
+    for (size_t i = 0; i < count; i++) {
+        const struct json_value *point = &points->array.items[i];
+        if (point->type != JSON_NUMBER || (i == 0 && point->number != 0) ||
+            (i && !(point->number > rule->points[i - 1])) || (i + 1 == count && point->number != 1))
+            return protocol_fail(error, "Snap points must strictly increase from 0 to 1.");
+        rule->points[i] = point->number;
+    }
+    return true;
+}
+
+static bool decode_interaction(const struct node *node, const struct json_value *object,
+                               struct pending *pending, struct protocol_error *error) {
+    pending->has_interaction = true;
+    if (object->type == JSON_NULL) return true;
+    if (object->type != JSON_OBJECT) return protocol_fail(error, "interaction requires an object.");
+    struct interaction *interaction = pending->interaction = xcalloc(1, sizeof *interaction);
+    vec_init(&interaction->links, sizeof(struct interpolation));
+    if (node->kind == KIND_POINTER_BINDING || node->kind == KIND_GESTURE_BINDING) {
+        if (!decode_progress_id(object, interaction, error)) return false;
+        const struct json_value *distance = json_get(object, "distance");
+        const struct json_value *axis = json_get(object, "axis");
+        const struct json_value *snap = json_get(object, "snap");
+        if (object->object.count != 1u + (distance != NULL) + (axis != NULL) + (snap != NULL))
+            return protocol_fail(error, "A progress binding takes id, distance, axis and snap.");
+        if (snap && !decode_snap(snap, interaction, error)) return false;
+        if (distance &&
+            (distance->type != JSON_NUMBER || !distance->number || fabs(distance->number) >= 1e12))
+            return protocol_fail(error, "Progress distance must be a nonzero number.");
+        interaction->distance = distance ? distance->number : 300;
+        interaction->vertical = json_is_string(axis, "y");
+        if (axis && !interaction->vertical && !json_is_string(axis, "x"))
+            return protocol_fail(error, "Progress axis must be x or y.");
+        channel_init(&interaction->progress, 0, 1e-4);
+        return true;
+    }
+    if (!kind_has_prop(node->kind, PROP_OPACITY))
+        return protocol_fail(error, "A %s node takes no interaction.", kind_name(node->kind));
+    for (size_t i = 0; i < object->object.count; i++) {
+        const struct json_member *member = &object->object.members[i];
+        const struct json_value *name = &member->key, *value = &member->value;
+        struct targets **targets;
+        if (json_is_string(name, "hover")) targets = &interaction->states[HOVER];
+        else if (json_is_string(name, "focus")) targets = &interaction->states[FOCUS];
+        else if (json_is_string(name, "press")) targets = &interaction->states[PRESS];
+        else if (json_is_string(name, "progress")) {
+            if (!decode_progress_id(value, interaction, error)) return false;
+            if (value->object.count != 2)
+                return protocol_fail(error, "Progress requires id and to.");
+            targets = &interaction->to;
+            value = json_get(value, "to");
+        } else if (json_is_string(name, "focused") || json_is_string(name, "pressed")) {
+            if (value->type != JSON_TRUE && value->type != JSON_FALSE)
+                return protocol_fail(error, "Expected a boolean interaction state.");
+            if (value->type == JSON_TRUE)
+                interaction->keyboard |= 1u << (json_is_string(name, "pressed") ? PRESS : FOCUS);
+            continue;
+        } else return protocol_fail(error, "Unknown interaction field %s.", name->string.chars);
+        if (!value || json_get(value, "transition"))
+            return protocol_fail(error, "Expected targets using the node transition.");
+        if (!decode_targets(node, value, targets, error)) return false;
+    }
+    return true;
 }
 
 /* Decode FRAMES, values of KEY, into LAYER's track: its keyframes and, for a
@@ -1134,6 +1363,7 @@ static bool decode_shadings(const struct shaders *shaders, const struct node *no
     if (raw->type != JSON_ARRAY) return protocol_fail(error, "shaders requires an array.");
     if (raw->array.count > SHADINGS_MAX)
         return protocol_fail(error, "At most %d shaders per node.", SHADINGS_MAX);
+    if (raw->array.count) pending->shadings = xcalloc(raw->array.count, sizeof *pending->shadings);
     int filters = 0, effects = 0;
     for (size_t i = 0; i < raw->array.count; i++) {
         struct shading_decl *decl = &pending->shadings[pending->shading_count++];
@@ -1176,9 +1406,12 @@ static bool decode_props(const struct scene *scene, const struct node *node,
             pending->has_exit = true;
             if (raw->type != JSON_NULL && !decode_targets(node, raw, &pending->exit, error))
                 return false;
+        } else if (json_is_string(name, "interaction")) {
+            if (!decode_interaction(node, raw, pending, error)) return false;
         } else if (json_is_string(name, "layoutId")) {
             /* Identities compare in 128 bytes. */
-            if (raw->type != JSON_NULL && (raw->type != JSON_STRING || raw->string.length > 120))
+            if (raw->type != JSON_NULL && (raw->type != JSON_STRING || raw->string.length > 120 ||
+                                           memchr(raw->string.chars, 0, raw->string.length)))
                 return protocol_fail(error, "layoutId must be a string of at most 120 bytes.");
             pending->has_layout_id = true;
             if (raw->type == JSON_STRING)
@@ -1321,7 +1554,12 @@ static void set_shadings(struct node *node, struct shading_decl *decls, int coun
             }
             for (int c = 0; c < count; c++) channel_init(&channels[c], start[c], 1e-3);
         }
-        retarget_shading(node, shading, decl->values, time);
+        if (node->interaction && old && old->declared && shader->component_count) {
+            /* Applying the base first would restart an unchanged hover tween. */
+            size_t bytes = shader->component_count * sizeof(double);
+            shading->declared = xmalloc(bytes);
+            memcpy(shading->declared, decl->values, bytes);
+        } else retarget_shading(node, shading, decl->values, time);
         if (old) shading_finish(old);
     }
     /* What is no longer declared moves out after what is, at most SHADINGS_MAX of it. A
@@ -1347,6 +1585,322 @@ static void set_shadings(struct node *node, struct shading_decl *decls, int coun
     free(node->shadings);
     node->shadings = next;
     node->shading_count = n;
+}
+
+/* Input-driven motion. State changes retarget the same channels as a commit.
+ * The declarations stay intact, including any edit made during a press. */
+
+bool node_pointer_feedback(const struct node *node) {
+    const struct interaction *input = node->interaction;
+    return input && (input->states[HOVER] || input->states[PRESS]) &&
+           node_bool(node, PROP_INTERACTIVE);
+}
+
+static void interpolate(struct interaction *input, struct channel *channels, enum prop_key key,
+                        const double *from, const double *to, int count) {
+    for (int c = 0; c < count; c++) {
+        struct interpolation *link = vec_push(&input->links);
+        *link = (struct interpolation){&channels[c], from[c], to[c] - from[c], key};
+    }
+}
+
+static void follow_progress(struct node *node, double value, double velocity) {
+    struct interaction *input = node->interaction;
+    input->progress.value = value;
+    input->progress.velocity = velocity;
+    VEC_FOR(&input->links, struct interpolation, link) {
+        if (link->key <= PROP_HEIGHT && (node->held & (1u << link->key))) continue;
+        channel_jump(link->channel, link->from + value * link->distance);
+        link->channel->velocity = velocity * link->distance;
+    }
+}
+
+/* Match transforms once at declaration time, with the same identity padding
+ * that ordinary transitions use. Incompatible lists keep their base value. */
+static void interpolate_prop(struct node *node, enum prop_key key, const struct prop_value *from,
+                             const struct prop_value *to) {
+    struct prop_channels *channels = &node->channels[key];
+    if (key == PROP_TRANSFORM) {
+        int count;
+        uint8_t kinds[TLIST_MAX];
+        const struct tlist *a = &from->transform, *b = &to->transform;
+        if (!tlist_shape(a, b, &count, kinds)) {
+            set_transform(node, a, NULL, 0, NULL);
+            return;
+        }
+        struct tlist start, end;
+        tlist_pad(&start, a, count, kinds, b);
+        tlist_pad(&end, b, count, kinds, a);
+        node->transform_kind_count = count;
+        memcpy(node->transform_kinds, kinds, count);
+        double tolerances[TLIST_MAX * 16];
+        tlist_tolerances(count, kinds, tolerances);
+        channels_resize(channels, start.parameter_count);
+        for (int i = 0; i < channels->count; i++) channels->items[i].tolerance = tolerances[i];
+        interpolate(node->interaction, channels->items, key, start.parameters, end.parameters,
+                    start.parameter_count);
+        tlist_finish(&start);
+        tlist_finish(&end);
+    } else {
+        bool color = PROP_SPECS[key].type == TYPE_COLOR;
+        int count = color ? 4 : 1;
+        if (channels_resize(channels, count))
+            for (int i = 0; i < count; i++)
+                channel_init(&channels->items[i], 0, PROP_SPECS[key].tolerance);
+        interpolate(node->interaction, channels->items, key, color ? from->color : &from->number,
+                    color ? to->color : &to->number, count);
+    }
+}
+
+/* Rebuild links whenever a declaration could replace their channels. A press
+ * wins over focus, then hover, then shared progress, separately for each key. */
+static void apply_interaction(struct scene *scene, struct node *node, const struct interaction *old,
+                              double time) {
+    struct interaction *input = node->interaction;
+    if (input && input->distance) return;
+    if (input) vec_clear(&input->links);
+    unsigned active = input ? input->active | input->keyboard : 0;
+    const struct targets *to = input ? input->to : NULL;
+    for (int key = 0; key < PROP_COUNT; key++) {
+        if (!PROP_SPECS[key].animated) continue;
+        bool touched = old && property_target(old->to, key);
+        if (old) {
+            for (int i = 0; i < CONDITIONS; i++)
+                if (property_target(old->states[i], key)) touched = true;
+        }
+        const struct prop_value *target = active_target(input, key);
+        const struct prop_value *driven = property_target(to, key);
+        if (!touched && !target && !driven) continue;
+        if (key <= PROP_HEIGHT && (node->held & (1u << key)) && !driven) continue;
+        const struct prop_value *base = node_prop(node, key);
+        struct prop_value natural = {0};
+        if (key == PROP_COLOR && node->kind == KIND_TEXT && !node_given(node, key)) {
+            natural.color[3] = 1;
+            base = &natural;
+        }
+        if (!PROP_SPECS[key].has_default && !node_given(node, key)) {
+            if (!target && !driven) {
+                channels_free(&node->channels[key]);
+                continue;
+            }
+            if (scene->natural_value) scene->natural_value(scene->data, node, key, &natural.number);
+            base = &natural;
+        }
+        if (!target && driven) interpolate_prop(node, key, base, driven);
+        else set_animated(node, key, target ? target : base, time, base);
+    }
+    for (int p = 0; p < node->shading_count; p++) {
+        struct shading *shading = &node->shadings[p];
+        if (shading->leaving) continue;
+        const struct shader *shader = shading->shader;
+        for (int u = 0; u < shader->uniform_count; u++) {
+            const char *name = shader->names[u];
+            int offset = shader->offsets[u], count = shader->counts[u];
+            const struct uniform_value *target = NULL;
+            for (int i = 0; i < CONDITIONS; i++) {
+                if (!(active & (1u << i)) || !input->states[i]) continue;
+                const struct uniform_value *value =
+                    shading_target(input->states[i], shading->id, name);
+                if (value && value->count == count) target = value;
+            }
+            const struct uniform_value *end = to ? shading_target(to, shading->id, name) : NULL;
+            if (!target && !end && !shading->declared) continue;
+            if (!shading->declared) {
+                shading->declared = xcalloc(shader->component_count, sizeof(double));
+                for (int c = 0; c < shader->component_count; c++)
+                    shading->declared[c] = shading->channels[c].target;
+            }
+            const double *base = &shading->declared[offset];
+            struct channel *channels = &shading->channels[offset];
+            if (!target && end && end->count == count)
+                interpolate(input, channels, PROP_COUNT, base, end->components, count);
+            else
+                for (int c = 0; c < count; c++)
+                    channel_retarget(&channels[c], target ? target->components[c] : base[c],
+                                     shading_motion(node, shading, u), time);
+        }
+        if (!input) {
+            free(shading->declared);
+            shading->declared = NULL;
+        }
+    }
+    if (to) follow_progress(node, input->progress.value, input->progress.velocity);
+}
+
+bool scene_feedback(struct scene *scene, struct node *node, bool hover, bool press, bool focus) {
+    struct interaction *input = node->interaction;
+    if (!input || node->state != NODE_LIVE) return false;
+    unsigned next = (hover << HOVER) | (press << PRESS) | (focus << FOCUS);
+    unsigned changed = next ^ input->active;
+    if (!changed) return false;
+    input->active = next;
+    for (int i = 0; i < CONDITIONS; i++) {
+        if (!(changed & (1u << i)) || !input->states[i]) continue;
+        apply_interaction(scene, node, input, scene->shown_at);
+        track_activity(scene, node);
+        return true;
+    }
+    return false;
+}
+
+static struct interaction *progress_driver(struct node *node) {
+    return node && node->state == NODE_LIVE && node->interaction && node->interaction->distance
+               ? node->interaction
+               : NULL;
+}
+
+/* Link both ends after a commit, in either declaration order. A frame or a
+ * motion event then visits only the followers of the binding that moved. */
+static void connect_progress(struct scene *scene) {
+    GHashTable *drivers = g_hash_table_new(g_str_hash, g_str_equal);
+    VEC_FOR(&scene->interactions, struct node *, slot) {
+        struct interaction *driver = progress_driver(*slot);
+        if (!driver) continue;
+        driver->next_follower = NULL;
+        if (driver->driving || !g_hash_table_contains(drivers, driver->id))
+            g_hash_table_insert(drivers, driver->id, *slot);
+    }
+    VEC_FOR(&scene->progress_transfers, struct progress_transfer, transfer) {
+        struct node *binding = g_hash_table_lookup(drivers, transfer->id);
+        if (!binding) {
+            channel_finish(&transfer->channel);
+            continue;
+        }
+        struct channel *channel = &binding->interaction->progress;
+        channel_finish(channel);
+        *channel = transfer->channel;
+        track_activity(scene, binding);
+    }
+    vec_clear(&scene->progress_transfers);
+    VEC_FOR(&scene->interactions, struct node *, slot) {
+        struct node *node = *slot;
+        struct interaction *input = node->interaction;
+        if (node->state != NODE_LIVE || !input->id[0]) continue;
+        struct node *binding = g_hash_table_lookup(drivers, input->id);
+        struct interaction *driver = binding ? binding->interaction : NULL;
+        if (input->distance) {
+            input->driving = driver == input;
+        } else if (driver) {
+            input->next_follower = driver->next_follower;
+            driver->next_follower = node;
+            follow_progress(node, driver->progress.value, driver->progress.velocity);
+        } else follow_progress(node, 0, 0);
+    }
+    g_hash_table_destroy(drivers);
+    scene->progress_changed = false;
+}
+
+static void publish_progress(struct scene *scene, const struct interaction *driver) {
+    if (scene->progress_changed) connect_progress(scene);
+    for (struct node *node = driver->next_follower; node; node = node->interaction->next_follower)
+        follow_progress(node, driver->progress.value, driver->progress.velocity);
+}
+
+bool scene_progress_begin(struct scene *scene, struct node *binding, double time) {
+    struct interaction *driver = progress_driver(binding);
+    if (!driver) return false;
+    if (scene->progress_changed) connect_progress(scene);
+    /* A swipe and a drag may operate the same transition. Take it where the
+     * other binding last showed it, even halfway through a release spring. */
+    if (!driver->driving) {
+        VEC_FOR(&scene->interactions, struct node *, slot) {
+            struct interaction *other = progress_driver(*slot);
+            if (!other || !other->driving || strcmp(driver->id, other->id)) continue;
+            driver->progress.value = other->progress.value;
+            driver->progress.target = other->dragging ? other->origin : other->progress.target;
+            driver->next_follower = other->next_follower;
+            other->next_follower = NULL;
+            other->dragging = other->driving = false;
+            channel_jump(&other->progress, other->progress.value);
+            track_activity(scene, *slot);
+            break;
+        }
+        driver->driving = true;
+    }
+    driver->dragging = true;
+    driver->last_time = time;
+    driver->origin = driver->progress.target;
+    channel_jump(&driver->progress, driver->progress.value);
+    track_activity(scene, binding);
+    publish_progress(scene, driver);
+    return true;
+}
+
+bool scene_progress_update(struct scene *scene, struct node *binding, double dx, double dy,
+                           double time) {
+    struct interaction *driver = progress_driver(binding);
+    if (!driver || !driver->dragging) return false;
+    double delta = (driver->vertical ? dy : dx) / driver->distance;
+    if (delta == 0) return false;
+    struct channel *channel = &driver->progress;
+    /* On re-grab a spring or curve can be beyond an endpoint. Let the
+     * finger move it back without jumping or pushing it any farther out. */
+    double next = CLAMP(channel->value + delta, fmin(0, channel->value), fmax(1, channel->value));
+    /* Filter very short input intervals, preserving the direction of a reversal. */
+    double dt = fmax(0.001, time - driver->last_time);
+    double velocity = (next - channel->value) / dt;
+    double previous = channel->velocity * velocity > 0 ? channel->velocity : 0;
+    double weight = dt / (dt + 0.03);
+    driver->last_time = time;
+    channel_jump(channel, next);
+    channel->velocity = CLAMP(previous + weight * (velocity - previous), -10, 10);
+    publish_progress(scene, driver);
+    return true;
+}
+
+/* Apply the threshold within each interval, so short and long segments
+ * respond alike. A fast flick can cross several intervals. */
+static double snap_destination(const struct interaction *driver, double value) {
+    const struct snap_rule *rule = driver->snap ? driver->snap : &default_snap;
+    double projected = value + rule->projection * driver->progress.velocity;
+    if (!rule->count) return projected >= rule->threshold;
+    for (size_t i = 1; i < rule->count; i++) {
+        double lower = rule->points[i - 1], upper = rule->points[i];
+        if (projected < lower + rule->threshold * (upper - lower)) return lower;
+    }
+    return 1;
+}
+
+static void settle_progress(struct scene *scene, struct node *binding, double target) {
+    struct channel *channel = &binding->interaction->progress;
+    struct motion *motion = binding->default_motion;
+    if (!motion || motion_loops(motion)) motion = motion_create(MOTION_SPRING);
+    channel_retarget(channel, target, motion, scene->shown_at);
+    if (motion != binding->default_motion) motion_unref(motion);
+    if (!channel_active(channel)) channel->velocity = 0;
+}
+
+/* A progress ID can outlive the device or binding that last drove it. Keep
+ * the exact spring until the commit tells us which bindings survived. */
+static void transfer_progress(struct scene *scene, struct node *binding) {
+    struct interaction *driver = binding->interaction;
+    if (!driver || !driver->driving) return;
+    if (driver->dragging) {
+        driver->progress.velocity = 0;
+        settle_progress(scene, binding, driver->origin);
+    }
+    struct progress_transfer *transfer = vec_push(&scene->progress_transfers);
+    memcpy(transfer->id, driver->id, sizeof transfer->id);
+    transfer->channel = driver->progress;
+    driver->progress.motion = NULL;
+    driver->driving = driver->dragging = false;
+}
+
+bool scene_progress_end(struct scene *scene, struct node *binding, bool cancelled, double time,
+                        struct progress_release *release) {
+    struct interaction *driver = progress_driver(binding);
+    if (!driver || !driver->dragging) return false;
+    driver->dragging = false;
+    struct channel *channel = &driver->progress;
+    if (cancelled || time - driver->last_time > 0.1) channel->velocity = 0;
+    /* Cancellation resumes the interrupted destination, even mid-spring. */
+    double value = CLAMP(channel->value, 0, 1);
+    double target = cancelled ? driver->origin : snap_destination(driver, value);
+    if (release) *release = (struct progress_release){value, target};
+    settle_progress(scene, binding, target);
+    publish_progress(scene, driver);
+    track_activity(scene, binding);
+    return true;
 }
 
 static void apply_pending(struct scene *scene, struct node *node, struct pending *pending,
@@ -1387,16 +1941,42 @@ static void apply_pending(struct scene *scene, struct node *node, struct pending
     pending->value_count = 0;
     if (pending->has_shadings)
         set_shadings(node, pending->shadings, pending->shading_count, time, creating);
+    struct interaction *old = node->interaction;
+    if (pending->has_interaction) {
+        struct interaction *input = pending->interaction;
+        if (old && (!input || strcmp(old->id, input->id))) transfer_progress(scene, node);
+        unlist_interaction(scene, node);
+        node->interaction = input;
+        pending->interaction = NULL;
+        if (input) {
+            if (old) input->active = old->active;
+            if (input->id[0]) scene->progress_changed = true;
+            if (old && input->distance && !strcmp(input->id, old->id)) {
+                input->progress = old->progress;
+                old->progress.motion = NULL;
+                input->dragging = old->dragging;
+                input->driving = old->driving;
+                input->origin = old->origin;
+                input->last_time = old->last_time;
+            }
+            input->index = scene->interactions.length;
+            *(struct node **)vec_push(&scene->interactions) = node;
+        }
+    }
+    if (old || node->interaction) apply_interaction(scene, node, old, time);
+    if (old != node->interaction) interaction_free(old);
     track_activity(scene, node);
 }
 
 static bool apply_props(struct scene *scene, struct node *node, const struct json_value *props,
                         double time, bool creating, struct protocol_error *error) {
-    struct pending *pending = xcalloc(1, sizeof *pending);
-    bool ok = decode_props(scene, node, props, creating, pending, error);
-    if (ok) apply_pending(scene, node, pending, time, creating);
-    pending_free(pending);
-    free(pending);
+    /* prop_decode initializes only the entries in this edit. A position change
+     * needs no heap allocation for the rest of the schema or any shader slots. */
+    struct pending_prop values[PROP_COUNT];
+    struct pending pending = {.values = values};
+    bool ok = decode_props(scene, node, props, creating, &pending, error);
+    if (ok) apply_pending(scene, node, &pending, time, creating);
+    pending_free(&pending);
     return ok;
 }
 
@@ -1453,7 +2033,9 @@ bool scene_insert(struct scene *scene, int64_t parent_id, int64_t id, int64_t be
 }
 
 static void mark_removed(struct scene *scene, struct node *node) {
+    transfer_progress(scene, node);
     if (node->state == NODE_LIVE) node->state = NODE_REMOVED;
+    if (node->interaction && node->interaction->id[0]) scene->progress_changed = true;
     if (idmap_get(&scene->nodes, node->id) == node) idmap_remove(&scene->nodes, node->id);
     NODE_FOR_CHILDREN(node, child) mark_removed(scene, child);
 }
@@ -1491,18 +2073,25 @@ void scene_clear(struct scene *scene) {
 
 /* Motion hand-over. */
 
-/* The map from NODE's parent plane to the scene's, as its ancestors show now; false
- * under a screen, whose space follows an output rather than the scene. */
+/* The map from NODE's parent plane to the scene's, as its ancestors show now.
+ * As in drawing, a screen starts a new plane, ignoring all ancestors above it. */
 static bool parent_space(const struct scene *scene, const struct node *node, struct mat3 *out) {
     struct mat4 matrix = MAT4_IDENTITY;
     for (const struct node *ancestor = node->parent; ancestor && ancestor->parent;
          ancestor = ancestor->parent) {
-        if (ancestor->kind == KIND_SCREEN) return false;
         double width = node_number(ancestor, PROP_WIDTH, 0),
                height = node_number(ancestor, PROP_HEIGHT, 0);
         if (scene->size) scene->size(scene->data, ancestor, &width, &height);
         struct mat4 local = node_matrix(ancestor, width, height);
         matrix = mat4_multiply(&local, &matrix);
+        if (ancestor->kind == KIND_SCREEN) {
+            struct mat3 screen = MAT3_IDENTITY;
+            if (scene->screen_space &&
+                !scene->screen_space(scene->data, node_string(ancestor, PROP_OUTPUT), &screen))
+                return false;
+            *out = mat3_multiply(screen, mat4_plane(&matrix));
+            return true;
+        }
     }
     *out = mat4_plane(&matrix);
     return true;
@@ -1534,14 +2123,22 @@ static void inherit_motion(struct scene *scene, struct node *node, struct node *
     for (int key = 0; key < PROP_COUNT; key++) {
         const struct prop_channels *source = &previous->channels[key];
         struct prop_channels *heir = &node->channels[key];
-        if (!source->count && !(moved && (key == PROP_X || key == PROP_Y))) continue;
+        bool position = (key == PROP_X || key == PROP_Y) && kind_has_prop(node->kind, key) &&
+                        kind_animates(node->kind);
+        if (!source->count && !position) continue;
         if (key == PROP_TRANSFORM &&
             (previous->transform_kind_count != node->transform_kind_count ||
              memcmp(previous->transform_kinds, node->transform_kinds, node->transform_kind_count)))
             continue;
-        if (!heir->count) continue;
         struct motion *motion = node_motion(node, key);
-        if (moved && (key == PROP_X || key == PROP_Y)) {
+        /* Coordinates left out at either end still have a displayed position.
+         * In particular, the origin of a new window is rarely the old one's. */
+        if (!heir->count && position && motion && (moved || source->count)) {
+            channels_resize(heir, 1);
+            channel_init(heir->items, node_prop(node, key)->number, PROP_SPECS[key].tolerance);
+        }
+        if (!heir->count) continue;
+        if (moved && position) {
             double new_x, new_y, j[4];
             mat3_apply(map, x, y, &new_x, &new_y);
             mat3_jacobian(map, x, y, j);
@@ -1551,6 +2148,10 @@ static void inherit_motion(struct scene *scene, struct node *node, struct node *
             else
                 channel_inherit(&heir->items[0], new_y, j[1] * x_velocity + j[3] * y_velocity,
                                 motion, time);
+            continue;
+        }
+        if (position && !source->count) {
+            channel_inherit(heir->items, node_number(previous, key, 0), 0, motion, time);
             continue;
         }
         for (int i = 0; i < MIN(source->count, heir->count); i++)
@@ -1579,21 +2180,31 @@ static void inherit_motion(struct scene *scene, struct node *node, struct node *
     track_activity(scene, node);
 }
 
-/* A removed node a created one with the same identity may take over. */
-struct stashed {
-    struct node *node;
+/* The first removed node with a given identity may hand its motion to one new
+ * node. Keep full string keys so equal hashes never transfer unrelated motion. */
+static void stash_identities(struct node *node, GHashTable *stash) {
     char identity[128];
-};
-
-static void stash_identities(struct node *node, struct vec *stash) {
-    struct stashed entry = {node};
-    if (node_identity(node, entry.identity, sizeof entry.identity)) {
-        bool known = false;
-        VEC_FOR(stash, struct stashed, other)
-            known = known || !strcmp(entry.identity, other->identity);
-        if (!known) *(struct stashed *)vec_push(stash) = entry;
-    }
+    if (node_identity(node, identity, sizeof identity) && !g_hash_table_contains(stash, identity))
+        g_hash_table_insert(stash, xstrdup(identity), node);
     NODE_FOR_CHILDREN(node, child) stash_identities(child, stash);
+}
+
+static void hand_over_motion(struct scene *scene, double time) {
+    if (!scene->created.length || !scene->removed.length) return;
+    GHashTable *stash = g_hash_table_new_full(g_str_hash, g_str_equal, free, NULL);
+    VEC_FOR(&scene->removed, struct node *, removed) stash_identities(*removed, stash);
+    VEC_FOR(&scene->created, struct node *, created) {
+        struct node *node = *created;
+        char identity[128];
+        if (node->state == NODE_DEAD || !node_identity(node, identity, sizeof identity)) continue;
+        struct node *previous = g_hash_table_lookup(stash, identity);
+        if (!previous) continue;
+        g_hash_table_remove(stash, identity);
+        inherit_motion(scene, node, previous, time);
+        /* A claimed node lives on elsewhere; never draw it twice. */
+        previous->state = NODE_DEAD;
+    }
+    g_hash_table_destroy(stash);
 }
 
 static void begin_exit(struct scene *scene, struct node *node, double time) {
@@ -1610,7 +2221,7 @@ static void begin_exit(struct scene *scene, struct node *node, double time) {
     }
     struct targets *exit = node->exit;
     /* Leaving on a transition of its own, the node keeps none of the ones it had. */
-    if (exit->has_motions) {
+    if (exit->motions) {
         for (int key = 0; key < PROP_COUNT; key++) {
             motion_unref(node->motions[key]);
             node->motions[key] = exit->motions[key];
@@ -1620,11 +2231,11 @@ static void begin_exit(struct scene *scene, struct node *node, double time) {
         node->default_motion = exit->default_motion;
         if (exit->default_motion) motion_ref(exit->default_motion);
     }
-    for (int key = 0; key < PROP_COUNT; key++) {
-        if (!exit->values[key].given) continue;
+    for (int i = 0; i < exit->count; i++) {
+        enum prop_key key = exit->properties[i].key;
         struct prop_value displayed;
         displayed_value(scene, node, key, &displayed);
-        set_animated(node, key, &exit->values[key], time, &displayed);
+        set_animated(node, key, &exit->properties[i].value, time, &displayed);
         prop_value_finish(key, &displayed);
     }
     VEC_FOR(&exit->shadings, struct shading_target, target) {
@@ -1652,7 +2263,7 @@ static void begin_exit(struct scene *scene, struct node *node, double time) {
         }
     }
     track_activity(scene, node);
-    if (node_running(node, false)) {
+    if (node->active) {
         node_ref(node);
         *(struct node **)vec_push(&scene->exiting) = node;
     } else {
@@ -1661,25 +2272,7 @@ static void begin_exit(struct scene *scene, struct node *node, double time) {
 }
 
 void scene_finish_commit(struct scene *scene, double time) {
-    struct vec stash;
-    vec_init(&stash, sizeof(struct stashed));
-    VEC_FOR(&scene->removed, struct node *, removed) stash_identities(*removed, &stash);
-    VEC_FOR(&scene->created, struct node *, created) {
-        struct node *node = *created;
-        char identity[128];
-        if (node->state == NODE_DEAD || !node_identity(node, identity, sizeof identity)) continue;
-        for (size_t i = 0; i < stash.length; i++) {
-            struct stashed *stashed = vec_at(&stash, i);
-            if (strcmp(identity, stashed->identity)) continue;
-            struct node *previous = stashed->node;
-            vec_remove(&stash, i);
-            inherit_motion(scene, node, previous, time);
-            /* A claimed node lives on elsewhere; never draw it twice. */
-            previous->state = NODE_DEAD;
-            break;
-        }
-    }
-    vec_finish(&stash);
+    hand_over_motion(scene, time);
     VEC_FOR(&scene->removed, struct node *, slot) {
         struct node *removed = *slot;
         bool exits = removed->exit && removed->state == NODE_REMOVED && removed->parent &&
@@ -1691,6 +2284,7 @@ void scene_finish_commit(struct scene *scene, double time) {
     vec_clear(&scene->removed);
     VEC_FOR(&scene->created, struct node *, created) node_unref(*created);
     vec_clear(&scene->created);
+    if (scene->progress_changed) connect_progress(scene);
 }
 
 /* Sample CHANNEL at TIME, noting in MOVING and FINITE whether it moves on and ends. */
@@ -1726,7 +2320,13 @@ static void trace_motion_of(const struct node *node, double time) {
  * true when anything did. */
 static bool move_starts(struct node *node, double from, double to) {
     bool moved = false;
-    for (int key = 0; key < PROP_COUNT; key++) {
+    if (node->interaction && channel_active(&node->interaction->progress) &&
+        node->interaction->progress.start_time == from) {
+        node->interaction->progress.start_time = to;
+        moved = true;
+    }
+    for (enum prop_key key = node->first_moving; key != PROP_COUNT;
+         key = node->channels[key].next_moving) {
         struct prop_channels *channels = &node->channels[key];
         for (int c = 0; c < channels->count; c++) {
             struct channel *channel = &channels->items[c];
@@ -1759,37 +2359,34 @@ static bool move_starts(struct node *node, double from, double to) {
     return moved;
 }
 
-void scene_delay_starts(struct scene *scene, double at, double by) {
-    for (size_t i = 0; i < scene->begun.length;) {
-        struct begun *begun = vec_at(&scene->begun, i);
-        if (begun->at != at) {
-            i++;
+/* A frame can start many motions together. Compact their records once, moving
+ * references to FRESH only when the frame is being retried. */
+static void retime_starts(struct scene *scene, double at, double to, bool restart) {
+    struct begun *entries = scene->begun.data;
+    size_t kept = 0;
+    for (size_t i = 0; i < scene->begun.length; i++) {
+        if (entries[i].at != at) {
+            entries[kept++] = entries[i];
             continue;
         }
-        if (begun->node->state != NODE_DEAD) move_starts(begun->node, at, at + by);
-        node_unref(begun->node);
-        vec_remove(&scene->begun, i);
-    }
-}
-
-void scene_restart_starts(struct scene *scene, double at) {
-    for (size_t i = 0; i < scene->begun.length;) {
-        struct begun *begun = vec_at(&scene->begun, i);
-        if (begun->at != at) {
-            i++;
-            continue;
-        }
-        struct node *node = begun->node;
-        vec_remove(&scene->begun, i);
-        /* A node already fresh starts with the rest of it. */
-        if (node->state != NODE_DEAD && move_starts(node, at, scene->shown_at) &&
-            !node->fresh) {
+        struct node *node = entries[i].node;
+        bool moved = node->state != NODE_DEAD && move_starts(node, at, to);
+        if (restart && moved && !node->fresh) {
             node->fresh = true;
             *(struct node **)vec_push(&scene->fresh) = node;
         } else {
             node_unref(node);
         }
     }
+    scene->begun.length = kept;
+}
+
+void scene_delay_starts(struct scene *scene, double at, double by) {
+    retime_starts(scene, at, at + by, false);
+}
+
+void scene_restart_starts(struct scene *scene, double at) {
+    retime_starts(scene, at, scene->shown_at, true);
 }
 
 /* Start what changed since the last frame at BEGIN, a refresh before TIME: the moment the
@@ -1814,15 +2411,13 @@ static double begin_fresh(struct scene *scene, double time, double begin) {
     }
     vec_clear(&scene->fresh);
     /* A frame is shown, or given up on, well within a second. */
-    for (size_t i = 0; i < scene->begun.length;) {
-        struct begun *begun = vec_at(&scene->begun, i);
-        if (begun->at >= time - 1) {
-            i++;
-            continue;
-        }
-        node_unref(begun->node);
-        vec_remove(&scene->begun, i);
+    struct begun *entries = scene->begun.data;
+    size_t kept = 0;
+    for (size_t i = 0; i < scene->begun.length; i++) {
+        if (entries[i].at < time - 1) node_unref(entries[i].node);
+        else entries[kept++] = entries[i];
     }
+    scene->begun.length = kept;
     scene->shown_at = time;
     return began;
 }
@@ -1834,10 +2429,23 @@ double scene_advance(struct scene *scene, double time, double begin) {
         struct node *node = *(struct node **)vec_at(&scene->active, i);
         if (node->active && node->state != NODE_DEAD) {
             bool moving = false, finite = false;
-            for (int key = 0; key < PROP_COUNT; key++) {
-                struct prop_channels *channels = &node->channels[key];
+            struct interaction *driver = progress_driver(node);
+            if (driver && channel_active(&driver->progress)) {
+                sample_channel(&driver->progress, time, &moving, &finite);
+                publish_progress(scene, driver);
+            }
+            enum prop_key *link = &node->first_moving;
+            while (*link != PROP_COUNT) {
+                struct prop_channels *channels = &node->channels[*link];
+                bool active = false;
                 for (int c = 0; c < channels->count; c++)
-                    sample_channel(&channels->items[c], time, &moving, &finite);
+                    sample_channel(&channels->items[c], time, &active, &finite);
+                if (active) {
+                    moving = true;
+                    link = &channels->next_moving;
+                } else {
+                    *link = channels->next_moving;
+                }
             }
             for (int p = 0; p < node->shading_count; p++) {
                 struct shading *shading = &node->shadings[p];
@@ -1852,14 +2460,14 @@ double scene_advance(struct scene *scene, double time, double begin) {
         if (node->active && node->state != NODE_DEAD) {
             *(struct node **)vec_at(&scene->active, kept++) = node;
         } else {
-            node->active = node->settling = false;
+            node->in_active_list = node->active = node->settling = false;
             node_unref(node);
         }
     }
     scene->active.length = kept;
     for (size_t i = 0; i < scene->exiting.length;) {
         struct node *node = *(struct node **)vec_at(&scene->exiting, i);
-        if (node->state != NODE_DEAD && !node_running(node, false)) {
+        if (node->state != NODE_DEAD && !node->active) {
             destroy_node(scene, node); /* removes it from the exiting list */
             continue;
         }

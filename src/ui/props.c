@@ -10,6 +10,7 @@ static const char *const BACKFACES[] = {"visible", "hidden", NULL};
 static const char *const GESTURES[] = {"swipe", "pinch", "hold", NULL};
 static const char *const ACTIONS[] = {"none", "move", "resize", "pan", "zoom", NULL};
 static const char *const ALIGNS[] = {"start", "center", "end", NULL};
+static const char *const HINTING[] = {"auto", "none", "slight", NULL};
 static const char *const FITS[] = {"fill", "contain", "cover", NULL};
 static const char *const FRAME_FITS[] = {"auto", "stretch", "anchor", NULL};
 static const char *const SCROLL_AXES[] = {"none", "vertical", "horizontal", "both", NULL};
@@ -52,6 +53,7 @@ const char *const EVENT_NAMES[EVENT_COUNT] = {
     "load",
     "error",
     "message",
+    "snap",
 };
 
 #define NUMBER(v) .has_default = true, .fallback = {.number = (v)}
@@ -101,6 +103,13 @@ const struct prop_spec PROP_SPECS[PROP_COUNT] = {
     [PROP_FONT] = {"font", TYPE_STRING},
     [PROP_FONT_SIZE] = {"fontSize", TYPE_NUMBER, NUMBER(14)},
     [PROP_FONT_WEIGHT] = {"fontWeight", TYPE_NUMBER, NUMBER(400)},
+    [PROP_FONT_VARIATIONS] = {"fontVariations", TYPE_STRING},
+    [PROP_FONT_FEATURES] = {"fontFeatures", TYPE_STRING},
+    [PROP_OPTICAL_SIZE] = {"opticalSize", TYPE_NUMBER},
+    [PROP_LETTER_SPACING] = {"letterSpacing", TYPE_NUMBER, NUMBER(0)},
+    [PROP_HINTING] = {"hinting", TYPE_CHOICE, CHOICE(HINT_AUTO, HINTING)},
+    [PROP_CONTRAST] = {"contrast", TYPE_NUMBER},
+    [PROP_SUBPIXEL] = {"subpixel", TYPE_BOOLEAN, BOOLEAN(false)},
     [PROP_ITALIC] = {"italic", TYPE_BOOLEAN, BOOLEAN(false)},
     [PROP_ALIGN] = {"align", TYPE_CHOICE, CHOICE(ALIGN_START, ALIGNS)},
     [PROP_LINE_HEIGHT] = {"lineHeight", TYPE_NUMBER},
@@ -147,16 +156,36 @@ static const struct kind_row KINDS[KIND_COUNT] = {
                     {TRANSFORM_PROPS, BOX_PROPS, PROP_CLIP, PROP_DRAGGABLE, PROP_INTERACTIVE,
                      PROP_CURSOR, PROP_SCROLL_AXIS, END}},
     [KIND_TEXT] = {"text",
-                   {TRANSFORM_PROPS, PROP_WIDTH, PROP_TEXT, PROP_MARKUP, PROP_FONT, PROP_FONT_SIZE,
-                    PROP_FONT_WEIGHT, PROP_ITALIC, PROP_COLOR, PROP_ALIGN, PROP_LINE_HEIGHT,
-                    PROP_MAX_LINES, PROP_DRAGGABLE, PROP_INTERACTIVE, PROP_CURSOR, END}},
+                   {TRANSFORM_PROPS,
+                    PROP_WIDTH,
+                    PROP_TEXT,
+                    PROP_MARKUP,
+                    PROP_FONT,
+                    PROP_FONT_SIZE,
+                    PROP_FONT_WEIGHT,
+                    PROP_FONT_VARIATIONS,
+                    PROP_FONT_FEATURES,
+                    PROP_OPTICAL_SIZE,
+                    PROP_LETTER_SPACING,
+                    PROP_HINTING,
+                    PROP_CONTRAST,
+                    PROP_SUBPIXEL,
+                    PROP_ITALIC,
+                    PROP_COLOR,
+                    PROP_ALIGN,
+                    PROP_LINE_HEIGHT,
+                    PROP_MAX_LINES,
+                    PROP_DRAGGABLE,
+                    PROP_INTERACTIVE,
+                    PROP_CURSOR,
+                    END}},
     [KIND_IMAGE] = {"image",
                     {TRANSFORM_PROPS, BOX_PROPS, PROP_SRC, PROP_FIT, PROP_DRAGGABLE,
                      PROP_INTERACTIVE, PROP_CURSOR, PROP_PRELOAD, END}},
     [KIND_WEB] = {"web",
                   {TRANSFORM_PROPS, BOX_PROPS, PROP_SRC, PROP_DATA, PROP_REVISION, PROP_FOCUSABLE,
-                   PROP_INTERACTIVE, PROP_AUTO_FOCUS, PROP_FRAME_TAG, PROP_CURSOR,
-                   PROP_SCROLL_AXIS, END}},
+                   PROP_INTERACTIVE, PROP_AUTO_FOCUS, PROP_FRAME_TAG, PROP_CURSOR, PROP_SCROLL_AXIS,
+                   END}},
     [KIND_WINDOW] = {"window",
                      {TRANSFORM_PROPS, BOX_PROPS, PROP_WINDOW, PROP_FULLSCREEN, PROP_MAXIMIZED,
                       PROP_TILED, PROP_FOCUSABLE, PROP_INTERACTIVE, PROP_MOVABLE, PROP_RESIZABLE,
@@ -339,9 +368,11 @@ void tlist_append(struct tlist *out, const struct tlist *first, const struct tli
     memcpy(kinds, first->kinds, first->count);
     memcpy(kinds + first->count, second->kinds, second->count);
     double parameters[TLIST_MAX * 2 * 16];
-    memcpy(parameters, first->parameters, first->parameter_count * sizeof *parameters);
-    memcpy(parameters + first->parameter_count, second->parameters,
-           second->parameter_count * sizeof *parameters);
+    if (first->parameter_count)
+        memcpy(parameters, first->parameters, first->parameter_count * sizeof *parameters);
+    if (second->parameter_count)
+        memcpy(parameters + first->parameter_count, second->parameters,
+               second->parameter_count * sizeof *parameters);
     struct tlist result = {0};
     tlist_set(&result, count, kinds, parameters);
     tlist_finish(out);
@@ -380,7 +411,8 @@ static void identity_parameters(enum tfunc kind, const double *like, double *out
 void tlist_pad(struct tlist *out, const struct tlist *list, int count, const uint8_t *kinds,
                const struct tlist *like) {
     double parameters[TLIST_MAX * 16];
-    memcpy(parameters, list->parameters, list->parameter_count * sizeof *parameters);
+    if (list->parameter_count)
+        memcpy(parameters, list->parameters, list->parameter_count * sizeof *parameters);
     int start = list->parameter_count;
     for (int i = list->count; i < count; i++) {
         const double *axis = like ? like->parameters + start : NULL;

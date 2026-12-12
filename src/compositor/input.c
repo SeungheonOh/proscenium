@@ -52,6 +52,7 @@
 #include "stage/link.h"
 #include "stage/stage.h"
 #include "web/web.h"
+#include "web/webnode.h"
 
 /* Keys repeat as GNOME's keyboard does, unless the world says otherwise: after half a
  * second, 33 a second. */
@@ -155,6 +156,12 @@ struct input {
     uint32_t border_edges;
     struct node *entered; /* referenced */
     struct node *capture; /* referenced */
+    /* During capture ENTERED stays put for director events, while native
+     * feedback follows the part of the pressed subtree still under the pointer. */
+    struct node *primary, *over_press;
+    struct node *progress_binding;
+    uint32_t progress_button;
+    double progress_x, progress_y;
     struct button buttons[16];
     int button_count;
     double last_press_time;
@@ -380,41 +387,25 @@ static void hit_content(const struct hit *hit, double x, double y, double *cx, d
     mat3_apply(hit->content, lx, ly, cx, cy);
 }
 
-static double box_squircle_distance(struct box box, double radius, double x, double y) {
-    double hw = box.width * 0.5, hh = box.height * 0.5;
-    double px = fabs(x - (box.x + hw)), py = fabs(y - (box.y + hh));
-    double min_h = fmin(hw, hh);
-    double r = fmin(radius, min_h);
-    double roundness = CLAMP(r / fmax(min_h, 1e-4), 0.0, 1.0);
-    double t = CLAMP((roundness - 0.65) / 0.35, 0.0, 1.0);
-    double s = t * t * (3.0 - 2.0 * t);
-    double exp_p = 2.8 + (2.0 - 2.8) * s;
-    double qx = px - hw + r, qy = py - hh + r;
-    double posx = fmax(qx, 0.0), posy = fmax(qy, 0.0);
-    double corner_d = (posx <= 0.0 && posy <= 0.0)
-                          ? 0.0
-                          : pow(pow(posx, exp_p) + pow(posy, exp_p), 1.0 / exp_p);
-    return fmin(fmax(qx, qy), 0.0) + corner_d - r;
-}
-
 /* Whether clipping ancestors show HIT's node at output point (X, Y). */
 static bool clip_accepts(const struct hit *hit, double x, double y) {
     if (hit->clipped && !(x >= hit->clip.x && x <= box_right(hit->clip) && y >= hit->clip.y &&
                           y <= box_bottom(hit->clip)))
         return false;
-    for (int i = 0; i < hit->round_clip_count; i++) {
-        if (hit->round_radius[i] > 0 &&
-            box_squircle_distance(hit->round_clip[i], hit->round_radius[i], x, y) > 0.0)
-            return false;
-    }
-    return true;
+    return box_clip_contains(hit->masks, x, y);
 }
 
 static bool hit_accepts(const struct hit *hit, double x, double y) {
     if (!clip_accepts(hit, x, y)) return false;
+    if (hit->inverse.g * x + hit->inverse.h * y + hit->inverse.i < NEAREST_DEPTH) return false;
     double lx, ly;
     hit_local(hit, x, y, &lx, &ly);
+    struct box box = {0, 0, hit->width, hit->height};
     if (hit->window || hit->page) {
+        /* The window mask leaves popups beyond its box untouched. */
+        if (lx >= 0 && ly >= 0 && lx <= hit->width && ly <= hit->height &&
+            !box_contains_rounded(box, hit->radius, lx, ly))
+            return false;
         double cx, cy;
         hit_content(hit, x, y, &cx, &cy);
         const struct wlr_box *b = &hit->content_bounds;
@@ -425,7 +416,7 @@ static bool hit_accepts(const struct hit *hit, double x, double y) {
         return window_presentable(hit->window) && window_surface_at(hit->window, cx, cy, &sx, &sy);
     }
     /* A background is an infinite plane; sized nodes accept their own box. */
-    return !hit->sized || (lx >= 0 && lx <= hit->width && ly >= 0 && ly <= hit->height);
+    return !hit->sized || box_contains_rounded(box, hit->radius, lx, ly);
 }
 
 static bool no_node(const struct node *node) {
@@ -624,6 +615,7 @@ static void set_ref(struct node **slot, struct node *node) {
 
 static void copy_hit(struct hit *out, const struct hit *hit) {
     *out = *hit;
+    out->masks = NULL; /* A grab keeps its transforms beyond the display list's lifetime. */
     if (out->node) node_ref(out->node);
     if (out->window) window_ref(out->window);
 }
@@ -725,6 +717,63 @@ static void set_hovered(struct server *server, const struct hit *hit) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
 }
 
+static bool contains_node(const struct node *parent, const struct node *child) {
+    if (!child || child->state != NODE_LIVE) return false;
+    for (const struct node *at = child; at; at = at->parent)
+        if (at == parent) return true;
+    return false;
+}
+
+void input_refresh_feedback(struct server *server) {
+    struct input *in = input_of(server);
+    const struct seat_state *seat = &server->seat_state;
+    if (!in || !server->scene.interactions.length) return;
+    bool changed = false;
+    VEC_FOR(&server->scene.interactions, struct node *, slot) {
+        struct node *node = *slot;
+        bool focus = false;
+        if (!seat->keyboard_grabbed && !seat->locked) {
+            if (node->kind == KIND_WEB && seat->focused_page)
+                focus = web_node_page(node) == seat->focused_page;
+            if (node->kind == KIND_WINDOW && seat->focused && !seat->focused_page)
+                focus = node_prop(node, PROP_WINDOW)->id == (int64_t)seat->focused->id;
+        }
+        bool hover = node_pointer_feedback(node) &&
+                     contains_node(node, in->primary ? in->over_press : in->entered);
+        if (in->primary && !contains_node(node, in->primary)) hover = false;
+        changed |= scene_feedback(&server->scene, node, hover, hover && in->primary, focus);
+    }
+    if (changed) scene_changed(server);
+}
+
+static void primary_target(struct server *server, struct node *node) {
+    struct input *in = input_of(server);
+    set_ref(&in->primary, node);
+    set_ref(&in->over_press, node);
+    input_refresh_feedback(server);
+}
+
+/* Report one decision on a real release, without subscribing the director
+ * to every input sample or to the frames of the settling animation. */
+static void end_progress(struct server *server, struct node *binding, bool cancelled) {
+    struct progress_release decision;
+    if (!scene_progress_end(&server->scene, binding, cancelled, now_seconds(), &decision)) return;
+    scene_changed(server);
+    struct event event;
+    if (cancelled || !event_begin(server, &event, binding, EVENT_SNAP)) return;
+    json_key(&event.writer, "value");
+    json_number(&event.writer, decision.value);
+    json_key(&event.writer, "destination");
+    json_number(&event.writer, decision.destination);
+    event_end(server, &event);
+}
+
+static void end_pointer_progress(struct server *server, bool cancelled) {
+    struct input *in = input_of(server);
+    end_progress(server, in->progress_binding, cancelled);
+    set_ref(&in->progress_binding, NULL);
+}
+
 /* Send pointerleave and pointerenter as the topmost node under the pointer changes;
  * each names the other, so the director can tell which ancestors the pointer crossed. */
 static void set_entered(struct server *server, struct node *node) {
@@ -733,6 +782,7 @@ static void set_entered(struct server *server, struct node *node) {
     if (old == node) return;
     if (old) node_ref(old);
     set_ref(&in->entered, node);
+    input_refresh_feedback(server);
     struct event event;
     if (old && old->state == NODE_LIVE && event_begin(server, &event, old, EVENT_POINTERLEAVE)) {
         json_key(&event.writer, "to");
@@ -795,6 +845,22 @@ static void input_update_cursor(struct server *server);
 
 static void pointer_moved(struct server *server) {
     struct input *in = input_of(server);
+    if (in->primary) {
+        struct hit *hit = pick(server, node_input_target);
+        struct node *over = hit ? hit->node : NULL;
+        if (in->over_press != over) {
+            set_ref(&in->over_press, over);
+            input_refresh_feedback(server);
+        }
+    }
+    if (in->progress_binding) {
+        double x = server->cursor->x, y = server->cursor->y;
+        if (scene_progress_update(&server->scene, in->progress_binding, x - in->progress_x,
+                                  y - in->progress_y, now_seconds()))
+            scene_changed(server);
+        in->progress_x = x;
+        in->progress_y = y;
+    }
     if (in->manipulation && in->manipulation->node && in->manipulation->node->state != NODE_LIVE)
         manipulation_lost(server, false);
     if (in->manipulation) {
@@ -907,6 +973,9 @@ void input_node_dead(struct server *server, struct node *node) {
     struct input *in = input_of(server);
     if (!in) return;
     if (in->entered == node) set_ref(&in->entered, NULL);
+    if (in->primary == node) set_ref(&in->primary, NULL);
+    if (in->over_press == node) set_ref(&in->over_press, NULL);
+    if (in->progress_binding == node) set_ref(&in->progress_binding, NULL);
 }
 
 static void arm_idle(struct server *server);
@@ -914,6 +983,8 @@ static void configure_defaults(struct server *server);
 
 void input_release_director(struct server *server) {
     struct input *in = input_of(server);
+    end_pointer_progress(server, true);
+    end_progress(server, in->gesture, true);
     if (in->capture) {
         set_ref(&in->capture, NULL);
         for (int i = 0; i < in->button_count;) {
@@ -925,6 +996,7 @@ void input_release_director(struct server *server) {
     set_ref(&in->gesture, NULL);
     in->touch_pinch.active = false;
     set_ref(&in->entered, NULL);
+    primary_target(server, NULL);
     /* What the director held goes back to clients, and input behaves as by default. */
     server->seat_state.input_watched = false;
     input_grab_keyboard(server, false);
@@ -1010,6 +1082,14 @@ static void start_pointer_target(struct server *server, uint32_t code, struct no
 }
 
 static void press_binding(struct server *server, struct node *binding, uint32_t code) {
+    if (scene_progress_begin(&server->scene, binding, now_seconds())) {
+        struct input *in = input_of(server);
+        set_ref(&in->progress_binding, binding);
+        in->progress_button = code;
+        in->progress_x = server->cursor->x;
+        in->progress_y = server->cursor->y;
+        scene_changed(server);
+    }
     /* A binding pressed on a resize border acts on the border's window. */
     uint32_t edges;
     struct hit *hit = pick_edges(server, node_input_target, &edges);
@@ -1071,6 +1151,13 @@ static void press_scene(struct server *server, uint32_t code) {
         press_border(server, &copy, edges, code);
         clear_hit(&copy);
         return;
+    }
+    if (code == BTN_LEFT) {
+        for (struct node *at = hit->node; at; at = at->parent) {
+            if (!node_pointer_feedback(at)) continue;
+            primary_target(server, hit->node);
+            break;
+        }
     }
     if (hit->window || hit->page) {
         if (hit->window) {
@@ -1150,6 +1237,8 @@ static void press(struct server *server, uint32_t code) {
 
 static void release(struct server *server, uint32_t code) {
     struct input *in = input_of(server);
+    if (code == BTN_LEFT && in->primary) primary_target(server, NULL);
+    if (in->progress_binding && in->progress_button == code) end_pointer_progress(server, false);
     struct button target = {0};
     bool found = false;
     for (int i = 0; i < in->button_count; i++) {
@@ -1601,6 +1690,9 @@ void input_set_locked(struct server *server, bool locked) {
             wlr_pointer_gestures_v1_send_hold_end(gestures, server->seat, now, true);
         in->client_gesture = 0;
         in->grab_surface = NULL;
+        end_pointer_progress(server, true);
+        end_progress(server, in->gesture, true);
+        primary_target(server, NULL);
         state->locked = true;
         set_hovered(server, NULL);
         hold_seat(server);
@@ -2183,6 +2275,7 @@ static const char *focused_input_kind(struct server *server) {
 void keyboard_sync_focus(struct server *server) {
     struct input *in = input_of(server);
     struct seat_state *state = &server->seat_state;
+    input_refresh_feedback(server);
     remote_input_kind(server, focused_input_kind(server));
     bool held = state->keyboard_grabbed || state->locked;
     struct web_page *page = held ? NULL : state->focused_page;
@@ -3670,6 +3763,7 @@ static bool gesture_begin(struct server *server, int gesture, uint32_t fingers) 
     in->gesture_taken = binding != NULL;
     in->gesture_scale = 1.0;
     if (!binding) return false;
+    if (scene_progress_begin(&server->scene, binding, now_seconds())) scene_changed(server);
     int action = node_choice(binding, PROP_ACTION);
     if (action == ACTION_PAN || action == ACTION_ZOOM) gesture_manipulation_begin(server, action);
     struct event event;
@@ -3685,6 +3779,8 @@ static void gesture_update(struct server *server, uint32_t fingers, double dx, d
                            double scale, double rotation) {
     struct input *in = input_of(server);
     if (scale > 0) in->gesture_scale = scale;
+    if (scene_progress_update(&server->scene, in->gesture, dx, dy, now_seconds()))
+        scene_changed(server);
     if (in->gesture_manipulation) gesture_manipulation_update(server, dx, dy, scale);
     struct event event;
     if (in->gesture && event_begin(server, &event, in->gesture, EVENT_UPDATE)) {
@@ -3696,6 +3792,7 @@ static void gesture_update(struct server *server, uint32_t fingers, double dx, d
 static void gesture_end(struct server *server, uint32_t fingers, bool cancelled) {
     struct input *in = input_of(server);
     if (in->gesture_manipulation) gesture_manipulation_end(server, cancelled);
+    end_progress(server, in->gesture, cancelled);
     struct event event;
     if (in->gesture && event_begin(server, &event, in->gesture, EVENT_END)) {
         gesture_fields(&event.writer, fingers, 0, 0, in->gesture_scale, 0, cancelled);
@@ -4343,6 +4440,9 @@ void input_finish(struct server *server) {
     }
     set_ref(&in->entered, NULL);
     set_ref(&in->capture, NULL);
+    set_ref(&in->primary, NULL);
+    set_ref(&in->over_press, NULL);
+    set_ref(&in->progress_binding, NULL);
     set_ref(&in->gesture, NULL);
     stop_repeat(in);
     if (in->repeat_timer) wl_event_source_remove(in->repeat_timer);

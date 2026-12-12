@@ -11,13 +11,13 @@ import type { ReactNode, Ref } from "react";
 import { type Color, toWireColor } from "./color.js";
 import type { Modifier, StageDragEvent, StageElement, StageErrorEvent, StageEvent,
   StageGestureEvent, StageLoadEvent, StageMeasureEvent, StagePointerEvent,
-  StageRequestEvent, StageResizeEvent, StageWheelEvent } from "./events.js";
+  StageRequestEvent, StageResizeEvent, StageSnapEvent, StageWheelEvent } from "./events.js";
 import type { Dimension, FlexContainerProps, FlexItemProps, LayoutBox } from "./layout.js";
 import { type Animation, wireAnimations } from "./animation.js";
 import { isMotion, type Motion, wireMotion } from "./motion.js";
 import { backdropBlur, boxPaint, boxShadow, dimFilter, planePaint, type Shading, type UniformValue,
   wireShading, wireUniforms } from "./shader.js";
-import type { WireProps, WireValue } from "./protocol.js";
+import type { WireFeedback, WireNodeProps, WireProgressBinding, WireProps, WireSnap, WireValue } from "./protocol.js";
 import { radians, type Transform, type TransformFunction, wireTransform } from "./transform.js";
 
 /** A solid color, or a two-stop linear gradient; ANGLE is in degrees, 0 = left to right. */
@@ -162,6 +162,16 @@ export interface MotionProps {
    * `{ opacity: 0, transition: tween(0.12) }`.
    */
   exit?: AnimatedValues & { transition?: Transition };
+  /** Compositor targets over the node or a descendant, with no event handler required. */
+  whileHover?: AnimatedValues;
+  /** While a primary press begun here remains over the control. Wins over focus and hover. */
+  whilePress?: AnimatedValues;
+  /** While a Window or Web has keyboard focus, or a Pressable is focused. */
+  whileFocus?: AnimatedValues;
+  /** Additional states for keyboard-operated controls. The pointer still acts natively. */
+  interactionState?: { focused?: boolean; pressed?: boolean; disabled?: boolean; suppressHover?: boolean };
+  /** Follow a binding's shared progress from this node's declared values to `to`. */
+  progress?: { id: string; to: AnimatedValues };
   /** Nodes sharing a layoutId hand over their on-screen state when one replaces the other. */
   layoutId?: string;
   /**
@@ -210,7 +220,7 @@ export interface GroupProps extends TransformProps, MotionProps, PointerHandlers
   height?: Dimension;
   /** Corner radius of the box, as its shaders see it. */
   radius?: number;
-  /** Hide children outside the box (axis-aligned on screen). */
+  /** Clip children and pointer hits to this box, including its transform and rounded corners. */
   clip?: boolean;
   /** Which axes consume touch scrolling on this container (`"none"` disables touch scroll hold). */
   scrollAxis?: ScrollAxis;
@@ -221,7 +231,7 @@ export interface GroupProps extends TransformProps, MotionProps, PointerHandlers
 export interface RectProps extends ShapeProps, MotionProps, PointerHandlers, DragProps,
   PassThroughProps, CursorProps, ShaderProps, ElementProps<RectProps> {
   fill?: Paint;
-  /** Hide children outside the box (axis-aligned on screen). */
+  /** Clip children and pointer hits to this box, including its transform and rounded corners. */
   clip?: boolean;
   /** Which axes consume touch scrolling on this container (`"none"` disables touch scroll hold). */
   scrollAxis?: ScrollAxis;
@@ -241,7 +251,7 @@ export type TextContent = string | number | readonly (string | number)[];
  * or `width` wide when given; it is reported through onMeasure. A <Text> inside
  * another styles its part of the text, as in React Native:
  * `<Text>Saved <Text weight="bold" color="#8f8">3</Text> files</Text>`; there
- * only `color`, `font`, `size`, `weight` and `italic` apply.
+ * only color, font settings and letter spacing apply.
  */
 export interface TextProps extends TransformProps, MotionProps, PointerHandlers, DragProps,
   PassThroughProps, CursorProps, ShaderProps, ElementProps<TextProps> {
@@ -255,6 +265,20 @@ export interface TextProps extends TransformProps, MotionProps, PointerHandlers,
   /** Font size in pixels. Animate `transform` rather than this. */
   size?: number;
   weight?: number | "normal" | "bold";
+  /** Coordinates on a variable font, e.g. `{ wdth: 90, wght: 520 }`. */
+  axes?: Readonly<Record<string, number>>;
+  /** OpenType features, e.g. `{ tnum: true, liga: false, ss01: 1 }`. */
+  features?: Readonly<Record<string, number | boolean>>;
+  /** Optical size in points. "auto" follows the logical size at 96 px per inch. */
+  opticalSize?: number | "auto";
+  /** Extra space between graphemes in logical pixels. May be negative. */
+  letterSpacing?: number;
+  /** "auto" uses light hinting for small text aligned to the device pixel grid. */
+  hinting?: "auto" | "none" | "slight";
+  /** Edge contrast, 0.5 to 2. At 1 there is no extra boost. By default adapts to device size. */
+  contrast?: number;
+  /** Request subpixel antialiasing for opaque stationary text on a known horizontal LCD. */
+  subpixel?: boolean;
   italic?: boolean;
   /** Wrap width; `align` applies within it. In a <Box>, the width the Box gives it. */
   width?: Dimension;
@@ -454,7 +478,32 @@ export interface ShortcutProps {
   onRelease?: () => void;
 }
 
-export interface PointerBindingProps {
+/** Where a drag or swipe comes to rest on release. */
+export interface SnapOptions {
+  /** Strictly increasing progress values from 0 to 1. Defaults to [0, 1]. */
+  points?: readonly number[];
+  /** Fraction of each interval at which the upper point wins. Defaults to 0.5. */
+  threshold?: number;
+  /** Seconds of momentum used to select the stop. Set to 0 to use distance alone. Default 0.15. */
+  projection?: number;
+}
+
+interface ProgressBinding {
+  /** A shared reversible transition driven by this drag or gesture. */
+  progress?: string;
+  /** Release policy for this progress driver. */
+  snap?: SnapOptions;
+  /** Signed travel in logical pixels from 0 to 1. Defaults to 300. */
+  distance?: number;
+  /** Direction measured for `distance`. Defaults to horizontal. */
+  axis?: "x" | "y";
+  /** Fired once at release with the selected stop. A cancellation emits no snap. */
+  onSnap?: (event: StageSnapEvent) => void;
+  /** Motion to the chosen stop on release. Defaults to a spring. */
+  transition?: Motion;
+}
+
+export interface PointerBindingProps extends ProgressBinding {
   button?: "left" | "right" | "middle" | number;
   modifiers?: ModifierName | ModifierName[];
   action?: Exclude<BindingAction, "zoom">;
@@ -469,7 +518,7 @@ export interface WheelBindingProps {
   onWheel?: (event: StageWheelEvent) => void;
 }
 
-export interface GestureBindingProps {
+export interface GestureBindingProps extends ProgressBinding {
   gesture: "swipe" | "pinch" | "hold";
   fingers?: number;
   modifiers?: ModifierName | ModifierName[];
@@ -548,7 +597,7 @@ export type HostType =
   | "shortcut" | "pointer-binding" | "wheel-binding" | "gesture-binding";
 
 type Props = Record<string, unknown>;
-type Writer = (value: never, out: WireProps) => void;
+type Writer = (value: never, out: WireNodeProps) => void;
 
 /**
  * Writers whose one wire property depends on their value alone, and which write
@@ -670,6 +719,20 @@ function fontWeight(value: unknown): number {
   return typeof value === "number" ? value : fontWeights[String(value)] ?? 400;
 }
 
+/** Canonicalize equivalent maps so the measurement cache can share shaped text. */
+function fontSettings(values: Readonly<Record<string, number | boolean>>, features: boolean): string {
+  return Object.keys(values).sort().map((tag) => {
+    const value = values[tag];
+    if (!/^[a-zA-Z0-9]{4}$/.test(tag)) throw new TypeError(`Invalid OpenType tag "${tag}"`);
+    const n = features && typeof value === "boolean" ? Number(value) : value;
+    if (typeof n !== "number" || !Number.isFinite(n) ||
+        (features && (!Number.isInteger(n) || n < 0 || n > 65535))) {
+      throw new TypeError(`Invalid value for OpenType tag "${tag}"`);
+    }
+    return `${tag}=${n}`;
+  }).join(",");
+}
+
 export function isTextContent(value: unknown): value is TextContent {
   const atom = (item: unknown) => typeof item === "string" || typeof item === "number";
   return atom(value) || (Array.isArray(value) && value.every(atom));
@@ -687,10 +750,13 @@ export function escapeMarkup(text: string): string {
   return text.replace(/[&<>"']/g, (char) => markupEscapes[char]!);
 }
 
-/** The weight and style around a nested <Text>, which its children inherit. */
+/** Font settings inherited by nested Text spans. */
 export interface SpanFont {
   weight: number;
   italic: boolean;
+  size: number;
+  variations?: string;
+  opticalSize?: number;
 }
 
 function hexColor(red: number, green: number, blue: number): string {
@@ -703,12 +769,30 @@ export function spanAttributes(props: Props, outer: SpanFont): [string, SpanFont
   const font: SpanFont = {
     weight: props.weight === undefined ? outer.weight : fontWeight(props.weight),
     italic: props.italic === undefined ? outer.italic : Boolean(props.italic),
+    size: typeof props.size === "number" ? props.size : outer.size,
+    variations: props.axes === undefined ? outer.variations
+      : fontSettings(props.axes as NonNullable<TextProps["axes"]>, false),
+    opticalSize: props.opticalSize === "auto" ? 0
+      : typeof props.opticalSize === "number" ? props.opticalSize : outer.opticalSize,
   };
-  const sized = typeof props.size === "number";
+  const sized = typeof props.size === "number" || props.axes !== undefined || props.opticalSize !== undefined;
   let attributes = "";
   // A pixel size is a whole font description, which resets weight and style
   // too, so a sized span states them again.
-  if (sized) attributes += ` font="${props.size}px"`;
+  if (sized) {
+    let axes = font.variations ?? "";
+    if (font.opticalSize !== undefined) {
+      axes += `${axes ? "," : ""}opsz=${font.opticalSize || font.size * 0.75}`;
+    }
+    attributes += ` font="${font.size}px${axes ? " @" + axes : ""}"`;
+  }
+  if (props.features !== undefined) {
+    const features = fontSettings(props.features as NonNullable<TextProps["features"]>, true);
+    attributes += ` font_features="${features}"`;
+  }
+  if (typeof props.letterSpacing === "number") {
+    attributes += ` letter_spacing="${Math.round(props.letterSpacing * 1024)}"`;
+  }
   if (typeof props.font === "string") attributes += ` font_family="${escapeMarkup(props.font)}"`;
   if (sized || font.weight !== outer.weight) attributes += ` weight="${font.weight}"`;
   if (sized || font.italic !== outer.italic) {
@@ -729,16 +813,37 @@ const group = {
   ...box, clip: flag("clip"), draggable: flag("draggable"), interactive: flag("interactive"), cursor, scrollAxis,
 };
 
+const typography: Record<string, Writer> = {
+  markup: flag("markup"), font: text("font"),
+  // Sized spans inherit this size when they declare their own axes.
+  size: (value, out) => { out.fontSize = value; },
+  weight: (value, out) => { out.fontWeight = fontWeight(value); },
+  axes: (value, out) => { out.fontVariations = fontSettings(value, false); },
+  features: (value, out) => { out.fontFeatures = fontSettings(value, true); },
+  opticalSize: (value, out) => { out.opticalSize = value === "auto" ? 0 : value; },
+  letterSpacing: number("letterSpacing"), italic: flag("italic"), align: text("align"),
+  lineHeight: number("lineHeight"), maxLines: number("maxLines"),
+};
+
+/** Editing and selection use the same shaping props as the displayed Text. */
+export function wireTextProps(text: string, style: Partial<TextProps>, width?: number): WireProps {
+  const out: WireProps = { text };
+  for (const name in typography) {
+    const value = style[name as keyof TextProps];
+    if (value !== undefined) typography[name]!(value as never, out);
+  }
+  if (width !== undefined && width > 0) out.width = width;
+  return out;
+}
+
 const fields: Record<HostType, Record<string, Writer>> = {
   group,
   rect: group,
   box: group,
   text: {
-    ...transform, text: text("text"), markup: flag("markup"), color: color("color"),
-    font: text("font"), size: number("fontSize"),
-    weight: (value: number | string, out) => { out.fontWeight = fontWeight(value); },
-    italic: flag("italic"), width: size("width"), align: text("align"),
-    lineHeight: number("lineHeight"), maxLines: number("maxLines"), draggable: flag("draggable"),
+    ...transform, ...typography, text: text("text"), color: color("color"),
+    hinting: text("hinting"), contrast: number("contrast"), subpixel: flag("subpixel"),
+    width: size("width"), draggable: flag("draggable"),
     interactive: flag("interactive"), cursor,
   },
   image: {
@@ -989,7 +1094,7 @@ function checkShaders(type: HostType, uses: readonly Shading[]): void {
     throw new TypeError("A background takes only paints");
 }
 
-/** `initial` or `exit` values of the shaders VALUES name: the decorations' and the node's own. */
+/** Targets of the shaders VALUES name, both decorations and the node's own. */
 function wireShaderTargets(type: HostType, values: Props): WireProps | undefined {
   if (!shaderTypes.has(type)) return undefined;
   const out: Record<string, Uniforms> = {};
@@ -1008,11 +1113,106 @@ function wireShaderTargets(type: HostType, values: Props): WireProps | undefined
   return Object.keys(wire).length ? wire : undefined;
 }
 
+function wireTargets(type: HostType, props: AnimatedValues): WireProps {
+  const values: WireProps = {};
+  const declared = { ...props };
+  writeFields(type, declared, values, animatedNames);
+  const shaders = wireShaderTargets(type, declared);
+  if (shaders) values.shaders = shaders;
+  return values;
+}
+
+function progressId(id: string): string {
+  if (typeof id !== "string" || !id || id.includes("\0") || Buffer.byteLength(id) > 120)
+    throw new TypeError("A progress id must be a string of 1 to 120 bytes");
+  return id;
+}
+
+/** A decoration used only during interaction still needs its paint at rest. */
+function interactionPaints(type: HostType, props: Props, targets: AnimatedValues[]): Props {
+  const base = { ...props };
+  for (const to of targets) {
+    if (to.fill !== undefined) base.fill ??= "transparent";
+    if (to.border !== undefined) base.border ??= {};
+    if (to.shadow !== undefined) base.shadow ??= {};
+    if (to.blur !== undefined) base.blur ??= 0;
+    if (to.dim !== undefined) base.dim ??= 0;
+    if (to.grid !== undefined && type === "background") base.grid ??= { kind: "none" };
+  }
+  return base;
+}
+
+function wireSnap(options: SnapOptions): WireSnap {
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    throw new TypeError("Expected a snap options object");
+  const { threshold, projection, points } = options;
+  const snap: WireSnap = {};
+  if (threshold !== undefined) {
+    if (!Number.isFinite(threshold) || threshold <= 0 || threshold >= 1)
+      throw new RangeError("Snap threshold must be strictly between 0 and 1");
+    snap.threshold = threshold;
+  }
+  if (projection !== undefined) {
+    if (!Number.isFinite(projection) || projection < 0 || projection >= 1e12)
+      throw new RangeError("Snap projection must be nonnegative seconds below 1e12");
+    snap.projection = projection;
+  }
+  if (points !== undefined) {
+    if (!Array.isArray(points) || points.length < 2 || points.length > 1024)
+      throw new RangeError("Expected 2 to 1024 snap points");
+    const values = [...points];
+    if (values[0] !== 0 || values.at(-1) !== 1 ||
+        values.some((p, i) => !Number.isFinite(p) || (i > 0 && p <= values[i - 1]!)))
+      throw new RangeError("Snap points must strictly increase from 0 to 1");
+    snap.points = values;
+  }
+  return snap;
+}
+
+function wireInteraction(type: HostType, props: Props, wire: WireNodeProps): Props {
+  if (type === "gesture-binding" || type === "pointer-binding") {
+    if (typeof props.progress === "string") {
+      const distance = (props.distance ?? 300) as number;
+      if (!Number.isFinite(distance) || distance === 0 || Math.abs(distance) >= 1e12)
+        throw new TypeError("Expected a nonzero progress distance with magnitude below 1e12");
+      const axis = props.axis ?? "x";
+      if (axis !== "x" && axis !== "y") throw new TypeError("Expected progress axis x or y");
+      const driver: WireProgressBinding = { id: progressId(props.progress), distance, axis };
+      if (props.snap !== undefined) driver.snap = wireSnap(props.snap as SnapOptions);
+      wire.interaction = driver;
+    } else if (props.snap !== undefined) {
+      throw new TypeError("A snap rule requires a progress binding");
+    }
+    return props;
+  }
+  const state = props.interactionState as MotionProps["interactionState"];
+  const interaction: WireFeedback = {};
+  const targets: AnimatedValues[] = [];
+  if (!state?.disabled) {
+    for (const [name, key] of [["hover", "whileHover"], ["focus", "whileFocus"], ["press", "whilePress"]] as const) {
+      const to = props[key] as AnimatedValues | undefined;
+      if (!to || (name === "hover" && state?.suppressHover)) continue;
+      interaction[name] = wireTargets(type, to);
+      targets.push(to);
+    }
+    if (props.whileFocus && state?.focused) interaction.focused = true;
+    if (props.whilePress && state?.pressed) interaction.pressed = true;
+  }
+  const progress = props.progress as MotionProps["progress"];
+  if (progress) {
+    interaction.progress = { id: progressId(progress.id), to: wireTargets(type, progress.to) };
+    targets.push(progress.to);
+  }
+  if (!targets.length) return props;
+  wire.interaction = interaction;
+  return interactionPaints(type, props, targets);
+}
+
 const handlerEvents: Record<string, string> = {
   onPointerDown: "pointerdown", onPointerMove: "pointermove", onPointerUp: "pointerup",
   onPointerEnter: "pointerenter", onPointerLeave: "pointerleave", onWheel: "wheel",
   onPress: "press", onRelease: "release", onDown: "down", onMove: "move", onUp: "up",
-  onBegin: "begin", onUpdate: "update", onEnd: "end",
+  onBegin: "begin", onUpdate: "update", onEnd: "end", onSnap: "snap",
   onMoveRequest: "moverequest", onResizeRequest: "resizerequest",
   onDragStart: "dragstart", onDrag: "drag", onDragEnd: "dragend",
   onResizeStart: "resizestart", onResize: "resize", onResizeEnd: "resizeend",
@@ -1061,7 +1261,7 @@ export function wireType(type: HostType): string {
 export type EventHandler = (event: StageEvent) => void;
 
 export interface Normalized {
-  wire: WireProps;
+  wire: WireNodeProps;
   handlers: Map<string, EventHandler>;
   /** What a <Box> reads to lay the node out. */
   style: Props;
@@ -1086,7 +1286,7 @@ const settle: EventHandler = () => {};
 /** Translate host element props into wire props, handlers and layout style. */
 export function normalizeProps(type: HostType, given: Props): Normalized {
   const props = given.style ? withStyle(given) : given;
-  const wire: WireProps = {};
+  const wire: WireNodeProps = {};
   const handlers = new Map<string, EventHandler>();
   const style: Props = {};
   writeFields(type, props, wire);
@@ -1110,15 +1310,13 @@ export function normalizeProps(type: HostType, given: Props): Normalized {
     const transition = wireTransition(props.transition as Transition);
     if (Object.keys(transition).length) wire.transition = transition;
   }
-  const shaders = wireShaders(type, props);
+  const paints = props.whileHover || props.whilePress || props.whileFocus || props.progress !== undefined || props.snap !== undefined
+    ? wireInteraction(type, props, wire) : props;
+  const shaders = wireShaders(type, paints);
   if (shaders) wire.shaders = shaders;
   for (const key of ["initial", "exit"] as const) {
     if (props[key]) {
-      const values: WireProps = {};
-      // A copy: only its own props, as writeFields reads every enumerable one.
-      writeFields(type, { ...props[key] as Props }, values, animatedNames);
-      const targets = wireShaderTargets(type, props[key] as Props);
-      if (targets) values.shaders = targets;
+      const values = wireTargets(type, props[key] as AnimatedValues);
       const own = key === "exit" && (props.exit as { transition?: Transition }).transition;
       if (own) values.transition = wireTransition(own);
       wire[key] = values;
@@ -1234,6 +1432,7 @@ type Change =
 
 /** Props normalizeProps reads besides fields, layout props and handlers. */
 const derivedKeys = ["style", "transition", "fill", "border", "shadow", "blur", "grid", "dim", "shaders",
+                     "whileHover", "whilePress", "whileFocus", "interactionState", "progress", "distance", "axis", "snap",
                      "initial", "exit", "animate", "layoutId"];
 
 /** How TYPE takes a change of each prop it reads; the rest it ignores. */

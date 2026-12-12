@@ -347,6 +347,7 @@ static void refresh_size(struct output *output) {
 }
 
 static void outputs_layout(struct server *server) {
+    windows_sync_outputs(server, NULL);
     double next_x = 0;
     struct output *output;
     /* Place enabled outputs with explicit 2D coordinates; drop disabled ones from layout. */
@@ -1942,7 +1943,7 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
     share_output_removed(server, output);
     remote_output_removed(server, output);
     if (server->input) input_forget_output(server, output);
-    windows_forget_output(server, output);
+    windows_sync_outputs(server, output);
     wl_list_remove(&output->link);
     wl_list_remove(&output->frame.link);
     wl_list_remove(&output->present.link);

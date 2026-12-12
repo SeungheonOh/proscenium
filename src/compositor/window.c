@@ -631,6 +631,7 @@ double window_scale(struct window *window) {
 static void sync_membership(struct window *window, struct vec *surfaces) {
     struct server *server = window->server;
     double scale = window_scale(window);
+    window->preferred_scale = scale;
     struct output *output;
     VEC_FOR(surfaces, struct surface_draw, draw) {
         struct wlr_surface *surface = draw->surface;
@@ -657,7 +658,8 @@ struct wlr_surface *window_surface_at(struct window *window, double x, double y,
 }
 
 void window_set_outputs(struct window *window, uint32_t outputs) {
-    if (!window->alive || window->outputs == outputs) return;
+    if (!window->alive) return;
+    if (window->outputs == outputs && window->preferred_scale == window_scale(window)) return;
     bool shown = window->outputs, showing = outputs;
     window->outputs = outputs;
     struct vec surfaces;
@@ -669,11 +671,18 @@ void window_set_outputs(struct window *window, uint32_t outputs) {
     if (shown != showing) input_check_idle_inhibitors(window->server, NULL);
 }
 
-void windows_forget_output(struct server *server, struct output *output) {
+void windows_sync_outputs(struct server *server, const struct output *removed) {
+    /* A disabled output has no next frame to clear its bit. A panel powered off by DPMS
+     * still belongs to the layout, so its clients keep their scale while it sleeps. */
+    uint32_t active = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output != removed && !output->manually_disabled) active |= 1u << output->index;
+    }
+    /* Even a still client on the same outputs needs to hear a change of scale. */
     struct window *window;
     wl_list_for_each(window, &server->windows, link) {
-        if (window->outputs & (1u << output->index))
-            window_set_outputs(window, window->outputs & ~(1u << output->index));
+        if (window->outputs) window_set_outputs(window, window->outputs & active);
     }
 }
 

@@ -95,6 +95,7 @@ struct window {
     bool states_known;
     /* Outputs whose last frame showed it (bit per output index). */
     uint32_t outputs;
+    double preferred_scale; /* Last scale sent to its surfaces. */
     uint64_t commit_count;
     /* The metadata last reported to the director. */
     struct strbuf report;
@@ -146,7 +147,7 @@ struct hit {
     struct mat3 inverse, parent_inverse;
     bool has_parent_inverse;
     /* Unsized hits accept the whole plane, as a background's does. */
-    double width, height;
+    double width, height, radius;
     bool sized;
     /* Node-local to client content coordinates, and the content's bounds. */
     struct mat3 content;
@@ -154,9 +155,8 @@ struct hit {
     /* Output-logical rectangle outside which clipping ancestors hide the node. */
     bool clipped;
     struct box clip;
-    int round_clip_count;
-    struct box round_clip[2];
-    double round_radius[2];
+    /* Borrowed from the display list while picking. */
+    const struct box_clip *masks;
 };
 
 /* A frame of an output built and not yet committed, drawing into BUFFER; FINISHED once the
@@ -407,7 +407,8 @@ void window_request(struct window *window, enum event_name event, bool value, ui
 void window_report(struct window *window);
 void windows_sync_fallback(struct server *server);
 void window_set_outputs(struct window *window, uint32_t outputs);
-void windows_forget_output(struct server *server, struct output *output);
+/* Update memberships and preferred scales after a layout change or before removing an output. */
+void windows_sync_outputs(struct server *server, const struct output *removed);
 void window_release_snapshot(struct window *window);
 /* A surface of WINDOW is about to apply a commit, or to go: its frame is held when the
  * commit replaces it with one of a new size mid-resize, or withdraws it before an exit. */

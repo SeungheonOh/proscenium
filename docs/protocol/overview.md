@@ -61,6 +61,11 @@ Protocol extensions added after initial Protocol 3 advertise strings in `welcome
 | `image-preload` | `<Image preload>` texture pinning |
 | `scroll-settings` | Per-device `touchpad` / `mouse` scroll settings and per-window multipliers |
 | `frame-fit` | `<Window frameFit>` (`"auto" \| "stretch" \| "anchor"`) |
+| `interactions` | `interaction` targets on visual nodes and progress drivers on pointer and gesture bindings |
+| `progress-snap` | Custom stops on progress drivers and the `snap` event |
+| `box-geometry` | Shared GLSL helpers for rounded rectangles |
+| `typography` | Text shaping, rasterization options, measurement baseline and opt-in query baselines |
+| `effect-velocity` | `reads.velocity` on an effect shader |
 
 ## Error Semantics
 

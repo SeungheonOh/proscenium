@@ -9,7 +9,7 @@
 
 import { type Color, toWireColor } from "./color.js";
 import { type Motion, wireMotion } from "./motion.js";
-import { contentId, type Op, type WireProps, type WireValue } from "./protocol.js";
+import { contentId, type Op, type WireProps, type WireShader, type WireValue } from "./protocol.js";
 
 /** Left, top, right and bottom. */
 export type Sides = readonly [number, number, number, number];
@@ -110,6 +110,9 @@ export interface EffectDefinition extends Definition {
     /** `to_output(p)`, `from_output(p)` and `output_size`: where the node lies on its output. */
     output?: boolean;
     backdrop?: boolean;
+    /** Overwrite this vec4 with the box center's local velocity (x, y, speed, sample seconds).
+     * Without "effect-velocity" its declared value is used instead. */
+    velocity?: string;
     /** It reads `content` only at its own position, so changes repaint only where they are. */
     local?: boolean;
   };
@@ -117,14 +120,14 @@ export interface EffectDefinition extends Definition {
   extent?: Bound;
 }
 
-export type ShaderStage = "paint" | "filter" | "effect";
+export type ShaderStage = WireShader["stage"];
 
 export interface Shader<Stage extends ShaderStage = ShaderStage> {
   /** Derived from the definition: equal definitions share one program. */
   readonly id: string;
   readonly stage: Stage;
   /** The commit op defining it. */
-  readonly op: Op;
+  readonly op: WireShader;
 }
 
 /** A node's use of a shader, in its `shaders`. */
@@ -173,8 +176,10 @@ const shaders = new Map<string, Shader>();
 
 function define<Stage extends ShaderStage>(stage: Stage, definition: PaintDefinition | FilterDefinition
   | EffectDefinition): Shader<Stage> {
-  const body: WireProps = { stage, source: definition.source, uniforms: { ...definition.uniforms } };
-  if (definition.reads) body.reads = copy(definition.reads);
+  const body: Omit<WireShader, "op" | "id"> = {
+    stage, source: definition.source, uniforms: { ...definition.uniforms },
+  };
+  if (definition.reads) body.reads = structuredClone(definition.reads);
   if (definition.gate !== undefined) body.gate = wireComponents(definition.gate);
   if ("extent" in definition && definition.extent) body.extent = copy(definition.extent);
   if ("hole" in definition && definition.hole) body.hole = wireRegion(definition.hole);
@@ -184,7 +189,7 @@ function define<Stage extends ShaderStage>(stage: Stage, definition: PaintDefini
   const id = `s${contentId(content)}${content.length.toString(36)}`;
   const known = shaders.get(id);
   if (known) return known as Shader<Stage>;
-  const shader: Shader<Stage> = Object.freeze({ id, stage, op: { op: "shader", id, ...body } as Op });
+  const shader: Shader<Stage> = Object.freeze({ id, stage, op: { op: "shader" as const, id, ...body } });
   shaders.set(id, shader);
   return shader;
 }
@@ -224,6 +229,18 @@ export function shaderOps(ops: readonly Op[], sent: Set<string>): Op[] {
   return defines;
 }
 
+/** Adapt a definition only when sending it. A replay to an older compositor
+ * still needs the original helper code and the velocity uniform's zero value. */
+export function supportedShader(op: WireShader, boxGeometry: boolean, velocity: boolean): WireShader {
+  if (boxGeometry && op.source.startsWith(BOX_GLSL))
+    op = { ...op, source: op.source.slice(BOX_GLSL.length) };
+  if (!velocity && op.reads?.velocity) {
+    const { velocity: _, ...reads } = op.reads;
+    op = { ...op, reads };
+  }
+  return op;
+}
+
 /** A uniform's wire value: a color (a string, or three numbers) becomes a vec4. */
 export function wireUniform(value: UniformValue): WireValue {
   return typeof value === "number" ? value
@@ -260,18 +277,49 @@ export function wireShading(shading: Shading, motion?: Motion): WireProps {
 
 /* The standard library. */
 
-const BOX_DISTANCE = `
-float box_distance(vec2 point, vec2 half_size, float corner) {
-  float r = min(corner, min(half_size.x, half_size.y));
-  float roundness = clamp(r / max(min(half_size.x, half_size.y), 1e-4), 0.0, 1.0);
-  float exp_p = mix(2.8, 2.0, smoothstep(0.65, 1.0, roundness));
-  vec2 q = abs(point) - half_size + r;
-  vec2 pos = max(q, vec2(0.0));
-  float corner_d = (pos.x <= 0.0 && pos.y <= 0.0)
-    ? 0.0
-    : pow(pow(max(pos.x, 1e-6), exp_p) + pow(max(pos.y, 1e-6), exp_p), 1.0 / exp_p);
-  return min(max(q.x, q.y), 0.0) + corner_d - r;
+/** The compositor supplies these helpers. Keep older protocol v3 hosts working
+ * with the same shape and their original scalar pixel size. */
+export const BOX_GLSL = `
+#ifndef STAGE_BOX_GLSL
+#define STAGE_BOX_GLSL
+float stage_box_exponent(vec2 half_size, float corner) {
+  float roundness = corner / max(min(half_size.x, half_size.y), 1e-6);
+  return mix(2.8, 2.0, smoothstep(0.65, 1.0, roundness));
 }
+vec3 stage_box_edge(vec2 point, vec2 half_size, float corner) {
+  float r = max(0.0, min(corner, min(half_size.x, half_size.y)));
+  vec2 q = abs(point) - half_size + r;
+  if (min(q.x, q.y) <= 0.0) {
+    vec2 side = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+    return vec3(sign(point) * side, max(q.x, q.y) - r);
+  }
+  float p = stage_box_exponent(half_size, r);
+  vec2 terms = pow(q, vec2(p));
+  float sum = max(terms.x + terms.y, 1e-20);
+  float reach = pow(sum, 1.0 / p);
+  vec2 gradient = sign(point) * (terms / sum) * (reach / q);
+  return vec3(gradient, reach - r) / max(length(gradient), 1e-6);
+}
+float stage_box_distance(vec2 point, vec2 half_size, float corner) {
+  return stage_box_edge(point, half_size, corner).z;
+}
+vec2 stage_box_layers(vec2 point, vec2 half_size, float corner, float stroke, float unit) {
+  float width = max(unit, 1e-6);
+  vec2 dist = half_size - abs(point);
+  vec2 inset = vec2(0.0, max(0.0, stroke));
+  vec2 xc = min(0.5 + (dist.x - inset) / width, 2.0 * (half_size.x - inset) / width);
+  vec2 yc = min(0.5 + (dist.y - inset) / width, 2.0 * (half_size.y - inset) / width);
+  vec2 coverage = clamp(xc, 0.0, 1.0) * clamp(yc, 0.0, 1.0);
+  if (corner > 0.0 && max(dist.x, dist.y) < min(corner, min(half_size.x, half_size.y))) {
+    float d = stage_box_distance(point, half_size, corner);
+    coverage = min(coverage, max(0.5 - (d + inset) / width, 0.0));
+  }
+  return coverage;
+}
+float stage_box_coverage(vec2 point, vec2 half_size, float corner, float unit) {
+  return stage_box_layers(point, half_size, corner, 0.0, unit).x;
+}
+#endif
 `;
 
 /*
@@ -301,7 +349,7 @@ export const boxPaint = paintShader({
   opaque: { inset: BOX_INSIDE, when: [{ uniform: "fill", component: 3 }, { uniform: "fillEnd", component: 3 }] },
   hole: { inset: BOX_INSIDE, when: [{ uniform: "fill", component: 3 }, { uniform: "fillEnd", component: 3 }] },
   gate: [{ uniform: "fill", component: 3 }, { uniform: "fillEnd", component: 3 }, "border"],
-  source: `${BOX_DISTANCE}
+  source: `${BOX_GLSL}
 float box_gradient(vec2 point, vec2 half_size, float angle) {
   vec2 direction = vec2(cos(angle), sin(angle));
   float reach = abs(half_size.x * direction.x) + abs(half_size.y * direction.y);
@@ -316,9 +364,8 @@ vec4 paint(vec2 position) {
   vec2 half_size = size * 0.5 + outset;
   vec2 point = position - size * 0.5;
   float corner = min(radius + outset, min(half_size.x, half_size.y));
-  float distance = box_distance(point, half_size, corner);
-  float outer = clamp(0.5 - distance / pixel, 0.0, 1.0);
-  float inner = clamp(0.5 - (distance + border) / pixel, 0.0, 1.0);
+  vec2 coverage = stage_box_layers(point, half_size, corner, border, pixel);
+  float outer = coverage.x, inner = coverage.y;
   vec4 inside = inner > 0.0 ? box_paint(fill, fillEnd, fillAngle, point, half_size) : vec4(0.0);
   vec4 edge = outer > inner
     ? box_paint(borderColor, borderColorEnd, borderAngle, point, half_size) : vec4(0.0);
@@ -328,25 +375,21 @@ vec4 paint(vec2 position) {
 });
 
 /**
- * A drop shadow under a rounded box, the Gaussian of the box offset by `x`, `y`
- * and grown by `spread`: after Evan Wallace, "Fast Rounded Rectangle Shadows"
- * (public domain), exact along X with four samples along Y. Deep inside the box
- * the Gaussian lies wholly within it and the shadow is full, as under a
- * translucent window, where integrating would cost the most.
+ * A Gaussian shadow of the same continuous box, offset by `x`, `y` and grown
+ * by `spread`. After Evan Wallace, "Fast Rounded Rectangle Shadows" (public
+ * domain). Straight sides integrate analytically. Each corner uses six
+ * Gaussian-weighted samples along the nearer side.
  */
 export const boxShadow = paintShader({
   uniforms: { color: 4, blur: 1, spread: 1, x: 1, y: 1 },
-  // Three standard deviations (a sigma is half the blur) beyond the grown, offset box;
-  // a pixel and a half for the antialiased edge of a shadow hardly blurred.
+  // Three standard deviations beyond the offset box, plus room for the sharp edge.
   extent: {
-    uniforms: { blur: [1.5, 1.5, 1.5, 1.5], spread: [1, 1, 1, 1], x: [-1, 0, 1, 0], y: [0, -1, 0, 1] },
-    floor: { blur: 1 },
+    uniforms: { blur: 1.5, spread: 1, x: [-1, 0, 1, 0], y: [0, -1, 0, 1] },
+    floor: { blur: 0 },
+    pixel: 1,
   },
   gate: { uniform: "color", component: 3 },
-  source: `
-float shadow_gaussian(float x, float sigma) {
-  return exp(-(x * x) / (2.0 * sigma * sigma)) / (2.5066282746 * sigma);
-}
+  source: `${BOX_GLSL}
 vec2 shadow_erf(vec2 x) {
   vec2 s = sign(x);
   vec2 a = abs(x);
@@ -354,40 +397,47 @@ vec2 shadow_erf(vec2 x) {
   x *= x;
   return s - s / (x * x);
 }
-float shadow_row(float x, float y, float sigma, float corner, vec2 half_size) {
-  float delta = min(half_size.y - corner - abs(y), 0.0);
-  float curved = half_size.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
-  vec2 integral = 0.5 + 0.5 * shadow_erf((x + vec2(-curved, curved)) * (0.70710678 / sigma));
-  return integral.y - integral.x;
+float shadow_mass(float lo, float hi, float scale) {
+  vec2 integral = shadow_erf(vec2(lo, hi) * scale);
+  return 0.5 * (integral.y - integral.x);
 }
-float shadow_eval(vec2 point, vec2 half_size, float sigma, float corner) {
-  if (all(lessThan(abs(point), half_size - corner - 3.0 * sigma))) return 1.0;
-  float start = clamp(-3.0 * sigma, point.y - half_size.y, point.y + half_size.y);
-  float end = clamp(3.0 * sigma, point.y - half_size.y, point.y + half_size.y);
-  float stride = (end - start) / 4.0;
-  float row = start + stride * 0.5;
+float shadow_eval(vec2 point, vec2 hs, float sigma, float r) {
+  float scale = 0.70710678 / sigma;
+  vec2 inset = hs - abs(point);
+  if (min(inset.x, inset.y) >= r + 3.0 * sigma) return 1.0;
+  if (r <= 0.0 || max(inset.x, inset.y) >= r + 3.0 * sigma) {
+    return shadow_mass(point.x - hs.x, point.x + hs.x, scale)
+         * shadow_mass(point.y - hs.y, point.y + hs.y, scale);
+  }
+  // Integrate exactly across the nearest edge to keep even tight shadows smooth.
+  if (inset.y < inset.x) {
+    point = point.yx;
+    hs = hs.yx;
+  }
+  float p = stage_box_exponent(hs, r);
+  float row = max(-3.0 * sigma, point.y - hs.y);
+  float end = min(3.0 * sigma, point.y + hs.y);
+  if (end <= row) return 0.0;
+  float stride = (end - row) / 6.0;
   float value = 0.0;
-  for (int i = 0; i < 4; i++) {
-    value += shadow_row(point.x, point.y - row, sigma, corner, half_size) * shadow_gaussian(row, sigma) * stride;
+  for (int i = 0; i < 6; i++) {
+    float dy = max(abs(point.y - (row + 0.5 * stride)) - hs.y + r, 0.0);
+    float span = hs.x - r + r * pow(max(0.0, 1.0 - pow(dy / r, p)), 1.0 / p);
+    value += shadow_mass(point.x - span, point.x + span, scale) * shadow_mass(row, row + stride, scale);
     row += stride;
   }
   return value;
 }
 vec4 paint(vec2 position) {
+  vec2 hs = size * 0.5 + spread;
+  if (min(hs.x, hs.y) <= 0.0) return vec4(0.0);
+  vec2 point = position - size * 0.5 - vec2(x, y);
+  float r = min(max(radius + spread, 0.0), min(hs.x, hs.y));
   vec4 tint = vec4(color.rgb * color.a, color.a);
-  vec2 half_size = size * 0.5 + spread;
-  if (half_size.x <= 0.0 || half_size.y <= 0.0) return vec4(0.0);
-  float corner = min(max(radius + spread, 0.0), min(half_size.x, half_size.y));
-  vec2 main_pt = position - size * 0.5 - vec2(x, y);
-  float sigma = max(blur * 0.5, 0.5 * pixel);
-  float main_val = shadow_eval(main_pt, half_size, sigma, corner);
-  if (blur >= 6.0) {
-    vec2 contact_pt = position - size * 0.5 - vec2(x * 0.25, y * 0.28);
-    float contact_sigma = max(blur * 0.16, 1.0 * pixel);
-    float contact_val = shadow_eval(contact_pt, half_size, contact_sigma, corner);
-    return tint * (main_val * 0.65 + contact_val * 0.35);
-  }
-  return tint * main_val;
+  if (blur >= pixel) return tint * shadow_eval(point, hs, blur * 0.5, r);
+  float sharp = stage_box_coverage(point, hs, r, pixel);
+  if (blur <= 0.0) return tint * sharp;
+  return tint * mix(sharp, shadow_eval(point, hs, pixel * 0.5, r), smoothstep(0.0, pixel, blur));
 }
 `,
 });
@@ -397,11 +447,11 @@ export const backdropBlur = paintShader({
   uniforms: { blur: 1 },
   reads: { backdrop: { blur: "blur" } },
   gate: "blur",
-  source: `${BOX_DISTANCE}
+  source: `${BOX_GLSL}
 vec4 paint(vec2 position) {
   vec2 half_size = size * 0.5;
   float corner = min(radius, min(half_size.x, half_size.y));
-  float coverage = clamp(0.5 - box_distance(position - half_size, half_size, corner) / pixel, 0.0, 1.0);
+  float coverage = stage_box_coverage(position - half_size, half_size, corner, pixel);
   vec3 col = backdrop(position).rgb;
   float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
   vec3 vibrant = clamp(mix(vec3(luma), col, 1.45), 0.0, 1.0);

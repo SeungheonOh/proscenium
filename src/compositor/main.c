@@ -465,6 +465,7 @@ static bool server_start(struct server *server, const struct options *options) {
     server->scene.data = server->fallback.data = server;
     server->scene.natural_value = server->fallback.natural_value = stage_natural_value;
     server->scene.size = server->fallback.size = stage_node_size;
+    server->scene.screen_space = stage_screen_space;
     server->scene.node_dead = server->fallback.node_dead = stage_node_dead;
 
     server->xdg_shell = wlr_xdg_shell_create(server->wl_display, 6);

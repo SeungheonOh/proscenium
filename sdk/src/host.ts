@@ -842,7 +842,12 @@ function composeText(root: Instance): WireProps {
     }
     return out;
   };
-  const text = write(root, { weight: num(root.declared.fontWeight) || 400, italic: root.declared.italic === true });
+  const text = write(root, {
+    weight: num(root.declared.fontWeight) || 400, italic: root.declared.italic === true,
+    size: num(root.declared.fontSize) || 14,
+    variations: typeof root.declared.fontVariations === "string" ? root.declared.fontVariations : undefined,
+    opticalSize: typeof root.declared.opticalSize === "number" ? root.declared.opticalSize : undefined,
+  });
   return styled ? { text, markup: true } : { text };
 }
 

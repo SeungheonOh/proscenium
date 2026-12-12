@@ -43,11 +43,20 @@ Transforms compose down the scene tree as 4×4 matrices about `(originX, originY
 | --- | --- | --- |
 | `width`, `height` | `number \| "${number}%"` | Box dimensions in logical pixels (percentages resolve inside `<Box>`) |
 | `radius` | `number` | Rounded corner radius clipped in shaders (`boxPaint`) |
-| `border` | `{ width?: number; color?: Paint }` | SDF ring drawn only over edges (`color` accepts gradient `{ from, to, angle }`) |
-| `shadow` | `{ color?; blur?; x?; y?; spread? }` | Soft drop shadow expanding damage bounds only by visible spread/blur |
+| `border` | `{ width?: number; color?: Paint }` | Inward stroke, following the rounded edge under transforms. `color` also accepts a gradient `{ from, to, angle }` |
+| `shadow` | `{ color?; blur?; x?; y?; spread? }` | One soft shadow. Use `shaders={elevation(12)}` for separate ambient and contact shadows |
 | `blur` | `number` | Dual Kawase frosted-glass blur over content rendered behind the node |
 
+With `clip`, descendants are drawn and picked inside the same transformed
+outline. A border, a clipped child and a matching instance share the same
+coverage at rounded corners. See [materials and lighting](./motion-shaders-layouts.md#materials-and-lighting)
+for finishes that sample the scene behind a node.
+
 ### Animation, Shaders, Input & Layout Item Props
+
+Use `whileHover`, `whilePress` and `whileFocus` for
+[input-driven motion](./motion-shaders-layouts.md#input-driven-motion).
+Pointer feedback can run without a React state update.
 
 - **Motion (`MotionProps`)**: `transition` (global or per-prop `Motion`), `initial` (mount-time starting values), `exit` (unmount animation values + optional override `transition`), `layoutId` (carries in-flight visual state across commits/parents, max 120 bytes), and `animate` (keyframe track or array).
 - **Shaders (`ShaderProps`)**: `shaders?: Shading[]` attaches custom `paintShader`, `filterShader`, or `effectShader` instances; `onError` reports GLSL compile diagnostics with local line numbers.
@@ -116,14 +125,31 @@ Laid out and rasterized via Pango + Cairo on the compositor's media worker threa
 | `markup` | `boolean` | `false` | Enables Pango XML markup (`<b>`, `<i>`, `<span foreground="#c9512b">`) |
 | `color` | `Color` | — | Text foreground color (avoid frame-by-frame animation; rasterizes glyphs) |
 | `font` | `string` | — | Font family or comma-separated fallback list |
-| `size` | `number` | `14` | Point/pixel size (prefer `transform: scale(...)` for animations) |
+| `size` | `number` | `14` | Logical pixels. Use a scale transform while animating |
+| `axes` | `Record<string, number>` | — | Variable font settings such as `{ wdth: 93, wght: 510 }` |
+| `features` | `Record<string, boolean \| number>` | — | OpenType settings such as `{ tnum: true, liga: false }` |
+| `opticalSize` | `"auto" \| number` | — | Set `opsz` in points. Auto uses three quarters of the logical size, independent of zoom |
+| `letterSpacing` | `number` | 0 | Logical pixels between graphemes, including negative values |
+| `hinting` | `"auto" \| "none" \| "slight"` | `"auto"` | Auto uses slight hinting for small text aligned to the pixel grid |
+| `contrast` | `number` | adaptive | Glyph edge contrast from 0.5 to 2. A value of 1 leaves coverage unchanged |
+| `subpixel` | `boolean` | false | Request LCD antialiasing for stationary opaque glyphs on a known horizontal RGB or BGR panel. Falls back to grayscale for transforms, offscreen effects and unknown panel orders |
 | `weight` | `number \| "normal" \| "bold"` | `400` | Font weight |
 | `italic` | `boolean` | `false` | Italic style |
 | `width` | `Dimension` | — | Wrap width (`Box` supplies computed width when flex-sized) |
 | `align` | `"start" \| "center" \| "end"` | `"start"` | Alignment within wrap box |
 | `lineHeight` | `number` | — | Multiplier over natural font metrics |
 | `maxLines` | `number` | — | Truncates with ellipsis when exceeding `N` lines |
-| `onMeasure` | `(event: StageMeasureEvent) => void` | — | Reports natural/wrapped `{ width, height }` |
+| `onMeasure` | `(event: StageMeasureEvent) => void` | — | Reports `width`, `height` and, with the typography feature, the first `baseline` from the top of the layout |
+
+```tsx
+<Text font="Ubuntu Sans" size={24} axes={{ wdth: 93 }} opticalSize="auto"
+  features={{ tnum: true }} letterSpacing={-.25}>{time}</Text>
+```
+
+Use a font that provides the requested axes and features. A font without
+`tnum`, for example, may still give each digit a different width. The same
+settings shape inline text, measurement, carets and selection. Hinting,
+contrast and LCD masks only affect rasterization.
 
 ### `<Image>` and `<Preload>`
 
@@ -174,3 +200,4 @@ Embeds an offscreen Chromium (CEF) browser surface composited with full transfor
 - **`<PointerBinding>`**: Binds modifier + button combinations (`"left" | "right" | "middle" | evdev`). Built-in `action` (`"move" | "resize" | "pan"`) runs synchronously in C; custom handlers receive `onDown`, `onMove`, and `onUp` with `event.window`.
 - **`<WheelBinding>`**: Binds modifier + scroll wheel (`action: "pan" | "zoom"` or `onWheel`).
 - **`<GestureBinding>`**: Binds touchpad `swipe`, `pinch`, or `hold` with exact finger count (`fingers`, `modifiers`, `action: "pan" | "zoom"`, or `onBegin` / `onUpdate` / `onEnd`).
+- Pointer and gesture bindings can share a `progress` ID, choose stops with `snap` and report the selection with `onSnap`. See [input-driven motion](/sdk/motion-shaders-layouts#input-driven-motion).

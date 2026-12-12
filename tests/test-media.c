@@ -32,6 +32,10 @@ static struct media_text_style style_of(const char *text) {
     return style;
 }
 
+static struct media_text_device device_at(double scale) {
+    return (struct media_text_device){.scale = scale, .contrast = 1, .hinted = true};
+}
+
 static bool near(double a, double b, double tolerance) {
     return fabs(a - b) <= tolerance;
 }
@@ -87,6 +91,7 @@ static struct media_text_metrics pango_metrics(const struct media_text_style *st
     struct media_text_metrics metrics = {
         .width = logical.width / unit,
         .height = logical.height / unit,
+        .baseline = pango_layout_get_baseline(layout) / unit,
         .spacing = spacing,
         .left = MIN(ink.x, logical.x) / unit,
         .top = MIN(ink.y, logical.y) / unit,
@@ -98,9 +103,9 @@ static struct media_text_metrics pango_metrics(const struct media_text_style *st
 }
 
 static bool same_metrics(const struct media_text_metrics *a, const struct media_text_metrics *b) {
-    return a->width == b->width && a->height == b->height && a->spacing == b->spacing &&
-           a->left == b->left && a->top == b->top && a->right == b->right &&
-           a->bottom == b->bottom;
+    return a->width == b->width && a->height == b->height && a->baseline == b->baseline &&
+           a->spacing == b->spacing && a->left == b->left && a->top == b->top &&
+           a->right == b->right && a->bottom == b->bottom;
 }
 
 /* Whether STYLE at WIDTH comes out alike laid out afresh and after it was laid out at
@@ -220,7 +225,7 @@ static int check_raster(struct media *media, const char *name, const struct medi
                         const struct media_text_metrics *metrics, double scale) {
     struct media_text_raster raster;
     struct media_color red = {1, 0, 0, 1};
-    if (!media_text_rasterize(media, style, metrics, red, scale, &raster)) {
+    if (!media_text_rasterize(media, style, metrics, red, device_at(scale), &raster)) {
         CHECK(false, "%s: no raster at scale %g", name, scale);
         return 0;
     }
@@ -382,6 +387,233 @@ static void test_text(struct media *media) {
     printf("  measure: %.1f us a text\n", (now_seconds() - start) / 200 * 1e6);
 }
 
+static void test_lcd_mask(struct media *media, const struct media_glyph *glyph) {
+    struct media_text_device device = device_at(1);
+    struct media_glyph_mask rgb, bgr;
+    device.lcd = 1;
+    bool first = media_glyph_rasterize(media, glyph->font, glyph->glyph, device, 1, 0, &rgb);
+    device.lcd = -1;
+    bool second = media_glyph_rasterize(media, glyph->font, glyph->glyph, device, 1, 0, &bgr);
+    CHECK(first && second && rgb.width > 0 && !rgb.colored && !bgr.colored, "LCD coverage masks");
+    if (first && second && rgb.pixels && bgr.pixels) {
+        CHECK(rgb.width == bgr.width && rgb.height == bgr.height &&
+                  !memcmp(rgb.pixels, bgr.pixels, (size_t)rgb.width * rgb.height * 4),
+              "panel order is applied at draw time");
+        size_t distinct = 0;
+        for (int i = 0; i < rgb.width * rgb.height; i++) {
+            const uint8_t *p = rgb.pixels + 4 * i;
+            CHECK(p[3] == (p[0] + p[1] + p[2] + 1) / 3, "grayscale fallback at %d", i);
+            distinct += p[0] != p[1] || p[1] != p[2];
+        }
+        /* A Cairo build without LCD support can return three equal coverages. */
+        printf("  LCD mask: %zu pixels with separate channel coverage\n", distinct);
+    }
+    free(rgb.pixels);
+    free(bgr.pixels);
+}
+
+static void test_typography(struct media *media) {
+    struct media_text_layout layout = {0};
+    struct media_text_style style = style_of("office AV 01237");
+    style.size = 16;
+    style.font = "DejaVu Sans";
+    media_text_layout_update(media, &layout, &style, 1);
+    size_t count, features_count;
+    media_text_glyphs(media, &layout, &count);
+
+    style.features = "liga=0,kern=0";
+    CHECK(media_text_layout_update(media, &layout, &style, 2), "feature change reshapes");
+    media_text_glyphs(media, &layout, &features_count);
+    PangoFontMap *fonts = pango_cairo_font_map_new();
+    if (pango_font_map_get_family(fonts, style.font))
+        CHECK(features_count > count, "disabled ligatures: %zu glyphs, was %zu", features_count,
+              count);
+    struct media_text_style span =
+        style_of("<span font_features=\"liga=0,kern=0\">office AV 01237</span>");
+    span.font = style.font;
+    span.size = style.size;
+    span.markup = true;
+    struct media_text_metrics expected;
+    media_text_measure(media, &span, &expected);
+    CHECK(same_metrics(&layout.metrics, &expected), "features agree with Pango markup");
+
+    style.letter_spacing = 1.25;
+    CHECK(media_text_layout_update(media, &layout, &style, 3), "tracking change reshapes");
+    CHECK(layout.metrics.width > expected.width + 10, "extra tracking: %g to %g", expected.width,
+          layout.metrics.width);
+    struct media_text_query query = {.want_lines = true, .has_caret = true, .caret_index = 7};
+    struct media_text_query_result result;
+    style.width = layout.metrics.width;
+    media_text_query(media, &style, &query, &result);
+    CHECK(result.lines.length == 1 && result.baseline == layout.metrics.baseline,
+          "tracking fits its measured width at baseline %g", result.baseline);
+    media_text_query_result_finish(&result);
+
+    style.width = 0;
+    style.letter_spacing = -0.5;
+    style.font = "Ubuntu Sans";
+    char axes[] = "wdth=100,wght=555";
+    style.variations = axes;
+    style.optical_size = 0;
+    media_text_layout_update(media, &layout, &style, 4);
+    double regular = layout.metrics.width;
+    strcpy(axes, "wdth=80,wght=555");
+    CHECK(media_text_layout_update(media, &layout, &style, 5), "layout owns its axes");
+    PangoFontFamily *family = pango_font_map_get_family(fonts, style.font);
+    if (family && pango_font_family_is_variable(family))
+        CHECK(layout.metrics.width < regular, "width axis: %g to %g", regular,
+              layout.metrics.width);
+    g_object_unref(fonts);
+    const struct media_glyph *glyphs = media_text_glyphs(media, &layout, &count);
+    CHECK(glyphs && count, "variable font uses the atlas");
+    uint32_t auto_font = glyphs && count ? glyphs[0].font : 0;
+    style.optical_size = 12;
+    media_text_layout_update(media, &layout, &style, 6);
+    glyphs = media_text_glyphs(media, &layout, &count);
+    CHECK(glyphs && count && glyphs[0].font == auto_font, "16px auto optical size is 12pt");
+    if (glyphs && count && !glyphs->color_glyph) test_lcd_mask(media, glyphs);
+
+    /* Raster settings move no logical metrics. Coverage gain increases edge alpha and
+     * preserves the ink's opacity and premultiplied color. */
+    struct media_text_device device = device_at(1.375);
+    device.hinted = false;
+    struct media_text_raster original, stronger;
+    struct media_color red = {1, 0, 0, .75};
+    bool first = media_text_rasterize(media, &style, &layout.metrics, red, device, &original);
+    device.contrast = 1.5;
+    bool second = media_text_rasterize(media, &style, &layout.metrics, red, device, &stronger);
+    CHECK(first && second, "rasterize variable text");
+    if (first && second) {
+        size_t changed = 0;
+        for (int y = 0; y < stronger.pixels.height; y++) {
+            const uint8_t *a = original.pixels.data + (size_t)y * original.pixels.stride;
+            const uint8_t *b = stronger.pixels.data + (size_t)y * stronger.pixels.stride;
+            for (int x = 0; x < stronger.pixels.width; x++, a += 4, b += 4) {
+                CHECK(b[0] == 0 && b[1] == 0 && b[2] == b[3] && b[3] >= a[3] &&
+                          b[3] <= MAX(192, a[3]),
+                      "premultiplied coverage at %d,%d", x, y);
+                changed += b[3] != a[3];
+            }
+        }
+        CHECK(changed, "contrast affected edge pixels");
+    }
+    media_pixels_finish(&original.pixels);
+    media_pixels_finish(&stronger.pixels);
+    media_text_measure(media, &style, &expected);
+    CHECK(same_metrics(&layout.metrics, &expected), "raster settings leave metrics alone");
+    media_text_layout_finish(&layout);
+}
+
+/* Markup without tags has the same visible text, but Pango lays it out in
+ * one piece. Compare it with plain text after inserting earlier paragraphs. */
+static void test_document(struct media *media) {
+    struct strbuf text;
+    strbuf_init(&text);
+    for (int i = 0; i < 24; i++)
+        strbuf_printf(&text, "Line %d with some words that wrap at the edge.\nשלום\n123\n\n", i);
+    struct media_text_style style = style_of(text.data);
+    style.line_height = 1.45;
+    style.width = 197;
+    struct media_text_layout plain = {0}, whole = {0};
+    struct media_color white = {1, 1, 1, 1};
+    for (int edit = 0; edit < 5; edit++) {
+        /* Insert a newline, change line pitch, then remove the wrap width. */
+        if (edit == 1) text.data[17] = '\n';
+        if (edit == 2) style.line_height = 0.85;
+        if (edit == 3) style.width = 0;
+        if (edit == 4) {
+            /* Unwrapped numeric and indented rows have no shared alignment offset. */
+            strbuf_clear(&text);
+            for (int i = 0; i < 48; i++)
+                strbuf_printf(&text, "%d\tlog entry\n\n    Detail of row %d.\n", i, i);
+            style.text = text.data;
+        }
+        struct media_text_style reference = style;
+        reference.markup = true;
+        media_text_layout_update(media, &plain, &style, edit + 1);
+        media_text_layout_update(media, &whole, &reference, edit + 1);
+        media_release_stale(media, now_seconds() + 1);
+        CHECK(same_metrics(&plain.metrics, &whole.metrics), "document metrics at edit %d", edit);
+        struct media_text_query query = {.has_point = true,
+                                         .point_x = 139,
+                                         .point_y = 342.5,
+                                         .has_caret = true,
+                                         .caret_index = 51,
+                                         .want_lines = true,
+                                         .has_selection = true,
+                                         .select_from = 42,
+                                         .select_to = 783};
+        struct media_text_query_result a, b;
+        media_text_query(media, &style, &query, &a);
+        media_text_query(media, &reference, &query, &b);
+        CHECK(a.hit_index == b.hit_index && a.caret.line == b.caret.line &&
+                  a.caret.x == b.caret.x && a.caret.y == b.caret.y,
+              "document hit and caret %d", edit);
+        CHECK(a.lines.length == b.lines.length && a.rects.length == b.rects.length,
+              "line and selection count at edit %d", edit);
+        for (size_t i = 0; i < MIN(a.lines.length, b.lines.length); i++) {
+            const struct media_text_line *x = vec_at(&a.lines, i), *y = vec_at(&b.lines, i);
+            CHECK(x->start == y->start && x->end == y->end && x->y == y->y &&
+                      x->height == y->height && x->baseline == y->baseline,
+                  "line %zu at edit %d", i, edit);
+        }
+        for (size_t i = 0; i < MIN(a.rects.length, b.rects.length); i++) {
+            const struct media_text_rect *x = vec_at(&a.rects, i), *y = vec_at(&b.rects, i);
+            CHECK(x->x == y->x && x->y == y->y && x->width == y->width && x->height == y->height,
+                  "selection %zu at edit %d", i, edit);
+        }
+        media_text_query_result_finish(&a);
+        media_text_query_result_finish(&b);
+
+        size_t n, m;
+        const struct media_glyph *g = media_text_glyphs(media, &plain, &n);
+        const struct media_glyph *r = media_text_glyphs(media, &whole, &m);
+        CHECK(n == m && !g == !r, "glyph count at edit %d", edit);
+        for (size_t i = 0; i < MIN(n, m); i++)
+            CHECK(g[i].x == r[i].x && g[i].y == r[i].y && g[i].font == r[i].font &&
+                      g[i].glyph == r[i].glyph,
+                  "glyph %zu at edit %d", i, edit);
+        struct media_text_raster one, two;
+        bool ok = media_text_rasterize(media, &style, &plain.metrics, white, device_at(1.25), &one);
+        bool ref =
+            media_text_rasterize(media, &reference, &whole.metrics, white, device_at(1.25), &two);
+        CHECK(ok && ref && one.pixels.stride == two.pixels.stride &&
+                  one.pixels.height == two.pixels.height &&
+                  !memcmp(one.pixels.data, two.pixels.data,
+                          (size_t)one.pixels.stride * one.pixels.height),
+              "raster at edit %d", edit);
+        media_pixels_finish(&one.pixels);
+        media_pixels_finish(&two.pixels);
+    }
+    media_text_layout_finish(&plain);
+    media_text_layout_finish(&whole);
+    strbuf_clear(&text);
+    for (int i = 0; i < 64; i++) strbuf_printf(&text, "Line %d of a wrapped document.\n", i);
+    CHECK(rewraps_alike(style_of(text.data), 520, 450), "sharing paragraphs across widths");
+
+    /* Two views share the glyphs. After the last one closes, reopening the
+     * document can rebuild the glyph positions from its cached paragraphs. */
+    for (int i = 64; i < 200; i++) strbuf_printf(&text, "Line %d of a wrapped document.\n", i);
+    style = style_of(text.data);
+    style.width = 520;
+    media_text_layout_update(media, &plain, &style, 1);
+    media_text_layout_update(media, &whole, &style, 1);
+    size_t count, reopened;
+    const struct media_glyph *glyphs = media_text_glyphs(media, &plain, &count);
+    media_text_layout_finish(&plain);
+    CHECK(glyphs && count > 4096, "expected a large atlas glyph list");
+    CHECK(media_text_glyphs(media, &whole, &reopened) == glyphs && reopened == count,
+          "other view still holds its glyphs");
+    double last_y = count ? glyphs[count - 1].y : 0;
+    media_text_layout_finish(&whole);
+    media_text_layout_update(media, &plain, &style, 2);
+    glyphs = media_text_glyphs(media, &plain, &reopened);
+    CHECK(glyphs && reopened && reopened == count && glyphs[reopened - 1].y == last_y,
+          "reopen a cached document");
+    media_text_layout_finish(&plain);
+    strbuf_finish(&text);
+}
+
 static void test_text_query(struct media *media) {
     printf("text_query\n");
     /* Empty text still gives a valid line & caret height. */
@@ -413,6 +645,9 @@ static void test_text_query(struct media *media) {
     if (res.lines.length == 2) {
         const struct media_text_line *l0 = vec_at(&res.lines, 0);
         const struct media_text_line *l1 = vec_at(&res.lines, 1);
+        CHECK(res.baseline == l0->baseline && l0->baseline > 0 && l0->baseline < l0->height &&
+                  l1->baseline > l1->y && l1->baseline < l1->y + l1->height,
+              "baselines from layout top: %g, %g", l0->baseline, l1->baseline);
         CHECK(l0->start == 0 && l0->end == 6, "line 0 UTF-16 span %d..%d", l0->start, l0->end);
         CHECK(l1->start == 7 && l1->end == 13, "line 1 UTF-16 span %d..%d", l1->start, l1->end);
         CHECK(l1->y >= 26, "line 1 Y accounts for lineHeight 2: %g", l1->y);
@@ -425,6 +660,60 @@ static void test_text_query(struct media *media) {
         media_text_query_result_finish(&hit_res);
     }
     media_text_query_result_finish(&res);
+
+    /* Line breaks belong to neither line, but still count towards UTF-16 offsets. */
+    style = style_of("a\U0001F600\r\n\n\u5B57e\u0301\r\U0001F680\n");
+    const int spans[][2] = {{0, 3}, {5, 5}, {6, 9}, {10, 12}, {13, 13}};
+    struct media_text_query lines = {.want_lines = true};
+    media_text_query(media, &style, &lines, &res);
+    CHECK(res.lines.length == ARRAY_LENGTH(spans), "hard breaks: %zu lines", res.lines.length);
+    for (size_t i = 0; i < res.lines.length && i < ARRAY_LENGTH(spans); i++) {
+        const struct media_text_line *line = vec_at(&res.lines, i);
+        CHECK(line->start == spans[i][0] && line->end == spans[i][1], "line %zu UTF-16 span %d..%d",
+              i, line->start, line->end);
+    }
+    media_text_query_result_finish(&res);
+
+    /* Soft wraps leave no gap in the offsets, including around surrogate pairs. */
+    style = style_of("abc\U0001F600def\u5B57ghi\U0001F680jkl");
+    style.width = 30;
+    media_text_query(media, &style, &lines, &res);
+    CHECK(res.lines.length > 1, "expected wrapped text");
+    int end = 0;
+    VEC_FOR(&res.lines, struct media_text_line, line) {
+        CHECK(line->start == end && line->end > end, "wrapped span %d..%d after %d", line->start,
+              line->end, end);
+        end = line->end;
+    }
+    CHECK(end == 17, "wrapped UTF-16 length %d", end);
+    media_text_query_result_finish(&res);
+
+    /* The leading edge of a selection must align with its caret, also for RTL text. */
+    const struct {
+        const char *text;
+        enum media_align align;
+        bool rtl;
+    } samples[] = {
+        {"abcdef", MEDIA_ALIGN_CENTER, false},
+        {"abcdef", MEDIA_ALIGN_END, false},
+        {"\u05D0\u05D1\u05D2\u05D3", MEDIA_ALIGN_START, true},
+    };
+    struct media_text_query selected = {.has_caret = true, .has_selection = true, .select_to = 3};
+    for (size_t i = 0; i < ARRAY_LENGTH(samples); i++) {
+        style = style_of(samples[i].text);
+        style.width = 320;
+        style.align = samples[i].align;
+        media_text_query(media, &style, &selected, &res);
+        CHECK(res.has_caret && res.caret.x > 0 && res.rects.length == 1,
+              "aligned caret %g, rects %zu", res.caret.x, res.rects.length);
+        if (res.rects.length) {
+            const struct media_text_rect *rect = vec_at(&res.rects, 0);
+            double leading = samples[i].rtl ? rect->x + rect->width : rect->x;
+            CHECK(near(leading, res.caret.x, 0.01), "align %d: selection starts at %g, caret %g",
+                  style.align, leading, res.caret.x);
+        }
+        media_text_query_result_finish(&res);
+    }
 }
 
 static const char *find_file(const char *const *patterns) {
@@ -588,18 +877,24 @@ static void test_worker(char *png, char *svg) {
                                          style_of("Hello <b>bold</b> world")};
     styles[1].width = 150;
     styles[1].max_lines = 2;
+    styles[1].font = "Ubuntu Sans";
+    styles[1].variations = "wdth=80,wght=520";
+    styles[1].features = "liga=0,kern=0";
+    styles[1].letter_spacing = 0.5;
+    styles[1].optical_size = 0;
     styles[2].markup = true;
     struct media_color color = {0.2, 0.4, 0.8, 0.9};
     struct media_text_metrics metrics[3];
     struct text_result results[6] = {0};
+    struct media_text_device devices[] = {device_at(1), {.scale = 2.5, .contrast = 1.1}};
     for (int i = 0; i < 6; i++) {
         media_text_measure(media, &styles[i / 2], &metrics[i / 2]);
-        media_queue_text(media, &styles[i / 2], &metrics[i / 2], color, i % 2 ? 2.5 : 1, text_done,
+        media_queue_text(media, &styles[i / 2], &metrics[i / 2], color, devices[i % 2], text_done,
                          &results[i]);
     }
     struct text_result cancelled = {0};
-    struct media_job *job =
-        media_queue_text(media, &styles[0], &metrics[0], color, 3, text_done, &cancelled);
+    struct media_job *job = media_queue_text(media, &styles[0], &metrics[0], color, device_at(3),
+                                             text_done, &cancelled);
     media_job_cancel(media, job);
     CHECK(wait_until(media, &text_count, 6, 10), "text jobs: %d of 6", text_count);
     for (int i = 0; i < 6; i++) {
@@ -608,7 +903,7 @@ static void test_worker(char *png, char *svg) {
         CHECK(results[i].delivered == 1 && raster->pixels.data, "job %d: %s", i,
               results[i].error ? results[i].error : "");
         if (!raster->pixels.data) continue;
-        media_text_rasterize(media, &styles[i / 2], &metrics[i / 2], color, raster->scale, &local);
+        media_text_rasterize(media, &styles[i / 2], &metrics[i / 2], color, devices[i % 2], &local);
         CHECK(raster->pixels.width == local.pixels.width &&
                   raster->pixels.height == local.pixels.height &&
                   raster->box.left == local.box.left && raster->box.width == local.box.width,
@@ -627,7 +922,7 @@ static void test_worker(char *png, char *svg) {
 
     /* A finished job its owner dropped before the drain is freed undelivered. */
     struct text_result orphan = {0};
-    job = media_queue_text(media, &styles[1], &metrics[1], color, 1, text_done, &orphan);
+    job = media_queue_text(media, &styles[1], &metrics[1], color, device_at(1), text_done, &orphan);
     CHECK(fd_readable(media, 5000), "orphan finished");
     media_job_cancel(media, job);
     media_dispatch(media);
@@ -684,7 +979,8 @@ static void test_worker(char *png, char *svg) {
     /* Destroying with work queued and results waiting frees them all. */
     struct text_result late[4] = {0};
     for (int i = 0; i < 4; i++) {
-        media_queue_text(media, &styles[1], &metrics[1], color, 1 + i, text_done, &late[i]);
+        media_queue_text(media, &styles[1], &metrics[1], color, device_at(1 + i), text_done,
+                         &late[i]);
     }
     struct media_image *pending = media_image_acquire(media, svg);
     usleep(20000);
@@ -737,7 +1033,9 @@ int main(void) {
 
     struct media *media = media_create(NULL, NULL);
     test_text(media);
+    test_typography(media);
     test_text_query(media);
+    test_document(media);
     test_gpu_text_decorations(media);
     media_destroy(media);
     test_shared_layouts();

@@ -201,7 +201,7 @@ if cmake.found()
   )
 endif
 
-# Tests: `meson test` runs the renderer's, the media worker's and the portal bridge's.
+# Native tests run with meson test.
 # test-web needs the helper (-Dweb=enabled): `build/meson/test-web HELPER`.
 test_include = include_directories('src')
 gbm = dependency('gbm', required: false)
@@ -215,6 +215,21 @@ test_render = executable(
   build_by_default: false,
 )
 test('render', test_render)
+# Mesa can also exercise the renderer without instanced arrays on a GLES 3 host.
+test('render-gles2', test_render,
+  env: ['MESA_GLES_VERSION_OVERRIDE=2.0', 'MESA_EXTENSION_OVERRIDE=-GL_EXT_instanced_arrays'],
+  is_parallel: false,
+)
+
+test_scene = executable(
+  'test-scene',
+  'tests/test-scene.c', 'src/ui/scene.c', 'src/ui/props.c', 'src/ui/shader.c',
+  core_sources,
+  include_directories: test_include,
+  dependencies: [wlroots, glib, math],
+  build_by_default: false,
+)
+test('scene', test_scene)
 
 test_media = executable(
   'test-media',

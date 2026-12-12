@@ -7,16 +7,16 @@ How the TypeScript director (`node`, [`sdk`](../sdk)) and the compositor
 
 | | Director (TypeScript) | Compositor (C) |
 | --- | --- | --- |
-| Socket and framing | [`connection.ts`](../sdk/src/connection.ts) | [`link.c`](../src/link.c) |
-| JSON | `JSON.stringify` / `JSON.parse` | [`json.c`](../src/json.c) |
+| Socket and framing | [`connection.ts`](../sdk/src/connection.ts) | [`link.c`](../src/stage/link.c) |
+| JSON | `JSON.stringify` / `JSON.parse` | [`json.c`](../src/core/json.c) |
 | Message types | [`protocol.ts`](../sdk/src/protocol.ts) | `dispatch` and `send_welcome` in `link.c`, and the `link_send` call sites |
 | Session state and requests | [`session.ts`](../sdk/src/session.ts), [`store.ts`](../sdk/src/store.ts) | `window.c`, `output.c`, `camera.c`, `share.c`, `capture.c`, `clipboard.c` |
-| Scene ops | [`host.ts`](../sdk/src/host.ts) | [`scene.c`](../src/scene.c) |
-| Property values | [`props.ts`](../sdk/src/props.ts), [`motion.ts`](../sdk/src/motion.ts), [`color.ts`](../sdk/src/color.ts) | [`props.c`](../src/props.c) |
+| Scene ops | [`host.ts`](../sdk/src/host.ts) | [`scene.c`](../src/ui/scene.c) |
+| Property values | [`props.ts`](../sdk/src/props.ts), [`motion.ts`](../sdk/src/motion.ts), [`color.ts`](../sdk/src/color.ts) | [`props.c`](../src/ui/props.c) |
 | Events | [`host.ts`](../sdk/src/host.ts) `dispatch`, [`events.ts`](../sdk/src/events.ts) | `input.c`, `manip.c`, `content.c`, `webnode.c`, `window.c` |
 | Text measurement | [`layout.ts`](../sdk/src/layout.ts) | `content_measure_text` in `content.c` |
-| Animation | [`animation.ts`](../sdk/src/animation.ts), [`motion.ts`](../sdk/src/motion.ts) | [`motion.c`](../src/motion.c) (curves, keyframe tracks) |
-| Shaders | [`shader.ts`](../sdk/src/shader.ts) | [`shader.c`](../src/shader.c) (definitions), `scene.c` (uses), [`render.c`](../src/render.c) (programs) |
+| Animation | [`animation.ts`](../sdk/src/animation.ts), [`motion.ts`](../sdk/src/motion.ts) | [`motion.c`](../src/core/motion.c) (curves, keyframe tracks) |
+| Shaders | [`shader.ts`](../sdk/src/shader.ts) | [`shader.c`](../src/ui/shader.c) (definitions), `scene.c` (uses), [`render.c`](../src/render/render.c) (programs) |
 
 ## Transport
 
@@ -175,7 +175,8 @@ and the runtime then shuts down.
 | `share-accept` | `id`, then `window`, or `output` (default: the first) with optional `region {x, y, width, height}` in output-logical pixels | Starts a screen share. The client must have asked for that kind of source, and the region must lie within the output and be at least 8×8. |
 | `share-cancel` | `id` | Declines a pending share or stops a running one. |
 | `capture` | `id` (non-negative integer), then a source as in `share-accept` | Takes a screenshot; answered by `captured`. A region may be as small as 1×1. |
-| `measure` | `requests: [{key, props}]`, at most 1000 per message | Asks for text sizes; answered by `measured`. |
+| `measure` | `requests: [{key, props}]`, at most 1000 per message | Asks for text sizes. Answered by `measured`. |
+| `text-query` | `id`, `props`, optional `point`, `caret`, `selection`, `lines`, `baselines` | Asks for [text geometry](#request-and-response-pairs). Answered by `text-queried`. |
 
 ```json
 {"type":"hello","protocol":3,"client":"proscenium"}
@@ -277,7 +278,7 @@ other. The SDK's `<Rect>` and `<Box>` are sent as `group`.
 | `type` | Properties |
 | --- | --- |
 | `group` | transform, box, `clip`, `draggable`, `interactive`, `cursor` |
-| `text` | transform, `width`, `text`, `markup`, `font`, `fontSize`, `fontWeight`, `italic`, `color`, `align`, `lineHeight`, `maxLines`, `draggable`, `interactive`, `cursor` |
+| `text` | transform, `width`, `text`, `markup`, `font`, `fontSize`, `fontWeight`, `fontVariations`, `fontFeatures`, `opticalSize`, `letterSpacing`, `hinting`, `contrast`, `subpixel`, `italic`, `color`, `align`, `lineHeight`, `maxLines`, `draggable`, `interactive`, `cursor` |
 | `image` | transform, box, `src`, `fit`, `draggable`, `interactive`, `cursor`, `preload` |
 | `web` | transform, box, `src`, `data`, `revision`, `focusable`, `interactive`, `autoFocus`, `frameTag`, `cursor` |
 | `window` | transform, box, `window`, `fullscreen`, `maximized`, `tiled`, `focusable`, `interactive`, `movable`, `resizable`, `resizeRequest`, `resizeBorder`, `scrollTouchpad`, `scrollMouse`, `frameFit` |
@@ -296,6 +297,12 @@ other. The SDK's `<Rect>` and `<Box>` are sent as `group`.
 seven types also take the `shaders` key: everything a node shows beyond its own
 content (a window's surfaces, a page, an image, text) comes from
 [shaders](#shaders).
+
+With `interactions`, nodes with `opacity` and the two binding types
+`pointer-binding` and `gesture-binding` also accept
+[`interaction`](#input-driven-motion). A rounded clip uses the group's own
+coordinates, including under perspective. Drawing and hit testing intersect
+it with the clips of all its ancestors.
 
 A `window` node shows a client window and configures it to its declared size;
 while its size animates, a frame keeps its own scale, held by its top left
@@ -357,7 +364,15 @@ The compositor wraps the source in a prelude that declares its uniforms and:
 | `pointer` | With `reads.pointer`: the first seat's pointer in local units, far away unless it is on this output. |
 | `to_output(p)`, `from_output(p)`, `output_size` | With `reads.output`: where the node lies on its output, as functions mapping a local position to output-logical pixels and back (projectively, so through perspective too), and the output's size in them. |
 | `backdrop(position)` | With `reads.backdrop`: what is drawn behind, at a local position. A paint's is blurred by its `blur` uniform in local units. |
-| `content(position)` | Effects: the node and its subtree as drawn. |
+| `content(position)` | Effects see the node and its subtree as drawn. |
+
+With `effect-velocity`, the field `reads.velocity` names a declared four-component
+uniform on an effect. Before evaluating the gate, the compositor fills it with
+`[vx, vy, speed, dt]` for this output. Velocity measures projected movement of
+the box center in local units per second, including camera and ancestor motion.
+The last value is elapsed seconds. All four are zero on the first frame, at
+rest or after a gap over 100 ms. A director can bind four zeros and omit
+`reads.velocity` on older compositors.
 
 Positions are local units of the node, or output-logical pixels for
 `area: "output"`, and a background's paints see its plane. A paint's and an
@@ -446,6 +461,12 @@ declare targets for cameras the compositor owns.
 | `text`, `font` | string | — | |
 | `markup`, `italic` | boolean | false | |
 | `fontSize`, `fontWeight` | number | 14, 400 | |
+| `fontVariations`, `fontFeatures` | comma-separated OpenType settings such as `wdth=93,wght=520` or `liga=0,tnum=1` | font defaults | |
+| `opticalSize` | `opsz` in points, or 0 for `fontSize × 0.75` | font default | |
+| `letterSpacing` | number, in logical pixels | 0 | |
+| `hinting` | `auto`, `none`, `slight` | `auto` | |
+| `contrast` | number, clamped to 0.5–2 | based on device size | |
+| `subpixel` | boolean, request LCD glyph masks where the output and transform permit | false | |
 | `align` | choice: `start`, `center`, `end` | `start` | |
 | `lineHeight` | number (multiple of the font's) | the font's | |
 | `maxLines` | id | unlimited | |
@@ -493,6 +514,50 @@ list begins the other, the shorter is padded with functions that do nothing
 through its strength, the inverse of the distance. Other changes apply at
 once. Keyframes of a transform track pad the same way, and an `add` track
 appends its functions to the node's own.
+
+### Input-driven motion
+
+The `interactions` feature adds a single `interaction` object. Setting it to
+`null` clears the declaration. A visual node can give any combination of
+`hover`, `focus` and `press` targets in the same format as `initial`. The
+compositor selects a target separately for each property and shader uniform,
+in descending order of priority from press to focus to hover to progress to
+the node's declared value. Targets use the node's transitions. The optional
+booleans `focused` and `pressed` add director-managed keyboard state.
+
+A pointer or gesture binding declares a driver with a string `id` of 1–120
+bytes, an `axis` of `"x"` (default) or `"y"`, and a signed, nonzero `distance`
+(default 300 logical pixels). Nodes with matching `progress.id` interpolate
+towards `progress.to`. Bindings with the same ID share a position. When a
+binding disappears, another with that ID can carry on its settling motion.
+Release selects a destination and settles with the binding's transition,
+a spring by default. Cancellation returns to the previous destination.
+
+With `progress-snap`, a binding can add `snap` to its `interaction` object.
+All three fields are optional.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `points` | `[0,1]` | 2 to 1024 strictly increasing numbers starting at 0 and ending at 1 |
+| `threshold` | `0.5` | Fraction of each interval at which its upper point wins, strictly between 0 and 1 |
+| `projection` | `0.15` | Seconds of travel to project forward, at least 0 and below 1e12 |
+
+The compositor selects a stop using the release position plus velocity
+times `projection`. Set `projection` to zero to use position alone. For
+example, the following driver released at 0.3 selects 0.4. A subscribed
+binding receives one `snap` event at release, before settling completes.
+Cancellation sends no `snap` event. A spring or a custom curve may overshoot
+a stop. Grabbing it there preserves the displayed position. The release
+`value` stays within 0 to 1.
+
+```json
+{"op":"set","id":3,"props":{"handlers":["snap"],"interaction":{"id":"tray","axis":"y","distance":-240,"snap":{"points":[0,0.4,1],"projection":0}}}}
+{"op":"set","id":4,"props":{"interaction":{"hover":{"opacity":1},"progress":{"id":"tray","to":{"y":0}}}}}
+```
+
+When a node replaces one with the same `layoutId`, the compositor maps
+position and velocity into the new parent's coordinates. A spring can
+continue that motion across different window parents.
 
 ### Motions
 
@@ -641,6 +706,7 @@ A removed prop is sent as `null`, which restores its default.
 | `shares` | `shares: [{id, app, types, source, window, output}]`. `types` lists `"screen"` and/or `"window"`; `source` is `null` while the share waits for an answer. |
 | `captured` | `id`, `path`, `width`, `height`, or `id` and `error` |
 | `measured` | `results: [{key, width, height}]` |
+| `text-queried` | `id`, `width`, `height` and [requested geometry](#request-and-response-pairs) |
 | `key` | `key` (keysym name), `text` (what it types, or empty), `code` (evdev), `pressed`, `repeat`, `modifiers`: a key the director's keyboard grab took. Held keys repeat as `set-input` says, by default after 500 ms, about 33 times a second. |
 | `input` | `kind` (`key`, `button`, `wheel` or `gesture`); `key` adds `key`, `button` adds `button`: input the director watches. |
 | `idle` | `seconds`, `idle`: a threshold of `idle-watch` was reached (`true`), or input came after it was (`false`). Time is counted from the last input from the seat's devices, and not while idling is inhibited. |
@@ -680,6 +746,11 @@ A compositor without the list has none of them. So far:
 | `image-preload` | Image prop `preload` |
 | `scroll-settings` | `touchpad` and `mouse` in `set-input`; window props `scrollTouchpad` and `scrollMouse` |
 | `frame-fit` | Window prop `frameFit` |
+| `interactions` | Visual targets and binding drivers in `interaction` |
+| `progress-snap` | Optional `interaction.snap` and the binding's `snap` event |
+| `box-geometry` | Shared rounded box GLSL helpers for paints and effects |
+| `typography` | Text shaping and raster options, measurement baseline and `text-query.baselines` |
+| `effect-velocity` | Effect shader field `reads.velocity` |
 
 The SDK leaves out what the compositor connected to lacks, deciding as it
 writes each commit and replay, so a reconnect to another compositor is judged
@@ -743,13 +814,14 @@ do, it also carries:
 | `wheel` | The node under the pointer, or a `wheel-binding` | `orientation` (`vertical`/`horizontal`), `delta`, `discrete`, `source` (`wheel`, `finger`, `continuous`, `wheel-tilt`), pointer fields; a binding also gets `window` |
 | `down`, `move`, `up` | `pointer-binding` | Pointer fields; `down` and `up` add `button`, and the first `down` adds `window` (the window under the pointer, or `null`) |
 | `begin`, `update`, `end` | `gesture-binding` | `fingers`, `dx`, `dy`, `scale`, `rotation`, `cancelled`; `begin` adds pointer fields |
+| `snap` | `pointer-binding`, `gesture-binding` with `progress-snap` | `value` at release and selected `destination`, both in progress units from 0 to 1 |
 | `press`, `release` | `shortcut` | — |
 | `dragstart`, `drag`, `dragend` | A `draggable` or `movable` node | `x`, `y` (`drag` is coalesced) |
 | `resizestart`, `resize`, `resizeend` | A `resizable` or `resizeRequest` window | `edges` (top 1, bottom 2, left 4, right 8), `x`, `y`, `width`, `height` (`resize` is coalesced). For `resizeRequest` the box is the one asked for, in the parent's space, and the node does not move. |
 | `moverequest`, `resizerequest` | A window whose client asked to move or resize | Pointer fields; `resizerequest` adds `edges` (xdg_toplevel edges). The pointer stays captured by the node until release. |
 | `fullscreenrequest`, `maximizerequest`, `minimizerequest` | A window | `value` (boolean) |
 | `activaterequest` | A window whose client asked to be shown and focused; unhandled, the window is focused | — |
-| `measure` | `text` | `width`, `height` after its layout changed |
+| `measure` | `text` | `width`, `height` and first `baseline` (with `typography`) after its layout changed |
 | `load` | `image` (with `width`, `height`), `web` | — |
 | `error` | `image`, `web`; any node using a shader that failed to build | `message` |
 | `message` | `web` | `payload`: the JSON text of `{name, value}` from the page's `send()` |
@@ -763,7 +835,8 @@ handles the next event. Updates from `pointermove`, `wheel`, `drag`, `resize`,
 **Text measurement** (`measure` / `measured`). A request is
 `{key, props}`, where `props` may hold the text properties `text`, `markup`,
 `font`, `fontSize`, `fontWeight`, `italic`, `align`, `width` (the wrap width),
-`lineHeight` and `maxLines`, in their wire form. The compositor answers on the
+`lineHeight` and `maxLines`. With `typography` it also accepts `fontVariations`,
+`fontFeatures`, `letterSpacing` and `opticalSize`. The compositor answers on the
 same turn: Pango lays out each text exactly as a text node would, and the
 compositor returns its logical `width` and `height`. The SDK:
 
@@ -776,6 +849,19 @@ compositor returns its logical `width` and `height`. The SDK:
 {"type":"measure","requests":[{"key":7,"props":{"text":"Hello","fontSize":13,"fontWeight":600}}]}
 {"type":"measured","results":[{"key":7,"width":33.000000,"height":18.000000}]}
 ```
+
+**Text geometry** (`text-query` / `text-queried`). Send an `id` and the same
+`props` as for measurement. The response always includes `id`, `width` and
+`height`. Positions are logical pixels from the top left of the layout.
+Text indices count UTF-16 code units. Each of the following is optional.
+
+| Request | Additional response |
+| --- | --- |
+| `point: [x, y]` | `hit` index |
+| `caret: index` | `caret: {x, y, height, line}` |
+| `selection: [from, to]` | `rects: [{x, y, width, height}]` |
+| `lines: true` | `lines: [{start, end, y, height}]` in visual order |
+| `baselines: true` with `typography` | First `baseline` and a `baseline` on each requested line, all from the top of the layout |
 
 **Screenshots** (`capture` / `captured`).
 - *Rendering:* the compositor renders the source offscreen, as the outputs show

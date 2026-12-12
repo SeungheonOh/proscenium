@@ -12,9 +12,8 @@ import type { Animation } from "../animation.js";
 import type { StageKeyEvent, StagePointerEvent, StageWheelEvent } from "../events.js";
 import type { Dimension, LayoutBox } from "../layout.js";
 import { instant } from "../motion.js";
-import { toWireColor } from "../color.js";
-import type { WireProps, WireRect } from "../protocol.js";
-import type { BoxProps, Style, TextProps } from "../props.js";
+import type { WireRect } from "../protocol.js";
+import { wireTextProps, type BoxProps, type Style, type TextProps } from "../props.js";
 import { currentSession, queryText, type Session } from "../session.js";
 import { blurAll, useFocusable } from "./focus.js";
 import { resolveStyle, StyleSheet, variants, type StateStyle } from "./styles.js";
@@ -175,21 +174,6 @@ function mergeStyle(style: Style<TextProps> | undefined, out: Partial<TextProps>
     return out;
   }
   return Object.assign(out, style);
-}
-
-function toWireTextProps(text: string, merged: Partial<TextProps>, wrapWidth?: number): WireProps {
-  const props: WireProps = { text };
-  if (merged.font !== undefined) props.font = merged.font;
-  if (merged.size !== undefined) props.fontSize = merged.size;
-  if (merged.weight !== undefined) {
-    props.fontWeight = merged.weight === "bold" ? 700 : merged.weight === "normal" ? 400 : merged.weight;
-  }
-  if (merged.italic !== undefined) props.italic = merged.italic;
-  if (merged.align !== undefined) props.align = merged.align;
-  if (merged.lineHeight !== undefined) props.lineHeight = merged.lineHeight;
-  if (merged.color !== undefined) props.color = toWireColor(merged.color);
-  if (wrapWidth !== undefined && wrapWidth > 0) props.width = wrapWidth;
-  return props;
 }
 
 /** Proportional fallback character width when a glyph hasn't been measured yet. */
@@ -446,7 +430,7 @@ export const TextField = memo(function TextField({
   const wrapWidth = multiline && viewportWidth > 0 ? viewportWidth : undefined;
 
   const wireProps = useMemo(
-    () => toWireTextProps(value, mergedText, wrapWidth),
+    () => wireTextProps(value, mergedText, wrapWidth),
     [value, mergedText, wrapWidth],
   );
 
@@ -715,7 +699,8 @@ export const TextField = memo(function TextField({
 
   useEffect(() => {
     charWidths.current.clear();
-  }, [fontSize, mergedText.font, mergedText.weight]);
+  }, [fontSize, wireProps.font, wireProps.fontWeight, wireProps.italic, wireProps.fontVariations,
+      wireProps.fontFeatures, wireProps.opticalSize, wireProps.letterSpacing]);
 
   // Query compositor for exact Pango caret/selection/line geometry whenever content or selection changes.
   useEffect(() => {

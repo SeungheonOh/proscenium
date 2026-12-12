@@ -278,6 +278,17 @@ static void test_texture(struct renderer *renderer) {
         }
     }
     CHECK(mismatches == 0, "1:1 texture differs in %d texels", mismatches);
+    /* The mask starts at x = 29.75, covering one quarter of pixel 29
+     * even though the pixel center is outside the original quad. */
+    begin(renderer);
+    struct mat3 t = mat3_affine(2, 0, 0, 0.5, 29.75, 40);
+    render_draw_texture(renderer, &texture,
+                        &(struct render_texture_draw){t, box, RENDER_FULL_UV, box, 4, 1}, NULL,
+                        NULL);
+    finish(renderer);
+    CHECK(abs(at(29, 44)[3] - 64) <= 1 && at(30, 44)[3] == 255, "texture edge alpha %d, %d",
+          at(29, 44)[3], at(30, 44)[3]);
+    CHECK(!at(29, 40)[3], "rounded texture leaked into a corner");
     gl_delete_texture(texture.name);
 }
 
@@ -517,8 +528,165 @@ static void test_effect(struct renderer *renderer) {
     render_shader_destroy(failing);
 }
 
+/* The instanced path and a box paint must put the same premultiplied colors
+ * on a translucent fill and a thin inward stroke. */
+static void test_lcd_glyphs(struct renderer *renderer) {
+    const unsigned char mask[] = {255, 128, 0, 128};
+    const float white[] = {1, 1, 1, 1};
+    begin(renderer);
+    render_clear(renderer, 0, 0, 0, 1);
+    render_atlas_upload(renderer, 0, 8, 8, 1, 1, mask);
+    /* White ink at contrast .82 has a linear coverage curve. Changing RGB
+     * order or falling back to alpha must split batches on the same page. */
+    const int order[] = {1, -1, 0, 1, 1};
+    const int positions[] = {10, 12, 14, 16, 16};
+    for (size_t i = 0; i < ARRAY_LENGTH(order); i++)
+        render_draw_glyph(renderer, 0, 8, 8, 1, 1, false, .82f, order[i], MAT3_IDENTITY,
+                          (struct box){positions[i], 10, 1, 1}, white);
+    finish(renderer);
+    CHECK(near(at(10, 10), 255, 128, 0, 255, 1), "RGB coverage");
+    CHECK(near(at(12, 10), 0, 128, 255, 255, 1), "BGR coverage");
+    CHECK(near(at(14, 10), 128, 128, 128, 255, 1), "grayscale capture");
+    CHECK(near(at(16, 10), 255, 192, 0, 255, 1), "overlapping glyphs compose in order");
+    GLboolean writes[4];
+    glGetBooleanv(GL_COLOR_WRITEMASK, writes);
+    CHECK(writes[0] && writes[1] && writes[2] && writes[3], "LCD must restore color writes");
+}
+
+static void test_box_geometry(struct renderer *renderer) {
+    const char *const names[] = {"stroke"};
+    const int counts[] = {1};
+    struct shader definition =
+        define(STAGE_PAINT,
+               "vec4 paint(vec2 p) {\n"
+               "  vec2 c = stage_box_layers(p - size * 0.5, size * 0.5, radius, stroke, pixel);\n"
+               "  return vec4(0.1, 0.2, 0.3, 0.5) * c.y + vec4(1, 0, 0, 1) * (c.x - c.y);\n"
+               "}\n",
+               1, names, counts);
+    struct render_shader *shader = render_shader_create(&definition);
+    const float stroke = 0.5f;
+    struct gpu_instance instance = {0, 0, 80, 64, 0.2f, 0.4f, 0.6f, 0.5f, 20, stroke};
+    struct instance_buffer *buf = instance_buffer_create_raw(909, 1, &instance, 1);
+    const struct instance_range range = {0, 1};
+    struct render_shading shading = {shader, &stroke, {80, 64}, 20};
+    const struct mat3 transforms[] = {
+        mat3_affine(2, 0, 0, 0.25, 40.25, 42.25),
+        {1.8, 0.5, -0.5, 1.3, 75.25, 60.75, 0.001, 0.002, 1},
+    };
+    for (size_t i = 0; i < ARRAY_LENGTH(transforms); i++) {
+        struct mat3 t = transforms[i];
+        double pad = mat3_pixel_extent(t, (struct box){0, 0, 80, 64});
+        struct render_paint_draw draw = {
+            .transform = t, .quad = box_inflate((struct box){0, 0, 80, 64}, pad), .opacity = 1};
+        struct render_report report;
+        begin(renderer);
+        bool ok = painted(renderer, &shading, &draw, &report);
+        finish(renderer);
+        CHECK(ok, "box shader: %s", report.error ? report.error : "failed");
+        if (!i) {
+            CHECK(near(at(120, 42), 48, 32, 48, 112, 2), "scaled top stroke alpha %d",
+                  at(120, 42)[3]);
+            CHECK(near(at(40, 50), 191, 0, 0, 191, 2), "scaled left stroke alpha %d",
+                  at(40, 50)[3]);
+        }
+        static unsigned char reference[sizeof pixels];
+        memcpy(reference, pixels, sizeof pixels);
+
+        struct render_instances_draw layer = {
+            .transform = t, .opacity = 1, .border_color = {1, 0, 0, 1}};
+        begin(renderer);
+        render_draw_instances(renderer, buf, &layer, &range, 1);
+        finish(renderer);
+        int different = 0;
+        for (size_t j = 0; j < sizeof pixels; j++) different += abs(reference[j] - pixels[j]) > 1;
+        CHECK(!different, "paint and instance differ at %d channels for transform %zu", different,
+              i);
+
+        /* The parent's identical silhouette must not square the child's AA. */
+        struct box_clip same = {.width = 80, .height = 64, .radius = 20};
+        CHECK(mat3_invert(t, &same.inverse), "invert box");
+        begin(renderer);
+        render_set_clip(renderer, &same);
+        CHECK(painted(renderer, &shading, &draw, &report), "clipped box failed");
+        finish(renderer);
+        different = 0;
+        for (size_t j = 0; j < sizeof pixels; j++) different += abs(reference[j] - pixels[j]) > 1;
+        CHECK(!different, "coincident clip changed %d channels for transform %zu", different, i);
+    }
+    /* Both edges of a 0.25 pixel hairline land in the same pixel. */
+    struct render_paint_draw hairline = {
+        .transform = mat3_affine(1, 0, 0, 0.25, 10, 20.375), .quad = {-4, -4, 88, 9}, .opacity = 1};
+    shading.size[1] = 1;
+    shading.radius = 0;
+    struct render_report report;
+    begin(renderer);
+    CHECK(painted(renderer, &shading, &hairline, &report), "hairline failed");
+    finish(renderer);
+    CHECK(near(at(45, 20), 64, 0, 0, 64, 1) && !at(45, 19)[3] && !at(45, 21)[3],
+          "quarter-pixel hairline alpha %d", at(45, 20)[3]);
+    instance_buffer_unref(buf);
+    render_shader_destroy(shader);
+}
+
+/* A rotated and a perspective rounded clip, then a rotated square corner.
+ * The third mask exercises the texture path, including a nonzero effect origin. */
+static void test_clip_geometry(struct renderer *renderer) {
+    struct box_clip clips[] = {
+        {.width = 128, .height = 125, .radius = 39},
+        {.width = 120, .height = 110, .radius = 28},
+        {.width = 130, .height = 122},
+    };
+    struct mat3 transforms[] = {
+        mat3_affine(0.94, 0.34, -0.34, 0.94, 86, 47),
+        {1.2, 0, 0, 1.2, 75, 57, 0.0015, 0.0005, 1},
+        mat3_affine(0.965, -0.26, 0.26, 0.965, 45, 94),
+    };
+    struct pixel_box area = {16, 16, 224, 224};
+    struct render_target *content = render_effect_target(renderer, 224, 224, RENDER_EFFECT_CONTENT);
+    CHECK(content, "no content target for clip test");
+    if (!content) return;
+    for (size_t i = 0; i < ARRAY_LENGTH(clips); i++) {
+        struct box_clip *clip = &clips[i];
+        CHECK(mat3_invert(transforms[i], &clip->inverse), "invert clip %zu", i);
+        if (i) clip->parent = &clips[i - 1];
+        begin(renderer);
+        struct render_effect_scope scope;
+        render_begin_effect(renderer, content, NULL, area, area.x, area.y, &scope);
+        render_set_clip(renderer, clip);
+        render_draw_glyph_solid(renderer, MAT3_IDENTITY, (struct box){0, 0, SIZE, SIZE},
+                                (const float[]){1, 1, 1, 1});
+        render_end_effect(renderer, &scope);
+        struct render_effect_draw draw = {MAT3_IDENTITY, {16, 16, 224, 224}, 1};
+        render_draw_effect(renderer, NULL, &draw, content, NULL, area, area.x, area.y, NULL);
+        finish(renderer);
+        int wrong = 0, edge = 0, inside = 0;
+        for (int y = 0; y < SIZE; y++) {
+            for (int x = 0; x < SIZE; x++) {
+                int alpha = at(x, y)[3];
+                bool hit = box_clip_contains(clip, x + 0.5, y + 0.5);
+                wrong += hit ? alpha < 32 : alpha > 224;
+                inside += alpha == 255;
+                edge += alpha > 0 && alpha < 255;
+            }
+        }
+        CHECK(!wrong, "clip %zu disagrees with %d interior/exterior hits", i, wrong);
+        CHECK(inside > 5000 && edge > 100, "clip %zu has %d interior and %d edge pixels", i, inside,
+              edge);
+    }
+    struct box_clip behind = {.inverse = {1, 0, 0, 1, 0, 0, 0, 0, -1}, .width = 10, .height = 10};
+    CHECK(!box_clip_contains(&behind, 0, 0), "point behind the viewer was picked");
+}
+
 static void test_instancing(struct renderer *renderer) {
-    CHECK(render_supports_instancing(renderer), "hardware GLES instancing unavailable");
+    /* Also run on Mesa with MESA_GLES_VERSION_OVERRIDE=2.0 and
+     * MESA_EXTENSION_OVERRIDE=-GL_EXT_instanced_arrays to cover the fallback. */
+    const char *version = (const char *)glGetString(GL_VERSION);
+    int major = 0;
+    CHECK(version && sscanf(version, "OpenGL ES %d", &major) == 1, "missing GLES version");
+    bool hardware = render_supports_instancing(renderer);
+    CHECK(major < 3 || hardware, "missing core GLES instancing on %s", version);
+    printf("instances on %s (%s): %s\n", version, glGetString(GL_RENDERER),
+           hardware ? "instanced arrays" : "indexed quads");
 
     /* 1. Pixel-exact rendering of 3 distinct instanced quads (rounded + bordered + transparent gap). */
     struct gpu_instance small[3] = {
@@ -559,23 +727,43 @@ static void test_instancing(struct renderer *renderer) {
           at(56, 130)[0], at(56, 130)[1], at(56, 130)[2], at(56, 130)[3]);
 
     /* 2. Spatial hit-testing accuracy. */
+    CHECK(instance_buffer_hit(sbuf, 16, 16) == -1, "clipped corner was hit");
+    CHECK(instance_buffer_hit(sbuf, 19, 19) == 0, "continuous corner was missed");
     CHECK(instance_buffer_hit(sbuf, 48, 48) == 0, "hit quad 0 failed");
     CHECK(instance_buffer_hit(sbuf, 142, 48) == 1, "hit quad 1 failed");
     CHECK(instance_buffer_hit(sbuf, 56, 130) == 2, "hit quad 2 failed");
     CHECK(instance_buffer_hit(sbuf, 95, 48) == -1, "gap hit should be -1");
 
-    /* 3. Verify normal paint shader renders cleanly right after instancing (GL divisor cleanup). */
+    /* Draw two nonadjacent ranges, then a regular paint in the same frame. */
     struct shader solid = define(STAGE_PAINT, solid_source, 1, solid_names, solid_counts);
     struct render_shader *solid_s = render_shader_create(&solid);
     const float blue[4] = {0, 0, 1, 1};
+    const struct instance_range separate[] = {{0, 1}, {2, 1}};
     begin(renderer);
-    render_draw_instances(renderer, sbuf, &draw, ranges, rc);
+    render_draw_instances(renderer, sbuf, &draw, separate, ARRAY_LENGTH(separate));
     CHECK(paint_box(renderer, solid_s, 180, 180, 40, 40, blue, 1), "paint after instancing failed");
     finish(renderer);
+    CHECK(at(48, 48)[3] == 255 && at(142, 48)[3] == 0 && abs(at(56, 130)[3] - 128) <= 1,
+          "disjoint instance ranges were not respected");
     CHECK(near(at(200, 200), 0, 0, 255, 255, 2), "post-instancing paint corrupted: %d %d %d %d",
           at(200, 200)[0], at(200, 200)[1], at(200, 200)[2], at(200, 200)[3]);
     render_shader_destroy(solid_s);
     instance_buffer_unref(sbuf);
+
+    /* The last quad needs indices beyond 16 bits if the fallback fails to split the batch. */
+    const uint32_t count = 16385;
+    struct gpu_instance *many = xcalloc(count, sizeof *many);
+    many[0] = small[0];
+    many[count - 1] = small[1];
+    struct instance_buffer *large = instance_buffer_create_raw(778, 1, many, count);
+    free(many);
+    const struct instance_range whole = {0, count};
+    begin(renderer);
+    render_draw_instances(renderer, large, &draw, &whole, 1);
+    CHECK(glGetError() == GL_NO_ERROR, "GL error drawing a large instance layer");
+    finish(renderer);
+    CHECK(at(48, 48)[3] == 255 && at(142, 48)[3] == 255, "large instance layer incomplete");
+    instance_buffer_unref(large);
 
     /* 4. 10,000-node spatial chunk culling + GPU instanced throughput benchmark! */
     const uint32_t N = 10000;
@@ -703,6 +891,9 @@ int main(void) {
     test_backdrop(renderer);
     test_filter(renderer);
     test_effect(renderer);
+    test_lcd_glyphs(renderer);
+    test_box_geometry(renderer);
+    test_clip_geometry(renderer);
     test_instancing(renderer);
     test_output_buffer_transform();
     CHECK(glGetError() == GL_NO_ERROR, "GL error");

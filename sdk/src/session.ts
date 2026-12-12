@@ -10,7 +10,9 @@ import type { ReactNode } from "react";
 import { Connection } from "./connection.js";
 import { Container, createRoot, reconciler } from "./host.js";
 import type { StageInputEvent, StageKeyEvent } from "./events.js";
-import type { InjectedPointer, Op, OutputConfig, ServerMessage, TextQuery, TextQueryResult, WireProps, WireScroll, WireValue } from "./protocol.js";
+import type { InjectedPointer, Op, OutputConfig, ServerMessage, TextQuery, TextQueryResult,
+  WireNodeProps, WireProps, WireScroll, WireTypography, WireValue } from "./protocol.js";
+import { supportedShader } from "./shader.js";
 import { type Motion, wireMotion } from "./motion.js";
 import { parseChord, resolveAsset } from "./props.js";
 import { Store, type Rectangle } from "./store.js";
@@ -121,6 +123,16 @@ function wireScroll(settings: ScrollSettings | undefined): WireScroll | undefine
   return settings && { "natural-scroll": settings.naturalScroll, "scroll-factor": settings.scrollFactor };
 }
 
+const typographyKeys = ["fontVariations", "fontFeatures", "opticalSize", "letterSpacing",
+                        "hinting", "contrast", "subpixel"] satisfies (keyof WireTypography)[];
+
+function withoutTypography(props: WireProps): WireProps {
+  if (!typographyKeys.some((key) => key in props)) return props;
+  const next = { ...props };
+  for (const key of typographyKeys) delete next[key];
+  return next;
+}
+
 export class Session {
   readonly store = new Store();
   private readonly container: Container;
@@ -162,7 +174,10 @@ export class Session {
         this.sendLock();
         return this.connection.send({ type: "commit", ops: this.supported(ops) });
       },
-      measure: (requests) => this.connection.send({ type: "measure", requests }),
+      measure: (requests) => this.connection.send({
+        type: "measure", requests: this.store.hasFeature("typography") ? requests
+          : requests.map(({ key, props }) => ({ key, props: withoutTypography(props) })),
+      }),
       onError: this.onError,
     });
     this.root = createRoot(this.container, this.onError);
@@ -234,6 +249,13 @@ export class Session {
   /** Query Pango hit-testing, caret position, selection rects, and visual lines for PROPS. */
   queryText(props: WireProps, query: TextQuery): Promise<TextQueryResult> {
     if (!this.connection.connected) return Promise.reject(new Error("Not connected to the compositor."));
+    if (!this.store.hasFeature("typography")) {
+      props = withoutTypography(props);
+      if (query.baselines !== undefined) {
+        query = { ...query };
+        delete query.baselines;
+      }
+    }
     const id = this.nextTextQuery++;
     return new Promise((resolve, reject) => {
       this.textQueries.set(id, { resolve, reject });
@@ -434,9 +456,23 @@ export class Session {
     const preload = this.store.hasFeature("image-preload");
     const scroll = this.store.hasFeature("scroll-settings");
     const frameFit = this.store.hasFeature("frame-fit");
-    if (border && exitTransition && lock && preload && scroll && frameFit) return ops;
+    const interactions = this.store.hasFeature("interactions");
+    const snap = interactions && this.store.hasFeature("progress-snap");
+    const typography = this.store.hasFeature("typography");
+    const nativeProps = border && exitTransition && lock && preload && scroll && frameFit &&
+      interactions && snap && typography;
+    // The host prepends all new definitions. Ordinary property updates on a
+    // current compositor pass through without walking or copying the batch.
+    if (nativeProps && ops[0]?.op !== "shader") return ops;
+    const velocity = this.store.hasFeature("effect-velocity");
+    const geometry = this.store.hasFeature("box-geometry");
     return ops.map((op) => {
-      if (op.op !== "create" && op.op !== "set") return op;
+      if (op.op === "shader") return supportedShader(op, geometry, velocity);
+      if (nativeProps || (op.op !== "create" && op.op !== "set")) return op;
+      if (!typography) {
+        const props = withoutTypography(op.props);
+        if (props !== op.props) op = { ...op, props };
+      }
       const props = op.props;
       const exit = props.exit as Record<string, unknown> | null | undefined;
       const stripBorder = !border && ("resizeBorder" in props || "resizeRequest" in props);
@@ -445,8 +481,14 @@ export class Session {
       const stripPreload = !preload && "preload" in props;
       const stripScroll = !scroll && ("scrollTouchpad" in props || "scrollMouse" in props);
       const stripFit = !frameFit && "frameFit" in props;
-      if (!stripBorder && !stripExit && !stripLock && !stripPreload && !stripScroll && !stripFit) return op;
-      const next: WireProps = { ...props };
+      const stripInteraction = !interactions && "interaction" in props;
+      const driver = props.interaction;
+      const stripSnap = !snap && driver && "snap" in driver;
+      const handlers = props.handlers;
+      const stripSnapHandler = !snap && handlers != null && handlers.includes("snap");
+      if (!stripBorder && !stripExit && !stripLock && !stripPreload && !stripScroll &&
+          !stripFit && !stripInteraction && !stripSnap && !stripSnapHandler) return op;
+      const next: WireNodeProps = { ...props };
       if (stripBorder) {
         delete next.resizeBorder;
         delete next.resizeRequest;
@@ -458,6 +500,12 @@ export class Session {
         delete next.scrollMouse;
       }
       if (stripFit) delete next.frameFit;
+      if (stripSnapHandler) next.handlers = handlers.filter(name => name !== "snap");
+      if (stripInteraction) delete next.interaction;
+      else if (stripSnap) {
+        const { snap: _, ...binding } = driver;
+        next.interaction = binding;
+      }
       if (stripExit) {
         const { transition: _, ...rest } = exit!;
         next.exit = rest as WireValue;

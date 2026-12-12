@@ -89,6 +89,10 @@ struct media_text_style {
     const char *font; /* Family list; NULL: "sans-serif". */
     double size;      /* Logical pixels. */
     double weight;    /* CSS weight. */
+    const char *variations; /* OpenType axis coordinates, e.g. "wdth=90,wght=520". */
+    const char *features;   /* OpenType features, e.g. "tnum=1,liga=0". */
+    double optical_size;    /* opsz in points, 0: automatic, negative: leave the axis alone. */
+    double letter_spacing;  /* Extra space between graphemes in logical pixels. */
     bool italic;
     enum media_align align;
     double width;       /* Wrap width in logical pixels; <= 0: one line per paragraph. */
@@ -96,17 +100,28 @@ struct media_text_style {
     int max_lines;      /* With a width, end with an ellipsis after this many lines; 0: no limit. */
 };
 
-#define MEDIA_TEXT_STYLE_DEFAULT ((struct media_text_style){.size = 14, .weight = 400})
+#define MEDIA_TEXT_STYLE_DEFAULT                                                                   \
+    ((struct media_text_style){.size = 14, .weight = 400, .optical_size = -1})
 
 /* Straight-alpha color, each channel in [0, 1]. */
 struct media_color {
     double r, g, b, a;
 };
 
+/* Raster choices for a particular view. None may affect advances or line breaks. */
+struct media_text_device {
+    double scale;   /* Device pixels per logical pixel. */
+    float contrast; /* Edge coverage gain in [0.5, 2]. */
+    bool hinted;    /* Light vertical grid fitting. */
+    int8_t lcd;     /* Horizontal RGB +1, BGR -1, grayscale 0. Only for opaque atlas text. */
+};
+
 /* A laid-out text, in logical pixels relative to the layout's origin. */
 struct media_text_metrics {
     /* Logical size: the box the text occupies, and what `measure` answers. */
     double width, height;
+    /* First baseline, from the layout origin. */
+    double baseline;
     /* Space added between lines for the style's line height. */
     double spacing;
     /* Rectangle covering every inked and logical pixel; may reach outside the box. */
@@ -143,8 +158,8 @@ struct media_text_layout {
 
 /*
  * Lay STYLE out on the owner thread and return its metrics, as a text node would show it.
- * The owner thread keeps what it laid out for a while: measuring a text, laying its node
- * out and rasterizing it on the owner thread lay it out once.
+ * The owner thread keeps what it laid out for a while. Measuring, laying out a node
+ * and finding its atlas glyphs share the same logical layout across outputs.
  */
 void media_text_measure(struct media *media, const struct media_text_style *style,
                         struct media_text_metrics *metrics);
@@ -163,7 +178,7 @@ struct media_text_rect {
 /* One visual line in UTF-16 code unit offsets and logical Y/height. */
 struct media_text_line {
     int start, end;
-    double y, height;
+    double y, height, baseline;
 };
 
 struct media_text_query {
@@ -177,7 +192,7 @@ struct media_text_query {
 };
 
 struct media_text_query_result {
-    double width, height;
+    double width, height, baseline;
     bool has_hit;
     int hit_index;
     bool has_caret;
@@ -208,12 +223,12 @@ void media_text_layout_size(const struct media_text_layout *layout, double *widt
  */
 struct media_text_box media_text_raster_box(const struct media_text_metrics *metrics, double scale);
 /*
- * Rasterize STYLE, laid out to METRICS, in COLOR at SCALE on the owner thread.
+ * Rasterize STYLE, laid out to METRICS, in COLOR for DEVICE on the owner thread.
  * Return false with RASTER cleared when the raster cannot be allocated.
  */
 bool media_text_rasterize(struct media *media, const struct media_text_style *style,
                           const struct media_text_metrics *metrics, struct media_color color,
-                          double scale, struct media_text_raster *raster);
+                          struct media_text_device device, struct media_text_raster *raster);
 /* A glyph a text draws: MEDIA's number for its font, its index in the font, its
  * origin in logical pixels from the layout's origin, and an optional per-run color
  * (straight RGBA) from Pango markup foreground/alpha attributes. When SOLID is true,
@@ -226,13 +241,14 @@ struct media_glyph {
     double x, y;
     double width, height;
     bool solid;
+    bool color_glyph; /* Native color glyph, e.g. an emoji; never an LCD mask. */
     bool has_color;
     float color[4];
 };
 
 /*
  * The glyphs LAYOUT draws, in order, for drawing them one by one from an atlas, with
- * COUNT set; NULL when Pango has to draw it: markup, or a glyph its fonts lack, which
+ * COUNT set; NULL when Pango has to draw it: complex markup, or a glyph its fonts lack, which
  * Pango draws as a box. Valid while LAYOUT holds its laid-out text, until
  * media_glyphs_start_over.
  */
@@ -247,7 +263,8 @@ bool media_glyphs_start_over(struct media *media);
 
 /* One glyph as cairo draws it: premultiplied RGBA, WIDTH x HEIGHT tightly packed, its
  * first pixel (LEFT, TOP) device pixels from its origin's whole pixel. COLORED glyphs
- * (emoji) keep their colors; the rest are white, for the text's color to tint. */
+ * (emoji) keep their colors; the rest are white, for the text's color to tint.
+ * For LCD masks RGB holds three coverages in RGB order, A their grayscale mean. */
 struct media_glyph_mask {
     uint8_t *pixels;
     int width, height, left, top;
@@ -255,26 +272,28 @@ struct media_glyph_mask {
 };
 
 /*
- * Rasterize GLYPH of FONT at SCALE device pixels per logical pixel with its origin
+ * Rasterize GLYPH of FONT for DEVICE (contrast is applied when drawn), with its origin
  * PHASE_X and PHASE_Y (0 to 3) quarter pixels past a whole pixel, which is where cairo
  * draws a glyph at any position, rounded to the nearest quarter pixel. Cairo draws a
  * colored glyph at the nearest whole pixel instead, so its image at phase 0 serves
  * every phase. A glyph without ink comes out 0x0. False when it cannot; free MASK's
  * pixels with free().
  */
-bool media_glyph_rasterize(struct media *media, uint32_t font, uint32_t glyph, double scale,
-                           int phase_x, int phase_y, struct media_glyph_mask *mask);
+bool media_glyph_rasterize(struct media *media, uint32_t font, uint32_t glyph,
+                           struct media_text_device device, int phase_x, int phase_y,
+                           struct media_glyph_mask *mask);
 
 /*
  * Rasterize on the worker; DONE runs from media_dispatch with the raster, which
  * the callee then owns, or with a cleared raster and an error. The job copies
  * its inputs, and its handle is valid until DONE runs or it is cancelled.
  */
-struct media_job *
-media_queue_text(struct media *media, const struct media_text_style *style,
-                 const struct media_text_metrics *metrics, struct media_color color, double scale,
-                 void (*done)(void *data, struct media_text_raster raster, const char *error),
-                 void *data);
+struct media_job *media_queue_text(struct media *media, const struct media_text_style *style,
+                                   const struct media_text_metrics *metrics,
+                                   struct media_color color, struct media_text_device device,
+                                   void (*done)(void *data, struct media_text_raster raster,
+                                                const char *error),
+                                   void *data);
 
 /* Images. */
 

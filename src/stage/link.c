@@ -40,6 +40,8 @@ struct director {
     bool writing, ready, closed;
     /* The director's scene replaces the fallback only after its first commit. */
     bool committed;
+    /* Indexed live nodes in tree order, borrowed until a structural edit. */
+    struct vec indexed;
     /* It holds the session's lock: it locked, or locked again after connecting to a locked
      * session. Until it does, its commits to a locked session are set aside. */
     bool holds_lock;
@@ -236,7 +238,9 @@ static void reject_director(struct director *director, const char *message) {
 }
 
 static void free_director(void *data) {
-    free(data);
+    struct director *director = data;
+    vec_finish(&director->indexed);
+    free(director);
 }
 
 /* Whether the connected director holds the lock, on which drawing clients depends. */
@@ -324,10 +328,11 @@ static void send_welcome(struct director *director) {
      * here before using it, so it runs on compositors without it. Later additions add a
      * name rather than change PROTOCOL_VERSION, which must match exactly. */
     static const char *const features[] = {
-        "resize-border", "exit-transition", "set-input",    "idle",
-        "warp-window",   "window-pid",      "key-codes",    "session-lock",
-        "send-keys",     "idle-inhibit",    "output-power", "output-config",
-        "image-preload", "scroll-settings", "frame-fit",
+        "resize-border", "exit-transition", "set-input",     "idle",
+        "warp-window",   "window-pid",      "key-codes",     "session-lock",
+        "send-keys",     "idle-inhibit",    "output-power",  "output-config",
+        "image-preload", "scroll-settings", "frame-fit",     "effect-velocity",
+        "interactions",  "typography",      "progress-snap", "box-geometry",
     };
     json_key(w, "features");
     json_array_begin(w);
@@ -338,11 +343,13 @@ static void send_welcome(struct director *director) {
 
 /* Rejected ops change nothing; the rest still apply, keeping a live session usable. */
 static bool apply_op(struct server *server, const struct json_value *op, double time,
-                     struct protocol_error *error) {
+                     bool *structural, struct protocol_error *error) {
     if (op->type != JSON_OBJECT) return protocol_fail(error, "Each op must be an object.");
     const struct json_value *name = json_get(op, "op");
     int64_t id = 0, parent = 0, before = 0;
     const struct json_value *raw_before = json_given(op, "before");
+    bool set = json_is_string(name, "set");
+    if (!set) *structural = true;
     if (json_is_string(name, "reset")) {
         scene_clear(&server->scene);
         return true;
@@ -364,8 +371,7 @@ static bool apply_op(struct server *server, const struct json_value *op, double 
         outputs_scene_grew(server);
         return true;
     }
-    if (json_is_string(name, "set"))
-        return scene_update(&server->scene, id, json_get(op, "props"), time, error);
+    if (set) return scene_update(&server->scene, id, json_get(op, "props"), time, error);
     if (!json_integer(json_get(op, "parent"), 0, INT64_MAX / 2, &parent))
         return protocol_fail(error, "parent must be a node id.");
     if (json_is_string(name, "insert")) {
@@ -398,6 +404,7 @@ static bool apply_commit(struct director *director, const struct json_value *mes
      * that does not know of it would draw the desktop over it. */
     if (set_aside(director, "commits")) return true;
     /* From its first commit the director's scene replaces the fallback layout. */
+    bool structural = !director->committed;
     director->committed = true;
     double time = server_commit_time(server);
     double received = now_seconds();
@@ -405,11 +412,13 @@ static bool apply_commit(struct director *director, const struct json_value *mes
     struct protocol_error first = {0};
     for (size_t i = 0; i < ops->array.count; i++) {
         struct protocol_error op_error = {0};
-        if (!apply_op(server, &ops->array.items[i], time, &op_error) && rejected++ == 0)
+        if (!apply_op(server, &ops->array.items[i], time, &structural, &op_error) &&
+            rejected++ == 0)
             first = op_error;
     }
     scene_finish_commit(&server->scene, time);
-    stage_reindex(server);
+    stage_commit(server, &director->indexed, structural);
+    input_refresh_feedback(server);
     if (trace_motion())
         wlr_log(WLR_INFO, "trace: commit ops=%zu at=%.4f applied in %.1fms read=%.4f",
                 ops->array.count, received, (now_seconds() - received) * 1e3, director->read_at);
@@ -592,6 +601,10 @@ static bool query_text(struct director *director, const struct json_value *messa
     }
     const struct json_value *lines = json_given(message, "lines");
     if (lines) query.want_lines = lines->type == JSON_TRUE;
+    const struct json_value *baselines = json_given(message, "baselines");
+    if (baselines && baselines->type != JSON_TRUE && baselines->type != JSON_FALSE)
+        return protocol_fail(error, "baselines must be a boolean.");
+    bool want_baselines = baselines && baselines->type == JSON_TRUE;
 
     struct media_text_query_result result;
     if (!content_query_text(director->link->server, props, &query, &result, error)) return false;
@@ -605,6 +618,10 @@ static bool query_text(struct director *director, const struct json_value *messa
     json_number(w, result.width);
     json_key(w, "height");
     json_number(w, result.height);
+    if (want_baselines) {
+        json_key(w, "baseline");
+        json_number(w, result.baseline);
+    }
     if (result.has_hit) {
         json_key(w, "hit");
         json_int(w, result.hit_index);
@@ -652,6 +669,10 @@ static bool query_text(struct director *director, const struct json_value *messa
             json_number(w, line->y);
             json_key(w, "height");
             json_number(w, line->height);
+            if (want_baselines) {
+                json_key(w, "baseline");
+                json_number(w, line->baseline);
+            }
             json_object_end(w);
         }
         json_array_end(w);
@@ -1006,6 +1027,7 @@ static int accept_director(int fd, uint32_t mask, void *data) {
     director->link = link;
     director->fd = socket;
     vec_init(&director->pending, sizeof(struct coalesced));
+    vec_init(&director->indexed, sizeof(struct node *));
     director->source =
         wl_event_loop_add_fd(link->server->loop, socket, WL_EVENT_READABLE, director_io, director);
     link->director = director;
@@ -1054,7 +1076,7 @@ void link_destroy(struct link *link) {
     if (director) {
         close_director(director);
         wl_event_source_remove(director->free_idle);
-        free(director);
+        free_director(director);
     }
     wl_event_source_remove(link->source);
     close(link->fd);

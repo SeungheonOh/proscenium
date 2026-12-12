@@ -71,19 +71,11 @@ void render_destroy(struct renderer *renderer);
  * viewport, blending, scissor (to the whole buffer) and the frame's spare time.
  */
 void render_begin_frame(struct renderer *renderer, int width, int height);
-#define RENDER_ROUND_CLIP_MAX 2
-
-/* Up to RENDER_ROUND_CLIP_MAX nested rounded buffer-space clip masks. */
-struct render_round_clips {
-    int count;
-    struct box box[RENDER_ROUND_CLIP_MAX];
-    double radius[RENDER_ROUND_CLIP_MAX];
-};
-
 /* Limit drawing to buffer pixels (X, Y, WIDTH, HEIGHT) of the bound target. */
 void render_set_scissor(struct renderer *renderer, int x, int y, int width, int height);
-/* Limit drawing to nested rounded buffer-space masks; NULL or count == 0 disables them. */
-void render_set_clip_rounds(struct renderer *renderer, const struct render_round_clips *clips);
+/* Intersect the scissor with CLIP and all its parents. Borrowed immutable
+ * buffer-to-local planes, valid until replaced. NULL disables the masks. */
+void render_set_clip(struct renderer *renderer, const struct box_clip *clip);
 /* Fill the scissor rectangle with a premultiplied color. */
 void render_clear(struct renderer *renderer, double red, double green, double blue, double alpha);
 /*
@@ -251,9 +243,12 @@ void render_atlas_upload(struct renderer *renderer, int page, int x, int y, int 
 /* Clear every page, for the atlas to start over. */
 void render_atlas_clear(struct renderer *renderer);
 /* Queue the glyph at (X, Y), WIDTH x HEIGHT, of PAGE over the local BOX through TRANSFORM, in
- * premultiplied COLOR, or in its own colors when COLORED. */
+ * premultiplied COLOR at CONTRAST, or in its own colors when COLORED.
+ * LCD selects RGB (1) or BGR (-1) masks only on opaque outputs. Zero uses
+ * alpha coverage, also available on LCD masks for resampled captures. */
 void render_draw_glyph(struct renderer *renderer, int page, int x, int y, int width, int height,
-                       bool colored, struct mat3 transform, struct box box, const float color[4]);
+                       bool colored, float contrast, int lcd, struct mat3 transform, struct box box,
+                       const float color[4]);
 /* Queue a GPU-native solid text decoration quad (background, underline, strikethrough) inside
  * the active glyph batch so rich markup draws in the same GPU draw call without Cairo fallback. */
 void render_draw_glyph_solid(struct renderer *renderer, struct mat3 transform, struct box box,
@@ -298,6 +293,7 @@ bool render_draw_paint(struct renderer *renderer, const struct render_shading *s
 enum render_effect_role {
     RENDER_EFFECT_CONTENT,
     RENDER_EFFECT_BACKDROP,
+    RENDER_EFFECT_CLIP,
 };
 
 /*
@@ -311,12 +307,19 @@ struct render_target *render_effect_target(struct renderer *renderer, int width,
 /* A 1x1 target kept for priming newly uploaded textures on the renderer's context. */
 struct render_target *render_upload_scratch(struct renderer *renderer);
 
+/* A long clip chain is rendered into MASK, starting at buffer pixel (X, Y). */
+struct render_clip {
+    const struct box_clip *chain;
+    const struct render_target *mask;
+    int x, y;
+};
+
 /* What render_end_effect restores. */
 struct render_effect_scope {
     struct gl_binding binding;
     int depth, origin_x, origin_y;
     int scissor[4];
-    struct render_round_clips round_clips;
+    struct render_clip clip;
 };
 
 /*
@@ -361,13 +364,13 @@ struct render_instances_draw {
     float border_color[4]; /* straight RGBA */
 };
 
-/* Whether the current GLES context supports hardware instanced rendering. */
+/* Whether the current GLES context can draw instances directly from a persistent VBO. */
 bool render_supports_instancing(const struct renderer *renderer);
 
 /*
- * Draw RANGES[0..RANGE_COUNT) from BUF using hardware GPU instancing
- * (glDrawElementsInstanced + persistent per-slot VBO). Falls back to indexed
- * quads if instancing procs are unavailable.
+ * Draw RANGES[0..RANGE_COUNT) from BUF. GLES 3 and GLES 2 with instanced arrays
+ * draw directly from the instance VBO. Other contexts feed the same shader
+ * bounded batches of indexed quads with the record repeated at each corner.
  */
 void render_draw_instances(struct renderer *renderer, const struct instance_buffer *buf,
                            const struct render_instances_draw *draw,

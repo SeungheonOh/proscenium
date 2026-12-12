@@ -96,16 +96,23 @@ void strbuf_putc(struct strbuf *buffer, char character) {
 }
 
 void strbuf_printf(struct strbuf *buffer, const char *format, ...) {
+    /* Usually the result already fits. Only format twice when the buffer grows. */
+    reserve(buffer, 1);
+    size_t space = buffer->capacity - buffer->length;
     va_list arguments;
     va_start(arguments, format);
     va_list copy;
     va_copy(copy, arguments);
-    int length = vsnprintf(NULL, 0, format, copy);
+    int length = vsnprintf(buffer->data + buffer->length, space, format, copy);
     va_end(copy);
     if (length > 0) {
-        reserve(buffer, (size_t)length);
-        vsnprintf(buffer->data + buffer->length, (size_t)length + 1, format, arguments);
+        if ((size_t)length >= space) {
+            reserve(buffer, (size_t)length);
+            vsnprintf(buffer->data + buffer->length, (size_t)length + 1, format, arguments);
+        }
         buffer->length += (size_t)length;
+    } else {
+        buffer->data[buffer->length] = '\0';
     }
     va_end(arguments);
 }

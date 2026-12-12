@@ -49,6 +49,45 @@ Pass either one `Motion` for all animated props or a map targeting individual ch
 
 ---
 
+### Input-driven motion
+
+```tsx
+<Rect width={96} height={36} radius={18} fill="#303441" transition={spring()}
+  whileHover={{ fill: "#444956" }} whilePress={{ transform: scale(.96) }}
+  onPointerDown={select} />
+```
+
+Pointer targets cover the node and its descendants. A primary press stays
+active while over the pressed control. `whileFocus` follows keyboard focus on
+a window, web view or `Pressable`. For each animated value, press wins over
+focus, then hover, then progress. The compositor uses the declared transition
+on entry and exit.
+
+```tsx
+<GestureBinding gesture="swipe" fingers={3} axis="y" distance={240}
+  progress="tray" transition={spring()}
+  snap={{ points: [0, .5, 1], projection: .09 }}
+  onSnap={({ destination }) => setTrayStop(destination)} />
+<Rect y={-240} width={360} height={240} fill="#181a23"
+  progress={{ id: "tray", to: { y: 0 } }} />
+```
+
+A `PointerBinding` can share the same progress ID. The signed distance sets
+the direction and travel for a full transition. Here the tray can rest
+closed, half open or fully open. C handles each input sample and spring
+frame. React receives `onSnap({ value, destination })` once on release.
+Cancelling a gesture restores the previous destination without calling
+`onSnap`.
+
+- `points` defaults to `[0, 1]`. Supply 2 to 1024 strictly increasing stops starting at 0 and ending at 1.
+- `projection` uses release velocity to look ahead in seconds. The default is 0.15. Use 0 to choose by position alone.
+- `threshold` defaults to 0.5. Choose a fraction strictly between 0 and 1. At or above this fraction of the gap between stops, the upper stop wins.
+
+Check `useFeature("progress-snap")` if application logic depends on the
+selection. Older compositors with `interactions` settle at either endpoint
+and send no `onSnap`. When replacing a moving element under another parent,
+keep its `layoutId` stable to transfer its position and velocity.
+
 ## 3D Transforms
 
 | Helper | Output & Units |
@@ -87,6 +126,7 @@ Every shader writes GLSL ES 1.0 targeting one of three compositor stages:
   - `output`: Enables `to_output(p)`, `from_output(p)`, and `output_size`.
   - `backdrop`: Enables `backdrop(p)` behind the node (paints support `{ blur: "uniformName" }` dual Kawase blur).
   - `local`: Declares an `effectShader` reads `content(p)` only at `p`, keeping damage localized.
+  - `velocity` names a declared `vec4` uniform on an effect. The compositor supplies local x and y velocity, speed and elapsed seconds before evaluating the gate. Bind four zeros as the fallback for older compositors.
 - **Bounds, gating & occlusion**: `extent` bounds shader quads and damage (`pad`, `pixel`, `radius`, `uniforms`, `floor`); `opaque` lets the renderer cull nodes hidden behind solid fills; `hole` punches out unshaded interiors (e.g. hollow border rings); `gate` skips shader evaluation at zero cost whenever listed uniform components are `<= 0`.
 
 ```tsx
@@ -106,6 +146,59 @@ const ring = paintShader({
 Built-in shaders `boxPaint`, `boxShadow`, `backdropBlur`, `dimFilter`, and `planePaint` are exported directly from `"proscenium"`.
 
 ---
+
+## Materials and lighting
+
+All these helpers produce regular shader uses. Import them from `proscenium`.
+Keep the choice of finish, light, tint and text color in the shell.
+
+```tsx
+<Rect width={360} height={210} radius={28}
+  shaders={[...elevation(18), material("glass", { blur: 16, flute: 24, pointer: true })]}>
+  <Text x={24} y={24} color="white" size={20}>Saturday</Text>
+</Rect>
+```
+
+Glass and acrylic sample the backdrop. Metal and paper shade an opaque
+surface by default. `{ mode: "light" }` pairs with dark ink.
+`light` is an output-relative point, `pointer` adds a moving highlight,
+and `flute` sets the width of each glass rib in logical pixels. Leave it
+at zero for smooth glass.
+
+```tsx
+<Window window={id} width={640} height={360} radius={24}
+  shaders={[spillLight(48, .4)]} />
+<Mirror window={id} width={640} height={360} y={368} radius={24}
+  {...reflection(.35, 12)} />
+```
+
+`spillLight(reach, strength)` takes the colors near each edge from the
+actual content. `reflection(strength, softness)` supplies a vertical flip,
+opacity and a fading blur. Apply `lens({ blur: 4, shutter: 1 / 120 })` to
+a surrounding group for defocus and motion blur. The shutter is seconds of
+exposure, with sampling capped by `maxTravel` (24 local pixels by default).
+Give shadows extra room with `margin`. A node accepts one effect. Nest a
+group when combining two effects.
+
+Run `build/meson/proscenium --script "$PWD/examples/materials.tsx"` in a
+nested session. Click a finish or press 1–4. Drag with the middle button
+or swipe horizontally with three fingers to move the clock between three
+positions. The clock displays local time.
+The scene uses the first Wayland window as its backdrop and reflection,
+and draws a procedural landscape when there is no window.
+
+## Color and gradients
+
+```tsx
+<Rect width={360} height={210} radius={28} shaders={[linearGradient([
+  "#181932", { offset: .62, color: oklch(.68, .14, 34) }, "#ffddab",
+], { angle: 35, space: "oklab" })]} />
+```
+
+- `linearGradient` and `radialGradient` accept 2–8 stops. The linear angle increases clockwise in degrees. Radial `center` and `radii` are fractions of box size. `meshGradient` takes a rectangular array of colors with 2 or 3 rows and 2 or 3 columns.
+- The gradients and `mixColor(a, b, t, space)` support `oklab` (default), `oklch` (short hue arc), `linear-srgb` and `srgb`. Set `dither: false` to disable screen-stable dithering.
+- `linearBlend()` composites a rendered group over its backdrop in linear light. Set translucency on its children. The group's opacity applies afterward.
+- `oklab`, `oklch`, `displayP3` and `toneMap` return colors for an sRGB stage. Use `sourceColor("display-p3")` or `sourceColor("rec2100-pq")` only on textures known to have that encoding. These are explicit conversions to SDR. Output settings stay unchanged.
 
 ## Pure Tiling Layouts
 

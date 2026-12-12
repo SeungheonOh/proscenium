@@ -2,6 +2,7 @@
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <GLES3/gl3.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -32,35 +33,103 @@ static const char vertex_shader[] =
     "}\n";
 
 /*
- * Nested rounded clip masks (up to 2 levels) evaluated in GL window pixels (buffer pixels
- * offset by origin). Matches boxPaint's continuous squircle corner blend so nested clipped
- * children conform smoothly to both outer and inner rounded containers.
+ * Continuous corners share one metric across paints, textures, instances and
+ * clipping. Normalizing the superellipse gradient keeps strokes uniform on
+ * the diagonals. Project the pixel onto that normal for edge AA. The two axis
+ * spans also bound coverage when opposite edges fall inside a single pixel.
  */
-#define ROUND_CLIP_GLSL                                                                            \
-    "uniform vec4 u_clip_rect;\n"                                                                  \
-    "uniform float u_clip_radius;\n"                                                               \
-    "uniform vec4 u_clip_rect2;\n"                                                                 \
-    "uniform float u_clip_radius2;\n"                                                              \
-    "float stage_round_clip_one(vec4 rect, float rad) {\n"                                         \
-    "  if (rad <= 0.0) return 1.0;\n"                                                              \
-    "  vec2 half_size = rect.zw * 0.5;\n"                                                          \
-    "  vec2 p = gl_FragCoord.xy - (rect.xy + half_size);\n"                                        \
-    "  float r = min(rad, min(half_size.x, half_size.y));\n"                                       \
-    "  float roundness = clamp(r / max(min(half_size.x, half_size.y), 1e-4), 0.0, 1.0);\n"         \
-    "  float exp_p = mix(2.8, 2.0, smoothstep(0.65, 1.0, roundness));\n"                           \
-    "  vec2 q = abs(p) - half_size + r;\n"                                                         \
-    "  vec2 pos = max(q, vec2(0.0));\n"                                                            \
-    "  float corner_d = (pos.x <= 0.0 && pos.y <= 0.0)\n"                                          \
-    "    ? 0.0\n"                                                                                  \
-    "    : pow(pow(max(pos.x, 1e-6), exp_p) + pow(max(pos.y, 1e-6), exp_p), 1.0 / exp_p);\n"       \
-    "  float d = min(max(q.x, q.y), 0.0) + corner_d - r;\n"                                        \
-    "  return clamp(0.5 - d, 0.0, 1.0);\n"                                                         \
+#define BOX_GLSL                                                                                   \
+    "#define STAGE_BOX_GLSL\n"                                                                     \
+    "float stage_box_exponent(vec2 hs, float r) {\n"                                               \
+    "  float roundness = r / max(min(hs.x, hs.y), 1e-6);\n"                                        \
+    "  return mix(2.8, 2.0, smoothstep(0.65, 1.0, roundness));\n"                                  \
     "}\n"                                                                                          \
-    "float stage_round_clip() {\n"                                                                 \
-    "  float c = stage_round_clip_one(u_clip_rect, u_clip_radius);\n"                              \
-    "  if (u_clip_radius2 > 0.0) c *= stage_round_clip_one(u_clip_rect2, u_clip_radius2);\n"       \
-    "  return c;\n"                                                                                \
+    "vec3 stage_box_edge(vec2 point, vec2 hs, float corner) {\n"                                   \
+    "  float r = max(0.0, min(corner, min(hs.x, hs.y)));\n"                                        \
+    "  vec2 q = abs(point) - hs + r;\n"                                                            \
+    "  if (min(q.x, q.y) <= 0.0) {\n"                                                              \
+    "    vec2 side = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);\n"                               \
+    "    return vec3(sign(point) * side, max(q.x, q.y) - r);\n"                                    \
+    "  }\n"                                                                                        \
+    "  float p = stage_box_exponent(hs, r);\n"                                                     \
+    "  vec2 terms = pow(q, vec2(p));\n"                                                            \
+    "  float sum = max(terms.x + terms.y, 1e-20);\n"                                               \
+    "  float reach = pow(sum, 1.0 / p);\n"                                                         \
+    "  vec2 gradient = sign(point) * (terms / sum) * (reach / q);\n"                               \
+    "  return vec3(gradient, reach - r) / max(length(gradient), 1e-6);\n"                          \
+    "}\n"                                                                                          \
+    "float stage_box_distance(vec2 point, vec2 hs, float corner) {\n"                              \
+    "  return stage_box_edge(point, hs, corner).z;\n"                                              \
+    "}\n"                                                                                          \
+    "#ifdef GL_OES_standard_derivatives\n"                                                         \
+    "#define stage_delta(p, x, y, w) mat2(dFdx(p), dFdy(p))\n"                                     \
+    "#else\n"                                                                                      \
+    "uniform vec4 u_local_x, u_local_y, u_local_w;\n"                                              \
+    "mat2 stage_delta(vec2 point, vec4 x, vec4 y, vec4 w) {\n"                                     \
+    "  vec3 pos = vec3(gl_FragCoord.xy, 1.0);\n"                                                   \
+    "  float depth = max(dot(w.xyz, pos), 1e-6);\n"                                                \
+    "  vec2 local = vec2(dot(x.xyz, pos), dot(y.xyz, pos)) / depth;\n"                             \
+    "  return mat2(vec2(x.x, y.x) - local * w.x, vec2(x.y, y.y) - local * w.y) / depth;\n"         \
+    "}\n"                                                                                          \
+    "#endif\n"                                                                                     \
+    "#define stage_local_delta(p) stage_delta(p, u_local_x, u_local_y, u_local_w)\n"               \
+    "vec2 stage_shape_layers(vec2 point, vec2 hs, float corner, float stroke, mat2 delta) {\n"     \
+    "  vec2 dx = delta[0], dy = delta[1];\n"                                                       \
+    "  vec2 footprint = max(sqrt(dx * dx + dy * dy), vec2(1e-6));\n"                               \
+    "  vec2 dist = hs - abs(point);\n"                                                             \
+    "  vec2 inset = vec2(0.0, max(stroke, 0.0));\n"                                                \
+    "  vec2 xc = min(0.5 + (dist.x - inset) / footprint.x, 2.0 * (hs.x - inset) / footprint.x);\n" \
+    "  vec2 yc = min(0.5 + (dist.y - inset) / footprint.y, 2.0 * (hs.y - inset) / footprint.y);\n" \
+    "  vec2 coverage = clamp(xc, 0.0, 1.0) * clamp(yc, 0.0, 1.0);\n"                               \
+    "  if (corner > 0.0 && max(dist.x, dist.y) < min(corner, min(hs.x, hs.y))) {\n"                \
+    "    vec3 edge = stage_box_edge(point, hs, corner);\n"                                         \
+    "    float width = max(length(vec2(dot(edge.xy, dx), dot(edge.xy, dy))), 1e-6);\n"             \
+    "    coverage = min(coverage, max(0.5 - (edge.z + inset) / width, 0.0));\n"                    \
+    "  }\n"                                                                                        \
+    "  return coverage;\n"                                                                         \
+    "}\n"                                                                                          \
+    "float stage_shape_coverage(vec2 point, vec2 hs, float corner) {\n"                            \
+    "  return stage_shape_layers(point, hs, corner, 0.0, stage_local_delta(point)).x;\n"           \
     "}\n"
+
+/* Each inverse takes window coordinates into the ancestor's local plane.
+ * The last column packs its half-width, half-height and corner radius.
+ * Common clips stay analytic. Longer chains are intersected into a mask. */
+#define CLIP_PAIR_GLSL                                                                             \
+    "uniform vec4 u_clip_x, u_clip_y, u_clip_w;\n"                                                 \
+    "uniform vec4 u_clip_x2, u_clip_y2, u_clip_w2;\n"                                              \
+    "uniform float u_clip_count;\n"                                                                \
+    "float stage_clip_one(vec4 x, vec4 y, vec4 w) {\n"                                             \
+    "  vec3 p = vec3(gl_FragCoord.xy, 1.0);\n"                                                     \
+    "  float depth = dot(w.xyz, p);\n"                                                             \
+    "  vec2 hs = vec2(x.w, y.w);\n"                                                                \
+    "  vec2 local = vec2(dot(x.xyz, p), dot(y.xyz, p)) / max(depth, 1e-6);\n"                      \
+    "  mat2 delta = stage_delta(local, x, y, w);\n"                                                \
+    "  float coverage = stage_shape_layers(local - hs, hs, w.w, 0.0, delta).x;\n"                  \
+    "  return depth >= 1e-6 ? coverage : 0.0;\n"                                                   \
+    "}\n"                                                                                          \
+    "float stage_clip_pair() {\n"                                                                  \
+    "  float a = stage_clip_one(u_clip_x, u_clip_y, u_clip_w);\n"                                  \
+    "  if (u_clip_count > 1.5) a = min(a, stage_clip_one(u_clip_x2, u_clip_y2, u_clip_w2));\n"     \
+    "  return a;\n"                                                                                \
+    "}\n"
+
+static const char clip_fragment[] = "precision highp float;\n" BOX_GLSL CLIP_PAIR_GLSL
+                                    "void main() { gl_FragColor = vec4(stage_clip_pair()); }\n";
+
+#define CLIP_SAMPLE_GLSL                                                                           \
+    "uniform sampler2D u_clip_texture;\n"                                                          \
+    "uniform vec4 u_clip_area;\n"                                                                  \
+    "float stage_round_clip() {\n"                                                                 \
+    "  if (u_clip_count == 0.0) return 1.0;\n"                                                     \
+    "  if (u_clip_count > 0.0) return stage_clip_pair();\n"                                        \
+    "  vec2 uv = (gl_FragCoord.xy - u_clip_area.xy) * u_clip_area.zw;\n"                           \
+    "  if (any(lessThanEqual(uv, vec2(0.0)))) return 0.0;\n"                                       \
+    "  if (any(greaterThanEqual(uv, vec2(1.0)))) return 0.0;\n"                                    \
+    "  return texture2D(u_clip_texture, uv).a;\n"                                                  \
+    "}\n"
+
+#define ROUND_CLIP_GLSL BOX_GLSL CLIP_PAIR_GLSL CLIP_SAMPLE_GLSL
 
 /*
  * Textures. Drawn small, a texture is box filtered over one output pixel's
@@ -75,27 +144,15 @@ static const char texture_prelude[] =
     "uniform float u_has_alpha;\n"
     "uniform vec4 u_mask;\n"
     "uniform float u_mask_radius;\n"
-    "uniform float u_mask_clip;\n"
+    "uniform vec2 u_mask_clip;\n"
     "uniform vec4 u_cut;\n"
     "uniform float pixel;\n"
     "uniform vec2 u_filter_x;\n"
     "uniform vec2 u_filter_y;\n"
     "uniform vec2 u_taps;\n"
-    "uniform vec4 u_uv_bounds;\n"
-    ROUND_CLIP_GLSL
-    "float stage_box_distance(vec2 point, vec2 half_size, float radius) {\n"
-    "  float r = min(radius, min(half_size.x, half_size.y));\n"
-    "  float roundness = clamp(r / max(min(half_size.x, half_size.y), 1e-4), 0.0, 1.0);\n"
-    "  float exp_p = mix(2.8, 2.0, smoothstep(0.65, 1.0, roundness));\n"
-    "  vec2 q = abs(point) - half_size + r;\n"
-    "  vec2 pos = max(q, vec2(0.0));\n"
-    "  float corner_d = (pos.x <= 0.0 && pos.y <= 0.0)\n"
-    "    ? 0.0\n"
-    "    : pow(pow(max(pos.x, 1e-6), exp_p) + pow(max(pos.y, 1e-6), exp_p), 1.0 / exp_p);\n"
-    "  return min(max(q.x, q.y), 0.0) + corner_d - r;\n"
-    "}\n"
-    "vec4 stage_sample(vec2 uv) {\n"
-    "  if (u_taps.x <= 1.0 && u_taps.y <= 1.0) return texture2D(u_texture, uv);\n"
+    "uniform vec4 u_uv_bounds;\n" ROUND_CLIP_GLSL "vec4 stage_sample(vec2 uv) {\n"
+    "  if (u_taps.x <= 1.0 && u_taps.y <= 1.0)\n"
+    "    return texture2D(u_texture, clamp(uv, u_uv_bounds.xy, u_uv_bounds.zw));\n"
     "  vec4 sum = vec4(0.0);\n"
     "  for (int y = 0; y < 6; ++y) {\n"
     "    if (float(y) >= u_taps.y) break;\n"
@@ -117,16 +174,16 @@ static const char texture_main[] =
     "  float coverage = 1.0;\n"
     "  vec2 half_size = u_mask.zw * 0.5;\n"
     "  vec2 point = v_local - u_mask.xy - half_size;\n"
-    "  if (u_mask_radius > 0.0 && abs(point.x) <= half_size.x && abs(point.y) <= half_size.y) {\n"
-    "    float corner = min(u_mask_radius, min(half_size.x, half_size.y));\n"
-    "    coverage = clamp(0.5 - stage_box_distance(point, half_size, corner) / pixel, 0.0, 1.0);\n"
+    "  if (u_mask_radius > 0.0) {\n"
+    "    float mask = stage_shape_coverage(point, half_size, u_mask_radius);\n"
+    "    if (u_mask_clip.y > 0.5 || all(lessThanEqual(abs(point), half_size))) coverage = mask;\n"
     "  }\n"
-    "  if (u_mask_clip > 0.5) {\n"
+    "  if (u_mask_clip.x > 0.5) {\n"
     "    vec2 cut_half = u_cut.zw * 0.5;\n"
     "    vec2 cut_point = v_local - u_cut.xy - cut_half;\n"
-    "    coverage *= clamp(0.5 - stage_box_distance(cut_point, cut_half, 0.0) / pixel, 0.0, 1.0);\n"
+    "    coverage = min(coverage, stage_shape_coverage(cut_point, cut_half, 0.0));\n"
     "  }\n"
-    "  gl_FragColor = color * (u_opacity * coverage * stage_round_clip());\n"
+    "  gl_FragColor = color * (u_opacity * min(coverage, stage_round_clip()));\n"
     "}\n";
 
 /*
@@ -157,20 +214,19 @@ static const char glyph_fragment[] =
     "varying vec4 v_color;\n"
     "varying float v_tint;\n"
     "uniform sampler2D u_texture;\n"
-    ROUND_CLIP_GLSL
-    "void main() {\n"
+    "uniform vec4 u_coverage;\n" ROUND_CLIP_GLSL "void main() {\n"
     "  float clip = stage_round_clip();\n"
-    "  if (v_tint > 1.5) {\n"
+    "  if (v_tint < 0.0) {\n"
     "    gl_FragColor = v_color * clip;\n"
     "    return;\n"
     "  }\n"
     "  vec4 texel = texture2D(u_texture, v_uv);\n"
-    "  if (v_tint > 0.5) {\n"
+    "  if (v_tint > 0.0) {\n"
     "    float alpha = max(v_color.a, 1e-4);\n"
     "    vec3 rgb = v_color.rgb / alpha;\n"
     "    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
-    "    float gamma = mix(1.20, 0.82, luma);\n"
-    "    float cov = pow(clamp(texel.a, 0.0, 1.0), gamma);\n"
+    "    float gamma = mix(1.20, 0.82, luma) / v_tint;\n"
+    "    float cov = pow(clamp(dot(texel, u_coverage), 0.0, 1.0), gamma);\n"
     "    gl_FragColor = v_color * (cov * clip);\n"
     "  } else {\n"
     "    gl_FragColor = texel * (v_color.a * clip);\n"
@@ -192,7 +248,7 @@ static const char instanced_vertex_shader[] =
     "uniform vec4 u_row_x;\n"
     "uniform vec4 u_row_y;\n"
     "uniform vec4 u_row_w;\n"
-    "uniform float pixel;\n"
+    "uniform float u_pad;\n"
     "uniform float time;\n"
     "uniform float u_pulse;\n"
     "varying vec2 v_local;\n"
@@ -200,7 +256,7 @@ static const char instanced_vertex_shader[] =
     "varying vec4 v_fill;\n"
     "varying vec2 v_style;\n"
     "void main() {\n"
-    "  float pad = pixel;\n"
+    "  float pad = u_pad;\n"
     "  vec2 sz = max(a_rect.zw, vec2(0.0));\n"
     "  vec2 loc = mix(vec2(-pad), sz + vec2(pad), a_corner);\n"
     "  vec3 pt = vec3(a_rect.xy + loc, 1.0);\n"
@@ -211,7 +267,8 @@ static const char instanced_vertex_shader[] =
     "  vec3 rgb = a_fill.rgb;\n"
     "  if (u_pulse > 0.0) {\n"
     "    float breath = 0.5 + 0.5 * sin(time * u_pulse + a_style.z);\n"
-    "    float shift = 0.5 + 0.5 * sin(time * (u_pulse * 0.63) + a_style.z * 1.4 + a_style.w * 6.28318);\n"
+    "    float shift = 0.5 + 0.5 * sin(time * (u_pulse * 0.63) + a_style.z * 1.4 + a_style.w * "
+    "6.28318);\n"
     "    vec3 alt = mix(rgb.bgr, vec3(rgb.g, rgb.b, rgb.r), 0.5) * 0.90 + vec3(0.06);\n"
     "    rgb = clamp(mix(rgb, alt, shift * 0.24) * mix(0.84, 1.18, breath), 0.0, 1.0);\n"
     "  }\n"
@@ -226,33 +283,14 @@ static const char instanced_fragment_shader[] =
     "varying vec4 v_fill;\n"
     "varying vec2 v_style;\n"
     "uniform float u_opacity;\n"
-    "uniform float pixel;\n"
-    "uniform vec4 u_border_color;\n"
-    ROUND_CLIP_GLSL
-    "void main() {\n"
+    "uniform vec4 u_border_color;\n" ROUND_CLIP_GLSL "void main() {\n"
     "  vec2 hs = v_size * 0.5;\n"
     "  vec2 p = v_local - hs;\n"
-    "  float r = min(v_style.x, min(hs.x, hs.y));\n"
-    "  vec2 q = abs(p) - hs + vec2(r);\n"
-    "  float d = min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;\n"
-    "  float aa = max(pixel, 1e-4);\n"
-    "  float cov = clamp(0.5 - d / aa, 0.0, 1.0);\n"
-    "  if (cov <= 0.0) discard;\n"
-    "  vec4 col = vec4(v_fill.rgb * v_fill.a, v_fill.a);\n"
-    "  float min_px = min(v_size.x, v_size.y) / aa;\n"
-    "  if (min_px > 12.0) {\n"
-    "    float sheen = clamp((0.5 - (v_local.y / max(v_size.y, 1.0))) * 0.14, 0.0, 0.08);\n"
-    "    col.rgb += sheen * col.a;\n"
-    "  }\n"
-    "  float bw = v_style.y;\n"
-    "  if (bw > 0.0 && u_border_color.a > 0.0 && min_px > 4.0) {\n"
-    "    float eff_bw = max(bw, aa * 0.9);\n"
-    "    float inner = clamp(0.5 - (d + eff_bw) / aa, 0.0, 1.0);\n"
-    "    float bmix = clamp(1.0 - inner, 0.0, 1.0);\n"
-    "    vec4 bpre = vec4(u_border_color.rgb * u_border_color.a, u_border_color.a);\n"
-    "    col = bpre * bmix + col * (1.0 - bmix * bpre.a);\n"
-    "  }\n"
-    "  gl_FragColor = col * (cov * u_opacity * stage_round_clip());\n"
+    "  vec2 cov = stage_shape_layers(p, hs, v_style.x, v_style.y, stage_local_delta(p));\n"
+    "  cov = min(cov, vec2(stage_round_clip()));\n"
+    "  vec4 fill = vec4(v_fill.rgb * v_fill.a, v_fill.a);\n"
+    "  vec4 edge = vec4(u_border_color.rgb * u_border_color.a, u_border_color.a);\n"
+    "  gl_FragColor = (fill * cov.y + edge * (cov.x - cov.y)) * u_opacity;\n"
     "}\n";
 
 /*
@@ -303,6 +341,19 @@ static const char director_prelude[] = "precision highp float;\n"
                                        "%s float u_opacity;\n"
                                        "%s float pixel;\n"
                                        ROUND_CLIP_GLSL;
+
+/* Box paints describe coverage within the visible part of the pixel. This
+ * makes coincident geometric edges intersect once (min) while preserving
+ * ordinary multiplication of color alpha, node opacity and clip coverage. */
+static const char paint_geometry[] =
+    "float stage_visible = 1.0;\n"
+    "vec2 stage_box_layers(vec2 point, vec2 hs, float corner, float stroke, float unit) {\n"
+    "  vec2 shape = stage_shape_layers(point, hs, corner, stroke, stage_local_delta(point));\n"
+    "  return min(shape / max(stage_visible, 1e-6), 1.0);\n"
+    "}\n"
+    "float stage_box_coverage(vec2 point, vec2 hs, float corner, float unit) {\n"
+    "  return stage_box_layers(point, hs, corner, 0.0, unit).x;\n"
+    "}\n";
 
 static const char read_prelude[] =
     "uniform vec4 u_row_x;\n"
@@ -388,6 +439,7 @@ enum uniform {
     U_FILTER_Y,
     U_TAPS,
     U_UV_BOUNDS,
+    U_COVERAGE,
     U_OFFSET,
     U_BOUNDS,
     U_ROW_X,
@@ -404,10 +456,19 @@ enum uniform {
     U_FROM_OUTPUT_Y,
     U_FROM_OUTPUT_W,
     U_OUTPUT_SIZE,
-    U_CLIP_RECT,
-    U_CLIP_RADIUS,
-    U_CLIP_RECT2,
-    U_CLIP_RADIUS2,
+    U_CLIP_X,
+    U_CLIP_Y,
+    U_CLIP_W,
+    U_CLIP_X2,
+    U_CLIP_Y2,
+    U_CLIP_W2,
+    U_CLIP_COUNT,
+    U_CLIP_TEXTURE,
+    U_CLIP_AREA,
+    U_LOCAL_X,
+    U_LOCAL_Y,
+    U_LOCAL_W,
+    U_PAD,
     U_PULSE,
     U_BORDER_COLOR,
     UNIFORM_COUNT,
@@ -430,6 +491,7 @@ static const char *const uniform_names[UNIFORM_COUNT] = {
     [U_FILTER_Y] = "u_filter_y",
     [U_TAPS] = "u_taps",
     [U_UV_BOUNDS] = "u_uv_bounds",
+    [U_COVERAGE] = "u_coverage",
     [U_OFFSET] = "u_offset",
     [U_BOUNDS] = "u_bounds",
     [U_ROW_X] = "u_row_x",
@@ -446,10 +508,19 @@ static const char *const uniform_names[UNIFORM_COUNT] = {
     [U_FROM_OUTPUT_Y] = "stage_from_output_y",
     [U_FROM_OUTPUT_W] = "stage_from_output_w",
     [U_OUTPUT_SIZE] = "output_size",
-    [U_CLIP_RECT] = "u_clip_rect",
-    [U_CLIP_RADIUS] = "u_clip_radius",
-    [U_CLIP_RECT2] = "u_clip_rect2",
-    [U_CLIP_RADIUS2] = "u_clip_radius2",
+    [U_CLIP_X] = "u_clip_x",
+    [U_CLIP_Y] = "u_clip_y",
+    [U_CLIP_W] = "u_clip_w",
+    [U_CLIP_X2] = "u_clip_x2",
+    [U_CLIP_Y2] = "u_clip_y2",
+    [U_CLIP_W2] = "u_clip_w2",
+    [U_CLIP_COUNT] = "u_clip_count",
+    [U_CLIP_TEXTURE] = "u_clip_texture",
+    [U_CLIP_AREA] = "u_clip_area",
+    [U_LOCAL_X] = "u_local_x",
+    [U_LOCAL_Y] = "u_local_y",
+    [U_LOCAL_W] = "u_local_w",
+    [U_PAD] = "u_pad",
     [U_PULSE] = "u_pulse",
     [U_BORDER_COLOR] = "u_border_color",
 };
@@ -550,6 +621,7 @@ typedef void (*vertex_attrib_divisor_fn)(GLuint index, GLuint divisor);
 enum batch_kind {
     BATCH_PAINTS,
     BATCH_GLYPHS,
+    BATCH_INSTANCES,
 };
 
 struct render_shader {
@@ -589,7 +661,9 @@ struct renderer {
     int origin_x, origin_y;
     /* Buffer-space scissor of the damage rectangle being repainted. */
     int scissor[4];
-    struct render_round_clips round_clips;
+    struct render_clip clip;
+    struct program clip_program;
+    bool blend_min;
     int effect_depth;
     struct vec rasters, mipmaps; /* struct slot_entry */
     struct vec blur_chains;      /* struct blur_chain */
@@ -601,12 +675,13 @@ struct renderer {
     double spare;
     /* When drawing last handed its commands to the GPU. */
     double submitted_at;
-    /* Paints of one batched program, or glyphs of one atlas page, drawn and not yet sent:
+    /* Paints of one program, glyphs of one atlas page, or expanded instances not yet sent:
      * VERTICES of STRIDE floats in BATCH, which holds CAPACITY. Anything else that draws
      * or changes GL state sends them first (flush_batch). */
     enum batch_kind batch_kind;
     struct shaded *batch_shaded;
     int batch_page;
+    int batch_lcd; /* coverage order of an indexed glyph batch, or 0 for grayscale */
     int batch_vertices, batch_stride;
     bool batch_indexed;
     bool attrs_unbatched;
@@ -659,7 +734,11 @@ static void object_log(GLuint object, bool program, struct strbuf *out) {
 
 static GLuint start_shader(GLenum kind, const char *source) {
     GLuint shader = glCreateShader(kind);
-    glShaderSource(shader, 1, &source, NULL);
+    const char *derivatives = "#ifdef GL_OES_standard_derivatives\n"
+                              "#extension GL_OES_standard_derivatives : enable\n"
+                              "#endif\n";
+    const char *parts[] = {kind == GL_FRAGMENT_SHADER ? derivatives : "", source};
+    glShaderSource(shader, 2, parts, NULL);
     glCompileShader(shader);
     return shader;
 }
@@ -781,30 +860,62 @@ static void set_area(struct program *p, enum uniform u, struct pixel_box area, i
            (area.x - x + area.width - 0.5) / width, (area.y - y + area.height - 0.5) / height);
 }
 
+/* Three adjacent rows take GL window pixels to a local plane. The viewport
+ * in an effect or a clip mask starts at buffer pixel (X,Y). */
+static void set_plane(struct program *p, enum uniform row, struct mat3 m, int x, int y,
+                      const struct box_clip *clip) {
+    if (x || y) m = mat3_multiply(m, mat3_translation(x, y));
+    set_4f(p, row, m.a, m.c, m.e, clip ? clip->width / 2 : 0);
+    set_4f(p, row + 1, m.b, m.d, m.f, clip ? clip->height / 2 : 0);
+    set_4f(p, row + 2, m.g, m.h, m.i, clip ? clip->radius : 0);
+}
+
+/* Only GLES 2 without standard derivatives needs an explicit inverse to
+ * calculate the local distance covered by one output pixel. */
+static void set_pixel_plane(const struct renderer *renderer, struct program *p, struct mat3 t) {
+    if (p->at[U_LOCAL_X] < 0) return;
+    struct mat3 inverse;
+    if (!mat3_invert(t, &inverse)) inverse = MAT3_IDENTITY;
+    set_plane(p, U_LOCAL_X, inverse, renderer->origin_x, renderer->origin_y, NULL);
+}
+
+static void set_clip_pair(struct program *p, const struct box_clip *clip, int x, int y) {
+    set_1f(p, U_CLIP_COUNT, !clip ? 0 : clip->parent ? 2 : 1);
+    if (!clip) return;
+    set_plane(p, U_CLIP_X, clip->inverse, x, y, clip);
+    if (clip->parent) set_plane(p, U_CLIP_X2, clip->parent->inverse, x, y, clip->parent);
+}
+
 static void use(struct renderer *renderer, struct program *p) {
     if (renderer->current != p->handle) {
         glUseProgram(p->handle);
         renderer->current = p->handle;
     }
     set_2f(p, U_VIEWPORT, renderer->viewport_width, renderer->viewport_height);
-    if (renderer->round_clips.count >= 1) {
-        const struct box *b0 = &renderer->round_clips.box[0];
-        set_4f(p, U_CLIP_RECT, b0->x - renderer->origin_x, b0->y - renderer->origin_y, b0->width,
-               b0->height);
-        set_1f(p, U_CLIP_RADIUS, renderer->round_clips.radius[0]);
-    } else {
-        set_4f(p, U_CLIP_RECT, 0, 0, 0, 0);
-        set_1f(p, U_CLIP_RADIUS, 0);
+    if (p->at[U_CLIP_TEXTURE] < 0) return;
+    /* Keep this sampler distinct from an external image even when the branch
+     * sampling a mask is inactive. Unit 1 belongs to effect backdrops. */
+    if (!(p->set & (1ull << U_CLIP_TEXTURE))) {
+        glUniform1i(p->at[U_CLIP_TEXTURE], 2);
+        p->set |= 1ull << U_CLIP_TEXTURE;
     }
-    if (renderer->round_clips.count >= 2) {
-        const struct box *b1 = &renderer->round_clips.box[1];
-        set_4f(p, U_CLIP_RECT2, b1->x - renderer->origin_x, b1->y - renderer->origin_y, b1->width,
-               b1->height);
-        set_1f(p, U_CLIP_RADIUS2, renderer->round_clips.radius[1]);
-    } else {
-        set_4f(p, U_CLIP_RECT2, 0, 0, 0, 0);
-        set_1f(p, U_CLIP_RADIUS2, 0);
+    const struct render_clip *clip = &renderer->clip;
+    if (!clip->chain || !clip->chain->parent || !clip->chain->parent->parent) {
+        set_clip_pair(p, clip->chain, renderer->origin_x, renderer->origin_y);
+        return;
     }
+    set_1f(p, U_CLIP_COUNT, -1);
+    const struct render_target *mask = clip->mask;
+    /* An empty intersection or a failed mask allocation covers no pixels. */
+    if (!mask) {
+        set_4f(p, U_CLIP_AREA, 0, 0, 0, 0);
+        return;
+    }
+    set_4f(p, U_CLIP_AREA, clip->x - renderer->origin_x, clip->y - renderer->origin_y,
+           1.0 / mask->width, 1.0 / mask->height);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, mask->texture);
+    glActiveTexture(GL_TEXTURE0);
 }
 
 /* Slots. */
@@ -899,6 +1010,7 @@ static void shader_source(struct strbuf *text, const struct shader *shader, bool
     bool effect = shader->stage == STAGE_EFFECT;
     const char *qualifier = batched ? "varying" : "uniform";
     strbuf_printf(text, director_prelude, qualifier, qualifier);
+    strbuf_puts(text, paint_geometry);
     if (effect || shader->backdrop) strbuf_puts(text, read_prelude);
     if (effect)
         strbuf_puts(text, "uniform sampler2D u_content;\n"
@@ -912,7 +1024,9 @@ static void shader_source(struct strbuf *text, const struct shader *shader, bool
                           "}\n");
     declare_inputs(text, shader, qualifier);
     strbuf_printf(text,
-                  "void main() { gl_FragColor = %s(v_local) * (u_opacity * stage_round_clip()); "
+                  "void main() {\n"
+                  "  stage_visible = stage_round_clip();\n"
+                  "  gl_FragColor = %s(v_local) * (u_opacity * stage_visible);\n"
                   "}\n",
                   effect ? "effect" : "paint");
 }
@@ -1173,6 +1287,46 @@ static void set_shading(struct shaded *shaded, const struct render_shading *shad
 
 /* Lifetime. */
 
+static bool has_extension(const char *extensions, const char *name) {
+    size_t length = strlen(name);
+    for (const char *p = extensions; p && (p = strstr(p, name)); p += length) {
+        if ((p == extensions || p[-1] == ' ') && (!p[length] || p[length] == ' ')) return true;
+    }
+    return false;
+}
+
+/* Detect optional GLES 2 operations supplied by core GLES 3. A dispatch stub
+ * may exist even without support. Select both instancing functions together. */
+static void init_extensions(struct renderer *renderer, const char *extensions) {
+    const char *version = (const char *)glGetString(GL_VERSION);
+    int major;
+    if (version && sscanf(version, "OpenGL ES %d", &major) == 1 && major >= 3) {
+        renderer->blend_min = true;
+        renderer->draw_elements_instanced = glDrawElementsInstanced;
+        renderer->vertex_attrib_divisor = glVertexAttribDivisor;
+        return;
+    }
+    renderer->blend_min = has_extension(extensions, "GL_EXT_blend_minmax");
+    static const struct {
+        const char *extension, *draw, *divisor;
+    } apis[] = {
+        {"GL_EXT_instanced_arrays", "glDrawElementsInstancedEXT", "glVertexAttribDivisorEXT"},
+        {"GL_ANGLE_instanced_arrays", "glDrawElementsInstancedANGLE", "glVertexAttribDivisorANGLE"},
+    };
+    for (size_t i = 0; i < ARRAY_LENGTH(apis); i++) {
+        if (!has_extension(extensions, apis[i].extension)) continue;
+        draw_elements_instanced_fn draw =
+            (draw_elements_instanced_fn)eglGetProcAddress(apis[i].draw);
+        vertex_attrib_divisor_fn divisor =
+            (vertex_attrib_divisor_fn)eglGetProcAddress(apis[i].divisor);
+        if (draw && divisor) {
+            renderer->draw_elements_instanced = draw;
+            renderer->vertex_attrib_divisor = divisor;
+            return;
+        }
+    }
+}
+
 struct renderer *render_create(void) {
     struct renderer *renderer = xcalloc(1, sizeof(*renderer));
     vec_init(&renderer->rasters, sizeof(struct slot_entry));
@@ -1181,28 +1335,13 @@ struct renderer *render_create(void) {
     vec_init(&renderer->effect_targets, sizeof(struct effect_target));
     vec_init(&renderer->buffer_targets, sizeof(struct buffer_target));
     vec_init(&renderer->instance_vbos, sizeof(struct slot_entry));
-    renderer->draw_elements_instanced =
-        (draw_elements_instanced_fn)eglGetProcAddress("glDrawElementsInstanced");
-    if (!renderer->draw_elements_instanced)
-        renderer->draw_elements_instanced =
-            (draw_elements_instanced_fn)eglGetProcAddress("glDrawElementsInstancedEXT");
-    if (!renderer->draw_elements_instanced)
-        renderer->draw_elements_instanced =
-            (draw_elements_instanced_fn)eglGetProcAddress("glDrawElementsInstancedANGLE");
-    renderer->vertex_attrib_divisor =
-        (vertex_attrib_divisor_fn)eglGetProcAddress("glVertexAttribDivisor");
-    if (!renderer->vertex_attrib_divisor)
-        renderer->vertex_attrib_divisor =
-            (vertex_attrib_divisor_fn)eglGetProcAddress("glVertexAttribDivisorEXT");
-    if (!renderer->vertex_attrib_divisor)
-        renderer->vertex_attrib_divisor =
-            (vertex_attrib_divisor_fn)eglGetProcAddress("glVertexAttribDivisorANGLE");
     renderer->viewport_width = renderer->viewport_height = 1;
     const char *vendor = (const char *)glGetString(GL_VENDOR);
     renderer->is_freedreno = vendor && strstr(vendor, "freedreno") != NULL;
     const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
+    init_extensions(renderer, extensions);
     PFNGLMAXSHADERCOMPILERTHREADSKHRPROC compiler_threads =
-        extensions && strstr(extensions, "GL_KHR_parallel_shader_compile")
+        has_extension(extensions, "GL_KHR_parallel_shader_compile")
             ? (PFNGLMAXSHADERCOMPILERTHREADSKHRPROC)eglGetProcAddress(
                   "glMaxShaderCompilerThreadsKHR")
             : NULL;
@@ -1237,6 +1376,7 @@ struct renderer *render_create(void) {
         const char *const *attributes;
     } programs[] = {
         {&renderer->texture, vertex_shader, texture.data, shared_attributes},
+        {&renderer->clip_program, vertex_shader, clip_fragment, shared_attributes},
         {&renderer->blur_down, vertex_shader, blur_down_fragment, shared_attributes},
         {&renderer->blur_up, vertex_shader, blur_up_fragment, shared_attributes},
         {&renderer->glyph_program, glyph_vertex_shader, glyph_fragment, glyph_attributes},
@@ -1305,8 +1445,9 @@ static void destroy_instance_vbo(struct instance_vbo *ivbo) {
 
 void render_destroy(struct renderer *renderer) {
     if (!renderer) return;
-    struct program *programs[] = {&renderer->texture, &renderer->external, &renderer->blur_down,
-                                  &renderer->blur_up, &renderer->glyph_program,
+    struct program *programs[] = {&renderer->texture,          &renderer->external,
+                                  &renderer->blur_down,        &renderer->blur_up,
+                                  &renderer->glyph_program,    &renderer->clip_program,
                                   &renderer->instanced_program};
     for (size_t i = 0; i < ARRAY_LENGTH(programs); i++) destroy_program(programs[i]);
     destroy_shaded(renderer->passthrough);
@@ -1468,12 +1609,24 @@ static GLuint ensure_quad_ebo(struct renderer *renderer) {
     return renderer->quad_ebo;
 }
 
+/* The same three vec4s come from the instance VBO or are repeated per vertex. */
+static void instance_attributes(GLsizei stride, uintptr_t base) {
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (const void *)base);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride,
+                          (const void *)(base + 4 * sizeof(float)));
+    glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride,
+                          (const void *)(base + 8 * sizeof(float)));
+}
+
 /* Draw what is batched so far, as one draw; unbatched attributes are restored lazily. */
 static void flush_batch(struct renderer *renderer) {
     if (!renderer->batch_vertices) return;
     bool glyphs = renderer->batch_kind == BATCH_GLYPHS;
-    use(renderer, glyphs ? &renderer->glyph_program : &renderer->batch_shaded->program);
-    int stride = renderer->batch_stride, data = (stride - BATCH_GEOMETRY) / 4;
+    bool instances = renderer->batch_kind == BATCH_INSTANCES;
+    /* Instance batches flush within render_draw_instances, with its uniforms already set. */
+    if (!instances)
+        use(renderer, glyphs ? &renderer->glyph_program : &renderer->batch_shaded->program);
+    int stride = renderer->batch_stride;
     size_t floats = (size_t)renderer->batch_vertices * stride;
     /* A big batch goes up in one copy, where the driver would copy client arrays attribute
      * by attribute; a small one is cheaper from client memory than a buffer of its own. */
@@ -1490,8 +1643,15 @@ static void flush_batch(struct renderer *renderer) {
     /* Attributes point at offsets into the bound buffer, or into the batch itself. */
 #define AT_FLOAT(n) ((const void *)(base + (size_t)(n) * sizeof(float)))
     const GLsizei bytes = stride * (GLsizei)sizeof(float);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, bytes, AT_FLOAT(0));
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, bytes, AT_FLOAT(3));
+    int data = 2;
+    if (instances) {
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, bytes, AT_FLOAT(0));
+        glEnableVertexAttribArray(3);
+        instance_attributes(bytes, base + 2 * sizeof(float));
+    } else {
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, bytes, AT_FLOAT(0));
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, bytes, AT_FLOAT(3));
+    }
     if (glyphs) {
         glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, bytes, AT_FLOAT(5));
         glEnableVertexAttribArray(3);
@@ -1500,18 +1660,35 @@ static void flush_batch(struct renderer *renderer) {
                          ? renderer->pages[renderer->batch_page].texture
                          : 0;
         glBindTexture(GL_TEXTURE_2D, tex);
-        data = 2;
-    }
-    /* Values from attribute 2 on, which unbatched draws read as texture coordinates. */
-    for (int k = 0; k < data && !glyphs; k++) {
-        if (k) glEnableVertexAttribArray((GLuint)(2 + k));
-        glVertexAttribPointer((GLuint)(2 + k), 4, GL_FLOAT, GL_FALSE, bytes,
-                              AT_FLOAT(BATCH_GEOMETRY + 4 * k));
+    } else if (!instances) {
+        /* Values from attribute 2 on, which unbatched draws read as texture coordinates. */
+        data = (stride - BATCH_GEOMETRY) / 4;
+        for (int k = 0; k < data; k++) {
+            if (k) glEnableVertexAttribArray((GLuint)(2 + k));
+            glVertexAttribPointer((GLuint)(2 + k), 4, GL_FLOAT, GL_FALSE, bytes,
+                                  AT_FLOAT(BATCH_GEOMETRY + 4 * k));
+        }
     }
 #undef AT_FLOAT
     if (renderer->batch_indexed) {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ensure_quad_ebo(renderer));
-        glDrawElements(GL_TRIANGLES, (renderer->batch_vertices / 4) * 6, GL_UNSIGNED_SHORT, 0);
+        GLsizei count = (renderer->batch_vertices / 4) * 6;
+        if (glyphs && renderer->batch_lcd) {
+            /* Each channel needs a different destination factor. Three ordered
+             * passes also compose overlapping glyphs correctly on plain GLES2.
+             * Only opaque output frames use LCD, so preserve their alpha. */
+            for (int c = 0; c < 3; c++) {
+                int sample = renderer->batch_lcd > 0 ? c : 2 - c;
+                set_4f(&renderer->glyph_program, U_COVERAGE, sample == 0, sample == 1, sample == 2,
+                       0);
+                glColorMask(c == 0, c == 1, c == 2, GL_FALSE);
+                glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, 0);
+            }
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        } else {
+            if (glyphs) set_4f(&renderer->glyph_program, U_COVERAGE, 0, 0, 0, 1);
+            glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, 0);
+        }
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     } else {
         glDrawArrays(GL_TRIANGLES, 0, renderer->batch_vertices);
@@ -1519,6 +1696,7 @@ static void flush_batch(struct renderer *renderer) {
     for (int k = 1; k < data; k++) glDisableVertexAttribArray((GLuint)(2 + k));
     renderer->attrs_unbatched = false;
     renderer->batch_vertices = 0;
+    renderer->batch_lcd = 0;
 }
 
 /* What a draw of SHADING passes each vertex, as its batch layout lays it out, into OUT. */
@@ -1632,10 +1810,14 @@ void render_atlas_clear(struct renderer *renderer) {
 }
 
 void render_draw_glyph(struct renderer *renderer, int page, int gx, int gy, int width, int height,
-                       bool colored, struct mat3 t, struct box box, const float color[4]) {
+                       bool colored, float contrast, int lcd, struct mat3 t, struct box box,
+                       const float color[4]) {
     /* A glyph's page was uploaded to before it is drawn from. */
     if (!width || !height || page < 0 || page >= renderer->page_count) return;
+    if (colored || renderer->effect_depth) lcd = 0;
+    if (renderer->batch_lcd != lcd) flush_batch(renderer);
     float *out = batch_reserve(renderer, BATCH_GLYPHS, NULL, page, GLYPH_STRIDE, 4, true);
+    renderer->batch_lcd = lcd;
     /* One empty texel around the glyph: drawn scaled, its edge fades into it. */
     double texel_x = box.width / width, texel_y = box.height / height;
     box = (struct box){box.x - texel_x, box.y - texel_y, box.width + 2 * texel_x,
@@ -1643,7 +1825,8 @@ void render_draw_glyph(struct renderer *renderer, int page, int gx, int gy, int 
     float u0 = (float)(gx - 1) / ATLAS_SIZE, v0 = (float)(gy - 1) / ATLAS_SIZE;
     float u1 = (float)(gx + width + 1) / ATLAS_SIZE;
     float v1 = (float)(gy + height + 1) / ATLAS_SIZE;
-    float tint = colored ? 0.0f : 1.0f;
+    /* Negative for solid decorations, zero for color glyphs, positive for coverage masks. */
+    float tint = colored ? 0.0f : contrast;
     for (int corner = 0; corner < 4; corner++, out += GLYPH_STRIDE) {
         double x = corner & 1 ? box.x + box.width : box.x;
         double y = corner >= 2 ? box.y + box.height : box.y;
@@ -1674,7 +1857,7 @@ void render_draw_glyph_solid(struct renderer *renderer, struct mat3 t, struct bo
         out[3] = 0.0f;
         out[4] = 0.0f;
         memcpy(out + 5, color, 4 * sizeof(float));
-        out[9] = 2.0f;
+        out[9] = -1.0f;
     }
 }
 
@@ -1689,7 +1872,7 @@ void render_begin_frame(struct renderer *renderer, int width, int height) {
     renderer->viewport_height = height;
     renderer->origin_x = renderer->origin_y = 0;
     renderer->effect_depth = 0;
-    renderer->round_clips = (struct render_round_clips){0};
+    renderer->clip = (struct render_clip){0};
     /* Without the render thread, wlroots draws with programs, and sets scissors, of its own
      * between frames in this context. */
     renderer->current = 0;
@@ -1726,28 +1909,6 @@ void render_set_scissor(struct renderer *renderer, int x, int y, int width, int 
     memcpy(renderer->gl_scissor, box, sizeof box);
     renderer->scissor_set = true;
     glScissor(box[0], box[1], box[2], box[3]);
-}
-
-void render_set_clip_rounds(struct renderer *renderer, const struct render_round_clips *clips) {
-    struct render_round_clips next = {0};
-    if (clips) {
-        int n = CLAMP(clips->count, 0, RENDER_ROUND_CLIP_MAX);
-        for (int i = 0; i < n; i++) {
-            if (clips->radius[i] > 0.0 && clips->box[i].width > 0.0 && clips->box[i].height > 0.0) {
-                next.box[next.count] = clips->box[i];
-                next.radius[next.count] = clips->radius[i];
-                next.count++;
-            }
-        }
-    }
-    if (next.count == renderer->round_clips.count &&
-        (next.count == 0 ||
-         (!memcmp(&next.box, &renderer->round_clips.box, (size_t)next.count * sizeof(struct box)) &&
-          !memcmp(&next.radius, &renderer->round_clips.radius,
-                  (size_t)next.count * sizeof(double)))))
-        return;
-    flush_batch(renderer);
-    renderer->round_clips = next;
 }
 
 void render_clear(struct renderer *renderer, double red, double green, double blue, double alpha) {
@@ -1851,6 +2012,50 @@ static int quad_vertices(struct renderer *renderer, struct mat3 t, struct box bo
 static void draw_quad(struct renderer *renderer, struct mat3 t, struct box box, const double *uv) {
     ensure_unbatched_attributes(renderer);
     glDrawArrays(GL_TRIANGLES, 0, quad_vertices(renderer, t, box, uv));
+}
+
+/* A longer chain is rasterized once for a run of items, two planes at a
+ * time. This keeps the shader's uniform cost fixed even on GLES 2. The
+ * target pool separates depths so an effect cannot overwrite its own mask. */
+void render_set_clip(struct renderer *renderer, const struct box_clip *clip) {
+    if (renderer->clip.chain == clip) return;
+    flush_batch(renderer);
+    renderer->clip = (struct render_clip){.chain = clip};
+    if (!clip || !clip->parent || !clip->parent->parent) return;
+
+    struct box screen = {0, 0, renderer->viewport_width, renderer->viewport_height};
+    struct box bounds = screen;
+    for (const struct box_clip *c = clip; c; c = c->parent) {
+        struct mat3 t;
+        /* Extreme magnification can make this second inversion ill-conditioned.
+         * Keep the wider bound. The shader still evaluates the original plane. */
+        if (!mat3_invert(c->inverse, &t)) continue;
+        struct box local = {0, 0, c->width, c->height};
+        if (!box_intersect(bounds, mat3_box_bounds(t, local, 0), &bounds)) return;
+    }
+    struct pixel_box area = box_pixels(bounds, renderer->viewport_width, renderer->viewport_height);
+    const struct render_target *mask =
+        render_effect_target(renderer, area.width, area.height, RENDER_EFFECT_CLIP);
+    if (!mask) return;
+    renderer->clip = (struct render_clip){clip, mask, area.x, area.y};
+
+    struct gl_binding saved;
+    render_target_bind(mask, &saved);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (renderer->blend_min) glBlendEquation(GL_MIN);
+    else glBlendFunc(GL_ZERO, GL_SRC_ALPHA);
+    use(renderer, &renderer->clip_program);
+    while (clip) {
+        set_clip_pair(&renderer->clip_program, clip, area.x, area.y);
+        draw_quad(renderer, MAT3_IDENTITY, screen, NULL);
+        clip = clip->parent ? clip->parent->parent : NULL;
+    }
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_SCISSOR_TEST);
+    gl_restore_binding(&saved);
 }
 
 /*
@@ -2002,6 +2207,7 @@ static bool draw_texture(struct renderer *renderer, const struct render_texture 
     struct shaded *filtered = filter ? filter_program(renderer, filter, external, report) : NULL;
     if (filtered) p = &filtered->program;
     use(renderer, p);
+    set_pixel_plane(renderer, p, transform);
     set_2f(p, U_FILTER_X, xu, xv);
     set_2f(p, U_FILTER_Y, yu, yv);
     set_2f(p, U_TAPS, x_taps, y_taps);
@@ -2013,7 +2219,10 @@ static bool draw_texture(struct renderer *renderer, const struct render_texture 
     set_1f(p, U_HAS_ALPHA, texture->has_alpha ? 1 : 0);
     set_4f(p, U_MASK, draw->mask.x, draw->mask.y, draw->mask.width, draw->mask.height);
     set_1f(p, U_MASK_RADIUS, draw->radius);
-    set_1f(p, U_MASK_CLIP, draw->clip ? 1 : 0);
+    bool whole = draw->radius > 0 && !box_empty(box) && box.x == draw->mask.x &&
+                 box.y == draw->mask.y && box.width == draw->mask.width &&
+                 box.height == draw->mask.height;
+    set_2f(p, U_MASK_CLIP, draw->clip, whole);
     if (draw->clip) set_4f(p, U_CUT, draw->cut.x, draw->cut.y, draw->cut.width, draw->cut.height);
     set_1f(p, U_PIXEL, 1 / scale);
     if (filtered) set_shading(filtered, filter, 1 / scale);
@@ -2025,6 +2234,18 @@ static bool draw_texture(struct renderer *renderer, const struct render_texture 
     if (surface && !mipmapped) {
         glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+    /* Let a transformed edge cover the outer half of a pixel. Extend the UV
+     * plane by the same amount, sampling at most to the original UV bounds.
+     * Subsurfaces and popups have their own footprint and must not grow. */
+    double padded[8];
+    if (whole) {
+        double pad = mat3_pixel_extent(transform, box);
+        for (int i = 0; i < 8; i++)
+            padded[i] = uv[i] + (uv[i] - uv[i ^ 2]) * pad / box.width +
+                        (uv[i] - uv[i ^ 4]) * pad / box.height;
+        uv = padded;
+        box = box_inflate(box, pad);
     }
     draw_quad(renderer, transform, box, uv);
     return true;
@@ -2074,8 +2295,8 @@ static void copy_into_mipmap(struct renderer *renderer, const struct render_surf
                              const struct render_target *target) {
     int viewport_width = renderer->viewport_width;
     int viewport_height = renderer->viewport_height;
-    struct render_round_clips round_clips = renderer->round_clips;
-    renderer->round_clips = (struct render_round_clips){0};
+    struct render_clip clip = renderer->clip;
+    renderer->clip = (struct render_clip){0};
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     struct gl_binding saved;
@@ -2090,7 +2311,7 @@ static void copy_into_mipmap(struct renderer *renderer, const struct render_surf
     gl_restore_binding(&saved);
     renderer->viewport_width = viewport_width;
     renderer->viewport_height = viewport_height;
-    renderer->round_clips = round_clips;
+    renderer->clip = clip;
     glEnable(GL_BLEND);
     glEnable(GL_SCISSOR_TEST);
     render_target_generate_mipmaps(target);
@@ -2466,7 +2687,8 @@ bool render_draw_paint(struct renderer *renderer, const struct render_shading *s
                        ? mat3_plane_pixel(t, renderer->viewport_width, renderer->viewport_height)
                        : mat3_pixel_size(t, shading->size[0] / 2, shading->size[1] / 2);
     struct render_shader *owner = shading->shader;
-    if (owner->batched && !draw->plane) {
+    /* A pixel plane uniform would make every paint in the batch share a transform. */
+    if (owner->batched && !draw->plane && shaded->program.at[U_LOCAL_X] < 0) {
         struct box bounds = mat3_box_bounds(t, draw->quad, 0);
         /* Until its batched program builds, or if it failed, the paint draws alone. */
         struct shaded *batched = bounds.width * bounds.height <= BATCH_PIXELS
@@ -2492,6 +2714,7 @@ bool render_draw_paint(struct renderer *renderer, const struct render_shading *s
     if (shader->backdrop && !backdrop) return true;
     struct program *p = &shaded->program;
     use(renderer, p);
+    set_pixel_plane(renderer, p, t);
     set_1f(p, U_OPACITY, draw->opacity);
     set_shading(shaded, shading, pixel);
     if (backdrop) {
@@ -2559,11 +2782,11 @@ void render_begin_effect(struct renderer *renderer, const struct render_target *
     scope->origin_x = renderer->origin_x;
     scope->origin_y = renderer->origin_y;
     memcpy(scope->scissor, renderer->scissor, sizeof(scope->scissor));
-    scope->round_clips = renderer->round_clips;
+    scope->clip = renderer->clip;
     renderer->effect_depth++;
     renderer->origin_x = origin_x;
     renderer->origin_y = origin_y;
-    renderer->round_clips = (struct render_round_clips){0};
+    renderer->clip = (struct render_clip){0};
     render_target_bind_offset(content, origin_x, origin_y, renderer->viewport_width,
                               renderer->viewport_height, &scope->binding);
     render_set_scissor(renderer, area.x, area.y, area.width, area.height);
@@ -2576,7 +2799,7 @@ void render_end_effect(struct renderer *renderer, const struct render_effect_sco
     renderer->effect_depth = scope->depth;
     renderer->origin_x = scope->origin_x;
     renderer->origin_y = scope->origin_y;
-    renderer->round_clips = scope->round_clips;
+    renderer->clip = scope->clip;
     const int *s = scope->scissor;
     render_set_scissor(renderer, s[0], s[1], s[2], s[3]);
 }
@@ -2589,6 +2812,7 @@ void render_draw_effect(struct renderer *renderer, const struct render_shading *
     struct shaded *shaded = shading ? main_program(renderer, shading->shader, report) : NULL;
     struct program *p = shaded ? &shaded->program : &renderer->passthrough->program;
     use(renderer, p);
+    set_pixel_plane(renderer, p, draw->transform);
     struct box quad = draw->quad;
     set_rows(p, draw->transform);
     set_2f(p, U_READ_OFFSET, origin_x, origin_y);
@@ -2649,6 +2873,21 @@ static GLuint sync_instance_vbo(struct renderer *renderer, const struct instance
     return ivbo->vbo;
 }
 
+/* Without divisors, pair each corner with its own copy of the record. The regular
+ * batch limits bound both scratch space and the 16-bit indices even for huge layers. */
+static void batch_instances(struct renderer *renderer, const struct gpu_instance *records,
+                            uint32_t count) {
+    const int stride = 2 + sizeof(struct gpu_instance) / sizeof(float);
+    for (uint32_t i = 0; i < count; i++) {
+        float *out = batch_reserve(renderer, BATCH_INSTANCES, NULL, 0, stride, 4, true);
+        for (int corner = 0; corner < 4; corner++, out += stride) {
+            out[0] = corner & 1;
+            out[1] = corner >> 1;
+            memcpy(out + 2, &records[i], sizeof records[i]);
+        }
+    }
+}
+
 void render_draw_instances(struct renderer *renderer, const struct instance_buffer *buf,
                            const struct render_instances_draw *draw,
                            const struct instance_range *ranges, int range_count) {
@@ -2658,18 +2897,25 @@ void render_draw_instances(struct renderer *renderer, const struct instance_buff
 
     struct program *p = &renderer->instanced_program;
     use(renderer, p);
+    set_pixel_plane(renderer, p, draw->transform);
     set_rows(p, draw->transform);
-    double cx = buf->bounds.x + buf->bounds.width * 0.5;
-    double cy = buf->bounds.y + buf->bounds.height * 0.5;
-    double pixel = mat3_pixel_size(draw->transform, cx, cy);
-    set_1f(p, U_PIXEL, pixel);
+    set_1f(p, U_PAD, mat3_pixel_extent(draw->transform, buf->bounds));
     set_1f(p, U_OPACITY, draw->opacity);
     set_1f(p, U_TIME, draw->time);
     set_1f(p, U_PULSE, draw->pulse);
     set_4f(p, U_BORDER_COLOR, draw->border_color[0], draw->border_color[1], draw->border_color[2],
            draw->border_color[3]);
 
-    if (!render_supports_instancing(renderer)) return;
+    if (!render_supports_instancing(renderer)) {
+        for (int r = 0; r < range_count; r++) {
+            uint32_t start = ranges[r].start;
+            if (start >= buf->count) continue;
+            batch_instances(renderer, buf->records + start,
+                            MIN(ranges[r].count, buf->count - start));
+        }
+        flush_batch(renderer);
+        return;
+    }
     ensure_unit_quad(renderer);
     GLuint vbo = sync_instance_vbo(renderer, buf);
     const GLsizei stride = (GLsizei)sizeof(struct gpu_instance);
@@ -2689,13 +2935,8 @@ void render_draw_instances(struct renderer *renderer, const struct instance_buff
         uint32_t start = ranges[r].start;
         uint32_t count = ranges[r].count;
         if (!count || start >= buf->count) continue;
-        if (start + count > buf->count) count = buf->count - start;
-        uintptr_t base = (uintptr_t)((size_t)start * sizeof(struct gpu_instance));
-        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (const void *)(base + 0));
-        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride,
-                              (const void *)(base + 4 * sizeof(float)));
-        glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride,
-                              (const void *)(base + 8 * sizeof(float)));
+        count = MIN(count, buf->count - start);
+        instance_attributes(stride, (uintptr_t)start * sizeof(struct gpu_instance));
         renderer->draw_elements_instanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0,
                                           (GLsizei)count);
     }

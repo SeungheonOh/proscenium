@@ -248,7 +248,8 @@ int32_t instance_buffer_hit(const struct instance_buffer *buf, double lx, double
             continue;
         for (uint32_t i = cell->start; i < cell->start + cell->count; i++) {
             const struct gpu_instance *r = &buf->records[i];
-            if (lx >= r->x && ly >= r->y && lx <= r->x + r->width && ly <= r->y + r->height) {
+            struct box box = {r->x, r->y, r->width, r->height};
+            if (box_contains_rounded(box, r->radius, lx, ly)) {
                 int32_t orig = (int32_t)buf->orig_indices[i];
                 if (orig > best) best = orig;
             }

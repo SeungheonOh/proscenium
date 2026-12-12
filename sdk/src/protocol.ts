@@ -37,6 +37,11 @@ export type Feature =
   | "image-preload" // image nodes' `preload`
   | "output-config" // `configure-output`, and rich 2D output metadata
   | "scroll-settings" // `set-input`'s `touchpad` and `mouse`, windows' `scrollTouchpad` and `scrollMouse`
+  | "effect-velocity" // effects may read their projected velocity
+  | "interactions" // native state targets and shared gesture progress
+  | "progress-snap" // configurable release behavior on progress bindings
+  | "box-geometry" // built-in stage_box_* GLSL helpers
+  | "typography" // Text axes, features, tracking, raster controls and query baselines
   | "frame-fit"; // windows' `frameFit`
 
 
@@ -52,6 +57,57 @@ export function contentId(text: string): string {
 export type WireColor = [number, number, number, number];
 export type WireValue = number | string | boolean | null | WireValue[] | { [key: string]: WireValue };
 export type WireProps = Record<string, WireValue>;
+
+// Dynamic property bags still serve uniform names and property diffs. Narrow
+// the node fields that the SDK constructs and negotiates with the compositor.
+export type WireSnap = { points?: number[]; threshold?: number; projection?: number };
+export type WireProgressBinding = { id: string; axis?: "x" | "y"; distance?: number; snap?: WireSnap };
+export type WireFeedback = {
+  hover?: WireProps;
+  press?: WireProps;
+  focus?: WireProps;
+  focused?: boolean;
+  pressed?: boolean;
+  progress?: { id: string; to: WireProps };
+};
+
+export type WireTypography = {
+  fontVariations?: string;
+  fontFeatures?: string;
+  opticalSize?: number;
+  letterSpacing?: number;
+  hinting?: "auto" | "none" | "slight";
+  contrast?: number;
+  subpixel?: boolean;
+};
+
+// A null node property restores its default in a set operation.
+export type WireNodeProps = WireProps & {
+  [P in keyof WireTypography]?: WireTypography[P] | null;
+} & {
+  interaction?: WireProgressBinding | WireFeedback | null;
+  handlers?: string[] | null;
+};
+
+export type WireShader = {
+  op: "shader";
+  id: string;
+  stage: "paint" | "filter" | "effect";
+  source: string;
+  uniforms: Record<string, 1 | 2 | 4>;
+  reads?: {
+    time?: boolean;
+    pointer?: boolean;
+    output?: boolean;
+    backdrop?: boolean | { blur: string };
+    local?: boolean;
+    velocity?: string;
+  };
+  extent?: WireValue;
+  opaque?: WireProps;
+  hole?: WireProps;
+  gate?: WireValue;
+};
 
 export interface WireWindow {
   id: number;
@@ -194,6 +250,8 @@ export interface TextQuery {
   caret?: number;
   selection?: readonly [number, number];
   lines?: boolean;
+  /** Request the first baseline and, with lines, each visual line's baseline. */
+  baselines?: boolean;
 }
 
 export interface TextCaret {
@@ -208,11 +266,15 @@ export interface TextLineInfo {
   end: number;
   y: number;
   height: number;
+  /** Baseline in logical pixels from the top of the text. */
+  baseline?: number;
 }
 
 export interface TextQueryResult {
   width: number;
   height: number;
+  /** First baseline in logical pixels from the top of the text. */
+  baseline?: number;
   hit?: number;
   caret?: TextCaret;
   rects?: WireRect[];
@@ -275,11 +337,9 @@ export type ServerMessage =
  */
 export type Op =
   | { op: "reset" }
-  | { op: "shader"; id: string; stage: "paint" | "filter" | "effect"; source: string;
-      uniforms: Record<string, number>; reads?: WireProps; extent?: WireValue; opaque?: WireProps;
-      hole?: WireProps; gate?: WireValue }
-  | { op: "create"; id: number; type: string; props: WireProps }
-  | { op: "set"; id: number; props: WireProps }
+  | WireShader
+  | { op: "create"; id: number; type: string; props: WireNodeProps }
+  | { op: "set"; id: number; props: WireNodeProps }
   | { op: "insert"; parent: number; id: number; before: number | null }
   | { op: "remove"; parent: number; id: number };
 
@@ -339,14 +399,6 @@ export type ClientMessage =
   /** Ask how Pango sizes each text, as a text node with these props would show it. */
   | { type: "measure"; requests: { key: number; props: WireProps }[] }
   /** Query Pango layout geometry (hit index, caret box, selection rects, visual lines). */
-  | {
-      type: "text-query";
-      id: number;
-      props: WireProps;
-      point?: readonly [number, number];
-      caret?: number;
-      selection?: readonly [number, number];
-      lines?: boolean;
-    }
+  | ({ type: "text-query"; id: number; props: WireProps } & TextQuery)
   | { type: "camera"; output: string | null; x?: number; y?: number; zoom?: number;
       rotation?: number; transition?: WireValue };

@@ -147,7 +147,13 @@ Animates one or all output cameras. `output: null` targets every connected outpu
 | `share-cancel` | `{ "type": "share-cancel", "id" }` — denies or terminates ScreenCast `id` |
 | `capture` | `{ "type": "capture", "id", "window"? \| "output"?, "region"? }` → replies `captured` with temporary RGBA file path |
 | `measure` | `{ "type": "measure", "requests": [{ "key", "props" }] }` → replies `measured` with `{ key, width, height }[]` |
-| `text-query` | `{ "type": "text-query", "id", "props", "point"?, "caret"?, "selection"?, "lines"? }` → replies `text-queried` |
+| `text-query` | `{ "type": "text-query", "id", "props", "point"?, "caret"?, "selection"?, "lines"?, "baselines"? }` → replies `text-queried` |
+
+With `typography`, use the same `fontVariations`, `fontFeatures`, `opticalSize`
+and `letterSpacing` as the text node in both requests. The node's `measure`
+event includes its first baseline. In a geometry request, set `baselines: true`
+to get the first `baseline` and one for every requested line. All baselines
+are distances in logical pixels from the top of the layout.
 
 ```json
 {
@@ -210,7 +216,7 @@ Animates one or all output cameras. `output: null` targets every connected outpu
 | `captured` | `id`, `path?`, `width?`, `height?`, `error?` |
 | `measured` | `results: [{ key, width, height }]` |
 | `keys-sent` | `id`, `error?` |
-| `text-queried` | `id`, `width`, `height`, `hit?`, `caret?`, `rects?`, `lines?` |
+| `text-queried` | `id`, `width`, `height`, `baseline?`, `hit?`, `caret?`, `rects?`, `lines?` |
 | `key` | `key`, `text`, `code`, `pressed`, `repeat`, `modifiers` (while `grab-keyboard` active) |
 | `input` | `kind` (`"key" \| "button" \| "wheel" \| "gesture"`), `key?`, `button?` (while `watch-input` active) |
 | `event` | `node`, `name`, plus kebab-case event fields (see [Scene Ops, Props & Events](/protocol/scene-ops)) |

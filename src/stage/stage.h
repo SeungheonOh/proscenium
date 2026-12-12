@@ -79,9 +79,12 @@ void modifiers_write(uint32_t modifiers, struct json_writer *writer);
 void windows_describe(struct server *server, struct json_writer *writer);
 
 /* stage.c */
+/* Reuse the last walk of the live tree until an operation changes its shape. */
+void stage_commit(struct server *server, struct vec *indexed, bool structural);
 /* The scene's callbacks, DATA being the server. */
 bool stage_natural_value(void *data, struct node *node, enum prop_key key, double *out);
 void stage_node_size(void *data, const struct node *node, double *width, double *height);
+bool stage_screen_space(void *data, const char *name, struct mat3 *out);
 void stage_node_dead(void *data, struct node *node);
 /* Tell the director, once per shader, that SHADER of NODE failed to build; returns true on first report. */
 bool shader_report_error(struct server *server, struct node *node, const struct shader *shader,

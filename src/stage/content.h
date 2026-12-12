@@ -18,21 +18,17 @@ bool content_measure_text(struct server *server, const struct json_value *props,
                           double *height, struct protocol_error *error);
 /* Query hit-testing, caret geometry, selection rects, and visual lines for PROPS. */
 bool content_query_text(struct server *server, const struct json_value *props,
-                        const struct media_text_query *query,
-                        struct media_text_query_result *out, struct protocol_error *error);
+                        const struct media_text_query *query, struct media_text_query_result *out,
+                        struct protocol_error *error);
 void content_finish(struct server *server);
 
 /* NODE's text layout, measured again only after its style changed; NULL for none. */
 const struct media_text_layout *content_text_layout(struct server *server, struct node *node);
 /* Straight-alpha text color into COLOR; undeclared text is black. Return its alpha. */
 double content_text_color(const struct node *node, double color[4]);
-/* Identifies a raster of LAYOUT in COLOR at SCALE. */
+/* Identifies a raster of LAYOUT in COLOR for DEVICE. */
 uint64_t content_text_key(const struct media_text_layout *layout, const double color[4],
-                          double scale);
-/* The raster scale for text drawn at EXACT device pixels per logical pixel, with
- * EXTENT its largest logical side: EXACT once still, in half-octave steps while it
- * is CHANGING. */
-double content_raster_scale(double exact, bool changing, double extent);
+                          struct media_text_device device);
 /*
  * Frames. The main thread decides what is uploaded where the renderer draws: rasters by
  * slot and glyphs on the atlas. What a frame needs goes with it as uploads, put in
@@ -54,7 +50,7 @@ struct content_upload {
     enum content_upload_kind kind;
     /* Rasters: the slot. */
     uint64_t slot;
-    /* The pixels, owned: a raster's in FORMAT, a glyph's premultiplied RGBA. */
+    /* The pixels, owned: a raster's in FORMAT, a glyph's RGBA as in media_glyph_mask. */
     struct media_pixels pixels;
     GLenum format;
     /* Glyphs: where on which atlas page; raster rows: from where, how many. */
@@ -68,6 +64,7 @@ struct content_upload {
 struct content_glyph {
     int page, x, y, width, height;
     bool colored;
+    int8_t lcd; /* +1 for horizontal RGB, -1 for BGR, 0 for grayscale or color glyphs. */
     bool solid;
     bool has_color;
     float color[4];
@@ -86,22 +83,25 @@ void content_apply_uploads(struct renderer *renderer, const struct vec *uploads)
 /* Free what UPLOADS hold, on the main thread. */
 void content_free_uploads(struct vec *uploads);
 
-/* Whether NODE's text draws as glyphs from the atlas at SCALE, rather than as a raster. */
-bool content_text_glyphs(struct server *server, struct node *node, double scale);
+/* Whether NODE draws as atlas glyphs. If neither path reaches SCALE, choose the
+ * sharper one and limit SCALE accordingly. RASTER_LIMIT fits the whole text. */
+bool content_text_glyphs(struct server *server, struct node *node, double raster_limit,
+                         double *scale);
 /*
- * NODE's text as glyphs at SCALE, appended to GLYPHS, with what they need in UPLOADS. False
+ * NODE's text as glyphs for DEVICE, appended to GLYPHS, with what they need in UPLOADS. False
  * when the frame had no time or atlas room left for some: they stand in from the scale it
  * last drew at, or the text is left out, until a later frame.
  */
-bool content_text_prepare_glyphs(struct server *server, struct node *node, double scale,
-                                 struct vec *glyphs, struct vec *uploads);
+bool content_text_prepare_glyphs(struct server *server, struct node *node,
+                                 struct media_text_device device, struct mat3 transform,
+                                 struct box visible, struct vec *glyphs, struct vec *uploads);
 /*
  * Whether SLOT holds a raster of NODE's text to draw: KEY's, or one at another scale
  * while the worker renders it, at RASTER_SCALE; with what it needs in UPLOADS.
  */
 bool content_text_prepare_raster(struct server *server, struct node *node, int output_index,
-                                 uint64_t slot, uint64_t key, double scale, const double color[4],
-                                 struct vec *uploads, double *raster_scale);
+                                 uint64_t slot, uint64_t key, struct media_text_device device,
+                                 const double color[4], struct vec *uploads, double *raster_scale);
 
 /* The image NODE shows, or NULL. */
 struct media_image *content_image(struct server *server, struct node *node);

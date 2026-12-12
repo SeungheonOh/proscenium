@@ -32,6 +32,30 @@ struct box box_inflate(struct box b, double margin) {
     return (struct box){b.x - margin, b.y - margin, b.width + 2 * margin, b.height + 2 * margin};
 }
 
+bool box_contains_rounded(struct box b, double radius, double x, double y) {
+    if (box_empty(b) || x < b.x || y < b.y || x > box_right(b) || y > box_bottom(b)) return false;
+    double half = 0.5 * fmin(b.width, b.height), r = fmin(radius, half);
+    double dx = r - fmin(x - b.x, box_right(b) - x), dy = r - fmin(y - b.y, box_bottom(b) - y);
+    if (dx <= 0 || dy <= 0) return true;
+    /* The same superellipse as stage_box_exponent in the fragment prelude. */
+    double t = fmax(0, (r / half - 0.65) / 0.35);
+    double p = 2.8 - 0.8 * t * t * (3 - 2 * t);
+    return pow(dx / r, p) + pow(dy / r, p) <= 1;
+}
+
+bool box_clip_contains(const struct box_clip *clip, double x, double y) {
+    for (; clip; clip = clip->parent) {
+        struct mat3 inverse = clip->inverse;
+        if (inverse.g * x + inverse.h * y + inverse.i < NEAREST_DEPTH) return false;
+        double lx, ly;
+        mat3_apply(inverse, x, y, &lx, &ly);
+        if (!box_contains_rounded((struct box){0, 0, clip->width, clip->height}, clip->radius, lx,
+                                  ly))
+            return false;
+    }
+    return true;
+}
+
 struct pixel_box box_pixels(struct box b, int width, int height) {
     int x = (int)fmax(0, floor(b.x)), y = (int)fmax(0, floor(b.y));
     int right = (int)fmin(width, ceil(box_right(b)));
@@ -90,6 +114,8 @@ void mat3_jacobian(struct mat3 m, double x, double y, double out[4]) {
 }
 
 double mat3_scale_factor(struct mat3 m, double x, double y) {
+    /* An affine map has the same Jacobian everywhere. */
+    if (mat3_is_affine(m)) return sqrt(fabs(m.a * m.d - m.b * m.c));
     double j[4];
     mat3_jacobian(m, x, y, j);
     return sqrt(fabs(j[0] * j[3] - j[1] * j[2]));
@@ -105,6 +131,23 @@ bool mat3_is_upright(struct mat3 m) {
 
 double mat3_pixel_size(struct mat3 m, double x, double y) {
     return 1 / fmax(1e-9, mat3_scale_factor(m, x, y));
+}
+
+double mat3_pixel_extent(struct mat3 m, struct box box) {
+    if (mat3_is_upright(m)) return 1 / fmax(1e-9, fmin(fabs(m.a), fabs(m.d)));
+    struct mat3 inv;
+    if (!mat3_invert(m, &inv)) return 0;
+    /* Each row of the inverse Jacobian is linear in its local coordinate times
+     * homogeneous depth. Bound both factors at the box's endpoints. */
+    double w =
+        m.i + fmax(m.g * box.x, m.g * box_right(box)) + fmax(m.h * box.y, m.h * box_bottom(box));
+    double scale = 0;
+    for (int i = 0; i < 2; i++) {
+        double x = i ? box_right(box) : box.x, y = i ? box_bottom(box) : box.y;
+        scale = fmax(scale, hypot(inv.a - x * inv.g, inv.c - x * inv.h));
+        scale = fmax(scale, hypot(inv.b - y * inv.g, inv.d - y * inv.h));
+    }
+    return fmax(0, w * scale);
 }
 
 double mat3_plane_pixel(struct mat3 m, double width, double height) {
@@ -125,10 +168,10 @@ struct box mat3_box_bounds(struct mat3 m, struct box b, double margin) {
         double w = m.g * x + m.h * y + m.i;
         if (w < NEAREST_DEPTH) return BOX_UNBOUNDED;
         double px = (m.a * x + m.c * y + m.e) / w, py = (m.b * x + m.d * y + m.f) / w;
-        left = fmin(left, px);
-        top = fmin(top, py);
-        right = fmax(right, px);
-        bottom = fmax(bottom, py);
+        if (px < left) left = px;
+        if (py < top) top = py;
+        if (px > right) right = px;
+        if (py > bottom) bottom = py;
     }
     return (struct box){left - margin, top - margin, right - left + 2 * margin,
                         bottom - top + 2 * margin};

@@ -1,5 +1,5 @@
 // Tests for proscenium/ui native engine upgrades:
-// decay motion, squircle/vibrancy/dual-shadow shaders, unified focus engine,
+// decay motion, rounded boxes, blur and shadows, unified focus engine,
 // Pressable, TextField (editing, Undo/Redo, Pango queryText), ScrollView physics,
 // controls keyboard activation, Menu and Dialog.
 
@@ -119,14 +119,21 @@ function findNodes(node, predicate, out = []) {
   return out;
 }
 
-test("decay() encodes wire decay motion and shaders use squircle/vibrancy/dual-shadow", () => {
+test("decay() encodes wire decay motion", () => {
   assert.deepEqual(decay(0.4, { rest: 0.25 }), { type: "decay", duration: 0.4, delay: undefined, rest: 0.25 });
   assert.equal(decay(0).duration, 0.01);
-  assert.ok(boxPaint.op.source.includes("exp_p"), "boxPaint uses continuous squircle corners");
+});
+
+test("box, backdrop and shadow use the same continuous corners", () => {
+  assert.match(boxPaint.op.source, /stage_box_layers\(point, half_size, corner, border, pixel\)/);
+  assert.match(backdropBlur.op.source, /stage_box_coverage\(position - half_size, half_size, corner, pixel\)/);
   assert.ok(backdropBlur.op.source.includes("mix(vec3(luma), col, 1.45)"), "backdropBlur boosts vibrancy");
   assert.ok(backdropBlur.op.source.includes("gl_FragCoord.xy"), "backdropBlur dithers to prevent banding");
-  assert.ok(boxShadow.op.source.includes("shadow_eval") && boxShadow.op.source.includes("contact_sigma"),
-    "boxShadow combines ambient contact and key shadow passes");
+  assert.match(boxShadow.op.source, /stage_box_exponent\(hs, r\)/);
+  assert.match(boxShadow.op.source, /stage_box_coverage\(point, hs, r, pixel\)/);
+  assert.deepEqual(boxShadow.op.extent.uniforms, {
+    blur: 1.5, spread: 1, x: [-1, 0, 1, 0], y: [0, -1, 0, 1],
+  });
 });
 
 test("focus engine handles Tab/Shift+Tab, modality focusVisible, FocusScope trap, and Escape", () => {
@@ -187,6 +194,63 @@ test("focus engine handles Tab/Shift+Tab, modality focusVisible, FocusScope trap
   assert.equal(getFocusedId(), null);
   unmount();
   resetFocusForTest();
+});
+
+test("static Pressable leaves pointer feedback to the compositor and reflects keyboard focus", () => {
+  resetFocusForTest();
+  const { container, commits, render, act, unmount } = mount();
+  let count = 0;
+  const props = { width: 100, height: 32, whileHover: { opacity: 0.8 }, whilePress: { opacity: 0.6 },
+    whileFocus: { radius: 12 }, onPress: () => count++ };
+  render(h(Pressable, props));
+  const box = container.children[0];
+  const hit = box.children.at(-1);
+  assert.deepEqual(box.wire.interaction.hover, { opacity: 0.8 });
+  assert.equal(hit.handlers.has("pointerenter"), false);
+  const before = commits.length;
+  for (const name of ["pointerdown", "pointerup"]) {
+    act(() => container.dispatch({ type: "event", node: hit.id, name, button: 272, "local-x": 5, "local-y": 5 }));
+    assert.equal(hit.handlers.has("pointermove"), false);
+  }
+  assert.equal(count, 1);
+  assert.equal(commits.length, before);
+  render(h(Pressable, { ...props, focusable: true }));
+  act(() => focusNext());
+  assert.equal(box.wire.interaction.focused, true);
+  act(() => dispatchFocusKey(keyEvent("space")));
+  assert.equal(box.wire.interaction.pressed, true);
+  act(() => blurAll());
+  assert.equal(box.wire.interaction.pressed, undefined);
+  assert.equal(box.wire.interaction.focused, undefined);
+  render(h(Pressable, { ...props, disabled: true }));
+  assert.equal(box.wire.interaction, undefined);
+  unmount();
+  resetFocusForTest();
+});
+
+test("Pressable finishes tracking an active press when its children turn static", () => {
+  const { container, render, act, unmount } = mount();
+  let state, presses = 0;
+  const props = { width: 100, height: 32, onPress: () => presses++ };
+  const child = (next) => { state = next; return null; };
+  render(h(Pressable, props, child));
+  const hit = container.children[0].children.at(-1);
+  const send = (name) => act(() => container.dispatch({
+    type: "event", node: hit.id, name, button: 272, "local-x": 5, "local-y": 5,
+  }));
+  send("pointerenter");
+  send("pointerdown");
+  assert.ok(state.hovered && state.pressed);
+  render(h(Pressable, props));
+  send("pointerup");
+  send("pointerleave");
+  assert.equal(presses, 1);
+  assert.equal(hit.handlers.has("pointermove"), false);
+  assert.equal(hit.handlers.has("pointerleave"), false);
+  render(h(Pressable, props, child));
+  assert.equal(state.pressed, false);
+  assert.equal(state.hovered, false);
+  unmount();
 });
 
 test("Pressable supports keyboard Space/Return, double-click, secondary press, and focusVisible", () => {

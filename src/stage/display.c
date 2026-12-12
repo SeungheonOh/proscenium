@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <wlr/backend/drm.h>
 #include <wlr/render/dmabuf.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/wlr_texture.h>
@@ -83,8 +84,7 @@ struct item {
     enum item_kind kind;
     struct box bounds;
     bool clipped;
-    struct box clip;
-    struct render_round_clips round_clips;
+    const struct box_clip *masks;
     /* Backdrop readers and non-local effects read every pixel of this area. */
     bool reads;
     struct box read_area;
@@ -121,7 +121,8 @@ struct item {
         struct {
             struct mat3 transform;
             uint64_t slot, key;
-            double scale, opacity, color[4];
+            struct media_text_device device;
+            double opacity, color[4];
             struct media_text_metrics metrics;
             /* Drawn as glyphs from the atlas rather than as a raster. */
             bool glyphs;
@@ -151,12 +152,13 @@ struct item {
 /* An item kept from one diff to the next: its index now and before. */
 struct kept {
     int item, old;
+    int link; /* Previous item in a subsequence ending here. */
+    bool steady;
 };
 
-/* An item's damage and signature as last diffed, by key. */
+/* An item's damage and signature in the last diffed frame. */
 struct diffed {
     uint64_t key, signature;
-    int index;
     int damage_count;
     struct box damage[4];
 };
@@ -166,6 +168,13 @@ struct transform_entry {
     struct mat3 transform;
     /* A mirror's: it takes damage, but popups and input follow the window itself. */
     bool mirror;
+};
+
+/* One plane per clipping ancestor. Each draw and pointer hit borrows
+ * its chain from the display list for the lifetime of the list. */
+struct clip_pair {
+    struct box_clip buffer, logical;
+    struct clip_pair *next;
 };
 
 /*
@@ -178,6 +187,18 @@ struct item_set {
     struct vec items;  /* struct item */
     struct vec values; /* float */
     struct vec ranges; /* struct instance_range */
+    struct clip_pair *clips;
+};
+
+/* Only effects asking for motion keep samples. A hit-test rebuild must never
+ * advance their clock, so swap histories alongside the display's damage diff. */
+struct motion_sample {
+    double x, y, time;
+};
+
+struct motion_history {
+    struct idmap by_node; /* node id -> one-based index, stable across vec growth */
+    struct vec samples;
 };
 
 struct display {
@@ -195,15 +216,18 @@ struct display {
     struct vec frames;
     struct vec hits;                       /* struct hit */
     struct vec transforms;                 /* struct transform_entry */
-    struct vec diffed, seat_diffed, spare; /* struct diffed, sorted by key */
-    struct vec kept;                       /* struct kept: scratch while diffing */
+    struct vec diffed, seat_diffed;        /* struct diffed, in paint order */
+    struct idmap by_key; /* old item key -> struct diffed, only during reordering */
+    struct vec kept;     /* struct kept: scratch while diffing */
+    struct vec tails;    /* int: best end of each subsequence length */
     bool valid, diffed_current;
     bool animating, pointer_shaders, refine;
     double built_at;
     /* Text and web node id -> exact raster scale on the last rendered frame. */
     struct idmap raster_scales, next_raster_scales;
+    struct motion_history motion, next_motion;
     struct vec surfaces; /* struct surface_draw: scratch while emitting */
-    struct vec gathered; /* pixman_box32_t: damage while diffing */
+    struct vec gathered; /* pixman_box32_t: scene or projected client damage */
     /* PROSCENIUM_CHECK's full redraws, and frames found to differ from them: where frames
      * draw (the render thread, with PROSCENIUM_CHECK=async), read anywhere. */
     struct render_target *check_target;
@@ -311,8 +335,9 @@ struct display_frame {
 struct clip_state {
     bool clipped, logical_clipped;
     struct box box, logical;
-    struct render_round_clips round_clips;
-    struct render_round_clips logical_round_clips;
+    const struct box_clip *masks, *logical_masks;
+    struct box opaque; /* rectangle safely inside all the masks */
+    uint64_t signature;
 };
 
 struct emit {
@@ -321,6 +346,7 @@ struct emit {
     struct display *display;
     /* Where items, their uniform values, and culled instance ranges go. */
     struct vec *items, *values, *ranges;
+    struct clip_pair **clips;
     uint64_t tag;
     struct mat3 screen, to_logical; /* output-logical to buffer, and back */
     bool has_to_logical;
@@ -368,14 +394,7 @@ static uint64_t key_of(uint64_t tag, int64_t id, int part, int index) {
 static uint64_t signature_of(const struct emit *e, const void *params, size_t size) {
     uint64_t hash = hash_bytes(HASH_SEED, params, size);
     if (e->clip.clipped) hash = hash_bytes(hash, &e->clip.box, sizeof e->clip.box);
-    if (e->clip.round_clips.count > 0) {
-        hash = hash_bytes(hash, &e->clip.round_clips.count, sizeof e->clip.round_clips.count);
-        for (int i = 0; i < e->clip.round_clips.count; i++) {
-            hash = hash_bytes(hash, &e->clip.round_clips.box[i], sizeof e->clip.round_clips.box[i]);
-            hash = hash_bytes(hash, &e->clip.round_clips.radius[i],
-                              sizeof e->clip.round_clips.radius[i]);
-        }
-    }
+    if (e->clip.masks) hash = hash_bytes(hash, &e->clip.signature, sizeof e->clip.signature);
     return hash;
 }
 
@@ -394,8 +413,7 @@ static struct item *emit_item(struct emit *e, int64_t id, int part, int index, s
     item->kind = kind;
     item->bounds = visible;
     item->clipped = e->clip.clipped;
-    item->clip = e->clip.box;
-    item->round_clips = e->clip.round_clips;
+    item->masks = e->clip.masks;
     item->owner = e->owner;
     if (e->moving) e->animating = true;
     return item;
@@ -423,11 +441,9 @@ static void add_hit(struct emit *e, struct node *node, const struct mat3 *invers
     hit->height = height;
     hit->clipped = e->clip.logical_clipped;
     hit->clip = e->clip.logical;
-    hit->round_clip_count = e->clip.logical_round_clips.count;
-    for (int i = 0; i < hit->round_clip_count; i++) {
-        hit->round_clip[i] = e->clip.logical_round_clips.box[i];
-        hit->round_radius[i] = e->clip.logical_round_clips.radius[i];
-    }
+    hit->masks = e->clip.logical_masks;
+    if (sized && !(node->kind == KIND_IMAGE && node_choice(node, PROP_FIT) == FIT_CONTAIN))
+        hit->radius = fmax(0, node_number(node, PROP_RADIUS, 0));
 }
 
 /* BOX less SIDES (left, top, right, bottom). */
@@ -450,13 +466,7 @@ static bool opaque_rectangle(const struct emit *e, struct mat3 t, struct box inn
     if (!(inner.width > 2 && inner.height > 2)) return false;
     struct box rect = box_inflate(mat3_box_bounds(t, inner, 0), -1);
     if (e->clip.clipped && !box_intersect(rect, e->clip.box, &rect)) return false;
-    for (int i = 0; i < e->clip.round_clips.count; i++) {
-        if (e->clip.round_clips.radius[i] > 0) {
-            double r = ceil(e->clip.round_clips.radius[i]) + 1;
-            struct box safe = inset_box(e->clip.round_clips.box[i], (double[]){r, r, r, r});
-            if (!box_intersect(rect, safe, &rect)) return false;
-        }
-    }
+    if (e->clip.masks && !box_intersect(rect, e->clip.opaque, &rect)) return false;
     *out = rect;
     return true;
 }
@@ -544,9 +554,9 @@ static void emit_paint(struct emit *e, struct node *node, const struct shading *
         radius = 0;
     }
     struct box box = {0, 0, width, height};
-    double pixel = plane ? mat3_plane_pixel(t, e->bounds.width, e->bounds.height)
-                         : mat3_pixel_size(t, width / 2, height / 2),
-           sides[4];
+    double pixel =
+        plane ? mat3_plane_pixel(t, e->bounds.width, e->bounds.height) : mat3_pixel_extent(t, box);
+    double sides[4];
     shader_bound(&shader->extent, values, radius, pixel, sides);
     struct box quad = inset_box(box, (double[]){-sides[0], -sides[1], -sides[2], -sides[3]});
     if (!plane && !(quad.width > 0 && quad.height > 0)) return;
@@ -575,8 +585,8 @@ static void emit_paint(struct emit *e, struct node *node, const struct shading *
     }
     if (shader->backdrop) {
         /* The blur is in local units; what is read reaches beyond the paint by its margin. */
-        draw->blur =
-            shader->backdrop_blur >= 0 ? fmax(0, values[shader->backdrop_blur]) / pixel : 0;
+        double unit = plane ? pixel : mat3_pixel_size(t, width / 2, height / 2);
+        draw->blur = shader->backdrop_blur >= 0 ? fmax(0, values[shader->backdrop_blur]) / unit : 0;
         struct box sampled, limit = e->in_effect ? e->effect_area : e->bounds;
         int margin = render_blur_margin(draw->blur);
         if (box_intersect(box_inflate(bounds, margin), limit, &sampled))
@@ -605,7 +615,7 @@ static void emit_paint(struct emit *e, struct node *node, const struct shading *
      * drawing yet. A plane in perspective may leave sky. */
     if (!item->reads && opacity >= 1 && shader_drawing(shader) &&
         shader_region_holds(&shader->opaque, values, false)) {
-        if (plane && mat3_is_affine(t)) {
+        if (plane && mat3_is_affine(t) && !e->clip.masks) {
             item->opaque_valid = true;
             item->opaque = item->bounds;
         } else if (!plane) {
@@ -654,7 +664,7 @@ static void emit_paints(struct emit *e, struct node *node, struct mat3 t, double
         if (shading->shader->backdrop) any = false;
         /* Only an opaque region needs the scale. */
         if (!pixel && shading->shader->opaque.given)
-            pixel = mat3_pixel_size(t, width / 2, height / 2);
+            pixel = mat3_pixel_extent(t, (struct box){0, 0, width, height});
         if (!plane && opacity >= 1 &&
             paint_cover(shading, values[i], width, height, radius, pixel, &cover) &&
             (!any || box_area(cover) > box_area(largest))) {
@@ -672,11 +682,15 @@ static void emit_paints(struct emit *e, struct node *node, struct mat3 t, double
 /* NODE's filter, seeing its WIDTH x HEIGHT box of corner RADIUS through T, into OUT. */
 static void node_filter(struct emit *e, struct node *node, struct mat3 t, double width,
                         double height, double radius, struct filter *out) {
-    memset(out, 0, sizeof *out);
-    out->keeps_opacity = true;
     const struct shading *shading = node_stage_shading(node, STAGE_FILTER);
     float values[SHADER_COMPONENTS_MAX];
-    if (!shading || !shading_values(node, shading, values)) return;
+    if (!shading || !shading_values(node, shading, values)) {
+        out->shading = NULL;
+        out->keeps_opacity = true;
+        return;
+    }
+    /* The signature includes the padding of a recorded filter. */
+    memset(&out->recorded, 0, sizeof out->recorded);
     out->shading = shading;
     out->keeps_opacity = shader_region_holds(&shading->shader->opaque, values, false);
     record_shading(e, shading, values, t, width, height, radius, &out->recorded);
@@ -699,7 +713,7 @@ static bool pointer_handlers(const struct node *node) {
 /* Whether NODE's pointer handlers or cursor apply over it and its descendants. */
 static bool claims_pointer(const struct node *node) {
     if (node->kind == KIND_WINDOW || node->kind == KIND_WEB) return false;
-    return pointer_handlers(node) || node->props[PROP_CURSOR].given;
+    return pointer_handlers(node) || node->props[PROP_CURSOR].given || node_pointer_feedback(node);
 }
 
 static bool node_takes_pointer(const struct node *node) {
@@ -929,16 +943,16 @@ static void emit_window(struct emit *e, struct node *node, struct mat3 t, double
 }
 
 /* Whether NODE's on-screen SCALE changed since the last rendered frame, which asks
- * for a refining frame that sees it settled. SCALE rounded to 1/32 goes to EXACT. */
+ * for a refining frame that sees it settled. Text needs to catch slow zooms, too. */
 static bool scale_changing(struct emit *e, const struct node *node, double scale, double *exact) {
-    *exact = fmax(0.0625, round(scale * 32) / 32);
-    void *stored = idmap_get(&e->display->raster_scales, node->id);
-    double previous;
-    uintptr_t bits = (uintptr_t)stored;
-    memcpy(&previous, &bits, sizeof previous);
-    memcpy(&bits, exact, sizeof bits);
-    idmap_put(&e->display->next_raster_scales, node->id, (void *)bits);
-    bool changing = stored && previous != *exact;
+    double steps = node->kind == KIND_TEXT ? 4096 : 32;
+    double units = fmax(steps / 16, round(scale * steps));
+    *exact = units / steps;
+    /* Store a nonzero count of steps. A double need not fit in a pointer. */
+    uintptr_t key = (uintptr_t)fmin(units, UINT32_MAX);
+    uintptr_t previous = (uintptr_t)idmap_get(&e->display->raster_scales, node->id);
+    idmap_put(&e->display->next_raster_scales, node->id, (void *)key);
+    bool changing = previous && previous != key;
     if (changing) e->display->refine = true;
     return changing;
 }
@@ -952,23 +966,49 @@ static bool axis_factor(double value, double scale, double *out) {
     return true;
 }
 
+/* In a skew or nonuniform scale, the area scale undersamples the stretched axis.
+ * Use the largest singular value of the local map at the text's near edge. */
+static double text_scale(struct mat3 t, const struct media_text_metrics *metrics) {
+    if (mat3_is_upright(t)) return fmax(fabs(t.a), fabs(t.d));
+    double j[4];
+    mat3_jacobian(t, t.g < 0 ? metrics->right : metrics->left,
+                  t.h < 0 ? metrics->bottom : metrics->top, j);
+    return (hypot(j[0] + j[3], j[1] - j[2]) + hypot(j[0] - j[3], j[1] + j[2])) / 2;
+}
+
 /*
- * T with its final position rounded to whole pixels when it maps the node's axes
+ * Round T's final position to whole pixels when it maps the node's axes
  * onto the buffer's at SCALE, turned by quarter turns or flipped at most, so a text
  * raster at SCALE lands texel for pixel; any other T as it is, resampled. Rounding
  * where the text ends up, never its motion, keeps a moving text's pixels the same
  * in every frame: it steps whole pixels instead of shimmering between resamplings.
  */
-static struct mat3 pixel_aligned(struct mat3 t, double scale) {
+static bool align_text(struct mat3 *placed, double scale) {
+    struct mat3 t = *placed;
     double a, b, c, d;
     if (t.g != 0 || t.h != 0 || t.i != 1 || !axis_factor(t.a, scale, &a) ||
         !axis_factor(t.b, scale, &b) || !axis_factor(t.c, scale, &c) ||
         !axis_factor(t.d, scale, &d))
-        return t;
+        return false;
     bool straight = a != 0 && d != 0 && b == 0 && c == 0;
     bool turned = b != 0 && c != 0 && a == 0 && d == 0;
-    if (!straight && !turned) return t;
-    return (struct mat3){a, b, c, d, floor(t.e + 0.5), floor(t.f + 0.5), 0, 0, 1};
+    if (!straight && !turned) return false;
+    *placed = (struct mat3){a, b, c, d, floor(t.e + 0.5), floor(t.f + 0.5), 0, 0, 1};
+    return true;
+}
+
+/* Color coverage has meaning only on a native, unrotated panel with a known
+ * physical order. The root pass starts opaque; effect targets need not. */
+static int8_t text_lcd_order(const struct emit *e) {
+    struct wlr_output *output = e->output->wlr_output;
+    if (e->in_effect || e->moving || camera_moving(e->output) ||
+        output->transform != WL_OUTPUT_TRANSFORM_NORMAL || !wlr_output_is_drm(output))
+        return 0;
+    const struct wlr_output_mode *native = wlr_output_preferred_mode(output);
+    if (!native || native->width != output->width || native->height != output->height) return 0;
+    if (output->subpixel == WL_OUTPUT_SUBPIXEL_HORIZONTAL_RGB) return 1;
+    if (output->subpixel == WL_OUTPUT_SUBPIXEL_HORIZONTAL_BGR) return -1;
+    return 0;
 }
 
 static void emit_text(struct emit *e, struct node *node, struct mat3 t, double width, double height,
@@ -979,32 +1019,50 @@ static void emit_text(struct emit *e, struct node *node, struct mat3 t, double w
     double color[4];
     double alpha = content_text_color(node, color) * opacity;
     const struct media_text_metrics *metrics = &layout->metrics;
-    double scale = mat3_scale_factor(t, 0.5 * (metrics->left + metrics->right),
-                                     0.5 * (metrics->top + metrics->bottom));
+    double scale = text_scale(t, metrics);
     /* Text scaled to nothing has no pixels, and no raster scale. */
-    if (alpha > 0 && scale > 1e-6 && layout->style.text && layout->style.text[0]) {
+    if (alpha > 0 && scale > 1e-6 && isfinite(scale) && layout->style.text &&
+        layout->style.text[0]) {
         struct media_text_box box = media_text_raster_box(metrics, scale);
         double exact;
         bool changing = scale_changing(e, node, scale, &exact);
-        double raster_scale = content_raster_scale(exact, changing, fmax(box.width, box.height));
-        struct mat3 placed = pixel_aligned(t, raster_scale);
+        /* At rest even fractional scales can map texels one-to-one. Supersample
+         * off-axis outlines and reuse half-octaves until a zoom settles. */
+        struct mat3 placed = t;
+        bool aligned = !changing && scale >= 1.0 / 16 && align_text(&placed, scale);
+        double raster_scale = aligned    ? scale
+                              : changing ? exp2(ceil(2 * log2(exact)) / 2)
+                                         : exact * 1.5;
         uint64_t slot = key_of(1, node->id, 7, e->output->index);
         struct item *item = emit_item(
             e, node->id, 7, 0,
             mat3_box_bounds(placed, (struct box){box.left, box.top, box.width, box.height}, 1),
             ITEM_TEXT);
         if (item) {
+            /* A filter needs one texture for the entire text. */
+            double extent = fmax(1, fmax(box.width, box.height));
+            double raster_limit = MEDIA_MAX_RASTER_PIXELS / extent;
+            item->text.glyphs = !filter->shading &&
+                                content_text_glyphs(e->server, node, raster_limit, &raster_scale);
+            if (!item->text.glyphs) raster_scale = fmin(raster_limit, raster_scale);
             item->text.transform = placed;
             item->text.slot = slot;
-            item->text.key = content_text_key(layout, color, raster_scale);
-            item->text.scale = raster_scale;
+            double pixels = CLAMP(layout->style.size, 1.0, 2048.0) * scale;
+            int hinting = node_choice(node, PROP_HINTING);
+            item->text.device.scale = raster_scale;
+            item->text.device.hinted =
+                hinting == HINT_SLIGHT ||
+                (hinting == HINT_AUTO && aligned && raster_scale == scale && pixels <= 24);
+            if (item->text.glyphs && aligned && raster_scale == scale && placed.a > 0 &&
+                placed.d > 0 && color[3] == 1 && opacity == 1 && node_bool(node, PROP_SUBPIXEL))
+                item->text.device.lcd = text_lcd_order(e);
+            item->text.device.contrast = node_given(node, PROP_CONTRAST)
+                                             ? CLAMP(node->props[PROP_CONTRAST].number, 0.5, 2.0)
+                                             : 1 + 0.12 * CLAMP((20 - pixels) / 10, 0.0, 1.0);
+            item->text.key = content_text_key(layout, color, item->text.device);
             item->text.opacity = opacity;
             memcpy(item->text.color, color, sizeof color);
             item->text.metrics = *metrics;
-            /* Text through a filter stays a raster: filters are compiled into the
-             * programs drawing textures. */
-            item->text.glyphs =
-                !filter->shading && content_text_glyphs(e->server, node, raster_scale);
             item->signature = signature_of(e, &item->text, sizeof item->text);
             set_node(item, node);
             filter_item(e, item, node, filter);
@@ -1210,57 +1268,108 @@ static void clip_to(struct emit *e, struct box box) {
     }
 }
 
+/* Preserve every mask in its own plane. Only a pixel-aligned rectangle is
+ * represented exactly by the scissor alone. */
+static void clip_children(struct emit *e, struct mat3 t, const struct mat3 *inverse, double width,
+                          double height, double radius) {
+    if (!inverse || !e->has_to_logical || width <= 0 || height <= 0) {
+        clip_to(e, (struct box){0});
+        return;
+    }
+    struct box bounds = mat3_box_bounds(t, (struct box){0, 0, width, height}, 0);
+    clip_to(e, bounds);
+    if (box_empty(e->clip.box)) return;
+    /* Ancestors cannot cut this subtree when the scissor lies wholly inside
+     * their opaque interior. Avoid a deeper mask for each nested card. */
+    if (e->clip.masks && box_within(e->clip.box, e->clip.opaque)) {
+        e->clip.masks = NULL;
+        e->clip.signature = 0;
+    }
+    bool upright = mat3_is_upright(t);
+    if (!radius && upright && floor(bounds.x) == bounds.x && floor(bounds.y) == bounds.y &&
+        floor(bounds.width) == bounds.width && floor(bounds.height) == bounds.height)
+        return;
+
+    /* A transformed bounding box can include pixels outside the mask. Only an
+     * upright clip gives us a cheap rectangle guaranteed fully opaque. */
+    struct box safe = {0};
+    if (upright) {
+        double r = fmin(radius, 0.5 * fmin(width, height));
+        struct box interior = {r, r, width - 2 * r, height - 2 * r};
+        safe = box_inflate(mat3_box_bounds(t, interior, 0), -1);
+        if (e->clip.masks && !box_intersect(safe, e->clip.opaque, &safe)) safe = (struct box){0};
+    }
+    e->clip.opaque = safe;
+    struct clip_pair *pair = xmalloc(sizeof *pair);
+    pair->next = *e->clips;
+    *e->clips = pair;
+    pair->buffer = (struct box_clip){mat3_multiply(*inverse, e->to_logical), width, height, radius,
+                                     e->clip.masks};
+    pair->logical = (struct box_clip){*inverse, width, height, radius, e->clip.logical_masks};
+    e->clip.masks = &pair->buffer;
+    e->clip.logical_masks = &pair->logical;
+    e->clip.signature =
+        hash_bytes(e->clip.signature, &pair->buffer, offsetof(struct box_clip, parent));
+}
+
 /* Emit NODE's children, clipped to its WIDTH x HEIGHT box through T if it clips them. */
 static void emit_subtree(struct emit *e, struct node *node, struct mat3 t, double width,
                          double height, const struct mat4 *chain, const struct mat3 *local_inverse,
                          double opacity) {
+    if (!node->first_child) return;
     struct clip_state clip = e->clip;
     bool pointer_parent = e->pointer_parent;
-    if (node_bool(node, PROP_CLIP)) {
-        struct box bounds = mat3_box_bounds(t, (struct box){0, 0, width, height}, 0);
-        clip_to(e, bounds);
-        double radius = fmax(0, node_number(node, PROP_RADIUS, 0));
-        if (radius > 0 && mat3_is_upright(t) && width > 0 && height > 0) {
-            double scale = mat3_scale_factor(t, width / 2, height / 2);
-            double rrad = radius * scale;
-            struct render_round_clips *rc = &e->clip.round_clips;
-            if (rc->count < RENDER_ROUND_CLIP_MAX) {
-                rc->box[rc->count] = bounds;
-                rc->radius[rc->count] = rrad;
-                rc->count++;
-            } else {
-                rc->box[0] = rc->box[1];
-                rc->radius[0] = rc->radius[1];
-                rc->box[1] = bounds;
-                rc->radius[1] = rrad;
-            }
-            if (e->has_to_logical) {
-                struct box logical = mat3_box_bounds(e->to_logical, bounds, 0);
-                double lscale = mat3_scale_factor(e->to_logical, bounds.x + bounds.width / 2,
-                                                  bounds.y + bounds.height / 2);
-                struct render_round_clips *lrc = &e->clip.logical_round_clips;
-                if (lrc->count < RENDER_ROUND_CLIP_MAX) {
-                    lrc->box[lrc->count] = logical;
-                    lrc->radius[lrc->count] = rrad * lscale;
-                    lrc->count++;
-                } else {
-                    lrc->box[0] = lrc->box[1];
-                    lrc->radius[0] = lrc->radius[1];
-                    lrc->box[1] = logical;
-                    lrc->radius[1] = rrad * lscale;
-                }
-            }
-        }
+    if (node_bool(node, PROP_CLIP))
+        clip_children(e, t, local_inverse, width, height,
+                      fmax(0, node_number(node, PROP_RADIUS, 0)));
+    if (!e->clip.clipped || !box_empty(e->clip.box)) {
+        e->pointer_parent = pointer_parent || claims_pointer(node);
+        emit_children(e, node, chain, local_inverse, opacity);
     }
-    if (e->clip.clipped && !(e->clip.box.width > 0 && e->clip.box.height > 0)) {
-        e->clip = clip;
-        e->pointer_parent = pointer_parent;
-        return;
-    }
-    e->pointer_parent = pointer_parent || claims_pointer(node);
-    emit_children(e, node, chain, local_inverse, opacity);
     e->clip = clip;
     e->pointer_parent = pointer_parent;
+}
+
+/* Track the projected center, including its ancestors and camera. Map the previous
+ * position back through today's plane so shader sampling stays in local units. */
+static void effect_velocity(struct emit *e, int64_t id, struct mat3 t, double width, double height,
+                            float *out) {
+    struct display *d = e->display;
+    struct motion_sample *now = vec_push(&d->next_motion.samples);
+    idmap_put(&d->next_motion.by_node, id, (void *)(uintptr_t)d->next_motion.samples.length);
+    mat3_apply(t, width / 2, height / 2, &now->x, &now->y);
+    now->time = e->server->advanced_at;
+    memset(out, 0, 4 * sizeof *out);
+    uintptr_t index = (uintptr_t)idmap_get(&d->motion.by_node, id);
+    if (!index) return;
+    const struct motion_sample *last = vec_at(&d->motion.samples, index - 1);
+    double dt = now->time - last->time;
+    /* A cut after idle has no useful velocity. A fixed center (e.g. pure zoom)
+     * must settle exactly, even under perspective. */
+    if (dt <= 0 || dt > 0.1 || (last->x == now->x && last->y == now->y)) return;
+    struct mat3 inverse;
+    if (!mat3_invert(t, &inverse)) return;
+    double x, y;
+    mat3_apply(inverse, last->x, last->y, &x, &y);
+    x = (width / 2 - x) / dt;
+    y = (height / 2 - y) / dt;
+    double speed = hypot(x, y);
+    if (!(speed > 1e-4 && speed < 1e12)) return;
+    out[0] = x;
+    out[1] = y;
+    out[2] = speed;
+    out[3] = dt;
+    /* Keep this sample valid for hit tests and captures. Ask for one more
+     * animation tick to clear the velocity after the last moving frame. */
+    e->animating = true;
+}
+
+static bool effect_values(struct emit *e, const struct node *node, const struct shading *effect,
+                          struct mat3 t, double width, double height, float *values) {
+    node_shading_values(node, effect, values);
+    int offset = effect->shader->velocity;
+    if (offset >= 0) effect_velocity(e, node->id, t, width, height, values + offset);
+    return shader_open(effect->shader, values);
 }
 
 /* Draw NODE and its subtree offscreen, then through SHADING, its effect, with VALUES. */
@@ -1305,6 +1414,10 @@ static void emit_effect(struct emit *e, struct node *node, const struct shading 
     e->effect_area = item->bounds;
     /* The item's bounds already lie within the clip in force. */
     clip_to(e, item->bounds);
+    /* The effect applies enclosing masks once on composition. Picking still
+     * needs the full chain, including the masks outside this effect. */
+    e->clip.masks = NULL;
+    e->clip.signature = 0;
     /* The effect applies the node's opacity to its content as a whole. */
     emit_content(e, node, t, node_width, node_height, 1, inverse, parent_inverse);
     emit_subtree(e, node, t, node_width, node_height, chain, inverse, 1);
@@ -1400,7 +1513,7 @@ static void emit_node(struct emit *e, struct node *node, const struct mat4 *base
     float values[SHADER_COMPONENTS_MAX];
     if (node->kind == KIND_SCREEN) e->space = e->space_inverse = &MAT4_IDENTITY;
     /* An effect showing nothing by its gate leaves the node drawn as it is. */
-    if (effect && shading_values(node, effect, values)) {
+    if (effect && effect_values(e, node, effect, t, width, height, values)) {
         emit_effect(e, node, effect, values, t, width, height, &chain, opacity, inverse,
                     base_inverse);
     } else {
@@ -1447,11 +1560,20 @@ static struct item_set *item_set_new(void) {
     return set;
 }
 
-static void item_set_release(struct item_set *set) {
-    if (--set->refs) return;
+static void item_set_clear(struct item_set *set) {
     release_items(&set->items);
     vec_clear(&set->values);
     vec_clear(&set->ranges);
+    while (set->clips) {
+        struct clip_pair *pair = set->clips;
+        set->clips = pair->next;
+        free(pair);
+    }
+}
+
+static void item_set_release(struct item_set *set) {
+    if (--set->refs) return;
+    item_set_clear(set);
     if (!spare_sets.element) vec_init(&spare_sets, sizeof(struct item_set *));
     if (spare_sets.length < 4) {
         *(struct item_set **)vec_push(&spare_sets) = set;
@@ -1466,9 +1588,7 @@ static void item_set_release(struct item_set *set) {
 /* SET emptied for building anew: itself, unless a frame still draws it. */
 static struct item_set *item_set_fresh(struct item_set *set) {
     if (set->refs == 1) {
-        release_items(&set->items);
-        vec_clear(&set->values);
-        vec_clear(&set->ranges);
+        item_set_clear(set);
         return set;
     }
     item_set_release(set);
@@ -1495,12 +1615,17 @@ struct display *display_create(struct output *output) {
     vec_init(&display->transforms, sizeof(struct transform_entry));
     vec_init(&display->diffed, sizeof(struct diffed));
     vec_init(&display->seat_diffed, sizeof(struct diffed));
-    vec_init(&display->spare, sizeof(struct diffed));
+    idmap_init(&display->by_key);
     vec_init(&display->kept, sizeof(struct kept));
+    vec_init(&display->tails, sizeof(int));
     vec_init(&display->surfaces, sizeof(struct surface_draw));
     vec_init(&display->gathered, sizeof(pixman_box32_t));
     idmap_init(&display->raster_scales);
     idmap_init(&display->next_raster_scales);
+    idmap_init(&display->motion.by_node);
+    idmap_init(&display->next_motion.by_node);
+    vec_init(&display->motion.samples, sizeof(struct motion_sample));
+    vec_init(&display->next_motion.samples, sizeof(struct motion_sample));
     vec_init(&display->skipped, sizeof(struct skipped));
     pixman_region32_init(&display->overflow);
     return display;
@@ -1571,12 +1696,17 @@ void display_destroy(struct display *display) {
     vec_finish(&display->transforms);
     vec_finish(&display->diffed);
     vec_finish(&display->seat_diffed);
-    vec_finish(&display->spare);
+    idmap_finish(&display->by_key);
     vec_finish(&display->kept);
+    vec_finish(&display->tails);
     vec_finish(&display->surfaces);
     vec_finish(&display->gathered);
     idmap_finish(&display->raster_scales);
     idmap_finish(&display->next_raster_scales);
+    idmap_finish(&display->motion.by_node);
+    idmap_finish(&display->next_motion.by_node);
+    vec_finish(&display->motion.samples);
+    vec_finish(&display->next_motion.samples);
     wlr_damage_ring_finish(&display->ring);
     pixman_region32_fini(&display->pending);
     free(display);
@@ -1611,6 +1741,7 @@ static void emit_init(struct emit *e, struct output *output, struct item_set *se
         .items = &set->items,
         .values = &set->values,
         .ranges = &set->ranges,
+        .clips = &set->clips,
         .tag = tag,
         .screen = screen_transform(output),
         .bounds = {0, 0, display->buffer_width, display->buffer_height},
@@ -1628,6 +1759,8 @@ static void build(struct output *output, struct emit *e) {
     release_hits(display);
     vec_clear(&display->transforms);
     idmap_clear(&display->next_raster_scales);
+    idmap_clear(&display->next_motion.by_node);
+    vec_clear(&display->next_motion.samples);
     display->pointer_shaders = false;
     display->refine = false;
     emit_init(e, output, display->scene, 0);
@@ -1693,7 +1826,7 @@ static void add_box_damage(struct display *display, struct box box) {
 }
 
 /*
- * Diffing gathers its damage as boxes, which become a region at once: united
+ * Gather damage as boxes, which become a region at once: united
  * rectangle by rectangle, a region of hundreds of them costs time quadratic in
  * their number.
  */
@@ -1725,95 +1858,97 @@ static void add_gathered_damage(struct display *display) {
     vec_clear(&display->gathered);
 }
 
-static int compare_diffed(const void *a, const void *b) {
-    uint64_t x = ((const struct diffed *)a)->key, y = ((const struct diffed *)b)->key;
-    return x < y ? -1 : x > y;
+static void remember_item(struct diffed *entry, const struct item *item) {
+    entry->key = item->key;
+    entry->signature = item->signature;
+    if (item->damage_count) {
+        entry->damage_count = item->damage_count;
+        memcpy(entry->damage, item->damage, sizeof item->damage);
+    } else {
+        entry->damage_count = 1;
+        entry->damage[0] = item->bounds;
+    }
 }
 
-static struct diffed *find_diffed(struct vec *table, uint64_t key) {
-    struct diffed probe = {.key = key};
-    /* An empty table has no data at all, which bsearch may not be given. */
-    if (!table->length) return NULL;
-    return bsearch(&probe, table->data, table->length, sizeof probe, compare_diffed);
-}
+/* Only the suffix after the first key mismatch can have changed order. Keep the
+ * longest subsequence still in the old order, repainting the fewest moved items. */
+static void diff_reordered(struct display *display, const struct vec *items,
+                           const struct vec *previous, size_t first) {
+    struct diffed *entries = previous->data;
+    struct idmap *by_key = &display->by_key;
+    for (size_t i = first; i < previous->length; i++)
+        idmap_put(by_key, entries[i].key, &entries[i]);
 
-/*
- * Damage every item whose pixels may have changed since PREVIOUS, the last diffed
- * table; refill PREVIOUS for ITEMS. Items appearing or leaving damage only
- * themselves; items changing places damage only the fewest that moved: all but a
- * longest run still in the old order.
- */
-static void diff_items(struct display *display, struct vec *items, struct vec *previous) {
-    struct vec *current = &display->spare;
-    vec_clear(current);
-    /* Unchanged items in new paint order, with where they were. */
     struct vec *kept = &display->kept;
     vec_clear(kept);
     bool in_order = true;
     int last_old = -1;
-    for (size_t i = 0; i < items->length; i++) {
-        struct item *item = vec_at(items, i);
-        struct diffed *entry = vec_push(current);
-        entry->key = item->key;
-        entry->signature = item->signature;
-        entry->index = (int)i;
-        if (item->damage_count) {
-            entry->damage_count = item->damage_count;
-            memcpy(entry->damage, item->damage, sizeof item->damage);
-        } else {
-            entry->damage_count = 1;
-            entry->damage[0] = item->bounds;
-        }
-    }
-    if (current->length)
-        qsort(current->data, current->length, sizeof(struct diffed), compare_diffed);
-    for (size_t i = 0; i < items->length; i++) {
-        struct item *item = vec_at(items, i);
-        struct diffed *old = find_diffed(previous, item->key);
-        if (!old || old->signature != item->signature) {
+    for (size_t i = first; i < items->length; i++) {
+        const struct item *item = vec_at(items, i);
+        struct diffed *old = idmap_get(by_key, item->key);
+        if (!old || !old->damage_count || old->signature != item->signature) {
             gather_item_damage(display, item);
-            if (old) gather_diffed_damage(display, old);
-        } else {
-            if (old->index < last_old) in_order = false;
-            last_old = old->index;
-            *(struct kept *)vec_push(kept) = (struct kept){(int)i, old->index};
+            continue;
         }
+        /* Leave only changed and removed items for the old damage pass. */
+        old->damage_count = 0;
+        int index = (int)(old - entries);
+        if (index < last_old) in_order = false;
+        last_old = index;
+        *(struct kept *)vec_push(kept) = (struct kept){(int)i, index};
     }
-    VEC_FOR(previous, struct diffed, old) {
-        if (!find_diffed(current, old->key)) gather_diffed_damage(display, old);
+    idmap_clear(by_key);
+    if (in_order) return;
+
+    /* Patience sorting finds the longest run still in old order; the rest moved. */
+    struct kept *run = kept->data;
+    vec_clear(&display->tails);
+    int *tails = display->tails.data;
+    for (size_t p = 0; p < kept->length; p++) {
+        size_t low = 0, high = display->tails.length;
+        while (low < high) {
+            size_t middle = low + (high - low) / 2;
+            if (run[tails[middle]].old < run[p].old) low = middle + 1;
+            else high = middle;
+        }
+        run[p].link = low ? tails[low - 1] : -1;
+        if (low == display->tails.length) {
+            vec_push(&display->tails);
+            tails = display->tails.data;
+        }
+        tails[low] = (int)p;
     }
-    if (!in_order) {
-        /* Patience sorting finds the longest run still in old order; the rest moved. */
-        size_t count = kept->length;
-        const struct kept *run = kept->data;
-        int *tails = xcalloc(count + 1, sizeof *tails);
-        int *links = xcalloc(count + 1, sizeof *links);
-        bool *steady = xcalloc(count + 1, sizeof *steady);
-        int length = 0;
-        for (size_t p = 0; p < count; p++) {
-            int low = 0, high = length;
-            while (low < high) {
-                int middle = (low + high) / 2;
-                if (run[tails[middle]].old < run[p].old) low = middle + 1;
-                else high = middle;
-            }
-            links[p] = low > 0 ? tails[low - 1] : -1;
-            tails[low] = (int)p;
-            if (low == length) length++;
-        }
-        for (int p = length ? tails[length - 1] : -1; p >= 0; p = links[p]) steady[p] = true;
-        for (size_t p = 0; p < count; p++) {
-            if (!steady[p]) gather_item_damage(display, vec_at(items, (size_t)run[p].item));
-        }
-        free(tails);
-        free(links);
-        free(steady);
+    for (int p = tails[display->tails.length - 1]; p >= 0; p = run[p].link) run[p].steady = true;
+    VEC_FOR(kept, struct kept, entry) {
+        if (!entry->steady) gather_item_damage(display, vec_at(items, (size_t)entry->item));
+    }
+}
+
+/* Animation normally preserves paint order. Match that run directly, updating
+ * changed items in place. Appending or truncating needs no index either. */
+static void diff_items(struct display *display, const struct vec *items, struct vec *previous) {
+    size_t first = 0;
+    for (; first < items->length && first < previous->length; first++) {
+        const struct item *item = vec_at(items, first);
+        struct diffed *old = vec_at(previous, first);
+        if (old->key != item->key) break;
+        if (old->signature == item->signature) continue;
+        gather_diffed_damage(display, old);
+        gather_item_damage(display, item);
+        remember_item(old, item);
+    }
+    if (first < previous->length && first < items->length)
+        diff_reordered(display, items, previous, first);
+    for (size_t i = first; i < previous->length; i++)
+        gather_diffed_damage(display, vec_at(previous, i));
+    bool appended = first == previous->length;
+    previous->length = first;
+    for (size_t i = first; i < items->length; i++) {
+        const struct item *item = vec_at(items, i);
+        if (appended) gather_item_damage(display, item);
+        remember_item(vec_push(previous), item);
     }
     add_gathered_damage(display);
-    /* The table just built becomes the previous one. */
-    struct vec swap = *previous;
-    *previous = *current;
-    *current = swap;
 }
 
 void display_add_damage(struct output *output, const pixman_region32_t *damage) {
@@ -1890,6 +2025,8 @@ bool display_window_logical_transform(struct output *output, struct window *wind
 }
 
 void displays_damage_client(struct server *server, void *client, const pixman_region32_t *damage) {
+    int count;
+    const pixman_box32_t *boxes = pixman_region32_rectangles(damage, &count);
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
         struct display *display = output->display;
@@ -1897,15 +2034,18 @@ void displays_damage_client(struct server *server, void *client, const pixman_re
         VEC_FOR(&display->transforms, struct transform_entry, entry) {
             if (entry->client != client) continue;
             shown = true;
-            int count;
-            pixman_box32_t *boxes = pixman_region32_rectangles((pixman_region32_t *)damage, &count);
             for (int i = 0; i < count; i++) {
                 struct box box = {boxes[i].x1, boxes[i].y1, boxes[i].x2 - boxes[i].x1,
                                   boxes[i].y2 - boxes[i].y1};
-                add_box_damage(display, box_inflate(mat3_box_bounds(entry->transform, box, 0), 1));
+                struct box projected = box_inflate(mat3_box_bounds(entry->transform, box, 0), 1);
+                if (count == 1) add_box_damage(display, projected);
+                else gather_box(display, projected);
             }
         }
-        if (shown) output_request_frame(output);
+        if (shown) {
+            add_gathered_damage(display);
+            output_request_frame(output);
+        }
     }
 }
 
@@ -2574,7 +2714,8 @@ static void draw_item(struct display_frame *frame, int set, int index) {
                     render_draw_glyph_solid(renderer, item->text.transform, glyph->box, use_color);
                 } else {
                     render_draw_glyph(renderer, glyph->page, glyph->x, glyph->y, glyph->width,
-                                      glyph->height, glyph->colored, item->text.transform,
+                                      glyph->height, glyph->colored, item->text.device.contrast,
+                                      frame->buffer ? glyph->lcd : 0, item->text.transform,
                                       glyph->box, use_color);
                 }
             }
@@ -2727,15 +2868,14 @@ static void draw_items_range(struct display_frame *frame, int set, int first, in
         struct rect bounds = pixel_rect(item->bounds, width, height);
         if (!rects_overlap(bounds, pass)) continue;
         struct rect box = rect_intersect(bounds, pass);
+        render_set_clip(server->renderer, item->masks);
         if (item->kind == ITEM_EFFECT) {
-            render_set_clip_rounds(server->renderer, &item->round_clips);
             set_scissor(server, box);
             draw_effect(frame, set, i, box);
             set_scissor(server, pass);
             if (owner < 0) render_submit(server->renderer);
             continue;
         }
-        render_set_clip_rounds(server->renderer, &item->round_clips);
         struct rect parts[9];
         int part_count = 1;
         parts[0] = box;
@@ -2768,7 +2908,7 @@ static void draw_items_range(struct display_frame *frame, int set, int first, in
         if (scissored) set_scissor(server, pass);
         if (owner < 0) render_submit(server->renderer);
     }
-    render_set_clip_rounds(server->renderer, NULL);
+    render_set_clip(server->renderer, NULL);
     vec_finish(&holes);
     vec_finish(&readers);
 }
@@ -2866,7 +3006,8 @@ static void prepare_frame(struct display_frame *frame, bool all) {
                 if (item->text.glyphs) {
                     draw->first = frame->glyphs.length;
                     bool complete = content_text_prepare_glyphs(
-                        server, item->node, item->text.scale, &frame->glyphs, &frame->uploads);
+                        server, item->node, item->text.device, item->text.transform, item->bounds,
+                        &frame->glyphs, &frame->uploads);
                     draw->count = frame->glyphs.length - draw->first;
                     /* Text short of time or atlas room this frame (left out, or resampled
                      * from another scale) draws again with a later one. */
@@ -2878,7 +3019,7 @@ static void prepare_frame(struct display_frame *frame, bool all) {
                     }
                 } else if (content_text_prepare_raster(server, item->node, output->index,
                                                        item->text.slot, item->text.key,
-                                                       item->text.scale, item->text.color,
+                                                       item->text.device, item->text.color,
                                                        &frame->uploads, &draw->raster_scale)) {
                     draw->slot = item->text.slot;
                 }
@@ -3257,6 +3398,9 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
         struct idmap swap = display->raster_scales;
         display->raster_scales = display->next_raster_scales;
         display->next_raster_scales = swap;
+        struct motion_history motion = display->motion;
+        display->motion = display->next_motion;
+        display->next_motion = motion;
         diff_items(display, &display->scene->items, &display->diffed);
         display->diffed_current = true;
         input_repick(server, output);

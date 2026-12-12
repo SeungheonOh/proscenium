@@ -58,6 +58,14 @@ export interface StageWheelEvent extends StagePointerEvent {
   source: "wheel" | "finger" | "continuous" | "wheel-tilt";
 }
 
+/** A progress binding picked a stop on release. Both values are normalized. */
+export interface StageSnapEvent {
+  /** Progress at the instant the user let go. */
+  value: number;
+  /** Stop selected by the compositor, before the transition runs. */
+  destination: number;
+}
+
 export interface StageGestureEvent extends Partial<StagePointerEvent> {
   fingers: number;
   /** Movement since the previous update, in logical pixels. */
@@ -122,20 +130,23 @@ export interface StageResizeEvent extends StageDragEvent {
   edges?: number;
 }
 
-/** Size a text node measured at, or an image's natural size once decoded. */
-export interface StageMeasureEvent {
+/** An image's natural size once decoded. */
+export interface StageLoadEvent {
   width: number;
   height: number;
 }
 
-export type StageLoadEvent = StageMeasureEvent;
+/** Text size and, with "typography", the first baseline in logical pixels from the top. */
+export interface StageMeasureEvent extends StageLoadEvent {
+  baseline?: number;
+}
 
 export interface StageErrorEvent {
   message: string;
 }
 
 export type StageEvent = StagePointerEvent | StageWheelEvent | StageGestureEvent | StageRequestEvent
-  | StageDragEvent | StageResizeEvent | StageMeasureEvent | StageErrorEvent;
+  | StageDragEvent | StageResizeEvent | StageMeasureEvent | StageLoadEvent | StageErrorEvent | StageSnapEvent;
 
 /** Convert a wire event's kebab-case fields into a handler argument. */
 export function toStageEvent(message: WireEvent): StageEvent {

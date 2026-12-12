@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Box, Rect, Text } from "../components.js";
-import { toWireColor } from "../color.js";
 import type { StageKeyEvent, StagePointerEvent } from "../events.js";
-import type { WireProps, WireRect } from "../protocol.js";
-import type { Style, TextProps } from "../props.js";
+import type { WireRect } from "../protocol.js";
+import { wireTextProps, type Style, type TextProps } from "../props.js";
 import { currentSession, queryText } from "../session.js";
 import { useFocusable } from "./focus.js";
 import { useTheme } from "./theme.js";
@@ -111,24 +110,8 @@ export function SelectableText({
 
   const resolved: Partial<TextProps> = { ...flattenTextStyle(style), ...textProps };
   const hitSeqRef = useRef(0);
-  const wireStyle = (): WireProps => {
-    const out: WireProps = { text: children };
-    if (resolved.markup !== undefined) out.markup = resolved.markup;
-    if (resolved.font !== undefined) out.font = resolved.font;
-    if (resolved.size !== undefined) out.fontSize = resolved.size;
-    if (resolved.weight !== undefined) {
-      out.fontWeight =
-        resolved.weight === "bold" ? 700 : resolved.weight === "normal" ? 400 : resolved.weight;
-    }
-    if (resolved.italic !== undefined) out.italic = resolved.italic;
-    if (resolved.lineHeight !== undefined) out.lineHeight = resolved.lineHeight;
-    if (resolved.align !== undefined) out.align = resolved.align;
-    if (resolved.maxLines !== undefined) out.maxLines = resolved.maxLines;
-    if (resolved.color !== undefined) out.color = toWireColor(resolved.color);
-    const w = typeof resolved.width === "number" ? resolved.width : boxWidth;
-    if (w !== undefined && w > 0) out.width = w;
-    return out;
-  };
+  const width = typeof resolved.width === "number" ? resolved.width : boxWidth;
+  const wire = wireTextProps(children, resolved, width);
 
   const selStart = Math.min(anchor, caret);
   const selEnd = Math.max(anchor, caret);
@@ -139,7 +122,7 @@ export function SelectableText({
       setRects([]);
       return;
     }
-    const req = queryText(wireStyle(), { selection: [selStart, selEnd] });
+    const req = queryText(wire, { selection: [selStart, selEnd] });
     if (!req) return;
     let alive = true;
     void req.then((res) => {
@@ -148,10 +131,12 @@ export function SelectableText({
     return () => {
       alive = false;
     };
-  }, [hasSelection, selStart, selEnd, children, boxWidth, resolved.size, resolved.font]);
+  }, [hasSelection, selStart, selEnd, children, width, wire.markup, wire.fontSize, wire.font,
+      wire.fontWeight, wire.fontFeatures, wire.fontVariations, wire.italic, wire.opticalSize,
+      wire.letterSpacing, wire.lineHeight, wire.align, wire.maxLines]);
 
   const hitIndexAt = async (localX: number, localY: number): Promise<number> => {
-    const req = queryText(wireStyle(), {
+    const req = queryText(wire, {
       point: [Math.max(0, localX), Math.max(0, localY)],
     });
     if (!req) {

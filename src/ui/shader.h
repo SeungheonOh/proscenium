@@ -79,6 +79,8 @@ struct shader {
      * reading the node only where it draws is LOCAL. */
     bool time, pointer, backdrop, local, output;
     int backdrop_blur;
+    /* Offset of the vec4 receiving an effect's projected motion, or -1. */
+    int velocity;
     /* How far it draws beyond the box, per side. */
     struct shader_bound extent;
     /* A paint covers OPAQUE with full opacity, and draws nothing inside HOLE; a filter

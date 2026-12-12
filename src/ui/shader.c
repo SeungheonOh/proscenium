@@ -334,16 +334,27 @@ static bool decode_uniform_list(const struct json_value *raw, struct shader *sha
     return true;
 }
 
-/* READS: {time?, pointer?, local?, output?, backdrop?: true or {blur: uniform}}. */
+/* READS: {time?, pointer?, local?, output?, velocity?: uniform, backdrop?: true or {blur:
+ * uniform}}. */
 static bool decode_reads(const struct json_value *raw, struct shader *shader,
                          struct protocol_error *error) {
     shader->backdrop_blur = -1;
+    shader->velocity = -1;
     if (!raw || raw->type == JSON_NULL) return true;
     if (raw->type != JSON_OBJECT) return protocol_fail(error, "reads must be an object.");
     for (size_t i = 0; i < raw->object.count; i++) {
         const struct json_value *key = &raw->object.members[i].key;
         const struct json_value *value = &raw->object.members[i].value;
         bool flag = value->type == JSON_TRUE;
+        if (json_is_string(key, "velocity")) {
+            int index = value->type == JSON_STRING
+                            ? shader_uniform(shader, value->string.chars, value->string.length)
+                            : -1;
+            if (shader->stage != STAGE_EFFECT || index < 0 || shader->counts[index] != 4)
+                return protocol_fail(error, "reads.velocity names a vec4 uniform of an effect.");
+            shader->velocity = shader->offsets[index];
+            continue;
+        }
         if (!json_is_string(key, "backdrop") && !flag && value->type != JSON_FALSE)
             return protocol_fail(error, "reads.%s is true or false.", key->string.chars);
         if (json_is_string(key, "time")) {
@@ -397,8 +408,8 @@ static bool same_shader(const struct shader *a, const struct shader *b) {
         memcmp(a->gates, b->gates, a->gate_count * sizeof a->gates[0]) || a->time != b->time ||
         a->pointer != b->pointer || a->backdrop != b->backdrop || a->local != b->local ||
         a->output != b->output || a->backdrop_blur != b->backdrop_blur ||
-        !same_bound(&a->extent, &b->extent) || !same_region(&a->opaque, &b->opaque) ||
-        !same_region(&a->hole, &b->hole))
+        a->velocity != b->velocity || !same_bound(&a->extent, &b->extent) ||
+        !same_region(&a->opaque, &b->opaque) || !same_region(&a->hole, &b->hole))
         return false;
     for (int i = 0; i < a->uniform_count; i++) {
         if (strcmp(a->names[i], b->names[i]) || a->counts[i] != b->counts[i]) return false;

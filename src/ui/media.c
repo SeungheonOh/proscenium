@@ -15,6 +15,7 @@
 #include "core/util.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -42,7 +43,7 @@ struct media_job {
     struct media_text_style style; /* Owns its strings. */
     struct media_text_metrics metrics;
     struct media_color color;
-    double scale;
+    struct media_text_device device;
     void (*text_done)(void *data, struct media_text_raster raster, const char *error);
     void *data;
     char *path;
@@ -61,6 +62,14 @@ struct job_list {
     struct media_job *head, *tail;
 };
 
+/* A group of complete paragraphs. Origins in bytes, visual lines and unspaced
+ * Pango units let the same shaped text move after an edit earlier in the document. */
+struct text_block {
+    PangoLayout *layout;
+    int byte, line;
+    int64_t y;
+};
+
 /*
  * Text the owner thread laid out, by the normalized style it lays out. Its lines are
  * laid out without spacing, and drawn SPACING (Pango units) further apart each, so a
@@ -71,8 +80,8 @@ struct media_laid_out {
     struct media *media;
     uint64_t hash;
     struct media_text_style style; /* Owned, normalized. */
-    PangoLayout *layout;
-    int spacing;
+    struct text_block single, *blocks;
+    int count, spacing;
     struct media_text_metrics metrics;
     double used;
     int refs;
@@ -106,6 +115,8 @@ struct glyph_font {
 #define LAID_OUT_LIFETIME 0.5
 /* Laid-out text no layout holds kept at most; past it, the least recently used goes. */
 #define LAID_OUT_SPARE 1024
+/* Keep small glyph lists for reuse after the last view lets go. */
+#define SPARE_GLYPHS_MAX 4096
 /* Fonts glyphs are drawn from held at most; past it, glyphs start over. */
 #define GLYPH_FONTS_MAX 256
 
@@ -113,11 +124,12 @@ struct media {
     void (*image_done)(void *data, struct media_image *image, bool first);
     void *data;
     int raster_floor; /* media_set_raster_floor */
-    PangoContext *context;
+    PangoContext *contexts[2]; /* Unhinted and lightly hinted, created on first use. */
     uint64_t text_serial, image_serial;
     /* struct media_laid_out *, by hash; and how many no layout holds. */
     struct idmap laid_out;
     size_t laid_out_spare;
+    struct media_laid_out *recent_document; /* Borrowed until detached. */
     /* The newest struct media_laid_out * of each family. */
     struct idmap families;
     /* struct glyph_font, numbered from 1; their numbers by PangoFont pointer. Numbers name
@@ -174,25 +186,25 @@ static void release_pixbuf(void *pixbuf) {
 
 /* Text. */
 
-static PangoContext *text_context_new(void) {
+/* Pango installs the font's own Cairo options when drawing whole layouts. Keep each
+ * hint style in its own context so switching output cannot invalidate measured text. */
+static PangoContext *text_context(PangoContext **contexts, bool hinted) {
+    if (contexts[hinted]) return contexts[hinted];
     PangoFontMap *font_map = pango_cairo_font_map_new();
     cairo_font_options_t *options = cairo_font_options_create();
     /* Unhinted metrics keep glyph advances independent of the raster scale;
      * grayscale antialiasing survives any later transform. */
     cairo_font_options_set_hint_metrics(options, CAIRO_HINT_METRICS_OFF);
-    cairo_font_options_set_hint_style(options, CAIRO_HINT_STYLE_SLIGHT);
+    cairo_font_options_set_hint_style(options,
+                                      hinted ? CAIRO_HINT_STYLE_SLIGHT : CAIRO_HINT_STYLE_NONE);
     cairo_font_options_set_antialias(options, CAIRO_ANTIALIAS_GRAY);
     PangoContext *context = pango_font_map_create_context(font_map);
     pango_cairo_context_set_font_options(context, options);
     pango_context_set_round_glyph_positions(context, FALSE);
     cairo_font_options_destroy(options);
     g_object_unref(font_map);
+    contexts[hinted] = context;
     return context;
-}
-
-static PangoContext *owner_context(struct media *media) {
-    if (!media->context) media->context = text_context_new();
-    return media->context;
 }
 
 /* VALUE within [LOW, HIGH]; NaN becomes LOW. */
@@ -207,6 +219,10 @@ static struct media_text_style normalized(const struct media_text_style *style) 
     if (!result.font) result.font = "sans-serif";
     result.size = clamp(result.size, 1, 2048);
     result.weight = clamp(nearbyint(result.weight), 100, 1000);
+    result.letter_spacing = clamp(result.letter_spacing, -result.size, 2048);
+    if (result.optical_size == 0) result.optical_size = result.size * 72 / 96;
+    else if (result.optical_size > 0) result.optical_size = clamp(result.optical_size, 1, 2048);
+    else result.optical_size = -1;
     result.width = result.width > 0 ? clamp(result.width, 1, 100000) : 0;
     result.line_height = result.line_height > 0 ? clamp(result.line_height, 0.1, 10) : 0;
     result.max_lines = result.max_lines > 0 ? MIN(result.max_lines, 10000) : 0;
@@ -234,10 +250,34 @@ static void configure_layout(PangoLayout *layout, const struct media_text_style 
     if (!(style->markup && set_markup(layout, style->text))) {
         pango_layout_set_text(layout, style->text, -1);
     }
+    if (style->features || style->letter_spacing) {
+        /* Outer defaults precede any more specific spans in the markup. */
+        PangoAttrList *spans = pango_layout_get_attributes(layout);
+        PangoAttrList *attrs = spans ? pango_attr_list_copy(spans) : pango_attr_list_new();
+        if (style->features)
+            pango_attr_list_insert_before(attrs, pango_attr_font_features_new(style->features));
+        if (style->letter_spacing) {
+            int units = (int)nearbyint(style->letter_spacing * PANGO_SCALE);
+            pango_attr_list_insert_before(attrs, pango_attr_letter_spacing_new(units));
+        }
+        pango_layout_set_attributes(layout, attrs);
+        pango_attr_list_unref(attrs);
+    }
     PangoFontDescription *description = pango_font_description_new();
     pango_font_description_set_family(description, style->font);
     pango_font_description_set_absolute_size(description, style->size * PANGO_SCALE);
     pango_font_description_set_weight(description, (PangoWeight)style->weight);
+    if (style->optical_size > 0) {
+        /* A font's optical design follows logical point size, independent of output or zoom. */
+        char points[G_ASCII_DTOSTR_BUF_SIZE];
+        g_ascii_dtostr(points, sizeof points, style->optical_size);
+        const char *axes = style->variations ? style->variations : "";
+        char *variations = g_strconcat(axes, *axes ? "," : "", "opsz=", points, NULL);
+        pango_font_description_set_variations(description, variations);
+        g_free(variations);
+    } else if (style->variations) {
+        pango_font_description_set_variations(description, style->variations);
+    }
     pango_font_description_set_style(description,
                                      style->italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
     pango_layout_set_font_description(layout, description);
@@ -292,56 +332,58 @@ static int line_break_slack(PangoLayout *layout, PangoLayoutLine *line) {
     return (first + letter_spacing_at(layout, (int)(last - text))) / 2;
 }
 
-/*
- * METRICS of LAYOUT, laid out without spacing, with SPACING Pango units between its
- * lines: what Pango gives the layout given that spacing, as line breaks do not depend
- * on it. The logical box grows by the spacing between lines; each line's ink moves
- * down by the spacing above it.
- */
-static void spaced_metrics(PangoLayout *layout, int spacing, double spacing_pixels,
-                           struct media_text_metrics *metrics) {
-    PangoRectangle ink = {0}, logical;
-    pango_layout_get_extents(layout, NULL, &logical);
-    int lines = pango_layout_get_line_count(layout);
-    logical.height += MAX(0, lines - 1) * spacing;
-    PangoLayoutIter *iter = pango_layout_get_iter(layout);
-    int index = 0, right = logical.x + logical.width;
-    do {
-        /* As Pango unites them: every line's ink box, empty ones too. */
-        PangoRectangle line, line_logical;
-        pango_layout_iter_get_line_extents(iter, &line, &line_logical);
-        /* Only a natural width is given back; a set one already fits every line. */
-        int slack = pango_layout_get_width(layout) < 0
-                        ? line_break_slack(layout, pango_layout_iter_get_line_readonly(iter))
-                        : 0;
-        if (slack > 0) right = MAX(right, line_logical.x + line_logical.width + slack);
-        line.y += index * spacing;
-        if (!index++) {
-            ink = line;
-        } else {
-            int left = MIN(ink.x, line.x), top = MIN(ink.y, line.y);
-            ink.width = MAX(ink.x + ink.width, line.x + line.width) - left;
-            ink.height = MAX(ink.y + ink.height, line.y + line.height) - top;
-            ink.x = left;
-            ink.y = top;
-        }
-    } while (pango_layout_iter_next_line(iter));
-    pango_layout_iter_free(iter);
-    /* The width it is given back must let every line lie as it does now. */
-    logical.width = right - logical.x;
-    double unit = PANGO_SCALE;
-    double ink_x = ink.x / unit, ink_y = ink.y / unit;
-    double ink_right = ink_x + ink.width / unit, ink_bottom = ink_y + ink.height / unit;
-    double x = logical.x / unit, y = logical.y / unit;
-    double width = logical.width / unit, height = logical.height / unit;
-    *metrics = (struct media_text_metrics){
-        .width = width,
-        .height = height,
-        .spacing = spacing_pixels,
-        .left = MIN(ink_x, x),
-        .top = MIN(ink_y, y),
-        .right = MAX(ink_right, x + width),
-        .bottom = MAX(ink_bottom, y + height),
+/* Wrapping is independent of line spacing. Determine one pitch across the whole
+ * document, including lines with different fallback fonts, before moving any ink. */
+static void measure_blocks(struct media_laid_out *laid) {
+    int lines = 0, left = INT_MAX, right = INT_MIN;
+    int64_t height = 0;
+    for (int b = 0; b < laid->count; b++) {
+        struct text_block *block = &laid->blocks[b];
+        block->line = lines;
+        block->y = height;
+        PangoRectangle logical;
+        pango_layout_get_extents(block->layout, NULL, &logical);
+        left = MIN(left, logical.x);
+        right = MAX(right, logical.x + logical.width);
+        height += logical.height;
+        lines += pango_layout_get_line_count(block->layout);
+    }
+    double spacing = 0, unit = PANGO_SCALE;
+    if (laid->style.line_height > 0)
+        spacing = laid->style.line_height * laid->style.size - height / unit / lines;
+    laid->spacing = (int)nearbyint(spacing * unit);
+    height += (int64_t)(lines - 1) * laid->spacing;
+    int ink_left = left, ink_right = right;
+    int64_t top = 0, bottom = height;
+    for (int b = 0; b < laid->count; b++) {
+        const struct text_block *block = &laid->blocks[b];
+        PangoLayout *layout = block->layout;
+        PangoLayoutIter *iter = pango_layout_get_iter(layout);
+        int index = block->line;
+        do {
+            PangoRectangle ink, logical;
+            pango_layout_iter_get_line_extents(iter, &ink, &logical);
+            if (pango_layout_get_width(layout) < 0) {
+                int slack = line_break_slack(layout, pango_layout_iter_get_line_readonly(iter));
+                if (slack > 0) right = MAX(right, logical.x + logical.width + slack);
+            }
+            int64_t y = block->y + ink.y + (int64_t)index++ * laid->spacing;
+            ink_left = MIN(ink_left, ink.x);
+            ink_right = MAX(ink_right, ink.x + ink.width);
+            top = MIN(top, y);
+            bottom = MAX(bottom, y + ink.height);
+        } while (pango_layout_iter_next_line(iter));
+        pango_layout_iter_free(iter);
+    }
+    laid->metrics = (struct media_text_metrics){
+        .width = (right - left) / unit,
+        .height = height / unit,
+        .baseline = pango_layout_get_baseline(laid->blocks[0].layout) / unit,
+        .spacing = spacing,
+        .left = ink_left / unit,
+        .top = top / unit,
+        .right = MAX(ink_right, right) / unit,
+        .bottom = bottom / unit,
     };
 }
 
@@ -352,20 +394,28 @@ static bool same_string(const char *left, const char *right) {
 static bool same_style(const struct media_text_style *left, const struct media_text_style *right) {
     return same_string(left->text, right->text) && left->markup == right->markup &&
            same_string(left->font, right->font) && left->size == right->size &&
-           left->weight == right->weight && left->italic == right->italic &&
-           left->align == right->align && left->width == right->width &&
-           left->line_height == right->line_height && left->max_lines == right->max_lines;
+           same_string(left->variations, right->variations) &&
+           same_string(left->features, right->features) &&
+           left->letter_spacing == right->letter_spacing &&
+           left->optical_size == right->optical_size && left->weight == right->weight &&
+           left->italic == right->italic && left->align == right->align &&
+           left->width == right->width && left->line_height == right->line_height &&
+           left->max_lines == right->max_lines;
 }
 
 static void copy_style(struct media_text_style *copy, const struct media_text_style *style) {
     *copy = *style;
     copy->text = style->text ? xstrdup(style->text) : NULL;
     copy->font = style->font ? xstrdup(style->font) : NULL;
+    copy->variations = style->variations ? xstrdup(style->variations) : NULL;
+    copy->features = style->features ? xstrdup(style->features) : NULL;
 }
 
 static void free_style(struct media_text_style *style) {
     free((char *)style->text);
     free((char *)style->font);
+    free((char *)style->variations);
+    free((char *)style->features);
     *style = (struct media_text_style){0};
 }
 
@@ -373,25 +423,36 @@ static void free_style(struct media_text_style *style) {
 static uint64_t style_hash(const struct media_text_style *style) {
     uint64_t hash = hash_bytes(HASH_SEED, style->text, strlen(style->text) + 1);
     hash = hash_bytes(hash, style->font, strlen(style->font) + 1);
-    double numbers[5] = {style->size, style->weight, style->width, style->line_height,
-                         style->max_lines};
+    const char *axes = style->variations ? style->variations : "";
+    const char *features = style->features ? style->features : "";
+    hash = hash_bytes(hash, axes, strlen(axes) + 1);
+    hash = hash_bytes(hash, features, strlen(features) + 1);
+    double numbers[] = {style->size,          style->weight,    style->width,
+                        style->line_height,   style->max_lines, style->optical_size,
+                        style->letter_spacing};
     hash = hash_bytes(hash, numbers, sizeof numbers);
     int flags[3] = {style->markup, style->italic, (int)style->align};
     return hash_bytes(hash, flags, sizeof flags);
 }
 
+static void free_glyphs(struct media_laid_out *laid) {
+    if (!laid->glyphs) return;
+    vec_finish(laid->glyphs);
+    free(laid->glyphs);
+    laid->glyphs = NULL;
+}
+
 static void free_laid_out(struct media_laid_out *laid) {
-    if (laid->glyphs) {
-        vec_finish(laid->glyphs);
-        free(laid->glyphs);
-    }
-    g_object_unref(laid->layout);
+    free_glyphs(laid);
+    for (int i = 0; i < laid->count; i++) g_object_unref(laid->blocks[i].layout);
+    if (laid->blocks != &laid->single) free(laid->blocks);
     free_style(&laid->style);
     free(laid);
 }
 
 /* Take LAID out of the table; it goes now unless a layout holds it. */
 static void detach_laid_out(struct media *media, struct media_laid_out *laid) {
+    if (media->recent_document == laid) media->recent_document = NULL;
     idmap_remove(&media->laid_out, (int64_t)laid->hash);
     if (idmap_get(&media->families, (int64_t)laid->family) == laid)
         idmap_remove(&media->families, (int64_t)laid->family);
@@ -435,8 +496,9 @@ static uint64_t family_hash(const struct media_text_style *style) {
 
 /* Whether LAYOUT, laid out for STYLE, breaks alike at any width from its widest line up. */
 static bool rewrappable(PangoLayout *layout, const struct media_text_style *style) {
+    /* Letter spacing changes the break threshold beyond the measured line (line_break_slack). */
     if (!(style->width > 0) || style->align != MEDIA_ALIGN_START || style->markup ||
-        pango_layout_is_ellipsized(layout))
+        style->letter_spacing || pango_layout_is_ellipsized(layout))
         return false;
     /* Soft hyphens (U+00AD, and U+1806 for Mongolian) show only where a line breaks at
      * them; a tab's width is settled after the line breaks, and can make it wider. */
@@ -448,6 +510,81 @@ static bool rewrappable(PangoLayout *layout, const struct media_text_style *styl
     return true;
 }
 
+/* Neutral paragraphs inherit a direction. Keep them with their neighbours by
+ * starting a block only on a letter with a strong direction. Modifier letters
+ * can be neutral. The first block must likewise contain a strong letter. */
+static bool starts_paragraph(const char *text) {
+    while (*text == ' ' || *text == '\t') text++;
+    gunichar ch = g_utf8_get_char(text);
+    return g_unichar_isalpha(ch) && g_unichar_type(ch) != G_UNICODE_MODIFIER_LETTER;
+}
+
+static PangoLayout *shape(struct media *media, const struct media_text_style *style) {
+    PangoLayout *layout = pango_layout_new(text_context(media->contexts, true));
+    configure_layout(layout, style, 0);
+    return layout;
+}
+
+/* Index the previous document by exact paragraph text, so inserting a line at
+ * the top reuses the rest. The cache owns no extra layouts. Each document holds
+ * its own references and can outlive the previous one. */
+static void shape_blocks(struct media_laid_out *laid) {
+    struct media *media = laid->media;
+    struct media_text_style style = laid->style;
+    const char *text = style.text;
+    /* Without a width, Pango aligns opposite-direction paragraphs against the
+     * widest line in the document. ASCII cannot introduce a direction change. */
+    bool natural = style.width <= 0;
+    if (style.markup || style.max_lines || style.align != MEDIA_ALIGN_START ||
+        strlen(text) < 1024 || !strchr(text, '\n') || (natural && !g_str_is_ascii(text))) {
+        laid->single.layout = shape(media, &style);
+        return;
+    }
+    GHashTable *known = g_hash_table_new(g_str_hash, g_str_equal);
+    struct media_laid_out *old = media->recent_document;
+    if (old) {
+        struct media_text_style previous = old->style;
+        previous.text = text;
+        if (same_style(&previous, &style)) {
+            for (int i = 0; i < old->count; i++) {
+                PangoLayout *layout = old->blocks[i].layout;
+                g_hash_table_insert(known, (void *)pango_layout_get_text(layout), layout);
+            }
+        }
+    }
+    struct vec blocks;
+    vec_init(&blocks, sizeof(struct text_block));
+    /* Bound the index even for a file consisting of very short lines. */
+    size_t minimum = strlen(text) / 8192;
+    const char *start = text, *end;
+    bool strong = natural || starts_paragraph(text);
+    for (const char *p = text;; p = end + 1) {
+        end = strchr(p, '\n');
+        if (end) {
+            bool next = natural || starts_paragraph(end + 1);
+            bool split = strong && next && (size_t)(end - start) > minimum && end[-1] != '\r';
+            strong |= next;
+            if (!split) continue;
+        }
+        struct text_block *block = vec_push(&blocks);
+        block->byte = (int)(start - text);
+        char *part = end ? xstrndup(start, (size_t)(end - start)) : NULL;
+        style.text = part ? part : start;
+        PangoLayout *same = g_hash_table_lookup(known, style.text);
+        if (same) block->layout = g_object_ref(same);
+        else {
+            block->layout = shape(media, &style);
+            g_hash_table_insert(known, (void *)pango_layout_get_text(block->layout), block->layout);
+        }
+        free(part);
+        if (!end) break;
+        start = end + 1;
+    }
+    g_hash_table_destroy(known);
+    laid->blocks = blocks.data;
+    laid->count = (int)blocks.length;
+}
+
 /* STYLE laid out on the owner thread: the one at hand, or a new one. */
 static struct media_laid_out *lay_out(struct media *media, const struct media_text_style *style) {
     struct media_text_style normal = normalized(style);
@@ -456,6 +593,7 @@ static struct media_laid_out *lay_out(struct media *media, const struct media_te
     double now = now_seconds();
     if (laid && same_style(&laid->style, &normal)) {
         laid->used = now;
+        if (laid->count > 1) media->recent_document = laid;
         return laid;
     }
     if (laid) detach_laid_out(media, laid);
@@ -475,28 +613,30 @@ static struct media_laid_out *lay_out(struct media *media, const struct media_te
     } else {
         sibling = NULL;
     }
+    laid->blocks = &laid->single;
+    laid->count = 1;
     if (sibling) {
-        laid->layout = g_object_ref(sibling->layout);
+        laid->count = sibling->count;
+        if (laid->count > 1) laid->blocks = xcalloc(laid->count, sizeof *laid->blocks);
+        for (int b = 0; b < laid->count; b++) {
+            laid->blocks[b] = sibling->blocks[b];
+            g_object_ref(laid->blocks[b].layout);
+        }
         laid->spacing = sibling->spacing;
         laid->metrics = sibling->metrics;
         laid->rewrappable = true;
         laid->fit = sibling->fit;
         laid->laid_width = sibling->laid_width;
     } else {
-        laid->layout = pango_layout_new(owner_context(media));
-        configure_layout(laid->layout, &normal, 0);
-        spaced_metrics(laid->layout, 0, 0, &laid->metrics);
-        laid->rewrappable = rewrappable(laid->layout, &normal);
+        shape_blocks(laid);
+        measure_blocks(laid);
+        laid->rewrappable = true;
+        for (int b = 0; b < laid->count && laid->rewrappable; b++)
+            laid->rewrappable = rewrappable(laid->blocks[b].layout, &normal);
         laid->fit = laid->metrics.width;
         laid->laid_width = normal.width;
-        if (normal.line_height > 0) {
-            int lines = MAX(1, pango_layout_get_line_count(laid->layout));
-            double spacing = normal.line_height * normal.size - laid->metrics.height / lines;
-            /* As configure_layout sets it. */
-            laid->spacing = (int)nearbyint(spacing * PANGO_SCALE);
-            spaced_metrics(laid->layout, laid->spacing, spacing, &laid->metrics);
-        }
     }
+    if (laid->count > 1) media->recent_document = laid;
     /* Trimmed before it joins, the new text is never the one dropped. */
     trim_laid_out(media);
     idmap_put(&media->families, (int64_t)laid->family, laid);
@@ -514,6 +654,12 @@ static void release_laid_out(struct media_laid_out *laid) {
     if (laid->detached) {
         free_laid_out(laid);
         return;
+    }
+    /* Keep the shaped paragraphs, but avoid retaining a full document's glyph
+     * positions for every keystroke during the cache lifetime. */
+    if (laid->glyphs && laid->glyphs->capacity > SPARE_GLYPHS_MAX) {
+        free_glyphs(laid);
+        laid->glyphs_generation = 0;
     }
     struct media *media = laid->media;
     laid->used = now_seconds();
@@ -557,6 +703,7 @@ static int utf8_byte_to_utf16(const char *text, int byte_index) {
 
 struct layout_line_info {
     PangoLayoutLine *line;
+    int offset;
     double lx, ly, lh;
     int b_start, b_end;
 };
@@ -576,35 +723,51 @@ void media_text_query(struct media *media, const struct media_text_style *style,
     struct media_laid_out *laid = lay_out(media, style);
     out->width = laid->metrics.width;
     out->height = laid->metrics.height;
+    out->baseline = laid->metrics.baseline;
 
-    const char *text = pango_layout_get_text(laid->layout);
+    const char *text =
+        laid->count == 1 ? pango_layout_get_text(laid->blocks->layout) : laid->style.text;
     int text_len = (int)strlen(text);
 
     struct vec info;
     vec_init(&info, sizeof(struct layout_line_info));
-    PangoLayoutIter *iter = pango_layout_get_iter(laid->layout);
-    int index = 0;
-    do {
-        PangoLayoutLine *pl = pango_layout_iter_get_line_readonly(iter);
-        PangoRectangle logical;
-        pango_layout_iter_get_line_extents(iter, NULL, &logical);
-        struct layout_line_info *entry = vec_push(&info);
-        entry->line = pl;
-        entry->lx = logical.x / (double)PANGO_SCALE;
-        entry->ly = (logical.y + index * laid->spacing) / (double)PANGO_SCALE;
-        entry->lh = logical.height / (double)PANGO_SCALE;
-        entry->b_start = pl->start_index;
-        entry->b_end = pl->start_index + pl->length;
-        if (query->want_lines) {
-            struct media_text_line *line_out = vec_push(&out->lines);
-            line_out->start = utf8_byte_to_utf16(text, entry->b_start);
-            line_out->end = utf8_byte_to_utf16(text, entry->b_end);
-            line_out->y = entry->ly;
-            line_out->height = entry->lh;
-        }
-        index++;
-    } while (pango_layout_iter_next_line(iter));
-    pango_layout_iter_free(iter);
+    int index = 0, byte_end = 0, utf16_end = 0;
+    for (int b = 0; b < laid->count; b++) {
+        const struct text_block *block = &laid->blocks[b];
+        PangoLayoutIter *iter = pango_layout_get_iter(block->layout);
+        do {
+            PangoLayoutLine *pl = pango_layout_iter_get_line_readonly(iter);
+            PangoRectangle logical;
+            pango_layout_iter_get_line_extents(iter, NULL, &logical);
+            struct layout_line_info *entry = vec_push(&info);
+            entry->line = pl;
+            entry->offset = block->byte;
+            entry->lx = logical.x / (double)PANGO_SCALE;
+            entry->ly =
+                (block->y + logical.y + (int64_t)index * laid->spacing) / (double)PANGO_SCALE;
+            entry->lh = logical.height / (double)PANGO_SCALE;
+            entry->b_start = block->byte + pl->start_index;
+            entry->b_end = entry->b_start + pl->length;
+            if (query->want_lines) {
+                struct media_text_line *line_out = vec_push(&out->lines);
+                /* Lines advance in logical order. Count only the break and this line, so
+                 * returning every span still visits each code point once. */
+                line_out->start =
+                    utf16_end + utf8_byte_to_utf16(text + byte_end, entry->b_start - byte_end);
+                line_out->end =
+                    line_out->start + utf8_byte_to_utf16(text + entry->b_start, pl->length);
+                byte_end = entry->b_end;
+                utf16_end = line_out->end;
+                line_out->y = entry->ly;
+                line_out->height = entry->lh;
+                line_out->baseline =
+                    entry->ly +
+                    (pango_layout_iter_get_baseline(iter) - logical.y) / (double)PANGO_SCALE;
+            }
+            index++;
+        } while (pango_layout_iter_next_line(iter));
+        pango_layout_iter_free(iter);
+    }
 
     int line_count = (int)info.length;
     if (query->has_point && line_count > 0) {
@@ -627,8 +790,13 @@ void media_text_query(struct media *media, const struct media_text_style *style,
         }
         double unspaced_y = query->point_y - picked * (laid->spacing / (double)PANGO_SCALE);
         int byte_index = 0, trailing = 0;
-        pango_layout_xy_to_index(laid->layout, (int)nearbyint(query->point_x * PANGO_SCALE),
-                                 (int)nearbyint(unspaced_y * PANGO_SCALE), &byte_index, &trailing);
+        double y = nearbyint(unspaced_y * PANGO_SCALE);
+        int b = 0;
+        while (b + 1 < laid->count && laid->blocks[b + 1].y <= y) b++;
+        const struct text_block *block = &laid->blocks[b];
+        pango_layout_xy_to_index(block->layout, (int)nearbyint(query->point_x * PANGO_SCALE),
+                                 (int)(y - block->y), &byte_index, &trailing);
+        byte_index += block->byte;
         const char *pos = text + CLAMP(byte_index, 0, text_len);
         for (int t = 0; t < trailing && *pos; t++) pos = g_utf8_next_char(pos);
         out->has_hit = true;
@@ -638,7 +806,12 @@ void media_text_query(struct media *media, const struct media_text_style *style,
     if (query->has_caret && line_count > 0) {
         int byte_idx = utf16_to_utf8_byte(text, query->caret_index);
         int line_idx = 0, x_pos = 0;
-        pango_layout_index_to_line_x(laid->layout, byte_idx, FALSE, &line_idx, &x_pos);
+        int b = 0;
+        while (b + 1 < laid->count && laid->blocks[b + 1].byte <= byte_idx) b++;
+        const struct text_block *block = &laid->blocks[b];
+        pango_layout_index_to_line_x(block->layout, byte_idx - block->byte, FALSE, &line_idx,
+                                     &x_pos);
+        line_idx += block->line;
         line_idx = CLAMP(line_idx, 0, line_count - 1);
         const struct layout_line_info *cur = vec_at(&info, (size_t)line_idx);
         out->has_caret = true;
@@ -662,9 +835,11 @@ void media_text_query(struct media *media, const struct media_text_style *style,
                 int s1 = MIN(b1, cur->b_end);
                 if (s0 < s1) {
                     int *ranges = NULL, n_ranges = 0;
-                    pango_layout_line_get_x_ranges(cur->line, s0, s1, &ranges, &n_ranges);
+                    pango_layout_line_get_x_ranges(cur->line, s0 - cur->offset, s1 - cur->offset,
+                                                   &ranges, &n_ranges);
                     for (int r = 0; r < n_ranges; r++) {
-                        double rx = cur->lx + ranges[2 * r] / (double)PANGO_SCALE;
+                        /* Pango's ranges already include the line's alignment offset. */
+                        double rx = ranges[2 * r] / (double)PANGO_SCALE;
                         double rw = (ranges[2 * r + 1] - ranges[2 * r]) / (double)PANGO_SCALE;
                         if (rw > 0) {
                             *(struct media_text_rect *)vec_push(&out->rects) =
@@ -740,15 +915,16 @@ struct media_text_box media_text_raster_box(const struct media_text_metrics *met
     };
 }
 
-/* Draw LAYOUT's lines from the user-space origin, SPACING Pango units further apart each,
+/* Draw BLOCK's lines from the document origin, SPACING Pango units further apart each,
  * as pango_cairo_show_layout draws a layout given that spacing. */
-static void show_spaced(cairo_t *cairo, PangoLayout *layout, int spacing) {
-    PangoLayoutIter *iter = pango_layout_get_iter(layout);
-    int index = 0;
+static void show_spaced(cairo_t *cairo, const struct text_block *block, int spacing) {
+    PangoLayoutIter *iter = pango_layout_get_iter(block->layout);
+    int index = block->line;
     do {
         PangoRectangle logical;
         pango_layout_iter_get_line_extents(iter, NULL, &logical);
-        int baseline = pango_layout_iter_get_baseline(iter) + index++ * spacing;
+        int64_t baseline =
+            block->y + pango_layout_iter_get_baseline(iter) + (int64_t)index++ * spacing;
         /* Moved by translating: a current point would round the line's origin to cairo's
          * fixed point, which can move its glyphs a quarter pixel. */
         cairo_save(cairo);
@@ -759,11 +935,52 @@ static void show_spaced(cairo_t *cairo, PangoLayout *layout, int spacing) {
     pango_layout_iter_free(iter);
 }
 
+/* A plain monochrome raster stores coverage multiplied by its ink alpha. Once
+ * mixed with color glyphs or span colors that coverage cannot be recovered. */
+static bool has_color_glyph(PangoLayout *layout) {
+    for (GSList *line = pango_layout_get_lines_readonly(layout); line; line = line->next) {
+        for (GSList *run = ((PangoLayoutLine *)line->data)->runs; run; run = run->next) {
+            PangoGlyphString *glyphs = ((PangoLayoutRun *)run->data)->glyphs;
+            for (int i = 0; i < glyphs->num_glyphs; i++)
+                if (glyphs->glyphs[i].attr.is_color) return true;
+        }
+    }
+    return false;
+}
+
+static void adjust_contrast(cairo_surface_t *surface, struct media_color ink, float contrast) {
+    int solid = (int)nearbyint(clamp(ink.a, 0, 1) * 255);
+    if (solid < 2) return;
+    ink.r = clamp(ink.r, 0, 1);
+    ink.g = clamp(ink.g, 0, 1);
+    ink.b = clamp(ink.b, 0, 1);
+    uint32_t lut[256];
+    for (int i = 1; i < solid; i++) {
+        uint32_t a = (uint32_t)nearbyint(solid * pow((double)i / solid, 1 / contrast));
+        uint32_t r = (uint32_t)nearbyint(a * ink.r), g = (uint32_t)nearbyint(a * ink.g);
+        lut[i] = (a << 24) | (r << 16) | (g << 8) | (uint32_t)nearbyint(a * ink.b);
+    }
+    uint8_t *data = cairo_image_surface_get_data(surface);
+    int stride = cairo_image_surface_get_stride(surface);
+    int width = cairo_image_surface_get_width(surface),
+        height = cairo_image_surface_get_height(surface);
+    for (int y = 0; y < height; y++) {
+        uint32_t *row = (uint32_t *)(data + (size_t)y * stride);
+        for (int x = 0; x < width; x++) {
+            int a = row[x] >> 24;
+            if (a > 0 && a < solid) row[x] = lut[a];
+        }
+    }
+    cairo_surface_mark_dirty(surface);
+}
+
 /* Rasterize STYLE in CONTEXT, or LAID, the owner thread's layout of it, when given. */
 static bool render_text(PangoContext *context, const struct media_laid_out *laid,
                         const struct media_text_style *style,
                         const struct media_text_metrics *metrics, struct media_color color,
-                        double scale, struct media_text_raster *raster, char **error) {
+                        struct media_text_device device, struct media_text_raster *raster,
+                        char **error) {
+    double scale = device.scale;
     *raster = (struct media_text_raster){0};
     char message[96];
     if (!(scale > 0) || !isfinite(scale)) {
@@ -789,17 +1006,23 @@ static bool render_text(PangoContext *context, const struct media_laid_out *laid
     /* Pango lays out at the logical size and Cairo scales the outlines. Told the
      * scale, Pango would look the font up again for each one, which takes
      * milliseconds. */
+    bool adjust = !style->markup && device.contrast > 0 && device.contrast != 1;
     if (laid) {
-        show_spaced(cairo, laid->layout, laid->spacing);
+        for (int b = 0; b < laid->count; b++) {
+            show_spaced(cairo, &laid->blocks[b], laid->spacing);
+            if (adjust && has_color_glyph(laid->blocks[b].layout)) adjust = false;
+        }
     } else {
         struct media_text_style normal = normalized(style);
         PangoLayout *layout = pango_layout_new(context);
         configure_layout(layout, &normal, metrics->spacing);
         pango_cairo_show_layout(cairo, layout);
+        if (adjust && has_color_glyph(layout)) adjust = false;
         g_object_unref(layout);
     }
     cairo_destroy(cairo);
     cairo_surface_flush(surface);
+    if (adjust) adjust_contrast(surface, color, device.contrast);
     *raster = (struct media_text_raster){
         .pixels =
             {
@@ -819,10 +1042,11 @@ static bool render_text(PangoContext *context, const struct media_laid_out *laid
 
 bool media_text_rasterize(struct media *media, const struct media_text_style *style,
                           const struct media_text_metrics *metrics, struct media_color color,
-                          double scale, struct media_text_raster *raster) {
+                          struct media_text_device device, struct media_text_raster *raster) {
     char *error = NULL;
-    bool done = render_text(owner_context(media), lay_out(media, style), style, metrics, color,
-                            scale, raster, &error);
+    PangoContext *context = text_context(media->contexts, device.hinted);
+    struct media_laid_out *laid = device.hinted ? lay_out(media, style) : NULL;
+    bool done = render_text(context, laid, style, metrics, color, device, raster, &error);
     free(error);
     return done;
 }
@@ -842,11 +1066,12 @@ static uint32_t glyph_font_number(struct media *media, PangoFont *font) {
     return number;
 }
 
-/* LAID's glyphs, in the order Pango's renderer draws them; false when only Pango can. */
-static bool find_glyphs(struct media *media, struct media_laid_out *laid, struct vec *out) {
-    PangoLayoutIter *iter = pango_layout_get_iter(laid->layout);
+/* BLOCK's glyphs, in the order Pango's renderer draws them; false when only Pango can. */
+static bool find_glyphs(struct media *media, const struct text_block *block, int spacing,
+                        struct vec *out) {
+    PangoLayoutIter *iter = pango_layout_get_iter(block->layout);
     PangoLayoutLine *line = NULL;
-    int line_index = -1;
+    int line_index = block->line - 1;
     bool ok = true;
     do {
         /* Lines count before runs: an empty line has none, but its spacing. */
@@ -860,7 +1085,8 @@ static bool find_glyphs(struct media *media, struct media_laid_out *laid, struct
         PangoRectangle logical;
         pango_layout_iter_get_run_extents(iter, NULL, &logical);
         /* Lines lie SPACING further apart each, as show_spaced draws them. */
-        int baseline = pango_layout_iter_get_baseline(iter) + line_index * laid->spacing;
+        int64_t offset = block->y + (int64_t)line_index * spacing;
+        int64_t baseline = pango_layout_iter_get_baseline(iter) + offset;
         if (run->y_offset || run->start_x_offset || run->end_x_offset ||
             !run->item->analysis.font) {
             ok = false;
@@ -959,7 +1185,7 @@ static bool find_glyphs(struct media *media, struct media_laid_out *laid, struct
             struct media_glyph *quad = vec_push(out);
             *quad = (struct media_glyph){
                 .x = logical.x / (double)PANGO_SCALE,
-                .y = (logical.y + line_index * laid->spacing) / (double)PANGO_SCALE,
+                .y = (logical.y + offset) / (double)PANGO_SCALE,
                 .width = logical.width / (double)PANGO_SCALE,
                 .height = logical.height / (double)PANGO_SCALE,
                 .solid = true,
@@ -967,7 +1193,7 @@ static bool find_glyphs(struct media *media, struct media_laid_out *laid, struct
                 .color = {bg[0], bg[1], bg[2], bg[3]},
             };
         }
-        int run_baseline = baseline - rise;
+        int64_t run_baseline = baseline - rise;
         uint32_t font = glyph_font_number(media, run->item->analysis.font);
         int x = logical.x;
         for (int i = 0; i < run->glyphs->num_glyphs; i++) {
@@ -981,6 +1207,7 @@ static bool find_glyphs(struct media *media, struct media_laid_out *laid, struct
                 *glyph = (struct media_glyph){
                     .font = font,
                     .glyph = info->glyph,
+                    .color_glyph = info->attr.is_color,
                     .x = (x + info->geometry.x_offset) / (double)PANGO_SCALE,
                     .y = (run_baseline + info->geometry.y_offset) / (double)PANGO_SCALE,
                     .has_color = has_fg,
@@ -1001,8 +1228,7 @@ static bool find_glyphs(struct media *media, struct media_laid_out *laid, struct
                 double u_thick =
                     fmax(1.0, pango_font_metrics_get_underline_thickness(fm) / (double)PANGO_SCALE);
                 double u_y = underline == PANGO_UNDERLINE_LOW
-                                 ? (logical.y + logical.height + line_index * laid->spacing) /
-                                       (double)PANGO_SCALE
+                                 ? (logical.y + logical.height + offset) / (double)PANGO_SCALE
                                  : base_y - u_pos;
                 bool use_col = has_ucolor || has_fg;
                 float col[4] = {
@@ -1078,10 +1304,10 @@ const struct media_glyph *media_text_glyphs(struct media *media,
             vec_init(laid->glyphs, sizeof(struct media_glyph));
         }
         vec_clear(laid->glyphs);
-        if (!find_glyphs(media, laid, laid->glyphs)) {
-            vec_finish(laid->glyphs);
-            free(laid->glyphs);
-            laid->glyphs = NULL;
+        for (int b = 0; b < laid->count; b++) {
+            if (find_glyphs(media, &laid->blocks[b], laid->spacing, laid->glyphs)) continue;
+            free_glyphs(laid);
+            break;
         }
     }
     if (!laid->glyphs) return NULL;
@@ -1093,14 +1319,22 @@ const struct media_glyph *media_text_glyphs(struct media *media,
 
 /* FONT at SCALE device pixels per logical pixel: its face and options through a CTM of
  * SCALE. Cairo keeps the scaled fonts last let go, so making one again finds it. */
-static cairo_scaled_font_t *device_font(struct media *media, uint32_t font, double scale) {
+static cairo_scaled_font_t *device_font(struct media *media, uint32_t font,
+                                        struct media_text_device device) {
     cairo_scaled_font_t *base =
         ((struct glyph_font *)vec_at(&media->glyph_fonts, font - 1))->scaled;
     cairo_matrix_t font_matrix, ctm;
     cairo_scaled_font_get_font_matrix(base, &font_matrix);
-    cairo_matrix_init_scale(&ctm, scale, scale);
+    cairo_matrix_init_scale(&ctm, device.scale, device.scale);
     cairo_font_options_t *options = cairo_font_options_create();
     cairo_scaled_font_get_font_options(base, options);
+    cairo_font_options_set_hint_style(options, device.hinted ? CAIRO_HINT_STYLE_SLIGHT
+                                                             : CAIRO_HINT_STYLE_NONE);
+    if (device.lcd) {
+        /* One canonical RGB mask. The output decides whether to reverse the channels. */
+        cairo_font_options_set_antialias(options, CAIRO_ANTIALIAS_SUBPIXEL);
+        cairo_font_options_set_subpixel_order(options, CAIRO_SUBPIXEL_ORDER_RGB);
+    }
     cairo_scaled_font_t *scaled = cairo_scaled_font_create(cairo_scaled_font_get_font_face(base),
                                                            &font_matrix, &ctm, options);
     cairo_font_options_destroy(options);
@@ -1116,13 +1350,15 @@ bool media_glyphs_start_over(struct media *media) {
     return true;
 }
 
-bool media_glyph_rasterize(struct media *media, uint32_t font, uint32_t glyph, double scale,
-                           int phase_x, int phase_y, struct media_glyph_mask *mask) {
+bool media_glyph_rasterize(struct media *media, uint32_t font, uint32_t glyph,
+                           struct media_text_device device, int phase_x, int phase_y,
+                           struct media_glyph_mask *mask) {
+    double scale = device.scale;
     *mask = (struct media_glyph_mask){0};
     if (!font || font > media->glyph_fonts.length || !(scale > 0) || !isfinite(scale) ||
         phase_x < 0 || phase_x > 3 || phase_y < 0 || phase_y > 3)
         return false;
-    cairo_scaled_font_t *scaled = device_font(media, font, scale);
+    cairo_scaled_font_t *scaled = device_font(media, font, device);
     /* A font in error gives zero extents. */
     cairo_text_extents_t extents;
     cairo_glyph_t at_origin = {glyph, 0, 0};
@@ -1142,7 +1378,10 @@ bool media_glyph_rasterize(struct media *media, uint32_t font, uint32_t glyph, d
     }
     int origin_x = (int)left_room, origin_y = (int)top_room;
     int width = (int)full_width, height = (int)full_height;
-    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+    /* White on an opaque black target exposes actual per-channel coverage. Cairo
+     * would suppress subpixel antialiasing on a transparent surface. */
+    cairo_format_t format = device.lcd ? CAIRO_FORMAT_RGB24 : CAIRO_FORMAT_ARGB32;
+    cairo_surface_t *surface = cairo_image_surface_create(format, width, height);
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
         cairo_surface_destroy(surface);
         cairo_scaled_font_destroy(scaled);
@@ -1163,10 +1402,11 @@ bool media_glyph_rasterize(struct media *media, uint32_t font, uint32_t glyph, d
     int stride = cairo_image_surface_get_stride(surface);
     /* The ink's bounds. */
     int left = width, top = height, right = -1, bottom = -1;
+    uint32_t ink = device.lcd ? 0x00ffffffu : UINT32_MAX;
     for (int y = 0; y < height; y++) {
         const uint32_t *row = (const uint32_t *)(data + (size_t)y * stride);
         for (int x = 0; x < width; x++) {
-            if (!row[x]) continue;
+            if (!(row[x] & ink)) continue;
             left = MIN(left, x);
             right = MAX(right, x);
             top = MIN(top, y);
@@ -1192,8 +1432,12 @@ bool media_glyph_rasterize(struct media *media, uint32_t font, uint32_t glyph, d
             out[0] = row[2];
             out[1] = row[1];
             out[2] = row[0];
-            out[3] = row[3];
-            colored = colored || row[0] != row[3] || row[1] != row[3] || row[2] != row[3];
+            if (device.lcd) {
+                out[3] = (uint8_t)((row[0] + row[1] + row[2] + 1) / 3);
+            } else {
+                out[3] = row[3];
+                colored = colored || row[0] != row[3] || row[1] != row[3] || row[2] != row[3];
+            }
         }
     }
     cairo_surface_destroy(surface);
@@ -1314,10 +1558,10 @@ static void free_job(struct media_job *job) {
     free(job);
 }
 
-static void run_job(struct media_job *job, PangoContext **context) {
+static void run_job(struct media_job *job, PangoContext **contexts) {
     if (job->kind == JOB_TEXT) {
-        if (!*context) *context = text_context_new();
-        render_text(*context, NULL, &job->style, &job->metrics, job->color, job->scale,
+        PangoContext *context = text_context(contexts, job->device.hinted);
+        render_text(context, NULL, &job->style, &job->metrics, job->color, job->device,
                     &job->raster, &job->error);
     } else {
         media_decode_image_at(job->path, job->size, job->floor, &job->pixels, &job->width,
@@ -1329,7 +1573,7 @@ static void *worker_main(void *argument) {
     struct media *media = argument;
     /* The worker's own context, on its own font map: Pango objects are not
      * shared across threads. */
-    PangoContext *context = NULL;
+    PangoContext *contexts[2] = {0};
     pthread_mutex_lock(&media->lock);
     for (;;) {
         while (!media->stopping && !media->queue.head) {
@@ -1339,7 +1583,7 @@ static void *worker_main(void *argument) {
         struct media_job *job = list_pop(&media->queue);
         job->place = JOB_RUNNING;
         pthread_mutex_unlock(&media->lock);
-        run_job(job, &context);
+        run_job(job, contexts);
         pthread_mutex_lock(&media->lock);
         if (job->cancelled || media->stopping) {
             /* Unlocked: releasing a large image takes a while. */
@@ -1359,7 +1603,7 @@ static void *worker_main(void *argument) {
         }
     }
     pthread_mutex_unlock(&media->lock);
-    if (context) g_object_unref(context);
+    for (size_t i = 0; i < ARRAY_LENGTH(contexts); i++) g_clear_object(&contexts[i]);
     return NULL;
 }
 
@@ -1402,17 +1646,18 @@ void media_job_cancel(struct media *media, struct media_job *job) {
     if (job) free_job(job);
 }
 
-struct media_job *
-media_queue_text(struct media *media, const struct media_text_style *style,
-                 const struct media_text_metrics *metrics, struct media_color color, double scale,
-                 void (*done)(void *data, struct media_text_raster raster, const char *error),
-                 void *data) {
+struct media_job *media_queue_text(struct media *media, const struct media_text_style *style,
+                                   const struct media_text_metrics *metrics,
+                                   struct media_color color, struct media_text_device device,
+                                   void (*done)(void *data, struct media_text_raster raster,
+                                                const char *error),
+                                   void *data) {
     struct media_job *job = xcalloc(1, sizeof *job);
     job->kind = JOB_TEXT;
     copy_style(&job->style, style);
     job->metrics = *metrics;
     job->color = color;
-    job->scale = scale;
+    job->device = device;
     job->text_done = done;
     job->data = data;
     queue_job(media, job);
@@ -1689,7 +1934,7 @@ void media_destroy(struct media *media) {
     VEC_FOR(&media->glyph_fonts, struct glyph_font, entry) g_object_unref(entry->font);
     vec_finish(&media->glyph_fonts);
     idmap_finish(&media->glyph_font_numbers);
-    if (media->context) g_object_unref(media->context);
+    for (size_t i = 0; i < ARRAY_LENGTH(media->contexts); i++) g_clear_object(&media->contexts[i]);
     close(media->fd);
     pthread_mutex_destroy(&media->lock);
     pthread_cond_destroy(&media->wake);

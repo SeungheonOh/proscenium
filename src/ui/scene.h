@@ -18,6 +18,8 @@
 #include "core/util.h"
 
 struct stage_page;
+struct targets;
+struct interaction;
 
 enum node_state {
     NODE_LIVE,
@@ -29,6 +31,7 @@ enum node_state {
 /* A property's channels: one, four for a color, or one per transform parameter. */
 struct prop_channels {
     int count;
+    enum prop_key next_moving;
     struct channel *items;
 };
 
@@ -76,26 +79,12 @@ struct shading {
     struct motion *uniform_motions[UNIFORMS_MAX];
     /* One per uniform component: the shader's offsets say where each uniform starts. */
     struct channel *channels;
+    /* Uniform targets before an interaction overrides them, only while needed. */
+    double *declared;
     /* No longer declared: it moves to zero, then goes. */
     bool leaving;
     /* Its shader failed to build, and the director was told. */
     bool reported;
-};
-
-/* A shading uniform's value in `initial` or `exit`. */
-struct shading_target {
-    char shading[33];
-    struct uniform_value value;
-};
-
-/* Animated values a new node starts from (`initial`) or a removed one goes to (`exit`). */
-struct targets {
-    struct prop_value values[PROP_COUNT];
-    struct vec shadings; /* struct shading_target */
-    /* An exit's own transition, which replaces the node's as it leaves. */
-    bool has_motions;
-    struct motion *motions[PROP_COUNT];
-    struct motion *default_motion;
 };
 
 struct node {
@@ -113,6 +102,7 @@ struct node {
     struct motion *motions[PROP_COUNT];
     struct motion *default_motion;
     struct targets *initial, *exit;
+    struct interaction *interaction;
     char *layout_id;
     uint32_t handlers;
     struct vec layers; /* struct layer */
@@ -123,8 +113,12 @@ struct node {
     uint32_t held;
     /* Counts declarations, so what is derived from them knows when it is current. */
     uint64_t revision;
+    /* Properties with motion, linked by key to PROP_COUNT. */
+    enum prop_key first_moving;
     /* Something of it animates; SETTLING, something that ends rather than loops. */
     bool active, settling;
+    /* May outlast a motion until the next sample removes the list entry. */
+    bool in_active_list;
     /* In its scene's FRESH: changed since the last frame sampled the scene. */
     bool fresh;
 
@@ -142,6 +136,11 @@ struct scene {
     struct vec active;  /* struct node *: nodes with a moving channel or layer */
     struct vec exiting; /* struct node * */
     struct vec created, removed;
+    /* Nodes with input-driven targets or a progress binding. Borrowed until removal. */
+    struct vec interactions;
+    /* Driving channels waiting for a binding of the same ID in this commit. */
+    struct vec progress_transfers;
+    bool progress_changed;
     /* The moment of motion it last showed (scene_advance's TIME), which changes made since
      * start from: a start still there when a frame next samples it is that frame's to set. */
     double shown_at;
@@ -156,6 +155,8 @@ struct scene {
     bool (*natural_value)(void *data, struct node *node, enum prop_key key, double *out);
     /* NODE's size as drawn, which its transform origin is relative to. */
     void (*size)(void *data, const struct node *node, double *width, double *height);
+    /* From a screen's output-logical plane to world coordinates. */
+    bool (*screen_space)(void *data, const char *output, struct mat3 *out);
     /* A node is about to be freed: drop every reference to it. */
     void (*node_dead)(void *data, struct node *node);
     void *data;
@@ -248,6 +249,20 @@ double node_target(const struct node *node, enum prop_key key, double fallback);
 void node_jump(struct scene *scene, struct node *node, enum prop_key key, double value);
 void node_hold(struct node *node, enum prop_key key);
 void node_release(struct node *node, enum prop_key key);
+/* Only a node with pointer targets claims a hit. Feedback on a parent also
+ * applies over its descendants. Returns true if the scene needs a frame. */
+bool node_pointer_feedback(const struct node *node);
+bool scene_feedback(struct scene *scene, struct node *node, bool hover, bool press, bool focus);
+/* A pointer or gesture binding scrubs one shared transition in logical pixels.
+ * TIME measures input velocity, while release motion uses the scene clock. */
+bool scene_progress_begin(struct scene *scene, struct node *binding, double time);
+bool scene_progress_update(struct scene *scene, struct node *binding, double dx, double dy,
+                           double time);
+struct progress_release {
+    double value, destination;
+};
+bool scene_progress_end(struct scene *scene, struct node *binding, bool cancelled, double time,
+                        struct progress_release *release);
 static inline bool node_handles(const struct node *node, enum event_name event) {
     return node->handlers & (1u << event);
 }

@@ -139,31 +139,36 @@ static bool parse_string(struct parser *p, struct json_value *out) {
     if (!expect(p, '"')) return false;
     /* Escapes only shrink, so the raw span bounds the decoded length. */
     size_t start = p->position, end = start;
-    while (end < p->length && p->text[end] != '"') {
-        if (p->text[end] == '\\') end++;
-        end++;
+    bool escaped = false;
+    while (end < p->length) {
+        unsigned char c = p->text[end];
+        if (c == '"') break;
+        if (c < 32) return fail(p, "Unescaped JSON control character.");
+        if (c == '\\') {
+            escaped = true;
+            end += 2;
+        } else if (c < 0x80) {
+            end++;
+        } else {
+            size_t sequence = utf8_sequence((const unsigned char *)p->text + end, p->length - end);
+            if (!sequence) return fail(p, "Invalid UTF-8 in a JSON string.");
+            end += sequence;
+        }
     }
     if (end >= p->length) return fail(p, "Incomplete JSON value.");
     if (end - start > MAX_STRING_BYTES) return fail(p, "JSON string is too long.");
     char *chars = arena_alloc(p, end - start + 1);
     size_t length = 0;
-    while (true) {
-        int c = peek(p);
-        if (c < 0) return fail(p, "Incomplete JSON value.");
-        if (c == '"') {
-            p->position++;
-            break;
-        }
-        if (c < 32) return fail(p, "Unescaped JSON control character.");
-        if (c != '\\') {
-            size_t sequence = utf8_sequence((const unsigned char *)p->text + p->position,
-                                            p->length - p->position);
-            if (!sequence) return fail(p, "Invalid UTF-8 in a JSON string.");
-            memcpy(chars + length, p->text + p->position, sequence);
-            length += sequence;
-            p->position += sequence;
-            continue;
-        }
+    /* All literal spans are now valid UTF-8. Most strings need just one copy. */
+    while (p->position < end) {
+        const char *from = p->text + p->position;
+        size_t run = end - p->position;
+        const char *slash = escaped ? memchr(from, '\\', run) : NULL;
+        if (slash) run = (size_t)(slash - from);
+        memcpy(chars + length, from, run);
+        length += run;
+        p->position += run;
+        if (!slash) break;
         p->position++;
         int escape = peek(p);
         p->position++;
@@ -193,6 +198,7 @@ static bool parse_string(struct parser *p, struct json_value *out) {
         default: return fail(p, "Unknown JSON escape.");
         }
     }
+    p->position = end + 1;
     chars[length] = '\0';
     out->type = JSON_STRING;
     out->string.chars = chars;
@@ -208,10 +214,19 @@ static bool digits(struct parser *p) {
     return true;
 }
 
+/* Decode a short run already checked by digits(), even at the end of an unterminated buffer. */
+static uint64_t decimal_digits(const struct parser *p, size_t start) {
+    uint64_t value = 0;
+    for (size_t i = start; i < p->position; i++) value = 10 * value + (p->text[i] - '0');
+    return value;
+}
+
 static bool parse_number(struct parser *p, struct json_value *out) {
     size_t start = p->position;
     bool floating = false;
-    if (peek(p) == '-') p->position++;
+    bool negative = peek(p) == '-';
+    if (negative) p->position++;
+    size_t first = p->position;
     if (peek(p) == '0') p->position++;
     else if (!digits(p)) return false;
     if (peek(p) == '.') {
@@ -225,16 +240,24 @@ static bool parse_number(struct parser *p, struct json_value *out) {
         if (peek(p) == '+' || peek(p) == '-') p->position++;
         size_t exponent = p->position;
         if (!digits(p)) return false;
-        if (atoi(p->text + exponent) > 308 || p->position - exponent > 3)
+        if (p->position - exponent > 3 || decimal_digits(p, exponent) > 308)
             return fail(p, "JSON exponent is out of range.");
     }
-    char buffer[128];
-    size_t length = p->position - start;
-    if (length >= sizeof buffer) return fail(p, "JSON number is too long.");
-    memcpy(buffer, p->text + start, length);
-    buffer[length] = '\0';
-    double value = strtod(buffer, NULL);
-    if (!(fabs(value) <= 9007199254740992.0)) return fail(p, "JSON number is out of range.");
+    double value;
+    /* IDs and most coordinates fit in 15 digits, exactly representable as doubles.
+     * Let strtod handle all rounding, including integers near the protocol limit. */
+    if (!floating && p->position - first <= 15) {
+        value = (double)decimal_digits(p, first);
+        if (negative) value = -value;
+    } else {
+        char buffer[128];
+        size_t length = p->position - start;
+        if (length >= sizeof buffer) return fail(p, "JSON number is too long.");
+        memcpy(buffer, p->text + start, length);
+        buffer[length] = '\0';
+        value = strtod(buffer, NULL);
+        if (!(fabs(value) <= 9007199254740992.0)) return fail(p, "JSON number is out of range.");
+    }
     out->type = JSON_NUMBER;
     out->integer = !floating;
     out->number = value;
@@ -495,17 +518,30 @@ void json_string_n(struct json_writer *writer, const char *text, size_t length) 
     write_string(writer->out, text, length);
 }
 
+/* A sign and 19 digits cover INT64_MIN. Negate in unsigned arithmetic. */
+static void write_integer(struct strbuf *out, int64_t value) {
+    char digits[20], *end = digits + sizeof digits, *at = end;
+    uint64_t magnitude = value < 0 ? -(uint64_t)value : (uint64_t)value;
+    do {
+        *--at = (char)('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude);
+    if (value < 0) *--at = '-';
+    strbuf_append(out, at, (size_t)(end - at));
+}
+
 void json_number(struct json_writer *writer, double value) {
     before_value(writer);
     if (!isfinite(value)) value = 0;
-    if (value == trunc(value) && fabs(value) < 9007199254740992.0)
-        strbuf_printf(writer->out, "%.0f", value);
+    if (value == 0 && signbit(value)) strbuf_puts(writer->out, "-0");
+    else if (value == trunc(value) && fabs(value) < 9007199254740992.0)
+        write_integer(writer->out, (int64_t)value);
     else strbuf_printf(writer->out, "%.6f", value);
 }
 
 void json_int(struct json_writer *writer, int64_t value) {
     before_value(writer);
-    strbuf_printf(writer->out, "%lld", (long long)value);
+    write_integer(writer->out, value);
 }
 
 void json_bool(struct json_writer *writer, bool value) {

@@ -20,18 +20,27 @@ export type { WebProps } from "./web.js";
 export type { CubicBezier, DecayOptions, Easing, EasingFunction, Motion, SpringOptions,
   TweenOptions } from "./motion.js";
 export type { Color } from "./color.js";
+export { displayP3, mixColor, oklab, oklch, toneMap } from "./color-space.js";
+export type { ColorSpace } from "./color-space.js";
+export { linearBlend, sourceColor } from "./color-shader.js";
+export { linearGradient, meshGradient, radialGradient } from "./gradient.js";
+export type { GradientOptions, GradientStop, LinearOptions, RadialOptions } from "./gradient.js";
+export { elevation, material } from "./material.js";
+export type { Material, MaterialOptions } from "./material.js";
+export { lens, reflection, spillLight } from "./optics.js";
+export type { LensOptions } from "./optics.js";
 export { encodeInstances, packInstances } from "./props.js";
 export type { AnimatedValues, BackgroundProps, BindingAction, Border, BoxProps, CameraProps, Cursor,
   DragProps, ElementProps, GestureBindingProps, Grid, GroupProps, ImageProps, InstanceItem,
   InstancesProps, MirrorProps, ModifierName, Paint,
   PaintValues, PointerBindingProps, RectProps, ReserveProps, ScreenProps, Shadow, ShaderProps,
-  ShapeProps, ShortcutProps, Style, TextContent, TextProps, Transition,
+  ShapeProps, ShortcutProps, SnapOptions, Style, TextContent, TextProps, Transition,
   WheelBindingProps, WindowProps } from "./props.js";
 export type { Dimension, FlexContainerProps, FlexItemProps, LayoutBox } from "./layout.js";
 export type { Modifier, StageBubblingEvent, StageDragEvent, StageElement,
   StageErrorEvent, StageEvent, StageGestureEvent, StageInputEvent, StageKeyEvent, StageLoadEvent,
   StageMeasureEvent,
-  StagePointerEvent, StageRequestEvent, StageResizeEvent,
+  StagePointerEvent, StageRequestEvent, StageResizeEvent, StageSnapEvent,
   StageWheelEvent } from "./events.js";
 export type { CameraInfo, OutputInfo, OutputMode, PeerInfo, Rectangle, RemoteViewerInfo, ShareInfo, WindowInfo } from "./store.js";
 import type { CameraInfo } from "./store.js";

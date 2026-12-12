@@ -241,6 +241,7 @@ export function calculateLayout(root: Node): void {
 /** Wire props a text's size depends on, besides its wrap width. */
 export const textKeys = [
   "text", "markup", "font", "fontSize", "fontWeight", "italic", "lineHeight", "maxLines",
+  "fontVariations", "fontFeatures", "opticalSize", "letterSpacing",
 ] as const;
 
 export interface MeasureRequest {
@@ -270,7 +271,7 @@ export class TextMetrics {
   private baseKey(wire: WireProps): string {
     let base = this.baseKeyCache.get(wire);
     if (base === undefined) {
-      base = `${wire.text ?? ""}\0${wire.markup ? 1 : 0}\0${wire.font ?? ""}\0${wire.fontSize ?? ""}\0${wire.fontWeight ?? ""}\0${wire.italic ? 1 : 0}\0${wire.lineHeight ?? ""}\0${wire.maxLines ?? ""}`;
+      base = textKeys.map((key) => wire[key]).join("\0");
       this.baseKeyCache.set(wire, base);
     }
     return base;
@@ -342,7 +343,7 @@ function estimate(props: WireProps, wrapWidth?: number): Size {
   const text = String(props.text ?? "");
   const lines = (props.markup ? text.replace(/<[^>]*>/g, "") : text).split("\n");
   const maxW = wrapWidth ?? (typeof props.width === "number" ? props.width : undefined);
-  const charW = size * 0.55;
+  const charW = Math.max(0, size * 0.55 + (typeof props.letterSpacing === "number" ? props.letterSpacing : 0));
   const longest = Math.max(...lines.map((line) => line.length));
   const width = longest * charW;
   const wrapped = maxW !== undefined ? Math.min(width, maxW) : width;
@@ -366,7 +367,7 @@ function estimate(props: WireProps, wrapWidth?: number): Size {
 export function leading(metrics: TextMetrics, wire: WireProps): number {
   if (typeof wire.lineHeight !== "number") return 0;
   const line: WireProps = { text: "x" };
-  for (const key of ["font", "fontSize", "fontWeight", "italic"] as const) {
+  for (const key of ["font", "fontSize", "fontWeight", "italic", "fontVariations", "opticalSize"] as const) {
     if (wire[key] !== undefined) line[key] = wire[key] as WireValue;
   }
   const size = typeof wire.fontSize === "number" ? wire.fontSize : 14;

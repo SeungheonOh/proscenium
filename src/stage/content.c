@@ -41,16 +41,25 @@
 #define INLINE_TEXT_PIXELS (512 * 256)
 /* Seconds a frame may spend rasterizing text and glyphs itself. */
 #define TEXT_SPARE 0.003
-/* Font size in device pixels above which text is a raster rather than glyphs, which
- * would fill the atlas. */
+/* Larger glyphs would fill the atlas. */
 #define GLYPH_PIXELS_MAX 192
+
+/* Local bounds of consecutive runs of atlas glyphs, recorded at placement.
+ * Scrolling changes the transform, but leaves the glyphs and their boxes alone. */
+#define GLYPH_RUN 64
+struct glyph_bounds {
+    uint64_t generation;
+    struct media_text_device device;
+    struct box runs[];
+};
 
 struct text_cache {
     struct media_text_layout layout;
     /* The layout serial last reported through a measure event. */
     uint64_t reported;
     /* The scale its glyphs last all drew at: they stand in for ones not made yet at another. */
-    double glyph_scale;
+    struct media_text_device glyph_device;
+    struct glyph_bounds *bounds;
     /* The layout serial whose glyphs cannot all be on the atlas (no room, or one cairo
      * cannot draw alone): that layout draws as a raster. */
     uint64_t raster_only;
@@ -76,6 +85,7 @@ struct text_job {
 
 static void text_cache_destroy(void *data) {
     struct text_cache *cache = data;
+    free(cache->bounds);
     media_text_layout_finish(&cache->layout);
     free(cache);
 }
@@ -88,21 +98,24 @@ static void image_cache_destroy(void *data) {
 
 /* Text. */
 
-static void text_style(const struct node *node, struct media_text_style *style) {
-    *style = MEDIA_TEXT_STYLE_DEFAULT;
-    style->text = node_string(node, PROP_TEXT);
-    style->markup = node_bool(node, PROP_MARKUP);
-    style->font = node_string(node, PROP_FONT);
-    style->size = node_prop(node, PROP_FONT_SIZE)->number;
-    style->weight = node_prop(node, PROP_FONT_WEIGHT)->number;
-    style->italic = node_bool(node, PROP_ITALIC);
-    style->align = (enum media_align)node_choice(node, PROP_ALIGN);
-    /* Only the width animates; the layout follows it. */
-    style->width = node_given(node, PROP_WIDTH) ? node_number(node, PROP_WIDTH, 0) : 0;
-    style->line_height =
-        node_given(node, PROP_LINE_HEIGHT) ? node->props[PROP_LINE_HEIGHT].number : 0;
-    style->max_lines =
-        node_given(node, PROP_MAX_LINES) ? (int)MIN(node->props[PROP_MAX_LINES].id, 10000) : 0;
+/* Measurement requests and scene nodes shape exactly the same style. */
+static struct media_text_style text_style(const struct prop_value *props) {
+    struct media_text_style style = MEDIA_TEXT_STYLE_DEFAULT;
+    style.text = props[PROP_TEXT].string;
+    style.markup = props[PROP_MARKUP].boolean;
+    style.font = props[PROP_FONT].string;
+    if (props[PROP_FONT_SIZE].given) style.size = props[PROP_FONT_SIZE].number;
+    if (props[PROP_FONT_WEIGHT].given) style.weight = props[PROP_FONT_WEIGHT].number;
+    style.variations = props[PROP_FONT_VARIATIONS].string;
+    style.features = props[PROP_FONT_FEATURES].string;
+    if (props[PROP_OPTICAL_SIZE].given) style.optical_size = props[PROP_OPTICAL_SIZE].number;
+    style.letter_spacing = props[PROP_LETTER_SPACING].number;
+    style.italic = props[PROP_ITALIC].boolean;
+    style.align = (enum media_align)props[PROP_ALIGN].choice;
+    style.width = props[PROP_WIDTH].number;
+    style.line_height = props[PROP_LINE_HEIGHT].number;
+    style.max_lines = (int)MIN(props[PROP_MAX_LINES].id, 10000);
+    return style;
 }
 
 const struct media_text_layout *content_text_layout(struct server *server, struct node *node) {
@@ -113,9 +126,13 @@ const struct media_text_layout *content_text_layout(struct server *server, struc
         node->cache = cache;
         node->cache_destroy = text_cache_destroy;
     }
-    struct media_text_style style;
-    text_style(node, &style);
-    media_text_layout_update(server->media, &cache->layout, &style, node->revision);
+    struct media_text_style style = text_style(node->props);
+    /* Only the width animates; the layout follows it. */
+    if (node_given(node, PROP_WIDTH)) style.width = node_number(node, PROP_WIDTH, 0);
+    if (media_text_layout_update(server->media, &cache->layout, &style, node->revision)) {
+        free(cache->bounds);
+        cache->bounds = NULL;
+    }
     return &cache->layout;
 }
 
@@ -135,16 +152,10 @@ static uint64_t text_family(const struct media_text_layout *layout, const double
 }
 
 uint64_t content_text_key(const struct media_text_layout *layout, const double color[4],
-                          double scale) {
+                          struct media_text_device device) {
     uint64_t family = text_family(layout, color);
-    return hash_bytes(family, &scale, sizeof scale);
-}
-
-double content_raster_scale(double exact, bool changing, double extent) {
-    /* Half-octave steps above the exact scale: a zoom re-renders a few times instead
-     * of every frame, and never upsamples. */
-    double raster = changing ? pow(2, ceil(2 * log2(exact)) / 2) : exact;
-    return fmin(MEDIA_MAX_RASTER_PIXELS / fmax(1, extent), raster);
+    double values[] = {device.scale, device.contrast, device.hinted};
+    return hash_bytes(family, values, sizeof values);
 }
 
 static void free_job(struct text_job *job) {
@@ -230,6 +241,7 @@ struct atlas_glyph {
 };
 
 struct atlas {
+    uint64_t generation;
     struct atlas_page pages[RENDER_ATLAS_PAGES];
     int page_count;
     struct idmap glyphs; /* struct atlas_glyph * by key */
@@ -243,6 +255,7 @@ static void reset_atlas(struct atlas *atlas) {
     void *value;
     while (idmap_next(&atlas->glyphs, &index, &key, &value)) free(value);
     idmap_clear(&atlas->glyphs);
+    atlas->generation++;
     atlas->page_count = 0;
     atlas->full = false;
 }
@@ -286,9 +299,13 @@ static bool atlas_place(struct atlas *atlas, int width, int height, int *page, i
     return page_place(&atlas->pages[*page], width, height, x, y);
 }
 
-static uint64_t glyph_key(const struct media_glyph *glyph, double scale, int phase_x, int phase_y) {
-    uint32_t parts[4] = {glyph->font, glyph->glyph, (uint32_t)phase_x, (uint32_t)phase_y};
-    return hash_bytes(hash_bytes(HASH_SEED, parts, sizeof parts), &scale, sizeof scale);
+static uint64_t glyph_key(const struct media_glyph *glyph, struct media_text_device device,
+                          int phase_x, int phase_y) {
+    /* Contrast and color are applied in the shader, so they share one mask. */
+    uint32_t parts[] = {glyph->font,       glyph->glyph,  (uint32_t)phase_x,
+                        (uint32_t)phase_y, device.hinted, device.lcd != 0};
+    return hash_bytes(hash_bytes(HASH_SEED, parts, sizeof parts), &device.scale,
+                      sizeof device.scale);
 }
 
 /*
@@ -299,17 +316,18 @@ static uint64_t glyph_key(const struct media_glyph *glyph, double scale, int pha
  * phase 0.
  */
 static const struct atlas_glyph *atlas_glyph(struct server *server, const struct media_glyph *glyph,
-                                             double scale, int phase_x, int phase_y,
-                                             bool rasterize, struct vec *uploads, bool *possible) {
+                                             struct media_text_device device, int phase_x,
+                                             int phase_y, bool rasterize, struct vec *uploads,
+                                             bool *possible) {
     struct atlas *atlas = server->atlas;
-    uint64_t key = glyph_key(glyph, scale, phase_x, phase_y);
+    uint64_t key = glyph_key(glyph, device, phase_x, phase_y);
     struct atlas_glyph *entry = idmap_get(&atlas->glyphs, (int64_t)key);
     if (entry) return entry;
     if (atlas->full) *possible = false;
     if (!rasterize || atlas->full) return NULL;
     double since = now_seconds();
     struct media_glyph_mask mask;
-    bool made = media_glyph_rasterize(server->media, glyph->font, glyph->glyph, scale, phase_x,
+    bool made = media_glyph_rasterize(server->media, glyph->font, glyph->glyph, device, phase_x,
                                       phase_y, &mask);
     server->text_spare -= now_seconds() - since;
     if (!made) {
@@ -325,7 +343,7 @@ static const struct atlas_glyph *atlas_glyph(struct server *server, const struct
     if (mask.colored && (phase_x || phase_y)) {
         free(mask.pixels);
         const struct atlas_glyph *base =
-            atlas_glyph(server, glyph, scale, 0, 0, rasterize, uploads, possible);
+            atlas_glyph(server, glyph, device, 0, 0, rasterize, uploads, possible);
         if (!base) return NULL;
         placed = *base;
         placed.key = key;
@@ -358,9 +376,9 @@ static const struct atlas_glyph *atlas_glyph(struct server *server, const struct
 }
 
 /* GLYPH as drawn at SCALE, into OUT; false when it is not on the atlas and not made now. */
-static bool place_glyph(struct server *server, const struct media_glyph *glyph, double scale,
-                        bool rasterize, struct vec *uploads, bool *possible,
-                        struct content_glyph *out) {
+static bool place_glyph(struct server *server, const struct media_glyph *glyph,
+                        struct media_text_device device, bool rasterize, struct vec *uploads,
+                        bool *possible, struct content_glyph *out) {
     if (glyph->solid) {
         *out = (struct content_glyph){
             .solid = true,
@@ -370,17 +388,19 @@ static bool place_glyph(struct server *server, const struct media_glyph *glyph, 
         };
         return true;
     }
-    /* Vertical stems are Cairo-hinted to integer rows, so snap Y to whole pixels (phase_y = 0);
-     * horizontally keep 4-phase quarter-pixel positioning at every scale since metrics are unhinted. */
+    if (glyph->color_glyph || (glyph->has_color && glyph->color[3] != 1)) device.lcd = 0;
+    /* Snap hinted baselines to rows. Unhinted outlines retain their vertical phase when
+     * magnified, rotated or drawn through a projective transform. */
+    double scale = device.scale;
     double device_x = glyph->x * scale, device_y = glyph->y * scale;
-    long quarter_x = lround(device_x * 4);
+    long quarter_x = lround(device_x * 4), quarter_y = lround(device_y * 4);
     int phase_x = (int)(quarter_x & 3);
-    int phase_y = 0;
+    int phase_y = device.hinted ? 0 : (int)(quarter_y & 3);
     const struct atlas_glyph *entry =
-        atlas_glyph(server, glyph, scale, phase_x, phase_y, rasterize, uploads, possible);
+        atlas_glyph(server, glyph, device, phase_x, phase_y, rasterize, uploads, possible);
     if (!entry) return false;
     long x = entry->colored ? lround(device_x) : (quarter_x - phase_x) / 4;
-    long y = lround(device_y);
+    long y = entry->colored || device.hinted ? lround(device_y) : (quarter_y - phase_y) / 4;
     *out = (struct content_glyph){
         .page = entry->page,
         .x = entry->x,
@@ -388,6 +408,7 @@ static bool place_glyph(struct server *server, const struct media_glyph *glyph, 
         .width = entry->width,
         .height = entry->height,
         .colored = entry->colored,
+        .lcd = device.lcd,
         .has_color = glyph->has_color,
         .color = {glyph->color[0], glyph->color[1], glyph->color[2], glyph->color[3]},
         .box = {(x + entry->left) / scale, (y + entry->top) / scale, entry->width / scale,
@@ -396,42 +417,85 @@ static bool place_glyph(struct server *server, const struct media_glyph *glyph, 
     return true;
 }
 
-bool content_text_glyphs(struct server *server, struct node *node, double scale) {
+bool content_text_glyphs(struct server *server, struct node *node, double raster_limit,
+                         double *scale) {
     struct text_cache *cache = node->cache;
     if (!cache || cache->raster_only == cache->layout.serial) return false;
-    double size = cache->layout.style.size;
-    if (!(size * scale <= GLYPH_PIXELS_MAX)) return false;
+    double glyph_limit = GLYPH_PIXELS_MAX / CLAMP(cache->layout.style.size, 1.0, 2048.0);
+    /* At extreme zoom a short label fits a high-resolution raster. A tall
+     * document would collapse to a few pixels per line. Keep its atlas. */
+    if (*scale > glyph_limit && raster_limit >= glyph_limit) return false;
     size_t count;
-    return media_text_glyphs(server->media, &cache->layout, &count) != NULL;
+    if (!media_text_glyphs(server->media, &cache->layout, &count)) return false;
+    *scale = fmin(*scale, glyph_limit);
+    return true;
 }
 
-bool content_text_prepare_glyphs(struct server *server, struct node *node, double scale,
-                                 struct vec *glyphs, struct vec *uploads) {
+static bool same_masks(struct media_text_device a, struct media_text_device b) {
+    return a.scale == b.scale && a.hinted == b.hinted && (a.lcd != 0) == (b.lcd != 0);
+}
+
+bool content_text_prepare_glyphs(struct server *server, struct node *node,
+                                 struct media_text_device device, struct mat3 transform,
+                                 struct box visible, struct vec *glyphs, struct vec *uploads) {
     struct text_cache *cache = node->cache;
     size_t count;
     const struct media_glyph *list =
         cache ? media_text_glyphs(server->media, &cache->layout, &count) : NULL;
     if (!list) return true;
+    double scale = device.scale;
     size_t first = glyphs->length;
     bool sharp = true, whole = true, possible = true;
-    for (size_t i = 0; i < count && whole; i++) {
-        struct content_glyph placed;
-        if (!place_glyph(server, &list[i], scale, server->text_spare > 0, uploads, &possible,
-                         &placed)) {
-            /* Out of time: the glyph from the scale the text last drew whole at, resampled. */
-            sharp = false;
-            double before = cache->glyph_scale;
-            whole = before > 0 && before != scale &&
-                    place_glyph(server, &list[i], before, false, uploads, &possible, &placed);
-            if (!whole) break;
+    struct glyph_bounds *bounds = cache->bounds;
+    bool known = bounds && same_masks(bounds->device, device) &&
+                 bounds->generation == server->atlas->generation;
+    if (!known && count >= GLYPH_RUN * 4) {
+        /* Keep just the boxes, never an atlas address or a pointer into a frame. */
+        size_t runs = (count + GLYPH_RUN - 1) / GLYPH_RUN;
+        cache->bounds = bounds = xrealloc(bounds, sizeof *bounds + runs * sizeof(struct box));
+        bounds->device.scale = 0; /* Publish only once all glyphs are sharp. */
+    }
+    for (size_t start = 0; start < count && whole; start += GLYPH_RUN) {
+        size_t end = MIN(count, start + GLYPH_RUN);
+        struct box *box = bounds ? &bounds->runs[start / GLYPH_RUN] : NULL;
+        if (known &&
+            (box_empty(*box) || !box_overlaps(mat3_box_bounds(transform, *box, 2), visible)))
+            continue;
+        size_t begin = glyphs->length;
+        for (size_t i = start; i < end && whole; i++) {
+            struct content_glyph placed;
+            if (!place_glyph(server, &list[i], device, server->text_spare > 0, uploads, &possible,
+                             &placed)) {
+                /* Out of time: the glyph from the scale the text last drew whole at, resampled. */
+                sharp = false;
+                struct media_text_device before = cache->glyph_device;
+                whole = before.scale > 0 && !same_masks(before, device) &&
+                        place_glyph(server, &list[i], before, false, uploads, &possible, &placed);
+                if (!whole) break;
+                /* A resampled LCD mask can only serve through its grayscale alpha. */
+                placed.lcd = 0;
+            }
+            if (placed.width || placed.solid) *(struct content_glyph *)vec_push(glyphs) = placed;
         }
-        if (placed.width || placed.solid) *(struct content_glyph *)vec_push(glyphs) = placed;
+        if (box && !known && sharp) {
+            *box = (struct box){0};
+            for (size_t j = begin; j < glyphs->length; j++) {
+                struct content_glyph *glyph = vec_at(glyphs, j);
+                *box = j == begin ? glyph->box : box_union(*box, glyph->box);
+            }
+            /* The renderer samples one empty texel beyond the quad on each side. */
+            if (!box_empty(*box)) *box = box_inflate(*box, 1 / scale);
+        }
     }
     /* Text short of a glyph waits whole; one whose glyphs cannot all be had is a raster. */
     if (!whole) glyphs->length = first;
     if (!possible) cache->raster_only = cache->layout.serial;
     if (!sharp) return false;
-    cache->glyph_scale = scale;
+    if (bounds && !known) {
+        bounds->device = device;
+        bounds->generation = server->atlas->generation;
+    }
+    cache->glyph_device = device;
     return true;
 }
 
@@ -440,7 +504,7 @@ struct text_request {
     struct node *node;
     const struct media_text_layout *layout;
     uint64_t family;
-    double scale;
+    struct media_text_device device;
     struct media_color color;
     bool failed;
     struct text_job *job;
@@ -454,7 +518,8 @@ static void produce_text(uint64_t slot, uint64_t key, struct text_request *reque
     /* Text only rescaled waits for the worker, as does new text once the frame's
      * spare time is spent, or text too large to raster within it; after the worker
      * failed, the owner tries itself. */
-    struct media_text_box box = media_text_raster_box(&request->layout->metrics, request->scale);
+    struct media_text_box box =
+        media_text_raster_box(&request->layout->metrics, request->device.scale);
     bool large = (double)box.pixel_width * box.pixel_height > INLINE_TEXT_PIXELS;
     bool defer = request->current ? request->current->family == request->family
                                   : large || !(server->text_spare > 0);
@@ -472,13 +537,13 @@ static void produce_text(uint64_t slot, uint64_t key, struct text_request *reque
         idmap_put(&server->text_jobs, (int64_t)slot, job);
         job->job =
             media_queue_text(server->media, &request->layout->style, &request->layout->metrics,
-                             request->color, request->scale, text_done, job);
+                             request->color, request->device, text_done, job);
         return;
     }
     double since = now_seconds();
     struct media_text_raster raster;
     if (media_text_rasterize(server->media, &request->layout->style, &request->layout->metrics,
-                             request->color, request->scale, &raster)) {
+                             request->color, request->device, &raster)) {
         install_raster(server, request->uploads, slot, key, request->family, raster.scale, 2.0,
                        &raster.pixels, GL_BGRA_EXT);
     }
@@ -486,8 +551,8 @@ static void produce_text(uint64_t slot, uint64_t key, struct text_request *reque
 }
 
 bool content_text_prepare_raster(struct server *server, struct node *node, int output_index,
-                                 uint64_t slot, uint64_t key, double scale, const double color[4],
-                                 struct vec *uploads, double *raster_scale) {
+                                 uint64_t slot, uint64_t key, struct media_text_device device,
+                                 const double color[4], struct vec *uploads, double *raster_scale) {
     struct text_cache *cache = node->cache;
     if (!cache) return false;
     uint64_t family = text_family(&cache->layout, color);
@@ -510,7 +575,7 @@ bool content_text_prepare_raster(struct server *server, struct node *node, int o
             .node = node,
             .layout = &cache->layout,
             .family = family,
-            .scale = scale,
+            .device = device,
             .color = {color[0], color[1], color[2], color[3]},
             .failed = failed,
             .job = job,
@@ -1014,6 +1079,8 @@ void content_refresh_node(struct server *server, struct node *node) {
                 json_number(&event.writer, width);
                 json_key(&event.writer, "height");
                 json_number(&event.writer, height);
+                json_key(&event.writer, "baseline");
+                json_number(&event.writer, layout->metrics.baseline);
                 event_end(server, &event);
             }
         }
@@ -1089,51 +1156,36 @@ void content_release_stale(struct server *server) {
     }
 }
 
-static bool decode_text_style_props(const struct json_value *props,
-                                    struct prop_value values[10],
-                                    struct media_text_style *style,
+static const enum prop_key text_keys[] = {
+    PROP_TEXT,           PROP_MARKUP,          PROP_FONT,          PROP_FONT_SIZE,
+    PROP_FONT_WEIGHT,    PROP_FONT_VARIATIONS, PROP_FONT_FEATURES, PROP_OPTICAL_SIZE,
+    PROP_LETTER_SPACING, PROP_ITALIC,          PROP_ALIGN,         PROP_WIDTH,
+    PROP_LINE_HEIGHT,    PROP_MAX_LINES,
+};
+
+static void finish_text_style_props(struct prop_value *values) {
+    for (size_t i = 0; i < ARRAY_LENGTH(text_keys); i++)
+        prop_value_finish(text_keys[i], &values[text_keys[i]]);
+}
+
+static bool decode_text_style_props(const struct json_value *props, struct prop_value *values,
                                     struct protocol_error *error) {
-    enum { TEXT, MARKUP, FONT, SIZE, WEIGHT, ITALIC, ALIGN, WIDTH, LINE_HEIGHT, MAX_LINES, COUNT };
-    static const enum prop_key keys[COUNT] = {
-        [TEXT] = PROP_TEXT,          [MARKUP] = PROP_MARKUP,      [FONT] = PROP_FONT,
-        [SIZE] = PROP_FONT_SIZE,     [WEIGHT] = PROP_FONT_WEIGHT, [ITALIC] = PROP_ITALIC,
-        [ALIGN] = PROP_ALIGN,        [WIDTH] = PROP_WIDTH,        [LINE_HEIGHT] = PROP_LINE_HEIGHT,
-        [MAX_LINES] = PROP_MAX_LINES};
-    memset(values, 0, COUNT * sizeof *values);
-    for (int k = 0; k < COUNT; k++) {
-        if (!prop_decode(keys[k], props ? json_get(props, PROP_SPECS[keys[k]].name) : NULL,
-                         &values[k], error)) {
-            for (int j = 0; j < k; j++) prop_value_finish(keys[j], &values[j]);
+    for (size_t i = 0; i < ARRAY_LENGTH(text_keys); i++) {
+        enum prop_key key = text_keys[i];
+        const struct json_value *raw = props ? json_get(props, PROP_SPECS[key].name) : NULL;
+        if (!prop_decode(key, raw, &values[key], error)) {
+            finish_text_style_props(values);
             return false;
         }
     }
-    *style = MEDIA_TEXT_STYLE_DEFAULT;
-    style->text = values[TEXT].given ? values[TEXT].string : NULL;
-    style->markup = values[MARKUP].given && values[MARKUP].boolean;
-    style->font = values[FONT].given ? values[FONT].string : NULL;
-    if (values[SIZE].given) style->size = values[SIZE].number;
-    if (values[WEIGHT].given) style->weight = values[WEIGHT].number;
-    style->italic = values[ITALIC].given && values[ITALIC].boolean;
-    style->align = values[ALIGN].given ? (enum media_align)values[ALIGN].choice : MEDIA_ALIGN_START;
-    style->width = values[WIDTH].given ? values[WIDTH].number : 0;
-    style->line_height = values[LINE_HEIGHT].given ? values[LINE_HEIGHT].number : 0;
-    style->max_lines =
-        values[MAX_LINES].given ? (int)MIN(values[MAX_LINES].id, 10000) : 0;
     return true;
-}
-
-static void finish_text_style_props(struct prop_value values[10]) {
-    static const enum prop_key keys[10] = {
-        PROP_TEXT,   PROP_MARKUP, PROP_FONT,        PROP_FONT_SIZE,  PROP_FONT_WEIGHT,
-        PROP_ITALIC, PROP_ALIGN,  PROP_WIDTH,       PROP_LINE_HEIGHT, PROP_MAX_LINES};
-    for (int k = 0; k < 10; k++) prop_value_finish(keys[k], &values[k]);
 }
 
 bool content_measure_text(struct server *server, const struct json_value *props, double *width,
                           double *height, struct protocol_error *error) {
-    struct prop_value values[10];
-    struct media_text_style style;
-    if (!decode_text_style_props(props, values, &style, error)) return false;
+    struct prop_value values[PROP_COUNT] = {0};
+    if (!decode_text_style_props(props, values, error)) return false;
+    struct media_text_style style = text_style(values);
     struct media_text_metrics metrics;
     media_text_measure(server->media, &style, &metrics);
     *width = metrics.width;
@@ -1143,11 +1195,11 @@ bool content_measure_text(struct server *server, const struct json_value *props,
 }
 
 bool content_query_text(struct server *server, const struct json_value *props,
-                        const struct media_text_query *query,
-                        struct media_text_query_result *out, struct protocol_error *error) {
-    struct prop_value values[10];
-    struct media_text_style style;
-    if (!decode_text_style_props(props, values, &style, error)) return false;
+                        const struct media_text_query *query, struct media_text_query_result *out,
+                        struct protocol_error *error) {
+    struct prop_value values[PROP_COUNT] = {0};
+    if (!decode_text_style_props(props, values, error)) return false;
+    struct media_text_style style = text_style(values);
     media_text_query(server->media, &style, query, out);
     finish_text_style_props(values);
     return true;

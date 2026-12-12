@@ -74,6 +74,8 @@ bool input_inject(struct server *server, struct window *window, const struct inj
 void input_repick(struct server *server, struct output *output);
 /* Replace the shortcut table from the scene's shortcut nodes. */
 void input_install_shortcuts(struct server *server);
+/* Reconcile newly committed interaction targets with the current seat. */
+void input_refresh_feedback(struct server *server);
 /* Drop captures and gestures owned by a director that went away. */
 void input_release_director(struct server *server);
 /* While GRAB, keys no shortcut takes go to the director instead of clients and pages. */

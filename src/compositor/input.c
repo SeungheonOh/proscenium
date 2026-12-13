@@ -50,6 +50,7 @@
 
 #include "stage/display.h"
 #include "stage/link.h"
+#include "stage/picking.h"
 #include "stage/stage.h"
 #include "web/web.h"
 #include "web/webnode.h"
@@ -376,30 +377,34 @@ void input_center_pointer(struct server *server, struct output *output) {
 
 /* Picking. */
 
-static void hit_local(const struct hit *hit, double x, double y, double *lx, double *ly) {
+/* Project once, then apply all clip and local transforms on the same
+ * plane. A grabbed point may travel beyond its clipping ancestors. */
+static bool hit_local(const struct hit *hit, double x, double y, bool clip, double *lx,
+                      double *ly) {
+    if (hit->pick_surface && !pick_view_map(hit->projection, hit->pick_surface, &x, &y))
+        return false;
+    if (clip) {
+        if (hit->clipped && !(x >= hit->clip.x && x <= box_right(hit->clip) && y >= hit->clip.y &&
+                              y <= box_bottom(hit->clip)))
+            return false;
+        if (hit->inverse.g * x + hit->inverse.h * y + hit->inverse.i < NEAREST_DEPTH) return false;
+        if (!box_clip_contains(hit->masks, x, y)) return false;
+    }
     mat3_apply(hit->inverse, x, y, lx, ly);
+    return true;
 }
 
 /* Output-logical point (X, Y) in the content of HIT's window or page. */
-static void hit_content(const struct hit *hit, double x, double y, double *cx, double *cy) {
+static bool hit_content(const struct hit *hit, double x, double y, double *cx, double *cy) {
     double lx, ly;
-    hit_local(hit, x, y, &lx, &ly);
+    if (!hit_local(hit, x, y, false, &lx, &ly)) return false;
     mat3_apply(hit->content, lx, ly, cx, cy);
-}
-
-/* Whether clipping ancestors show HIT's node at output point (X, Y). */
-static bool clip_accepts(const struct hit *hit, double x, double y) {
-    if (hit->clipped && !(x >= hit->clip.x && x <= box_right(hit->clip) && y >= hit->clip.y &&
-                          y <= box_bottom(hit->clip)))
-        return false;
-    return box_clip_contains(hit->masks, x, y);
+    return true;
 }
 
 static bool hit_accepts(const struct hit *hit, double x, double y) {
-    if (!clip_accepts(hit, x, y)) return false;
-    if (hit->inverse.g * x + hit->inverse.h * y + hit->inverse.i < NEAREST_DEPTH) return false;
     double lx, ly;
-    hit_local(hit, x, y, &lx, &ly);
+    if (!hit_local(hit, x, y, true, &lx, &ly)) return false;
     struct box box = {0, 0, hit->width, hit->height};
     if (hit->window || hit->page) {
         /* The window mask leaves popups beyond its box untouched. */
@@ -407,7 +412,7 @@ static bool hit_accepts(const struct hit *hit, double x, double y) {
             !box_contains_rounded(box, hit->radius, lx, ly))
             return false;
         double cx, cy;
-        hit_content(hit, x, y, &cx, &cy);
+        mat3_apply(hit->content, lx, ly, &cx, &cy);
         const struct wlr_box *b = &hit->content_bounds;
         if (!(cx >= b->x && cx <= b->x + b->width && cy >= b->y && cy <= b->y + b->height))
             return false;
@@ -433,10 +438,9 @@ static uint32_t border_edges(const struct hit *hit, double x, double y) {
     if (!(band > 0) || !(node_bool(node, PROP_RESIZABLE) || node_bool(node, PROP_RESIZE_REQUEST)))
         return 0;
     double lx, ly, width = hit->width, height = hit->height;
-    hit_local(hit, x, y, &lx, &ly);
+    if (!hit_local(hit, x, y, true, &lx, &ly)) return 0;
     if (lx < -band || ly < -band || lx > width + band || ly > height + band) return 0;
     if (lx >= 0 && lx <= width && ly >= 0 && ly <= height) return 0;
-    if (!clip_accepts(hit, x, y)) return 0;
     uint32_t edges = (ly < 0 ? 1 : ly > height ? 2 : 0) | (lx < 0 ? 4 : lx > width ? 8 : 0);
     if (!(edges & 12)) edges |= lx < BORDER_CORNER ? 4 : lx > width - BORDER_CORNER ? 8 : 0;
     else if (!(edges & 3)) edges |= ly < BORDER_CORNER ? 1 : ly > height - BORDER_CORNER ? 2 : 0;
@@ -449,7 +453,7 @@ static bool on_popup(const struct hit *hit, double x, double y) {
         !hit_accepts(hit, x, y))
         return false;
     double cx, cy, sx, sy;
-    hit_content(hit, x, y, &cx, &cy);
+    if (!hit_content(hit, x, y, &cx, &cy)) return false;
     return wlr_xdg_surface_popup_surface_at(hit->window->toplevel->base, cx, cy, &sx, &sy);
 }
 
@@ -471,6 +475,8 @@ static struct hit *pick_edges_at(struct server *server, double lx, double ly,
         if (hit->node && hit->node->state != NODE_LIVE) continue;
         /* Locked, a client takes nothing, and passes nothing to what lies under it. */
         if (server->seat_state.locked && (hit->window || hit->page)) return NULL;
+        if (hit->projection && !pick_view_accepts(hit->projection, hit->pick_surface, x, y))
+            continue;
         /* The border lies over what a client draws outside its box, such as its shadow or
          * its own edges, but not over its popups. */
         if (edges && (*edges = border_edges(hit, x, y)) && !on_popup(hit, x, y)) return hit;
@@ -518,8 +524,17 @@ static void pointer_payload(struct server *server, struct json_writer *w, const 
     modifiers_write(server->seat_state.modifiers, w);
     if (!hit) return;
     double lx, ly, px = x, py = y;
-    hit_local(hit, x, y, &lx, &ly);
-    if (hit->has_parent_inverse) mat3_apply(hit->parent_inverse, x, y, &px, &py);
+    if (hit->pick_surface) {
+        if (!pick_view_map(hit->projection, hit->pick_surface, &px, &py)) return;
+    } else if (hit->projection) {
+        uint32_t object = pick_view_object(hit->projection, x, y);
+        if (object) {
+            json_key(w, "object-id");
+            json_int(w, object);
+        }
+    }
+    mat3_apply(hit->inverse, px, py, &lx, &ly);
+    if (hit->has_parent_inverse) mat3_apply(hit->parent_inverse, px, py, &px, &py);
     json_key(w, "x");
     json_number(w, px);
     json_key(w, "y");
@@ -576,9 +591,7 @@ static void emit_client_pointerdown(struct server *server, const struct hit *hit
 }
 
 /* NODE's hit as presented now, which may have moved since a press. */
-static struct hit *node_hit(struct server *server, const struct node *node) {
-    double x, y;
-    struct output *output = input_pointer_output(server, &x, &y);
+static struct hit *node_hit_on(struct output *output, const struct node *node) {
     if (!output || !node) return NULL;
     size_t count;
     struct hit *hits = display_hits(output, &count);
@@ -586,6 +599,21 @@ static struct hit *node_hit(struct server *server, const struct node *node) {
         if (hits[i].node == node) return &hits[i];
     }
     return NULL;
+}
+
+static struct hit *node_hit(struct server *server, const struct node *node) {
+    double x, y;
+    return node_hit_on(input_pointer_output(server, &x, &y), node);
+}
+
+bool input_surface_hit(struct output *output, const struct node *node, const struct hit **hit) {
+    for (const struct node *at = node->parent; at; at = at->parent) {
+        if (at->kind != KIND_SURFACE) continue;
+        const struct hit *shown = node_hit_on(output, node);
+        *hit = shown && shown->pick_surface ? shown : NULL;
+        return true;
+    }
+    return false;
 }
 
 static struct hit *capture_hit(struct server *server) {
@@ -616,11 +644,13 @@ static void set_ref(struct node **slot, struct node *node) {
 static void copy_hit(struct hit *out, const struct hit *hit) {
     *out = *hit;
     out->masks = NULL; /* A grab keeps its transforms beyond the display list's lifetime. */
+    if (out->projection) pick_view_ref(out->projection);
     if (out->node) node_ref(out->node);
     if (out->window) window_ref(out->window);
 }
 
 static void clear_hit(struct hit *hit) {
+    if (hit->projection) pick_view_destroy(hit->projection);
     if (hit->node) node_unref(hit->node);
     if (hit->window) window_unref(hit->window);
     *hit = (struct hit){0};
@@ -640,10 +670,22 @@ static struct hit *client_grab(struct input *in) {
     return NULL;
 }
 
-/* A grab follows its window as presented now, which may have moved since the press. */
+/* A grab follows the current presentation. Keep the press geometry if a
+ * surface has disappeared or turned away from the camera during the grab. */
+static const struct hit *grab_at(struct server *server, const struct hit *grab, double lx,
+                                 double ly) {
+    struct output *output = output_at(server, lx, ly);
+    const struct hit *now = node_hit_on(output, grab->node);
+    if (!now || now->window != grab->window || now->page != grab->page) return grab;
+    if (now->pick_surface && now->projection != grab->projection) {
+        double x = lx - output->offset_x, y = ly - output->offset_y;
+        if (!pick_view_map(now->projection, now->pick_surface, &x, &y)) return grab;
+    }
+    return now;
+}
+
 static const struct hit *current_grab(struct server *server, const struct hit *grab) {
-    const struct hit *now = node_hit(server, grab->node);
-    return now && now->window == grab->window && now->page == grab->page ? now : grab;
+    return grab_at(server, grab, server->cursor->x, server->cursor->y);
 }
 
 static uint32_t time_msec(void) {
@@ -652,29 +694,28 @@ static uint32_t time_msec(void) {
 
 /* The pointer in HIT's content coordinates; with CLAMP, kept inside the content, as a
  * page held by a press sees it. */
-static void content_point(struct server *server, const struct hit *hit, bool clamp, double *cx,
+static bool content_point(struct server *server, const struct hit *hit, bool clamp, double *cx,
                           double *cy) {
     double x, y;
-    input_pointer_output(server, &x, &y);
-    hit_content(hit, x, y, cx, cy);
-    if (!clamp) return;
-    const struct wlr_box *b = &hit->content_bounds;
-    *cx = CLAMP(*cx, (double)b->x, b->x + b->width - 1e-6);
-    *cy = CLAMP(*cy, (double)b->y, b->y + b->height - 1e-6);
+    if (!input_pointer_output(server, &x, &y) || !hit_content(hit, x, y, cx, cy)) return false;
+    if (clamp) {
+        const struct wlr_box *b = &hit->content_bounds;
+        *cx = CLAMP(*cx, (double)b->x, b->x + b->width - 1e-6);
+        *cy = CLAMP(*cy, (double)b->y, b->y + b->height - 1e-6);
+    }
+    return true;
 }
 
 /* Pointer motion for HIT's client; with GRAB, to the surface its press went to,
  * wherever the pointer is. */
 static void deliver_motion(struct server *server, const struct hit *hit, bool grab) {
     struct input *in = input_of(server);
-    double x, y, cx, cy;
-    if (!input_pointer_output(server, &x, &y)) return;
+    double cx, cy;
+    if (!content_point(server, hit, grab && hit->page, &cx, &cy)) return;
     if (hit->page) {
-        content_point(server, hit, grab, &cx, &cy);
         web_page_pointer_motion(hit->page, cx, cy);
         return;
     }
-    hit_content(hit, x, y, &cx, &cy);
     if (!hit->window || !window_presentable(hit->window)) return;
     double sx, sy;
     struct wlr_surface *surface;
@@ -895,9 +936,19 @@ void input_repick(struct server *server, struct output *output) {
     struct hit *hit = pick_edges(server, node_input_target, &in->border_edges);
     bool client = hit && (hit->window || hit->page) && !in->border_edges;
     bool entering = client && !(in->has_hovered && same_client(&in->hovered, hit));
+    /* A camera move can change the client pixel under a stationary cursor.
+     * Only send motion when that pixel changes, avoiding a redraw loop. */
+    bool moved = false;
+    if (client && !entering && (hit->projection || in->hovered.projection)) {
+        double ax, ay, bx, by;
+        moved = hit_content(hit, x, y, &bx, &by) &&
+                (!hit_content(&in->hovered, x, y, &ax, &ay) ||
+                 wl_fixed_from_double(ax) != wl_fixed_from_double(bx) ||
+                 wl_fixed_from_double(ay) != wl_fixed_from_double(by));
+    }
     set_entered(server, hit ? hit->node : NULL);
     set_hovered(server, client ? hit : NULL);
-    if (entering) deliver_motion(server, hit, false);
+    if (entering || moved) deliver_motion(server, hit, false);
     input_update_cursor(server);
     sync_constraint(server);
 }
@@ -1059,7 +1110,7 @@ static struct manipulation *begin_action(struct server *server, int action, stru
         bool native = node_bool(node, PROP_RESIZABLE);
         if (!native && !node_bool(node, PROP_RESIZE_REQUEST)) return NULL;
         double lx, ly;
-        hit_local(hit, x, y, &lx, &ly);
+        if (!hit_local(hit, x, y, false, &lx, &ly)) return NULL;
         return manipulation_begin_resize(
             server, node, hit->window, resize_edges(lx, ly, hit->width, hit->height), !native);
     }
@@ -1120,8 +1171,8 @@ static void deliver_button(struct server *server, const struct hit *hit, uint32_
     deliver_motion(server, hit, grab);
     if (hit->page) {
         double cx, cy;
-        content_point(server, hit, true, &cx, &cy);
-        web_page_pointer_button(hit->page, cx, cy, code, pressed);
+        if (content_point(server, hit, true, &cx, &cy))
+            web_page_pointer_button(hit->page, cx, cy, code, pressed);
         return;
     }
     wlr_seat_pointer_notify_button(server->seat, time_msec(), code,
@@ -1145,9 +1196,11 @@ static void press_scene(struct server *server, uint32_t code) {
     uint32_t edges = 0;
     struct hit *hit = pick_edges(server, node_input_target, in->touch_press ? NULL : &edges);
     if (!hit) return;
+    /* Focusing a window or starting a manipulation can rebuild the display. */
+    struct hit copy;
+    copy_hit(&copy, hit);
+    hit = &copy;
     if (edges) {
-        struct hit copy;
-        copy_hit(&copy, hit);
         press_border(server, &copy, edges, code);
         clear_hit(&copy);
         return;
@@ -1165,8 +1218,6 @@ static void press_scene(struct server *server, uint32_t code) {
         } else if (node_bool(hit->node, PROP_FOCUSABLE)) {
             focus_page(server, hit->page);
         }
-        struct hit copy;
-        copy_hit(&copy, hit);
         struct button *button = add_button(in, code, BUTTON_CLIENT);
         if (button) copy_hit(&button->hit, &copy);
         set_hovered(server, &copy);
@@ -1190,8 +1241,6 @@ static void press_scene(struct server *server, uint32_t code) {
         struct node *target = move_target(node);
         if (target) manipulation = manipulation_begin_move(server, target);
     }
-    struct hit copy;
-    copy_hit(&copy, hit);
     set_hovered(server, NULL);
     start_pointer_target(server, code, node, manipulation);
     emit_pointer(server, node, EVENT_POINTERDOWN, (int)code, &copy);
@@ -2535,7 +2584,7 @@ static bool confines(struct server *server, double lx, double ly) {
         return true;
     if (output_at(server, lx, ly) != output) return false;
     double cx, cy;
-    hit_content(hit, lx - output->offset_x, ly - output->offset_y, &cx, &cy);
+    if (!hit_content(hit, lx - output->offset_x, ly - output->offset_y, &cx, &cy)) return false;
     return pixman_region32_contains_point(&in->constraint->region, (int)floor(cx - ox),
                                           (int)floor(cy - oy), NULL);
 }
@@ -2588,6 +2637,19 @@ void input_warp_pointer(struct server *server, struct output *output, double x, 
 static bool warp_to_node(struct server *server, struct output *output, const struct node *node) {
     struct mat3 to_output, to_local;
     double width, height, x, y;
+    const struct hit *hit;
+    if (input_surface_hit(output, node, &hit)) {
+        if (!hit || !mat3_invert(hit->inverse, &to_output)) return false;
+        if (input_pointer_output(server, &x, &y) == output &&
+            pick_view_accepts(hit->projection, hit->pick_surface, x, y) && hit_accepts(hit, x, y))
+            return true;
+        mat3_apply(to_output, hit->width / 2, hit->height / 2, &x, &y);
+        if (!pick_view_project(hit->projection, hit->pick_surface, &x, &y) ||
+            !hit_accepts(hit, x, y))
+            return false;
+        input_warp_pointer(server, output, x, y);
+        return true;
+    }
     if (!node_heading_frame(server, output, node, &to_output, &width, &height)) return false;
     if (input_pointer_output(server, &x, &y) == output && mat3_invert(to_output, &to_local)) {
         double lx, ly;
@@ -2856,10 +2918,8 @@ static bool wheel_target(const struct node *node) {
 /* Ensure HIT's client surface has pointer focus without emitting spurious motion. */
 static void ensure_pointer_enter(struct server *server, const struct hit *hit, bool grab) {
     struct input *in = input_of(server);
-    double x, y, cx, cy;
-    if (!input_pointer_output(server, &x, &y)) return;
-    if (hit->page) return;
-    hit_content(hit, x, y, &cx, &cy);
+    double cx, cy;
+    if (hit->page || !content_point(server, hit, false, &cx, &cy)) return;
     if (!hit->window || !window_presentable(hit->window)) return;
     double sx, sy;
     struct wlr_surface *surface;
@@ -2935,11 +2995,11 @@ static void dispatch_axis(struct server *server, struct wlr_pointer_axis_event *
         if (copy.page) {
             deliver_motion(server, &copy, grab != NULL);
             double cx, cy;
-            content_point(server, &copy, grab != NULL, &cx, &cy);
-            web_page_pointer_axis(
-                copy.page, cx, cy, event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL,
-                event->delta,
-                event->relative_direction == WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED);
+            if (content_point(server, &copy, grab != NULL, &cx, &cy))
+                web_page_pointer_axis(
+                    copy.page, cx, cy, event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                    event->delta,
+                    event->relative_direction == WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED);
         } else {
             ensure_pointer_enter(server, &copy, grab != NULL);
             /* The window's own factor replaces the world's for a device's scrolling. */
@@ -3111,14 +3171,13 @@ static int touch_hold_fired(void *data) {
 static void emit_hit_axis(struct server *server, const struct hit *hit, double lx, double ly,
                           enum wl_pointer_axis orientation, double delta, uint32_t ts) {
     if (!hit) return;
-    const struct hit *cur = current_grab(server, hit);
-    if (!cur) return;
+    const struct hit *cur = grab_at(server, hit, lx, ly);
     if (cur->page) {
         if (delta == 0) return;
         struct output *output = output_at(server, lx, ly);
         if (!output) return;
         double cx, cy;
-        hit_content(cur, lx - output->offset_x, ly - output->offset_y, &cx, &cy);
+        if (!hit_content(cur, lx - output->offset_x, ly - output->offset_y, &cx, &cy)) return;
         web_page_pointer_axis(cur->page, cx, cy, orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL,
                               delta, false);
         return;
@@ -3269,11 +3328,12 @@ static void end_emulated_slot(struct server *server, struct touch_slot *slot, bo
         if (slot->hit.page) {
             struct output *output = output_at(server, slot->last_x, slot->last_y);
             if (output) {
-                const struct hit *cur = current_grab(server, &slot->hit);
+                const struct hit *cur = grab_at(server, &slot->hit, slot->last_x, slot->last_y);
                 if (cur && cur->page) {
                     double cx, cy;
-                    hit_content(cur, slot->last_x - output->offset_x,
-                                slot->last_y - output->offset_y, &cx, &cy);
+                    if (!hit_content(cur, slot->last_x - output->offset_x,
+                                     slot->last_y - output->offset_y, &cx, &cy))
+                        return;
                     if (cur->node && node_bool(cur->node, PROP_FOCUSABLE))
                         focus_page(server, cur->page);
                     web_page_pointer_motion(cur->page, cx, cy);
@@ -3432,21 +3492,20 @@ static void handle_touch_down(struct wl_listener *listener, void *data) {
     if (hit && hit->window && hit->window->type == WINDOW_XDG &&
         window_presentable(hit->window)) {
         double cx, cy, sx, sy;
-        hit_content(hit, ox, oy, &cx, &cy);
+        if (!hit_content(hit, ox, oy, &cx, &cy)) return;
         struct wlr_surface *surface = window_surface_at(hit->window, cx, cy, &sx, &sy);
         if (surface_accepts_touch(server, surface)) {
             struct touch_slot *slot = alloc_touch_slot(in, event->touch_id);
-            if (slot) {
-                clear_touch_slot(slot);
-                slot->active = true;
-                slot->id = event->touch_id;
-                slot->is_client = true;
-                slot->start_x = slot->last_x = lx;
-                slot->start_y = slot->last_y = ly;
-                copy_hit(&slot->hit, hit);
-            }
-            if (window_focusable(hit->window)) focus_window(server, hit->window);
-            emit_client_pointerdown(server, hit, BTN_LEFT, lx, ly, true);
+            if (!slot) return;
+            clear_touch_slot(slot);
+            slot->active = true;
+            slot->id = event->touch_id;
+            slot->is_client = true;
+            slot->start_x = slot->last_x = lx;
+            slot->start_y = slot->last_y = ly;
+            copy_hit(&slot->hit, hit);
+            if (window_focusable(slot->hit.window)) focus_window(server, slot->hit.window);
+            emit_client_pointerdown(server, &slot->hit, BTN_LEFT, lx, ly, true);
             wlr_seat_touch_notify_down(server->seat, surface, event->time_msec, event->touch_id,
                                        sx, sy);
             return;
@@ -3563,7 +3622,8 @@ static void handle_touch_motion(struct wl_listener *listener, void *data) {
             struct hit *dhit = pick_at(server, lx, ly, no_node);
             if (dhit && dhit->window && window_presentable(dhit->window)) {
                 double cx, cy, sx, sy;
-                hit_content(dhit, lx - output->offset_x, ly - output->offset_y, &cx, &cy);
+                if (!hit_content(dhit, lx - output->offset_x, ly - output->offset_y, &cx, &cy))
+                    return;
                 struct wlr_surface *surface = window_surface_at(dhit->window, cx, cy, &sx, &sy);
                 if (surface) {
                     if (!pt || pt->focus_surface != surface)
@@ -3583,8 +3643,9 @@ static void handle_touch_motion(struct wl_listener *listener, void *data) {
         if (!pt || !pt->surface || !slot->hit.window || !window_presentable(slot->hit.window))
             return;
         double cx, cy;
-        const struct hit *cur = current_grab(server, &slot->hit);
-        hit_content(cur, lx - output->offset_x, ly - output->offset_y, &cx, &cy);
+        /* A touch can be on another output than the mouse. */
+        const struct hit *cur = grab_at(server, &slot->hit, lx, ly);
+        if (!hit_content(cur, lx - output->offset_x, ly - output->offset_y, &cx, &cy)) return;
         int sox, soy;
         if (!window_surface_offset(slot->hit.window, pt->surface, &sox, &soy)) return;
         wlr_seat_touch_notify_motion(server->seat, event->time_msec, event->touch_id, cx - sox,
@@ -3626,7 +3687,7 @@ static void handle_touch_motion(struct wl_listener *listener, void *data) {
         }
         slot->scrolling = true;
         if (slot->hit.window || slot->hit.page) {
-            const struct hit *cur = current_grab(server, &slot->hit);
+            const struct hit *cur = grab_at(server, &slot->hit, lx, ly);
             emit_client_pointerdown(server, cur, BTN_LEFT, lx, ly, true);
         }
         if (slot->scroll_axes == 1) slot->axis_lock = 1;

@@ -48,6 +48,8 @@ void node_size(struct server *server, const struct node *node, double *width, do
     struct node *mutable = (struct node *)node;
     switch (node->kind) {
     case KIND_GROUP:
+    case KIND_GPU:
+    case KIND_SURFACE:
         *width = node_number(node, PROP_WIDTH, 0);
         *height = node_number(node, PROP_HEIGHT, 0);
         return;

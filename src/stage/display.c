@@ -21,6 +21,9 @@
 #include <wlr/util/transform.h>
 
 #include "stage/content.h"
+#include "stage/link.h"
+#include "stage/picking.h"
+#include "stage/viewport.h"
 #include "compositor/input.h"
 #include "ui/instances.h"
 #include "render/render.h"
@@ -64,6 +67,24 @@ enum item_kind {
     ITEM_WEB,
     ITEM_EFFECT,
     ITEM_INSTANCES,
+    ITEM_GPU,
+};
+
+/* Surface children use their own pixel space. Each contiguous range can
+ * be drawn into its retained texture independently of the final mesh. */
+struct surface_range {
+    int first, end, width, height;
+    struct node *node;
+    struct surface_target *cache;
+    uint64_t signature;
+};
+
+struct gpu_item {
+    struct gpu_frame *frame;
+    struct pick_view *picking;
+    struct render_texture_draw draw;
+    size_t count;
+    struct surface_range sources[];
 };
 
 /*
@@ -105,6 +126,7 @@ struct item {
     struct item_shading shading;
     union {
         struct render_paint_draw paint;
+        struct gpu_item *gpu;
         struct {
             struct mat3 transform;
             struct box box, mask;
@@ -168,6 +190,8 @@ struct transform_entry {
     struct mat3 transform;
     /* A mirror's: it takes damage, but popups and input follow the window itself. */
     bool mirror;
+    /* One-based viewport item for nonlinear damage, zero on ordinary planes. */
+    int viewport, texture_width, texture_height;
 };
 
 /* One plane per clipping ancestor. Each draw and pointer hit borrows
@@ -185,6 +209,8 @@ struct clip_pair {
 struct item_set {
     int refs;
     struct vec items;  /* struct item */
+    struct vec hits;   /* struct hit, borrowing this set's clips and pick views */
+    bool projected, requests_tick;
     struct vec values; /* float */
     struct vec ranges; /* struct instance_range */
     struct clip_pair *clips;
@@ -214,7 +240,9 @@ struct display {
     struct item_set *scene, *seat;
     /* Frames built and not yet freed (struct display_frame *). */
     struct vec frames;
-    struct vec hits;                       /* struct hit */
+    /* Keep the geometry the output accepted while a new frame is being
+     * prepared. Ordinary planar shells need no extra retained snapshot. */
+    struct item_set *presented;
     struct vec transforms;                 /* struct transform_entry */
     struct vec diffed, seat_diffed;        /* struct diffed, in paint order */
     struct idmap by_key; /* old item key -> struct diffed, only during reordering */
@@ -272,7 +300,7 @@ struct item_draw {
     /* Text drawn as glyphs: COUNT from FIRST of the frame's glyphs. */
     size_t first, count;
     /* Set where it is drawn: a surface drawn, for presentation feedback. */
-    bool presented;
+    bool presented, gpu_drawn, gpu_failed;
     /* A live surface's texture coordinates, of the buffer the frame draws. */
     double uv[8];
     bool live_uv;
@@ -284,6 +312,7 @@ struct frame_report {
     int set, index;
     struct render_report report;
     enum skip skip;
+    char *gpu_error;
 };
 
 struct display_frame {
@@ -351,8 +380,12 @@ struct emit {
     struct mat3 screen, to_logical; /* output-logical to buffer, and back */
     bool has_to_logical;
     struct box bounds; /* the buffer */
+    int logical_width, logical_height; /* a surface defines its own output space */
     struct clip_state clip;
     bool moving, animating, pointer_parent;
+    bool in_surface;
+    struct pick_view *projection;
+    uint32_t pick_surface;
     int owner;
     /* Inside an effect, what its content target holds: all a backdrop there can read. */
     bool in_effect;
@@ -427,9 +460,14 @@ static void set_node(struct item *item, struct node *node) {
 static void add_hit(struct emit *e, struct node *node, const struct mat3 *inverse,
                     const struct mat3 *parent_inverse, bool sized, double width, double height,
                     struct hit *extra) {
-    if (!inverse || node->state != NODE_LIVE) return;
-    struct hit *hit = vec_push(&e->display->hits);
+    if (!inverse || node->state != NODE_LIVE || (e->in_surface && !e->projection)) return;
+    struct hit *hit = vec_push(&e->display->scene->hits);
     if (extra) *hit = *extra;
+    if (e->in_surface) {
+        hit->projection = e->projection;
+        hit->pick_surface = e->pick_surface;
+    }
+    if (hit->projection) e->display->scene->projected = true;
     hit->node = node;
     node_ref(node);
     if (hit->window) window_ref(hit->window);
@@ -478,6 +516,10 @@ static void local_pointer(struct emit *e, struct mat3 t, double out[2]) {
     double x, y;
     struct output *output = input_pointer_output(e->server, &x, &y);
     if (output != e->output || !mat3_invert(t, &inverse)) return;
+    if (e->in_surface &&
+        (!e->projection || !pick_view_accepts(e->projection, e->pick_surface, x, y) ||
+         !pick_view_map(e->projection, e->pick_surface, &x, &y)))
+        return;
     mat3_apply(mat3_multiply(inverse, e->screen), x, y, &out[0], &out[1]);
 }
 
@@ -515,8 +557,8 @@ static void record_shading(struct emit *e, const struct shading *shading, const 
             if (mat3_invert(to, &out->from_output)) out->to_output = to;
             else out->from_output = MAT3_IDENTITY;
         }
-        out->output_size[0] = e->output->width;
-        out->output_size[1] = e->output->height;
+        out->output_size[0] = e->logical_width;
+        out->output_size[1] = e->logical_height;
     }
     out->values = (int)e->values->length;
     for (int c = 0; c < shader->component_count; c++) *(float *)vec_push(e->values) = values[c];
@@ -549,8 +591,8 @@ static void emit_paint(struct emit *e, struct node *node, const struct shading *
     if (shading->whole_output && !plane) {
         /* Over the whole output, positions are output-logical pixels. */
         t = e->screen;
-        width = e->output->width;
-        height = e->output->height;
+        width = e->logical_width;
+        height = e->logical_height;
         radius = 0;
     }
     struct box box = {0, 0, width, height};
@@ -721,6 +763,7 @@ static bool node_takes_pointer(const struct node *node) {
     switch (node->kind) {
     case KIND_BACKGROUND: return node_bool(node, PROP_PAN);
     case KIND_GROUP:
+    case KIND_GPU:
     case KIND_TEXT:
     case KIND_IMAGE: return move_target(node) != NULL;
     default: return false;
@@ -1214,6 +1257,123 @@ static void emit_instances(struct emit *e, struct node *node, struct mat3 t, dou
     }
 }
 
+static void emit_children(struct emit *e, struct node *node, const struct mat4 *base,
+                          const struct mat3 *base_inverse, double opacity);
+
+/* A texture is scoped to one viewport. Resolve only referenced direct
+ * children, once, irrespective of how many draws use the texture. */
+static void register_source(struct emit *e, struct node *source, struct surface_range *range,
+                            struct pick_view *view, uint32_t slot, size_t *budget) {
+    double width, height;
+    node_size(e->server, source, &width, &height);
+    if (!(width >= 1 && height >= 1 && width <= 8192 && height <= 8192 && width == floor(width) &&
+          height == floor(height) && width * height <= *budget))
+        return;
+    *budget -= (size_t)(width * height);
+    node_ref(source);
+    range->node = source;
+    range->width = (int)width;
+    range->height = (int)height;
+    range->cache = viewport_surface(e->server, source);
+    if (view) pick_view_surface(view, slot, width, height);
+}
+
+static void emit_source(struct emit *e, struct surface_range *range, int owner,
+                        struct pick_view *view, uint32_t slot) {
+    range->first = (int)e->items->length;
+    size_t first_transform = e->display->transforms.length;
+    struct emit local = *e;
+    local.screen = local.to_logical = MAT3_IDENTITY;
+    local.space = local.space_inverse = &MAT4_IDENTITY;
+    local.bounds = (struct box){0, 0, range->width, range->height};
+    local.logical_width = range->width;
+    local.logical_height = range->height;
+    local.clip = (struct clip_state){0};
+    local.in_effect = local.in_surface = true;
+    local.effect_area = local.bounds;
+    local.owner = owner;
+    local.pointer_parent = local.moving = local.animating = false;
+    local.projection = view;
+    local.pick_surface = slot;
+    emit_children(&local, range->node, &MAT4_IDENTITY, &MAT3_IDENTITY, 1);
+    e->animating |= local.animating;
+    range->end = (int)e->items->length;
+    const struct item *viewport = vec_at(e->items, owner);
+    uint64_t signature = hash_bytes(HASH_SEED, &slot, sizeof slot);
+    signature = hash_bytes(signature, &local.bounds, sizeof local.bounds);
+    for (int i = range->first; i < range->end; ++i) {
+        struct item *child = vec_at(e->items, i);
+        signature = hash_bytes(signature, &child->key, sizeof child->key);
+        signature = hash_bytes(signature, &child->signature, sizeof child->signature);
+        /* A texel can contribute anywhere in the viewport. Preserve child
+         * bounds for local scissoring, but propagate damage to the consumer. */
+        child->damage_count = 1;
+        child->damage[0] = viewport->bounds;
+    }
+    range->signature = signature;
+    for (size_t i = first_transform; i < e->display->transforms.length; ++i) {
+        struct transform_entry *entry = vec_at(&e->display->transforms, i);
+        entry->viewport = owner + 1;
+        entry->texture_width = range->width;
+        entry->texture_height = range->height;
+    }
+}
+
+static void emit_gpu(struct emit *e, struct node *node, struct mat3 t, double width, double height,
+                     double radius, double opacity, const struct filter *filter,
+                     const struct mat3 *inverse, const struct mat3 *parent_inverse) {
+    const struct viewport *view = node->cache;
+    if (!view || width <= 0 || height <= 0) return;
+    size_t count;
+    const uint32_t *slots = gpu_frame_surfaces(view->frame, &count);
+    /* A viewport in an offscreen tree can draw a mesh, but cannot recursively
+     * consume another tree or establish a second input projection. */
+    if (e->in_surface && count) return;
+    struct box box = {0, 0, width, height};
+    struct item *item = emit_item(e, node->id, 17, 0, mat3_box_bounds(t, box, 1), ITEM_GPU);
+    if (!item) return;
+    set_node(item, node);
+    struct gpu_item *gpu = xcalloc(1, sizeof *gpu + count * sizeof *gpu->sources);
+    item->gpu = gpu;
+    if (!view->reported && node_handles(node, EVENT_FRAME)) e->display->scene->requests_tick = true;
+    gpu->count = count;
+    gpu->frame = gpu_frame_ref(view->frame);
+    /* A mesh pass follows GL conventions. The compositor stores row zero at the top. */
+    static const double flipped[] = {0, 1, 1, 1, 0, 0, 1, 0};
+    gpu->draw = (struct render_texture_draw){t, box, flipped, box, radius, opacity};
+    item->signature = signature_of(e, &gpu->draw, sizeof gpu->draw);
+    item->signature = hash_bytes(item->signature, &view->revision, sizeof view->revision);
+    filter_item(e, item, node, filter);
+    if (!e->in_surface && inverse && node_bool(node, PROP_INTERACTIVE)) {
+        gpu->picking = pick_view_create(gpu->frame, *inverse, width, height, radius,
+                                        e->clip.logical_clipped ? &e->clip.logical : NULL,
+                                        e->clip.logical_masks);
+        /* Rebuilding just the input region must not revive a failed draw. */
+        if (view->error_reported) pick_view_set_visible(gpu->picking, false);
+        if (gpu->picking && hit_target(e, node)) {
+            struct hit extra = {.projection = gpu->picking};
+            add_hit(e, node, inverse, parent_inverse, true, width, height, &extra);
+        }
+    }
+    int owner = (int)(e->items->length - 1);
+    size_t budget = 16u << 20;
+    NODE_FOR_CHILDREN(node, child) {
+        if (child->kind != KIND_SURFACE || child->state == NODE_DEAD) continue;
+        for (size_t i = 0; i < count; ++i) {
+            if (gpu->sources[i].node || child->props[PROP_SLOT].id != slots[i]) continue;
+            register_source(e, child, &gpu->sources[i], gpu->picking, slots[i], &budget);
+            break;
+        }
+    }
+    /* Pointer-driven shaders must see all occluders, including later siblings. */
+    for (size_t i = 0; i < count; ++i)
+        if (gpu->sources[i].node) emit_source(e, &gpu->sources[i], owner, gpu->picking, slots[i]);
+    /* Resolve order and extent edits even if the surface has no children. */
+    item = vec_at(e->items, owner);
+    for (size_t i = 0; i < count; ++i)
+        item->signature = hash_bytes(item->signature, &gpu->sources[i].signature, sizeof(uint64_t));
+}
+
 /* Emit NODE's own items, drawn through T at WIDTH x HEIGHT: paints under its
  * content, the content through its filter, then paints over it. */
 static void emit_content(struct emit *e, struct node *node, struct mat3 t, double width,
@@ -1245,6 +1405,9 @@ static void emit_content(struct emit *e, struct node *node, struct mat3 t, doubl
     case KIND_WEB:
         emit_web(e, node, t, width, height, radius, opacity, &filter, inverse, pi);
         break;
+    case KIND_GPU:
+        emit_gpu(e, node, t, width, height, radius, opacity, &filter, inverse, pi);
+        break;
     case KIND_INSTANCES:
         emit_instances(e, node, t, width, height, opacity, inverse, pi);
         break;
@@ -1252,9 +1415,6 @@ static void emit_content(struct emit *e, struct node *node, struct mat3 t, doubl
     }
     emit_paints(e, node, t, width, height, radius, opacity, true);
 }
-
-static void emit_children(struct emit *e, struct node *node, const struct mat4 *base,
-                          const struct mat3 *base_inverse, double opacity);
 
 /* Clip what is emitted next to BOX, within the clip in force. */
 static void clip_to(struct emit *e, struct box box) {
@@ -1381,8 +1541,8 @@ static void emit_effect(struct emit *e, struct node *node, const struct shading 
     bool whole_output = shading->whole_output;
     /* Over the whole output, positions are output-logical pixels. */
     struct mat3 quad_transform = whole_output ? e->screen : t;
-    double width = whole_output ? e->output->width : node_width,
-           height = whole_output ? e->output->height : node_height,
+    double width = whole_output ? e->logical_width : node_width,
+           height = whole_output ? e->logical_height : node_height,
            radius = whole_output ? 0 : fmax(0, node_number(node, PROP_RADIUS, 0)), sides[4];
     shader_bound(&shader->extent, values, radius,
                  mat3_pixel_size(quad_transform, width / 2, height / 2), sides);
@@ -1432,6 +1592,7 @@ static void emit_node(struct emit *e, struct node *node, const struct mat4 *base
                       const struct mat3 *base_inverse, double opacity) {
     if (node->state == NODE_DEAD || !node_bool(node, PROP_VISIBLE)) return;
     switch (node->kind) {
+    case KIND_SURFACE: /* Reached only via the consuming viewport's texture table. */
     case KIND_CAMERA:
     case KIND_RESERVE:
     case KIND_SHORTCUT:
@@ -1534,6 +1695,14 @@ static void emit_children(struct emit *e, struct node *node, const struct mat4 *
 
 static void release_items(struct vec *items) {
     VEC_FOR(items, struct item, item) {
+        if (item->kind == ITEM_GPU) {
+            struct gpu_item *gpu = item->gpu;
+            for (size_t i = 0; i < gpu->count; i++)
+                if (gpu->sources[i].node) node_unref(gpu->sources[i].node);
+            pick_view_destroy(gpu->picking);
+            gpu_frame_unref(gpu->frame);
+            free(gpu);
+        }
         if (item->kind == ITEM_INSTANCES && item->instances.buffer)
             instance_buffer_unref(item->instances.buffer);
         if (item->node) node_unref(item->node);
@@ -1553,6 +1722,7 @@ static struct item_set *item_set_new(void) {
     } else {
         set = xcalloc(1, sizeof *set);
         vec_init(&set->items, sizeof(struct item));
+        vec_init(&set->hits, sizeof(struct hit));
         vec_init(&set->values, sizeof(float));
         vec_init(&set->ranges, sizeof(struct instance_range));
     }
@@ -1561,6 +1731,12 @@ static struct item_set *item_set_new(void) {
 }
 
 static void item_set_clear(struct item_set *set) {
+    VEC_FOR(&set->hits, struct hit, hit) {
+        if (hit->node) node_unref(hit->node);
+        if (hit->window) window_unref(hit->window);
+    }
+    vec_clear(&set->hits);
+    set->projected = set->requests_tick = false;
     release_items(&set->items);
     vec_clear(&set->values);
     vec_clear(&set->ranges);
@@ -1580,6 +1756,7 @@ static void item_set_release(struct item_set *set) {
         return;
     }
     vec_finish(&set->items);
+    vec_finish(&set->hits);
     vec_finish(&set->values);
     vec_finish(&set->ranges);
     free(set);
@@ -1595,14 +1772,6 @@ static struct item_set *item_set_fresh(struct item_set *set) {
     return item_set_new();
 }
 
-static void release_hits(struct display *display) {
-    VEC_FOR(&display->hits, struct hit, hit) {
-        if (hit->node) node_unref(hit->node);
-        if (hit->window) window_unref(hit->window);
-    }
-    vec_clear(&display->hits);
-}
-
 struct display *display_create(struct output *output) {
     struct display *display = xcalloc(1, sizeof *display);
     display->output = output;
@@ -1611,7 +1780,6 @@ struct display *display_create(struct output *output) {
     display->scene = item_set_new();
     display->seat = item_set_new();
     vec_init(&display->frames, sizeof(struct display_frame *));
-    vec_init(&display->hits, sizeof(struct hit));
     vec_init(&display->transforms, sizeof(struct transform_entry));
     vec_init(&display->diffed, sizeof(struct diffed));
     vec_init(&display->seat_diffed, sizeof(struct diffed));
@@ -1691,8 +1859,7 @@ void display_destroy(struct display *display) {
     item_set_release(display->scene);
     item_set_release(display->seat);
     vec_finish(&display->frames);
-    release_hits(display);
-    vec_finish(&display->hits);
+    if (display->presented) item_set_release(display->presented);
     vec_finish(&display->transforms);
     vec_finish(&display->diffed);
     vec_finish(&display->seat_diffed);
@@ -1744,6 +1911,8 @@ static void emit_init(struct emit *e, struct output *output, struct item_set *se
         .clips = &set->clips,
         .tag = tag,
         .screen = screen_transform(output),
+        .logical_width = output->width,
+        .logical_height = output->height,
         .bounds = {0, 0, display->buffer_width, display->buffer_height},
         .owner = -1,
     };
@@ -1756,7 +1925,6 @@ static void build(struct output *output, struct emit *e) {
     struct server *server = output->server;
     struct display *display = output->display;
     display->scene = item_set_fresh(display->scene);
-    release_hits(display);
     vec_clear(&display->transforms);
     idmap_clear(&display->next_raster_scales);
     idmap_clear(&display->next_motion.by_node);
@@ -1779,8 +1947,8 @@ static void build(struct output *output, struct emit *e) {
         emit_children(e, &server->fallback.root, &identity, &MAT3_IDENTITY, 1);
     }
     /* Hits are recorded bottom first; picking wants the topmost first. */
-    size_t count = display->hits.length;
-    struct hit *hits = display->hits.data;
+    size_t count = display->scene->hits.length;
+    struct hit *hits = display->scene->hits.data;
     for (size_t i = 0; i < count / 2; i++) {
         struct hit swap = hits[i];
         hits[i] = hits[count - 1 - i];
@@ -1807,9 +1975,13 @@ struct hit *display_hits(struct output *output, size_t *count) {
     struct display *display = output->display;
     /* While a frame is on its way the hits stay those of the frame on screen, which is
      * what the user points at, so input during an animation never rebuilds between frames. */
-    if (!(display->scene->items.length && output->awaiting_frame)) refresh(output);
-    *count = display->hits.length;
-    return display->hits.data;
+    if (!display->presented && !(display->scene->items.length && output->awaiting_frame))
+        refresh(output);
+    struct item_set *set = display->presented ? display->presented : display->scene;
+    /* The first projected frame has no committed geometry until the
+     * output accepts it. Never route an event to a future surface. */
+    *count = set->projected && !display->presented ? 0 : set->hits.length;
+    return set->hits.data;
 }
 
 bool display_pointer_shaders(struct output *output) {
@@ -2016,6 +2188,13 @@ bool display_window_logical_transform(struct output *output, struct window *wind
     if (!display) return false;
     VEC_FOR(&display->transforms, struct transform_entry, entry) {
         if (entry->client != window || entry->mirror) continue;
+        if (entry->viewport) {
+            /* Constrain xdg popups to the texture before projection. */
+            struct mat3 fit = mat3_affine((double)output->width / entry->texture_width, 0, 0,
+                                          (double)output->height / entry->texture_height, 0, 0);
+            *out = mat3_multiply(fit, entry->transform);
+            return true;
+        }
         struct mat3 to_logical;
         if (!mat3_invert(screen_transform(output), &to_logical)) return false;
         *out = mat3_multiply(to_logical, entry->transform);
@@ -2034,6 +2213,11 @@ void displays_damage_client(struct server *server, void *client, const pixman_re
         VEC_FOR(&display->transforms, struct transform_entry, entry) {
             if (entry->client != client) continue;
             shown = true;
+            if (entry->viewport) {
+                struct item *viewport = vec_at(&display->scene->items, entry->viewport - 1);
+                add_box_damage(display, viewport->bounds);
+                continue;
+            }
             for (int i = 0; i < count; i++) {
                 struct box box = {boxes[i].x1, boxes[i].y1, boxes[i].x2 - boxes[i].x1,
                                   boxes[i].y2 - boxes[i].y1};
@@ -2094,8 +2278,16 @@ void display_forget_client(struct output *output, void *client) {
         if (entry->client == client) vec_remove(&display->transforms, i);
         else i++;
     }
-    VEC_FOR(&display->hits, struct hit, hit)
+    VEC_FOR(&display->scene->hits, struct hit, hit)
         if (hit->page == client) hit->page = NULL;
+    if (display->presented && display->presented != display->scene) {
+        VEC_FOR(&display->presented->hits, struct hit, hit)
+            if (hit->page == client) hit->page = NULL;
+    }
+    VEC_FOR(&display->frames, struct display_frame *, frame) {
+        VEC_FOR(&(*frame)->sets[SCENE_SET]->hits, struct hit, hit)
+            if (hit->page == client) hit->page = NULL;
+    }
     display->valid = false;
 }
 
@@ -2226,6 +2418,12 @@ static void reader_passes(struct vec *region, struct vec *items, int width, int 
     vec_init(&reached, sizeof(struct rect));
     VEC_FOR(items, struct item, item) {
         if (!item->reads) continue;
+        /* A surface repaints its own texture in full. Its backdrop reads are
+         * local to that texture, never dependencies on the output behind it. */
+        const struct item *parent = item;
+        while (parent->owner >= 0 && parent->kind != ITEM_GPU)
+            parent = vec_at(items, parent->owner);
+        if (parent->kind == ITEM_GPU) continue;
         struct rect area = pixel_rect(item->read_area, width, height);
         if (rect_area(area) > 0) *(struct rect *)vec_push(&areas) = area;
     }
@@ -2480,8 +2678,8 @@ static bool fail_draw(const struct item *item) {
 }
 
 static const char *item_kind_name(enum item_kind kind) {
-    static const char *const names[] = {"paint", "surface", "text",     "image",
-                                        "web",   "effect",  "instances"};
+    static const char *const names[] = {"paint", "surface", "text",      "image",
+                                        "web",   "effect",  "instances", "gpu"};
     return (size_t)kind < ARRAY_LENGTH(names) ? names[kind] : "item";
 }
 
@@ -2648,6 +2846,116 @@ static void cover_failed(struct display_frame *frame, struct mat3 t, struct box 
     render_draw_glyph_solid(frame->output->server->renderer, t, box, black);
 }
 
+/* Hash only immutable values prepared for this frame. Never dereference
+ * a Wayland buffer or a scene node from the render thread. */
+static uint64_t source_signature(struct display_frame *frame, int set,
+                                 const struct surface_range *range) {
+    uint64_t sig = range->signature;
+    for (int i = range->first; i < range->end; ++i) {
+        const struct item *child = vec_at(&frame->sets[set]->items, i);
+        const struct item_draw *draw = vec_at(&frame->draws[set], i);
+        if (child->kind == ITEM_SURFACE) {
+            sig = hash_bytes(sig, &draw->surface.source, sizeof draw->surface.source);
+            sig = hash_bytes(sig, &draw->surface.generation, sizeof draw->surface.generation);
+        } else if (child->kind == ITEM_TEXT || child->kind == ITEM_IMAGE) {
+            sig = hash_bytes(sig, &draw->slot, sizeof draw->slot);
+            sig = hash_bytes(sig, &draw->count, sizeof draw->count);
+        } else if (child->kind == ITEM_WEB) {
+            sig = hash_bytes(sig, &frame->time, sizeof frame->time);
+        }
+        if (child->shading.shader) {
+            bool ready = child->shading.shader->program &&
+                         render_shader_ready(child->shading.shader->program);
+            sig = hash_bytes(sig, &ready, sizeof ready);
+        }
+    }
+    return sig;
+}
+
+/* A plain full-buffer Wayland image can be sampled directly. Composed or
+ * transformed content, subsurfaces and external textures use one local pass. */
+static GLuint direct_source(struct display_frame *frame, int set,
+                            const struct surface_range *range) {
+    if (range->end != range->first + 1) return 0;
+    const struct item *item = vec_at(&frame->sets[set]->items, range->first);
+    struct item_draw *draw = vec_at(&frame->draws[set], range->first);
+    if (item->kind != ITEM_SURFACE || item->masks || item->clipped || item->shading.shader ||
+        draw->surface.texture.target != GL_TEXTURE_2D || !draw->live_uv ||
+        !draw->surface.texture.has_alpha || item->surface.radius || item->surface.opacity != 1 ||
+        item->surface.clip || memcmp(draw->uv, RENDER_FULL_UV, sizeof draw->uv))
+        return 0;
+    const struct mat3 t = item->surface.transform;
+    const struct box box = item->surface.box;
+    if (!mat3_is_upright(t) || t.a <= 0 || t.d <= 0 || t.a * box.x + t.e != 0 ||
+        t.d * box.y + t.f != 0 || t.a * box.width != range->width ||
+        t.d * box.height != range->height)
+        return 0;
+    GLuint name = draw->surface.texture.name;
+    if (!name && draw->surface.source) name = client_texture_name(draw->surface.source);
+    if (name) draw->presented = true;
+    return name;
+}
+
+static GLuint draw_source(struct display_frame *frame, int set, int owner,
+                          const struct surface_range *range, uint64_t *generation) {
+    if (!range->node) return 0;
+    uint64_t sig = source_signature(frame, set, range);
+    *generation = hash_bytes(*generation, &sig, sizeof sig);
+    GLuint direct = direct_source(frame, set, range);
+    if (direct) return direct;
+    struct surface_target *cache = range->cache;
+    int w = range->width, h = range->height;
+    if (cache->target && (cache->target->width != w || cache->target->height != h)) {
+        render_target_destroy(cache->target);
+        cache->target = NULL;
+    }
+    if (cache->target && cache->signature == sig) return cache->target->texture;
+    if (!cache->target) cache->target = render_target_create(w, h, false);
+    if (!cache->target) return 0;
+    struct renderer *renderer = frame->output->server->renderer;
+    struct render_effect_scope scope;
+    render_begin_surface(renderer, cache->target, &scope);
+    int width = frame->width, height = frame->height;
+    frame->width = w;
+    frame->height = h;
+    size_t reports = frame->reports.length;
+    draw_items_range(frame, set, range->first, range->end, owner, (struct rect){0, 0, w, h});
+    frame->width = width;
+    frame->height = height;
+    render_end_effect(renderer, &scope);
+    cache->signature = sig;
+    if (frame->reports.length != reports) {
+        cache->signature = 0;
+        *generation = hash_bytes(*generation, &frame->time, sizeof frame->time);
+    }
+    return cache->target->texture;
+}
+
+static void draw_gpu(struct display_frame *frame, int set, int index, const struct gpu_item *gpu,
+                     const struct render_shading *filter, struct render_report *found) {
+    struct renderer *renderer = frame->output->server->renderer;
+    render_flush(renderer);
+    GLuint textures[GPU_SURFACE_MAX];
+    uint64_t signature = HASH_SEED;
+    for (size_t i = 0; i < gpu->count; i++)
+        textures[i] = draw_source(frame, set, index, &gpu->sources[i], &signature);
+    char error[512] = {0};
+    GLuint name = gpu_frame_render(gpu->frame, textures, signature, error, sizeof error);
+    struct item_draw *draw = vec_at(&frame->draws[set], index);
+    if (!name) {
+        draw->gpu_failed = true;
+        if (frame->locked) cover_failed(frame, gpu->draw.transform, gpu->draw.box, false);
+        struct frame_report *failure = vec_push(&frame->reports);
+        failure->set = set;
+        failure->index = index;
+        failure->gpu_error = xstrdup(error);
+        return;
+    }
+    const struct render_texture texture = {GL_TEXTURE_2D, name, gpu_frame_width(gpu->frame),
+                                           gpu_frame_height(gpu->frame), true};
+    draw->gpu_drawn = render_draw_texture(renderer, &texture, &gpu->draw, filter, found);
+}
+
 static void draw_item(struct display_frame *frame, int set, int index) {
     struct server *server = frame->output->server;
     struct renderer *renderer = server->renderer;
@@ -2756,6 +3064,7 @@ static void draw_item(struct display_frame *frame, int set, int index) {
         web_node_draw(server, item->node, item->web.transform, item->web.width, item->web.height,
                       item->web.radius, item->web.opacity, shading, &found);
         break;
+    case ITEM_GPU: draw_gpu(frame, set, index, item->gpu, shading, &found); break;
     case ITEM_EFFECT: return;
     case ITEM_INSTANCES:
         if (!item->instances.buffer || item->instances.range_count <= 0) return;
@@ -2879,7 +3188,9 @@ static void draw_items_range(struct display_frame *frame, int set, int first, in
         struct rect parts[9];
         int part_count = 1;
         parts[0] = box;
-        if (holes.length && !item->reads && rect_area(box) > OCCLUSION_CUT_AREA) {
+        /* Even a small viewport can run expensive passes and drive a frame clock. */
+        if (holes.length && !item->reads &&
+            (item->kind == ITEM_GPU || rect_area(box) > OCCLUSION_CUT_AREA)) {
             /* Holes of occluders above, but not where a reader between them copies the
              * framebuffer: it reads what this item paints. */
             VEC_FOR(&holes, struct hole, hole) {
@@ -3071,7 +3382,22 @@ static void take_results(struct display_frame *frame) {
     VEC_FOR(&frame->reports, struct frame_report, found) {
         const struct vec *items = &frame->sets[found->set]->items;
         struct item *item = vec_at(items, (size_t)found->index);
-        if (found->skip) item_skipped(display, frame, items, item, found->skip);
+        if (found->gpu_error) {
+            struct viewport *view = item->node->cache;
+            if (item->node->state != NODE_LIVE || view->frame != item->gpu->frame ||
+                view->error_reported) {
+                free(found->gpu_error);
+                continue;
+            }
+            view->error_reported = true;
+            struct event event;
+            if (event_begin(server, &event, item->node, EVENT_ERROR)) {
+                json_key(&event.writer, "message");
+                json_string(&event.writer, found->gpu_error);
+                event_end(server, &event);
+            } else wlr_log(WLR_ERROR, "GPU pass: %s", found->gpu_error);
+            free(found->gpu_error);
+        } else if (found->skip) item_skipped(display, frame, items, item, found->skip);
         else shader_trouble(server, display, items, item, &found->report);
     }
     vec_clear(&frame->reports);
@@ -3340,6 +3666,37 @@ static void draw_frame(void *data) {
     frame->draw_ms = (now_seconds() - started) * 1e3;
 }
 
+/* Ask for the next submission as soon as this one has drawn. Waiting
+ * for its flip loses a refresh when an output pipelines frames. Picking
+ * remains tied to the output commit, independently of producer pacing. */
+static void viewport_ticks(struct display_frame *frame) {
+    struct item_set *scene = frame->sets[SCENE_SET];
+    if (!scene->requests_tick) return;
+    /* A static display list can outlive this frame. Once all ticks have
+     * fired, unrelated updates can pipeline again. */
+    scene->requests_tick = false;
+    for (size_t i = 0; i < frame->draws[SCENE_SET].length; i++) {
+        const struct item *item = vec_at(&scene->items, i);
+        if (item->kind != ITEM_GPU || item->node->state != NODE_LIVE) continue;
+        struct viewport *view = item->node->cache;
+        if (view->reported || view->frame != item->gpu->frame ||
+            !node_handles(item->node, EVENT_FRAME))
+            continue;
+        const struct item_draw *draw = vec_at(&frame->draws[SCENE_SET], i);
+        if (!draw->gpu_drawn) {
+            scene->requests_tick = true;
+            continue;
+        }
+        struct event event;
+        if (event_begin(frame->output->server, &event, item->node, EVENT_FRAME)) {
+            view->reported = true;
+            json_key(&event.writer, "time");
+            json_number(&event.writer, frame->time);
+            event_end(frame->output->server, &event);
+        }
+    }
+}
+
 /* Back on the main thread once FRAME is drawn. */
 static void frame_finished(void *data) {
     struct display_frame *frame = data;
@@ -3350,6 +3707,7 @@ static void frame_finished(void *data) {
     if (frame->drawn && display->rest_timer)
         wl_event_source_timer_update(display->rest_timer, (RENDER_TARGET_REST + 1) * 1000);
     take_results(frame);
+    if (frame->drawn) viewport_ticks(frame);
     if (frame->done) frame->done(frame, frame->data);
 }
 
@@ -3366,6 +3724,17 @@ static bool freedreno_full_redraw(const struct server *server) {
                     "Using partial damage on freedreno (PROSCENIUM_PARTIAL_DAMAGE=1)");
     }
     return !override;
+}
+
+static void present_hits(struct output *output, struct item_set *scene) {
+    struct display *display = output->display;
+    struct item_set *next = scene->projected ? scene : NULL;
+    if (display->presented == next) return;
+    if (next) next->refs++;
+    if (display->presented) item_set_release(display->presented);
+    display->presented = next;
+    /* A static pointer can land on a new client pixel as the camera moves. */
+    input_repick(output->server, output);
 }
 
 struct display_frame *display_build(struct output *output, struct wlr_buffer *buffer, double time) {
@@ -3403,7 +3772,7 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
         display->next_motion = motion;
         diff_items(display, &display->scene->items, &display->diffed);
         display->diffed_current = true;
-        input_repick(server, output);
+        if (!display->presented && !display->scene->projected) input_repick(server, output);
     }
     emit_seat_items(output);
     diff_items(display, &display->seat->items, &display->seat_diffed);
@@ -3447,6 +3816,9 @@ struct display_frame *display_build(struct output *output, struct wlr_buffer *bu
         pixman_region32_union_rect(&frame->damage, &frame->damage, r->x0, r->y0, r->x1 - r->x0,
                                    r->y1 - r->y0);
     frame->shown = pixman_region32_not_empty(&frame->damage) || frame->callbacks.length;
+    /* A handler or input-region edit can leave every pixel unchanged. */
+    if (!frame->shown && !wlr_output->needs_frame && !output->frame_count)
+        present_hits(output, display->scene);
     if (frame->passes.length) {
         /* A checked frame redraws all of itself: every item is drawn from. */
         prepare_frame(frame, frame->check);
@@ -3551,6 +3923,10 @@ const pixman_region32_t *display_frame_damage(const struct display_frame *frame)
     return &frame->damage;
 }
 
+bool display_frame_can_pipeline(const struct display_frame *frame) {
+    return !frame->began && !frame->sets[SCENE_SET]->requests_tick;
+}
+
 double display_frame_began(const struct display_frame *frame) {
     return frame->began;
 }
@@ -3574,6 +3950,18 @@ void display_frame_done(struct display_frame *frame, bool committed) {
         wlr_damage_ring_add_whole(&output->display->ring);
         return;
     }
+    struct item_set *scene = frame->sets[SCENE_SET];
+    if (scene->projected) {
+        for (size_t i = 0; i < frame->draws[SCENE_SET].length; ++i) {
+            const struct item_draw *draw = vec_at(&frame->draws[SCENE_SET], i);
+            if (!draw->gpu_failed && !draw->gpu_drawn) continue;
+            const struct item *item = vec_at(&scene->items, i);
+            struct viewport *view = item->node->cache;
+            if (draw->gpu_drawn && view->frame == item->gpu->frame) view->error_reported = false;
+            pick_view_set_visible(item->gpu->picking, draw->gpu_drawn);
+        }
+    }
+    present_hits(output, scene);
     struct timespec when;
     clock_gettime(CLOCK_MONOTONIC, &when);
     VEC_FOR(&frame->callbacks, struct wlr_surface *, surface) {

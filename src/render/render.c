@@ -663,7 +663,7 @@ struct renderer {
     int scissor[4];
     struct render_clip clip;
     struct program clip_program;
-    bool blend_min;
+    bool blend_min, gles3;
     int effect_depth;
     struct vec rasters, mipmaps; /* struct slot_entry */
     struct vec blur_chains;      /* struct blur_chain */
@@ -1301,6 +1301,7 @@ static void init_extensions(struct renderer *renderer, const char *extensions) {
     const char *version = (const char *)glGetString(GL_VERSION);
     int major;
     if (version && sscanf(version, "OpenGL ES %d", &major) == 1 && major >= 3) {
+        renderer->gles3 = true;
         renderer->blend_min = true;
         renderer->draw_elements_instanced = glDrawElementsInstanced;
         renderer->vertex_attrib_divisor = glVertexAttribDivisor;
@@ -1859,6 +1860,14 @@ void render_draw_glyph_solid(struct renderer *renderer, struct mat3 t, struct bo
         memcpy(out + 5, color, 4 * sizeof(float));
         out[9] = -1.0f;
     }
+}
+
+bool render_supports_gpu(const struct renderer *renderer) {
+    return renderer && renderer->gles3;
+}
+
+void render_flush(struct renderer *renderer) {
+    flush_batch(renderer);
 }
 
 /* Frames. */
@@ -2778,6 +2787,8 @@ void render_begin_effect(struct renderer *renderer, const struct render_target *
         gl_copy_framebuffer(backdrop, area.x - origin_x, area.y - origin_y, area.width, area.height,
                             area.x - renderer->origin_x, area.y - renderer->origin_y);
     }
+    scope->viewport_width = renderer->viewport_width;
+    scope->viewport_height = renderer->viewport_height;
     scope->depth = renderer->effect_depth;
     scope->origin_x = renderer->origin_x;
     scope->origin_y = renderer->origin_y;
@@ -2793,9 +2804,23 @@ void render_begin_effect(struct renderer *renderer, const struct render_target *
     render_clear(renderer, 0, 0, 0, 0);
 }
 
+void render_begin_surface(struct renderer *renderer, const struct render_target *target,
+                          struct render_effect_scope *scope) {
+    flush_batch(renderer);
+    int width = renderer->viewport_width, height = renderer->viewport_height;
+    renderer->viewport_width = target->width;
+    renderer->viewport_height = target->height;
+    struct pixel_box area = {0, 0, target->width, target->height};
+    render_begin_effect(renderer, target, NULL, area, 0, 0, scope);
+    scope->viewport_width = width;
+    scope->viewport_height = height;
+}
+
 void render_end_effect(struct renderer *renderer, const struct render_effect_scope *scope) {
     flush_batch(renderer);
     gl_restore_binding(&scope->binding);
+    renderer->viewport_width = scope->viewport_width;
+    renderer->viewport_height = scope->viewport_height;
     renderer->effect_depth = scope->depth;
     renderer->origin_x = scope->origin_x;
     renderer->origin_y = scope->origin_y;

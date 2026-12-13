@@ -124,6 +124,7 @@ ui_sources = files(
 
 render_sources = files(
   'src/render/gl.c',
+  'src/render/gpu.c',
   'src/render/render.c',
   'src/render/renderthread.c',
 )
@@ -145,6 +146,8 @@ stage_sources = files(
   'src/stage/content.c',
   'src/stage/display.c',
   'src/stage/link.c',
+  'src/stage/picking.c',
+  'src/stage/viewport.c',
   'src/stage/stage.c',
 )
 
@@ -230,6 +233,25 @@ test_scene = executable(
   build_by_default: false,
 )
 test('scene', test_scene)
+
+test_gpu = executable(
+  'test-gpu',
+  'tests/test-gpu.c', 'src/render/gpu.c', 'src/render/gl.c',
+  'src/core/geometry.c', 'src/core/util.c',
+  include_directories: test_include,
+  dependencies: [wlroots, egl, glesv2, gbm, math],
+  build_by_default: false,
+)
+test('gpu', test_gpu, is_parallel: false)
+
+test_picking = executable(
+  'test-picking',
+  'tests/test-picking.c', 'src/stage/picking.c', 'src/core/geometry.c', 'src/core/util.c',
+  include_directories: test_include,
+  dependencies: [wayland_server, math],
+  build_by_default: false,
+)
+test('picking', test_picking)
 
 test_media = executable(
   'test-media',

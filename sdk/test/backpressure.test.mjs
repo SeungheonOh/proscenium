@@ -52,6 +52,20 @@ test("commits wait while the receiver is full, then go as one with the latest va
   assert.ok(sent.at(-1).some((op) => op.op === "reset"), "a reconnect's replay waits for nothing");
 });
 
+test("backpressure gives each viewport a turn when one submission fills the socket", () => {
+  const sent = [];
+  const container = new Container({ send: () => true });
+  for (const id of [1, 2, 3]) {
+    container.bindStream(id, {
+      reset() {},
+      send() { sent.push(id); return false; },
+    });
+  }
+  container.flush();
+  for (let i = 0; i < 5; i++) container.resume();
+  assert.deepEqual(sent, [1, 2, 3, 1, 2, 3]);
+});
+
 test("a director the compositor cannot keep up with holds one commit, not a backlog", async () => {
   const path = join(tmpdir(), `prs-backpressure-${process.pid}.sock`);
   rmSync(path, { force: true });

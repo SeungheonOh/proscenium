@@ -63,6 +63,10 @@ void render_forget_buffer(struct renderer *renderer, const void *key);
 
 /* Compile the programs; NULL when the context cannot run them. */
 struct renderer *render_create(void);
+/* Only GLES 3 contexts can run programmable mesh passes. */
+bool render_supports_gpu(const struct renderer *renderer);
+/* Finish queued 2D primitives before switching to another GL pipeline. */
+void render_flush(struct renderer *renderer);
 /* Free every program, texture and target, in the renderer's context. */
 void render_destroy(struct renderer *renderer);
 
@@ -318,6 +322,7 @@ struct render_clip {
 struct render_effect_scope {
     struct gl_binding binding;
     int depth, origin_x, origin_y;
+    int viewport_width, viewport_height;
     int scissor[4];
     struct render_clip clip;
 };
@@ -331,6 +336,9 @@ struct render_effect_scope {
 void render_begin_effect(struct renderer *renderer, const struct render_target *content,
                          const struct render_target *backdrop, struct pixel_box area, int origin_x,
                          int origin_y, struct render_effect_scope *scope);
+/* A standalone texture uses its own pixel space, even on a smaller output. */
+void render_begin_surface(struct renderer *renderer, const struct render_target *target,
+                          struct render_effect_scope *scope);
 /* Return to the target, nesting and scissor render_begin_effect left. */
 void render_end_effect(struct renderer *renderer, const struct render_effect_scope *scope);
 

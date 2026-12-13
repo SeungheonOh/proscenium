@@ -210,6 +210,22 @@ export class Session {
     current = null;
   }
 
+  /** Attach an optional producer to the scene commit and reconnect lifecycle. */
+  bindGpu(node: number, reset: () => void, encode: () => Buffer | undefined): () => void {
+    return this.container.bindStream(node, {
+      reset,
+      send: () => {
+        if (!this.connection.connected || !this.store.hasFeature("gpu-v1")) return true;
+        const packet = encode();
+        return !packet || this.connection.sendGpu(node, packet);
+      },
+    });
+  }
+
+  queueFlush(): void {
+    this.container.queueFlush();
+  }
+
   render(element: ReactNode): void {
     reconciler.updateContainer(element, this.root, null, () => undefined);
   }
@@ -450,6 +466,12 @@ export class Session {
    * nothing is written.
    */
   private supported(ops: Op[]): Op[] {
+    // A reconnect can replay the old tree before useFeature unmounts the
+    // viewport. Keep its IDs valid until React installs the fallback.
+    if (this.container.hasStreams && !this.store.hasFeature("gpu-v1") && ops.some(op => op.op === "reset")) {
+      ops = ops.map(op => op.op === "create" && (op.type === "gpu" || op.type === "surface")
+        ? { ...op, type: "group", props: { visible: false } } : op);
+    }
     const border = this.store.hasFeature("resize-border");
     const exitTransition = this.store.hasFeature("exit-transition");
     const lock = this.store.hasFeature("session-lock");

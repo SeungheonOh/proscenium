@@ -83,6 +83,8 @@ export default defineConfig({
           { text: "Components & Props", link: "/sdk/components" },
           { text: "Hooks, Actions & Events", link: "/sdk/hooks-and-actions" },
           { text: "Motion, Shaders & Layouts", link: "/sdk/motion-shaders-layouts" },
+          { text: "GPU Viewports & Surfaces", link: "/GPU" },
+          { text: "Three.js & Fiber", link: "/THREE" },
           { text: "Subpath Packages", link: "/sdk/packages" },
         ],
       },
@@ -92,6 +94,7 @@ export default defineConfig({
           { text: "Transport & Features", link: "/protocol/overview" },
           { text: "Client & Server Messages", link: "/protocol/messages" },
           { text: "Scene Ops, Props & Events", link: "/protocol/scene-ops" },
+          { text: "GPU Packets", link: "/GPU-PACKET" },
         ],
       },
       {

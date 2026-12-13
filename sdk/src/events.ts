@@ -23,6 +23,8 @@ export interface StageBubblingEvent {
 
 /** Pointer position in every space a handler may need. */
 export interface StagePointerEvent extends StageBubblingEvent {
+  /** Pick ID of a mesh in a programmable viewport, when supplied. */
+  objectId?: number;
   /** Output under the pointer and the position in its logical pixels. */
   output: string;
   screenX: number;
@@ -141,12 +143,17 @@ export interface StageMeasureEvent extends StageLoadEvent {
   baseline?: number;
 }
 
+/** Animation clock in seconds at the last visible GPU submission. */
+export interface StageFrameEvent {
+  time: number;
+}
+
 export interface StageErrorEvent {
   message: string;
 }
 
 export type StageEvent = StagePointerEvent | StageWheelEvent | StageGestureEvent | StageRequestEvent
-  | StageDragEvent | StageResizeEvent | StageMeasureEvent | StageLoadEvent | StageErrorEvent | StageSnapEvent;
+  | StageDragEvent | StageResizeEvent | StageMeasureEvent | StageLoadEvent | StageErrorEvent | StageSnapEvent | StageFrameEvent;
 
 /** Convert a wire event's kebab-case fields into a handler argument. */
 export function toStageEvent(message: WireEvent): StageEvent {

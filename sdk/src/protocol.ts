@@ -41,6 +41,8 @@ export type Feature =
   | "interactions" // native state targets and shared gesture progress
   | "progress-snap" // configurable release behavior on progress bindings
   | "box-geometry" // built-in stage_box_* GLSL helpers
+  | "gpu-v1" // gpu and surface nodes, binary draw packets
+  | "gpu-array-v1" // RGBA32F sampler2DArray textures
   | "typography" // Text axes, features, tracking, raster controls and query baselines
   | "frame-fit"; // windows' `frameFit`
 
@@ -359,6 +361,9 @@ export interface OutputConfig {
   scale?: number;
   transform?: OutputTransform;
 }
+
+/** Followed immediately by exactly `bytes` opaque bytes on the director stream. */
+export interface GpuHeader { type: "gpu"; node: number; bytes: number }
 
 export type ClientMessage =
   | { type: "hello"; protocol: number; client: string }

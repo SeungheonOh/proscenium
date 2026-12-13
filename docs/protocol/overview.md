@@ -8,6 +8,7 @@ Proscenium separates desktop policy (the Node director) from mechanism (the C co
 
 - **Address**: `$XDG_RUNTIME_DIR/proscenium-<pid>.sock` (`0600`), exported to launched directors via `PROSCENIUM_SOCKET` alongside `PROSCENIUM_PARENT`.
 - **Framing**: UTF-8 JSON objects terminated cleanly by `\n`. Both read and write directions use bounded non-blocking queues so slow clients never stall the compositor's event loop.
+- **Binary data** follows a negotiated `gpu` header. Consume exactly `bytes` after its newline, then resume line framing. See [GPU packets](../GPU-PACKET.md).
 - **Event coalescing**: Continuous telemetry (`camera`, pointer drags, continuous motion updates) coalesces in C to at most one report per quarter refresh interval.
 - **Director hand-over**: Connecting a new director and sending `hello` atomically replaces the prior director (sending a `fatal: true` error before disconnecting the old socket). While no director holds a scene, unplaced mapped windows fall back to a compositor-managed cascade layout.
 - **Session-lock barrier**: While `server->seat_state.locked` is `true`, commits and window mutations from any director that does not currently hold the lock are dropped/deferred (`set_aside`) until that director acquires the lock via `session-lock`.
@@ -66,6 +67,8 @@ Protocol extensions added after initial Protocol 3 advertise strings in `welcome
 | `box-geometry` | Shared GLSL helpers for rounded rectangles |
 | `typography` | Text shaping, rasterization options, measurement baseline and opt-in query baselines |
 | `effect-velocity` | `reads.velocity` on an effect shader |
+| `gpu-v1` | GPU nodes, renderable surfaces, binary snapshots and `frame` events on GLES 3 |
+| `gpu-array-v1` | GPU snapshots can include RGBA32F arrays for `sampler2DArray` |
 
 ## Error Semantics
 

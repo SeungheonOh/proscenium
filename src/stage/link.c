@@ -13,6 +13,8 @@
 
 #include "stage/content.h"
 #include "stage/display.h"
+#include "stage/viewport.h"
+#include "render/render.h"
 #include "compositor/input.h"
 #include "compositor/server.h"
 #include "stage/stage.h"
@@ -36,6 +38,9 @@ struct director {
     struct strbuf input;
     /* Bytes of input already searched for a newline, so a long line is scanned once. */
     size_t scanned;
+    /* A gpu header switches framing for exactly this many bytes. */
+    size_t packet_bytes;
+    int64_t packet_node;
     struct strbuf output;
     bool writing, ready, closed;
     /* The director's scene replaces the fallback only after its first commit. */
@@ -337,6 +342,10 @@ static void send_welcome(struct director *director) {
     json_key(w, "features");
     json_array_begin(w);
     for (size_t i = 0; i < sizeof features / sizeof *features; i++) json_string(w, features[i]);
+    if (render_supports_gpu(server->renderer)) {
+        json_string(w, "gpu-v1");
+        json_string(w, "gpu-array-v1");
+    }
     json_array_end(w);
     queue_message(director, &message);
 }
@@ -791,6 +800,17 @@ static bool dispatch(struct director *director, const struct json_value *message
     struct server *server = director->link->server;
     const struct json_value *type = json_get(message, "type");
     if (json_is_string(type, "commit")) return apply_commit(director, message, error);
+    if (json_is_string(type, "gpu")) {
+        int64_t bytes;
+        if (!json_integer(json_get(message, "bytes"), 1, GPU_PACKET_MAX, &bytes) ||
+            !json_integer(json_get(message, "node"), 1, INT64_MAX / 2, &director->packet_node)) {
+            /* Cannot resume line framing at an unknown boundary. */
+            reject_director(director, "Invalid GPU packet header.");
+            return true;
+        }
+        director->packet_bytes = (size_t)bytes;
+        return true;
+    }
     /* Nor, as its commits wait, does such a director act on what shows or what reaches a
      * client: windows, cameras, the pointer, input played or a share accepted (a capture
      * fails, in capture.c). Outputs' power, settings, measuring and the clipboard go on;
@@ -971,6 +991,20 @@ static void handle_line(struct director *director, const char *text, size_t leng
 static void consume_lines(struct director *director) {
     size_t start = 0;
     while (!director->closed) {
+        if (director->packet_bytes) {
+            size_t size = director->packet_bytes;
+            if (director->input.length - start < size) break;
+            struct protocol_error error = {0};
+            if (!set_aside(director, "gpu") &&
+                !viewport_update(director->link->server, director->packet_node,
+                                 director->input.data + start, size, &error)) {
+                send_error(director, error.message, false);
+                flush_director(director);
+            }
+            start += size;
+            director->packet_bytes = 0;
+            continue;
+        }
         size_t from = MAX(start, director->scanned);
         char *newline = memchr(director->input.data + from, '\n', director->input.length - from);
         if (!newline) break;
@@ -982,8 +1016,14 @@ static void consume_lines(struct director *director) {
     }
     if (director->closed) return;
     strbuf_consume(&director->input, start);
+    /* A one-off mesh upload must not pin a large receive buffer for the
+     * lifetime of the director. Keep partial packets intact. */
+    if (director->input.capacity > MAX_MESSAGE_BYTES && director->input.length <= 65536) {
+        director->input.capacity = 65537;
+        director->input.data = xrealloc(director->input.data, director->input.capacity);
+    }
     director->scanned = director->input.length;
-    if (director->input.length > MAX_MESSAGE_BYTES)
+    if (!director->packet_bytes && director->input.length > MAX_MESSAGE_BYTES)
         reject_director(director, "Message exceeds the size limit.");
 }
 

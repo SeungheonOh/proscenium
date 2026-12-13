@@ -50,6 +50,8 @@ bool display_frame_drew(const struct display_frame *frame);
 const pixman_region32_t *display_frame_damage(const struct display_frame *frame);
 /* When the motion it first shows started (server_advance), or 0. */
 double display_frame_began(const struct display_frame *frame);
+/* Can the next pose be sampled before this frame finishes drawing? */
+bool display_frame_can_pipeline(const struct display_frame *frame);
 /* Milliseconds building it took on the main thread, and drawing it. */
 void display_frame_times(const struct display_frame *frame, double *build_ms, double *draw_ms);
 /* Before the commit: the surfaces it shows, which presentation feedback then reports. */

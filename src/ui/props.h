@@ -31,6 +31,8 @@ enum node_kind {
     KIND_GESTURE_BINDING,
     KIND_MIRROR,
     KIND_INSTANCES,
+    KIND_GPU,
+    KIND_SURFACE,
     KIND_COUNT,
 };
 
@@ -108,6 +110,7 @@ enum prop_key {
     PROP_SCROLL_TOUCHPAD,
     PROP_SCROLL_MOUSE,
     PROP_FRAME_FIT,
+    PROP_SLOT,
     PROP_COUNT,
 };
 
@@ -195,6 +198,7 @@ enum event_name {
     EVENT_ERROR,
     EVENT_MESSAGE,
     EVENT_SNAP,
+    EVENT_FRAME,
     EVENT_COUNT,
 };
 extern const char *const EVENT_NAMES[EVENT_COUNT];

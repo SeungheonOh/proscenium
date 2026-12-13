@@ -592,7 +592,7 @@ export function encodeInstances(input: Float32Array | readonly InstanceItem[]): 
 }
 
 export type HostType =
-  | "group" | "rect" | "box" | "text" | "image" | "web" | "window" | "mirror" | "instances"
+  | "group" | "rect" | "box" | "text" | "image" | "web" | "window" | "mirror" | "instances" | "gpu" | "surface"
   | "background" | "camera" | "screen" | "reserve"
   | "shortcut" | "pointer-binding" | "wheel-binding" | "gesture-binding";
 
@@ -838,6 +838,8 @@ export function wireTextProps(text: string, style: Partial<TextProps>, width?: n
 
 const fields: Record<HostType, Record<string, Writer>> = {
   group,
+  gpu: { ...box, draggable: flag("draggable"), interactive: flag("interactive"), cursor, scrollAxis },
+  surface: { width: number("width"), height: number("height"), slot: number("slot") },
   rect: group,
   box: group,
   text: {
@@ -909,7 +911,7 @@ const shadingKeys = new Set(["fill", "fillAngle", "border", "borderAngle", "shad
 
 /** Host types whose nodes take shaders. */
 export const shaderTypes = new Set<HostType>(["group", "rect", "box", "text", "image", "web", "window",
-                                              "mirror", "background"]);
+                                              "mirror", "background", "gpu"]);
 
 /** How a decorated node's box paint draws its `border`: inside its box under the content, over
  * the content, or outside the box as a frame. These nodes also take `shadow` and `blur`. */
@@ -1218,7 +1220,7 @@ const handlerEvents: Record<string, string> = {
   onResizeStart: "resizestart", onResize: "resize", onResizeEnd: "resizeend",
   onFullscreenRequest: "fullscreenrequest", onMaximizeRequest: "maximizerequest",
   onMinimizeRequest: "minimizerequest", onActivateRequest: "activaterequest",
-  onMeasure: "measure", onLoad: "load", onError: "error", onMessage: "message",
+  onMeasure: "measure", onFrame: "frame", onLoad: "load", onError: "error", onMessage: "message",
 };
 
 function wireTransition(transition: Transition): WireProps {

@@ -157,6 +157,10 @@ struct hit {
     struct box clip;
     /* Borrowed from the display list while picking. */
     const struct box_clip *masks;
+    /* A projected hit's transforms and clip start in its UI surface's pixels.
+     * The viewport itself uses surface 0. Grabs retain the view. */
+    struct pick_view *projection;
+    uint32_t pick_surface;
 };
 
 /* A frame of an output built and not yet committed, drawing into BUFFER; FINISHED once the

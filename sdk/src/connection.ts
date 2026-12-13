@@ -55,6 +55,19 @@ export class Connection {
     return this.socket!.write(JSON.stringify(message) + "\n");
   }
 
+  sendGpu(node: number, packet: Buffer): boolean {
+    if (!this.ready) return true;
+    const socket = this.socket!;
+    const header: import("./protocol.js").GpuHeader = { type: "gpu", node, bytes: packet.byteLength };
+    socket.cork();
+    try {
+      socket.write(JSON.stringify(header) + "\n");
+      return socket.write(packet);
+    } finally {
+      socket.uncork();
+    }
+  }
+
   private open(): void {
     // A compositor that launched this director and then died will never
     // return; stopping avoids an orphan retrying forever.

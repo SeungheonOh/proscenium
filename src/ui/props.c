@@ -54,7 +54,9 @@ const char *const EVENT_NAMES[EVENT_COUNT] = {
     "error",
     "message",
     "snap",
+    "frame",
 };
+_Static_assert(EVENT_COUNT <= 32, "Node handler bit mask exhausted");
 
 #define NUMBER(v) .has_default = true, .fallback = {.number = (v)}
 #define BOOLEAN(v) .has_default = true, .fallback = {.boolean = (v)}
@@ -78,6 +80,7 @@ const struct prop_spec PROP_SPECS[PROP_COUNT] = {
     [PROP_RADIUS] = {"radius", TYPE_NUMBER, ANIMATED(1e-2), NUMBER(0)},
     [PROP_CLIP] = {"clip", TYPE_BOOLEAN, BOOLEAN(false)},
     [PROP_WINDOW] = {"window", TYPE_ID},
+    [PROP_SLOT] = {"slot", TYPE_ID},
     [PROP_FULLSCREEN] = {"fullscreen", TYPE_BOOLEAN, BOOLEAN(false)},
     [PROP_MAXIMIZED] = {"maximized", TYPE_BOOLEAN, BOOLEAN(false)},
     [PROP_TILED] = {"tiled", TYPE_BOOLEAN, BOOLEAN(false)},
@@ -207,6 +210,10 @@ static const struct kind_row KINDS[KIND_COUNT] = {
     [KIND_GESTURE_BINDING] = {"gesture-binding",
                               {PROP_GESTURE, PROP_FINGERS, PROP_MODIFIERS, PROP_ACTION, END}},
     [KIND_MIRROR] = {"mirror", {TRANSFORM_PROPS, BOX_PROPS, PROP_WINDOW, END}},
+    [KIND_GPU] = {"gpu",
+                  {TRANSFORM_PROPS, BOX_PROPS, PROP_INTERACTIVE, PROP_DRAGGABLE, PROP_CURSOR,
+                   PROP_SCROLL_AXIS, END}},
+    [KIND_SURFACE] = {"surface", {PROP_SLOT, PROP_WIDTH, PROP_HEIGHT, END}},
     [KIND_INSTANCES] = {"instances",
                         {TRANSFORM_PROPS, BOX_PROPS, PROP_DATA, PROP_COLOR, PROP_PULSE,
                          PROP_INTERACTIVE, PROP_CURSOR, END}},
@@ -243,6 +250,7 @@ bool kind_has_prop(enum node_kind kind, enum prop_key key) {
 bool kind_has_shaders(enum node_kind kind) {
     switch (kind) {
     case KIND_GROUP:
+    case KIND_GPU:
     case KIND_TEXT:
     case KIND_IMAGE:
     case KIND_WEB:

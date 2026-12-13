@@ -1,8 +1,16 @@
 # Protocol v3: Client & Server Messages
 
-Every line sent across `PROSCENIUM_SOCKET` is a UTF-8 JSON object with a `"type"` field matching [`sdk/src/protocol.ts`](../sdk/src/protocol.ts) and [`src/stage/link.c`](../src/stage/link.c).
+Each message on `PROSCENIUM_SOCKET` starts with a UTF-8 JSON object with a `"type"` field matching [`sdk/src/protocol.ts`](../sdk/src/protocol.ts) and [`src/stage/link.c`](../src/stage/link.c).
 
 ## Director → Compositor (`ClientMessage`)
+
+### `gpu`
+
+After a `gpu-v1` welcome and a commit creating the viewport, send
+`{"type":"gpu","node":37,"bytes":1248}` followed by a newline and exactly
+1,248 bytes in this example. A malformed header closes the connection.
+An invalid payload preserves the previous frame. Check for `gpu-array-v1`
+before sending RGBA32F arrays. See [the packet format](../GPU-PACKET.md).
 
 ### `hello` & `commit`
 

@@ -720,15 +720,16 @@ void outputs_scene_grew(struct server *server) {
  * the flip before it is done; with one, also while the frame before it still draws, but
  * never while a finished one waits for its flip, which would only add latency. A failed
  * frame waits for its retry. Nor while one showing motion starting draws: when it is
- * presented sets when the motion starts (frame_late), which the next frame shows. */
+ * presented sets when the motion starts (frame_late), which the next frame shows.
+ * A viewport awaiting its tick also needs this draw to finish before its
+ * producer can supply the next pose. */
 static bool can_start(struct output *output) {
     if (output->retrying || output->closing) return false;
     if (!output->server->render_thread || starts_late(output))
         return !flip_pending(output) && !output->frame_count;
     if (one_frame_set()) return !output->frame_count;
-    return !output->frame_count ||
-           (output->frame_count == 1 && !output->frames[0].finished &&
-            !display_frame_began(output->frames[0].frame));
+    return !output->frame_count || (output->frame_count == 1 && !output->frames[0].finished &&
+                                    display_frame_can_pipeline(output->frames[0].frame));
 }
 
 static void idle_frame(void *data) {

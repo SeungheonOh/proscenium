@@ -34,7 +34,7 @@ vec3 map_lab(vec3 c) {
 }
 `;
 
-const DECODE_SRGB = `
+export const DECODE_SRGB = `
 vec3 decode_srgb(vec3 x) {
   return mix(x / 12.92, pow((x + .055) / 1.055, vec3(2.4)), step(vec3(.04045), x));
 }`;

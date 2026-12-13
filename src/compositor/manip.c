@@ -13,6 +13,7 @@
 
 #include "compositor/input.h"
 #include "stage/link.h"
+#include "stage/picking.h"
 #include "stage/stage.h"
 
 #define MINIMUM_WIDTH 120.0
@@ -41,8 +42,14 @@ static struct mat4 node_parent_matrix(struct server *server, struct output *outp
     const struct node *ancestors[256];
     int count = 0;
     for (const struct node *parent = node->parent; parent && parent->parent && count < 256;
-         parent = parent->parent)
+         parent = parent->parent) {
+        if (parent->kind == KIND_SURFACE) {
+            /* Its children start a new plane in the surface's own pixels. */
+            matrix = MAT4_IDENTITY;
+            break;
+        }
         ancestors[count++] = parent;
+    }
     while (count-- > 0) {
         const struct node *ancestor = ancestors[count];
         double width, height;
@@ -64,6 +71,13 @@ static void manipulation_point(struct server *server, const struct manipulation 
                                double *x, double *y) {
     *x = server->cursor->x - manipulation->output->offset_x;
     *y = server->cursor->y - manipulation->output->offset_y;
+    if (manipulation->projection) {
+        const struct hit *current;
+        if (input_surface_hit(manipulation->output, manipulation->node, &current) && current &&
+            pick_view_map(current->projection, current->pick_surface, x, y))
+            return;
+        pick_view_map(manipulation->projection, manipulation->pick_surface, x, y);
+    }
 }
 
 /* Output-logical point (X, Y) on NODE's parent plane. */
@@ -156,6 +170,7 @@ struct node *move_target(const struct node *node) {
         switch (current->kind) {
         case KIND_WINDOW: movable = node_bool(current, PROP_MOVABLE); break;
         case KIND_GROUP:
+        case KIND_GPU:
         case KIND_TEXT:
         case KIND_IMAGE: movable = node_bool(current, PROP_DRAGGABLE); break;
         default: movable = false; break;
@@ -199,6 +214,7 @@ void manipulation_free(struct manipulation *manipulation) {
     if (manipulation->node) node_unref(manipulation->node);
     if (manipulation->window) window_unref(manipulation->window);
     if (manipulation->source) node_unref(manipulation->source);
+    pick_view_destroy(manipulation->projection);
     free(manipulation);
 }
 
@@ -229,7 +245,13 @@ static struct manipulation *begin_node(struct server *server, struct node *node,
                                        enum manipulation_kind kind, bool hold) {
     struct output *output = pointer_output(server);
     if (!output) return NULL;
+    const struct hit *hit = NULL;
+    if (input_surface_hit(output, node, &hit) && !hit) return NULL;
     struct manipulation *manipulation = create(kind, output);
+    if (hit) {
+        manipulation->projection = pick_view_ref(hit->projection);
+        manipulation->pick_surface = hit->pick_surface;
+    }
     node_ref(node);
     manipulation->node = node;
     manipulation->origin_x = node_number(node, PROP_X, 0);

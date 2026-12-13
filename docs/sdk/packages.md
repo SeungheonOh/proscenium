@@ -2,6 +2,11 @@
 
 Beyond the core `"proscenium"` renderer, the SDK ships specialized subpath packages for themed UI widgets, `<Web>` page runtimes, streaming generated interfaces, standalone runtime embedding, and browser remote access.
 
+## Native graphics
+
+- [`proscenium/gpu`](../GPU.md) exports a retained viewport, UI surfaces, live window textures and typed draw lists.
+- [`proscenium/three` and `proscenium/three/fiber`](../THREE.md) integrate Three.js r187 and its optional Fiber host. Worlds using the base SDK load neither dependency.
+
 ## `proscenium/ui`
 
 High-level desktop controls built directly over `<Box>`, `<Rect>`, and `<Text>` with theme-cached `StyleSheet` rules and localized hover/press states (interactions animate in C and never trigger parent stage re-renders).

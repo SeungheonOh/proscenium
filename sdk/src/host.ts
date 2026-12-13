@@ -75,9 +75,10 @@ interface HtmlSource {
 }
 
 type Parent = Instance | Container;
+type Stream = { reset(): void; send(): boolean };
 
 /** Nodes a <Box> can lay out; the rest (bindings, cameras, ...) have no box. */
-const flexItems = new Set<HostType>(["group", "rect", "box", "text", "image", "web", "window", "mirror"]);
+const flexItems = new Set<HostType>(["group", "rect", "box", "text", "image", "web", "window", "mirror", "gpu"]);
 const bubblingEvents = new Set(["pointerdown", "pointermove", "pointerup", "wheel"]);
 /** Events that come in streams: as in the DOM, their updates batch instead of rendering at once. */
 const continuousEvents = new Set(["pointermove", "wheel", "drag", "resize", "move", "update"]);
@@ -129,6 +130,21 @@ export class Container {
   /** This commit's `set` props by node, so a node changed twice sends one op. */
   private readonly sets = new Map<Instance, WireProps>();
   private resync = true;
+
+  /** Optional binary producers run after the commit that creates their nodes.
+   * Under backpressure the latest state wins before anything is encoded. */
+  private streams?: Map<number, Stream>;
+
+  get hasStreams(): boolean { return !!this.streams; }
+
+  bindStream(node: number, stream: Stream): () => void {
+    (this.streams ??= new Map()).set(node, stream);
+    return () => {
+      this.streams?.delete(node);
+      if (!this.streams?.size) this.streams = undefined;
+    };
+  }
+
   /** True when a Yoga style/tree/text mutation requires re-running calculateLayout(). */
   private layoutDirty = false;
   /** Commits wait for `resume()`: the receiver has not taken the last one yet. */
@@ -292,6 +308,11 @@ export class Container {
     for (const text of this.texts) this.refresh(text);
     this.texts.clear();
     traceStep("layout", () => this.layout());
+    this.queueFlush();
+  }
+
+  /** Share a single flush across scene commits and imperative submissions. */
+  queueFlush(): void {
     if (this.flushQueued) return;
     this.flushQueued = true;
     queueMicrotask(() => {
@@ -307,6 +328,7 @@ export class Container {
     if (this.measureTimer || this.waiting) return;
     if (this.resync) {
       this.resync = false;
+      if (this.streams) for (const stream of this.streams.values()) stream.reset();
       // A compositor met anew knows no shaders; one that does takes them again unchanged.
       this.sentShaders.clear();
       this.ops = [{ op: "reset" }];
@@ -327,6 +349,22 @@ export class Container {
       const sent = traceStep(`sending ${ops.length} ops`, () => this.send(defines.length > 0 ? [...defines, ...ops] : ops));
       if (traceMotion) trace(`director sent ${ops.length} ops`);
       if (sent === false) this.waiting = true;
+    }
+    if (!this.waiting && this.streams) {
+      for (const [node, stream] of this.streams) {
+        try {
+          if (!stream.send()) {
+            // Resume with the next viewport. An animation with large packets
+            // could otherwise monopolize every writable interval.
+            this.streams.delete(node);
+            this.streams.set(node, stream);
+            this.waiting = true;
+            break;
+          }
+        } catch (error) {
+          this.onError(error);
+        }
+      }
     }
   }
 

@@ -47,6 +47,8 @@ The shared **Transform** set comprises `x`, `y`, `transform`, `opacity`, `origin
 
 | Wire Type | Accepted Wire Properties |
 | --- | --- |
+| `gpu` | Transform, Box, `draggable`, `interactive`, `cursor`, `scrollAxis`. Receives [GPU packets](../GPU-PACKET.md). |
+| `surface` | `slot`, `width`, `height`. Direct child of a [GPU viewport](../GPU.md). |
 | `group` | Transform, Box, `clip`, `draggable`, `interactive`, `cursor`, `scrollAxis` (SDK compiles `<Rect>` and `<Box>` into `group` + `boxPaint`) |
 | `text` | Transform, `width`, `text`, `markup`, `font`, `fontSize`, `fontWeight`, `fontVariations`, `fontFeatures`, `opticalSize`, `letterSpacing`, `hinting`, `contrast`, `subpixel`, `italic`, `color`, `align`, `lineHeight`, `maxLines`, `draggable`, `interactive`, `cursor` |
 | `image` | Transform, Box, `src`, `fit`, `draggable`, `interactive`, `cursor`, `preload` |
@@ -123,6 +125,7 @@ The shared **Transform** set comprises `x`, `y`, `transform`, `opacity`, `origin
 
 The compositor emits `{ "type": "event", "node": id, "name": "...", ...fields }` only for event names subscribed in `handlers`:
 
+- With `gpu-v1`, `frame` carries `time` in seconds after a visible submission. A pointer hit on a registered object can carry `object-id`.
 - **Pointer**: `pointerdown`, `pointermove`, `pointerup`, `pointerenter`, `pointerleave`, `wheel`
 - **Bindings**: `press`, `release`, `down`, `move`, `up`, `begin`, `update`, `end`, `snap` (with `progress-snap`, the release `value` and selected `destination` on a completed drag or gesture)
 - **Window requests**: `moverequest`, `resizerequest`, `fullscreenrequest`, `maximizerequest`, `minimizerequest`, `activaterequest`

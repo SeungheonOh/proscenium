@@ -69,8 +69,8 @@ struct injected {
  * pointer holds a button, a grab or a drag. */
 bool input_inject(struct server *server, struct window *window, const struct injected *events,
                   int count, struct protocol_error *error);
-/* After the scene moved under a still pointer on OUTPUT: enter and leave what it is
- * over now. Motion waits for the pointer to move. */
+/* After the scene moves under a still pointer, update enter and leave.
+ * A projected client also receives motion when the mapped pixel changes. */
 void input_repick(struct server *server, struct output *output);
 /* Replace the shortcut table from the scene's shortcut nodes. */
 void input_install_shortcuts(struct server *server);
@@ -132,6 +132,9 @@ struct manipulation {
     bool request;
     double box[4];
     double origin_x, origin_y, origin_width, origin_height;
+    /* The UI surface that took this grab, for projected moves and resizes. */
+    struct pick_view *projection;
+    uint32_t pick_surface;
     /* The pointer at the start, in the node's parent space; on its own plane for resizes. */
     double anchor_x, anchor_y;
     /* For resizes: the node's local matrix then, and output points onto its plane then. */
@@ -155,6 +158,9 @@ struct manipulation *manipulation_begin_resize(struct server *server, struct nod
 void manipulation_update(struct server *server);
 void manipulation_end(struct server *server);
 void manipulation_free(struct manipulation *manipulation);
+/* Whether NODE is inside a UI surface. Sets HIT to its current projection
+ * on OUTPUT, or NULL while the surface is hidden or no longer pickable. */
+bool input_surface_hit(struct output *output, const struct node *node, const struct hit **hit);
 /* OUTPUT is going away: manipulations on it end, their buttons captured by whoever
  * started them. */
 void input_forget_output(struct server *server, struct output *output);

@@ -35,10 +35,11 @@ with "Another compositor is listening".
 | `PROSCENIUM_PARENT` | The compositor's pid. Before each connection attempt the director exits if this is no longer its parent pid, so an orphaned director never retries forever. |
 | `WAYLAND_DISPLAY` | The compositor's display, for clients the director launches. |
 
-**Framing.** Each message is one JSON object encoded as UTF-8 and terminated by
-`\n`. The director splits its input on `\n` and skips empty lines. The
-compositor scans each byte only once for a newline. More than 8 MiB of input
-without a newline ends the session; invalid UTF-8 makes a line invalid JSON.
+**Framing.** Messages are UTF-8 JSON objects terminated by `\n`. Empty
+lines are skipped. The compositor limits JSON lines to 8 MiB and rejects
+invalid UTF-8. A director using `gpu-v1` can append a [binary GPU packet](GPU-PACKET.md)
+immediately after a `gpu` line. Read exactly the announced byte count before
+resuming line framing. All compositor replies remain JSON lines.
 
 **JSON dialect.** The compositor decodes with its own bounded parser:
 
@@ -155,6 +156,7 @@ and the runtime then shuts down.
 
 | Message | Fields | Effect |
 | --- | --- | --- |
+| `gpu` | `node`, `bytes` | Replace a live GPU node's snapshot with the following 1–67,108,864 bytes. Requires `gpu-v1`. |
 | `hello` | `protocol: 3`, `client` (the SDK sends `"proscenium"`) | Handshake; answered by `welcome`. |
 | `commit` | `ops`: array of [ops](#scene-transactions) | One scene transaction. |
 | `focus` | `window`: id or `null` | Focuses the window on the first seat, or clears focus. |
@@ -214,7 +216,7 @@ Besides the [properties](#properties), `props` may carry these keys, which
 | `transition` | `{default?: motion, <wire property>?: motion, …}`. Replaces every motion of the node; a property without its own motion uses `default`, and with neither it changes instantly. Motions for properties the node type lacks are ignored. Because transitions apply before values, a commit that changes both animates the value with the new transition. |
 | `initial` | `{<animated property>: value, shaders?: {<use id>: {<uniform>: value}}}`. Where animated values start on `create`; ignored by `set`. |
 | `exit` | `{<animated property>: value, shaders?: {…}, transition?: {…}}` or `null`. What a removed node animates to before it disappears; a `transition`, in the form of the prop, replaces the node's motions as it leaves. |
-| `shaders` | On `group`, `text`, `image`, `web`, `window` and `background` nodes: an array of up to 8 [shader uses](#uses), or `null`. Replaces the node's uses, keeping the displayed values of each one whose id remains. |
+| `shaders` | On `group`, `gpu`, `text`, `image`, `web`, `window` and `background` nodes: an array of up to 8 [shader uses](#uses), or `null`. Replaces the node's uses, keeping the displayed values of each one whose id remains. |
 | `animate` | Array of up to 32 [animation tracks](#animation-tracks), or `null`. Replaces the node's animations. |
 | `layoutId` | String or `null`. The node's identity for motion hand-over. Window nodes have `window:<id>` implicitly. |
 | `handlers` | Array of [event names](#events). The compositor sends an event only for a name listed here, on the node or on an ancestor for bubbling events. Unknown names are ignored. |
@@ -277,6 +279,8 @@ other. The SDK's `<Rect>` and `<Box>` are sent as `group`.
 
 | `type` | Properties |
 | --- | --- |
+| `gpu` | transform, box, `draggable`, `interactive`, `cursor`, `scrollAxis` |
+| `surface` | `slot` (positive uint32 local to the parent GPU node), `width`, `height` (integer pixels) |
 | `group` | transform, box, `clip`, `draggable`, `interactive`, `cursor` |
 | `text` | transform, `width`, `text`, `markup`, `font`, `fontSize`, `fontWeight`, `fontVariations`, `fontFeatures`, `opticalSize`, `letterSpacing`, `hinting`, `contrast`, `subpixel`, `italic`, `color`, `align`, `lineHeight`, `maxLines`, `draggable`, `interactive`, `cursor` |
 | `image` | transform, box, `src`, `fit`, `draggable`, `interactive`, `cursor`, `preload` |
@@ -751,6 +755,8 @@ A compositor without the list has none of them. So far:
 | `box-geometry` | Shared rounded box GLSL helpers for paints and effects |
 | `typography` | Text shaping and raster options, measurement baseline and `text-query.baselines` |
 | `effect-velocity` | Effect shader field `reads.velocity` |
+| `gpu-v1` | [GPU and surface nodes](GPU.md), binary GPU snapshots, visible frame events and optional pointer `object-id` |
+| `gpu-array-v1` | [Resource tag 7](GPU-PACKET.md) for nearest-filtered RGBA32F texture arrays in a GPU snapshot |
 
 The SDK leaves out what the compositor connected to lacks, deciding as it
 writes each commit and replay, so a reconnect to another compositor is judged
@@ -804,10 +810,12 @@ When the event has a hit node, as presses, moves, wheels and captured pointers
 do, it also carries:
 
 - `x`, `y`: in the node's parent space;
-- `local-x`, `local-y`: in the node's own space.
+- `local-x`, `local-y` in the node's own space
+- Optional `object-id` on a GPU hit. Inside a mapped surface, parent and local coordinates already include the projection.
 
 | Event | Sent to | Extra fields |
 | --- | --- | --- |
+| `frame` | `gpu` | `time` in seconds, once when an output draws a visible submission |
 | `pointerdown`, `pointerup` | The node under the pointer; `pointerup` goes to the capturing node | `button` (Linux code), pointer fields |
 | `pointermove` | The node under the pointer, or the capturing node | Pointer fields (coalesced) |
 | `pointerenter`, `pointerleave` | The topmost hit node, as it changes | `from` / `to` (node id or `null`), pointer fields without the hit fields; `warped: true` when a `warp-pointer` moved it |

@@ -38,7 +38,7 @@ export type { AnimatedValues, BackgroundProps, BindingAction, Border, BoxProps, 
   WheelBindingProps, WindowProps } from "./props.js";
 export type { Dimension, FlexContainerProps, FlexItemProps, LayoutBox } from "./layout.js";
 export type { Modifier, StageBubblingEvent, StageDragEvent, StageElement,
-  StageErrorEvent, StageEvent, StageGestureEvent, StageInputEvent, StageKeyEvent, StageLoadEvent,
+  StageErrorEvent, StageEvent, StageFrameEvent, StageGestureEvent, StageInputEvent, StageKeyEvent, StageLoadEvent,
   StageMeasureEvent,
   StagePointerEvent, StageRequestEvent, StageResizeEvent, StageSnapEvent,
   StageWheelEvent } from "./events.js";

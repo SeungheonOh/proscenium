@@ -30,13 +30,22 @@ socket printed by this compositor.
 | Orbit or pan the camera | Left-drag or right-drag on the floor |
 | Move the camera nearer or farther | Wheel on the floor or Super + wheel anywhere |
 | Toss a ball | Click the floor, or Super + right-click to aim at a window |
+| Pull windows and balls into orbit | Hold middle or Super + left on the floor, then drag the gravity well |
+| Send a shock wave through the room | Release the well, or middle-click the floor for a quick pulse |
+| Freeze motion or resume | Super + Space |
 | Toggle gravity | Super + G |
 | Reset the room and camera | Super + R |
 | Ask the keyboard-focused client to close | Super + Q |
 
+Try freezing the room just as a wave hits. Orbit the camera, then click
+through a window hanging in midair. Apps keep running while the physics
+clock is stopped. Grab a window, start another well, toss a ball, or toggle
+gravity to set the room moving again.
+
 ## How it works
 
 - [physics.ts](physics.ts) runs [Rapier soft bodies](https://rapier.rs/docs/user_guides/javascript/soft_bodies/) at a fixed 120 Hz. Each box has a 5 × 3 × 3 particle lattice with tetrahedral cells. Pulling a weighted patch of particles off center applies torque. The floor, ramp, room bounds and balls are Rapier colliders.
+- The gravity well pulls bodies toward a circular orbit. On release, the expanding ring and the physics share one radius. Each volume gets a single radial impulse when the ring reaches its center, with nearer particles taking a stronger hit.
 - [pillow.ts](pillow.ts) interpolates the lattice to deform one closed Three.js mesh per app. Its six UV charts share one live `SurfaceTexture`. Proscenium picks the same deformed triangles it draws, including when a box rolls over. Each face spans the full app, so a client drag across a seam can jump to a different position in the same window.
 - [scene.ts](scene.ts) projects grabs through the camera onto a plane at the hit depth. [studio.ts](studio.ts) draws the surroundings and approximates soft shadows from each volume's axes. Stationary geometry stays in the compositor while live clients can repaint.
 - [cushions.tsx](../cushions.tsx) supplies the `Window` and `Surface` nodes and shell controls. The example uses the first output and a shared 16:10 client size. The viewport takes up to 64 surfaces, showing the newest windows when the slot limit is exceeded. The physics workload increases with the number of windows.

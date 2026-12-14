@@ -10,6 +10,14 @@ export const room = { x: 10, y: 11, z: 8 };
 export const ramp = { x: 0, y: .87, z: -3.85, width: 6, length: 5.3, thickness: .32, angle: .4 };
 export const radius = .46;
 const gravity = -14;
+export const waveRange = 14;
+
+type Well = {
+  x: number;
+  z: number;
+  age: number;
+  wave?: { radius: number; hit: Set<SoftBody | RigidBody> };
+};
 
 type Grip = {
   body: SoftBody;
@@ -27,6 +35,7 @@ export class Room {
   readonly world = new RAPIER.World({ x: 0, y: gravity, z: 0 });
   readonly bodies = new Map<number, SoftBody>();
   readonly balls: RigidBody[] = [];
+  well?: Well;
   private grip?: Grip;
   private last = new Map<number, Float32Array>();
   private interval = 0;
@@ -80,6 +89,7 @@ export class Room {
 
   sync(ids: readonly number[], reset = false) {
     if (reset) {
+      this.well = undefined;
       for (const ball of this.balls) this.world.removeRigidBody(ball);
       this.balls.length = 0;
       this.floating = false;
@@ -144,6 +154,46 @@ export class Room {
     this.quiet = 0;
   }
 
+  attract(x: number, z: number) {
+    if (!this.well || this.well.wave) this.well = { x, z, age: 0 };
+    this.well.x = clamp(x, room.x);
+    this.well.z = clamp(z, room.z);
+    this.quiet = 0;
+  }
+
+  private influence(well: Well, body: SoftBody | RigidBody) {
+    const soft = "rootBody" in body;
+    const p = soft ? body.centerOfMass() : body.translation();
+    const dx = p.x - well.x, dz = p.z - well.z, r = Math.hypot(dx, dz);
+    if (well.wave) {
+      // Use the visible wavefront for timing. A moving body can cross it twice.
+      if (r > well.wave.radius || well.wave.hit.has(body)) return;
+      well.wave.hit.add(body);
+      const strength = 11 * body.mass();
+      if (soft) {
+        // Rapier applies the radial impulse to each particle separately.
+        body.applyRadialImpulse({ x: well.x, y: 0, z: well.z }, strength / body.numParticles(), waveRange, true);
+      } else {
+        const d = Math.hypot(r, p.y);
+        const s = strength * Math.max(0, 1 - d / waveRange) / Math.max(d, .01);
+        body.applyImpulse({ x: dx * s, y: p.y * s, z: dz * s }, true);
+      }
+      return;
+    }
+    // A radial spring and tangential thrust leave the solver in charge
+    // of contact and rotation. Balls follow a tighter orbit below the apps.
+    const v = (soft ? body.rootBody() : body).linvel();
+    const x = r < .01 ? 1 : dx / r, z = r < .01 ? 0 : dz / r;
+    const pull = clamp(12 * ((soft ? 2.5 : 1) - r), 42);
+    const height = (soft ? 3.2 : 1.6) + .62 * x;
+    const s = step * body.mass();
+    body.applyImpulse({
+      x: s * (pull * x - 27 * z - 4 * v.x),
+      y: s * (clamp(14 * (height - p.y) - 5 * v.y, 40) - this.world.gravity.y),
+      z: s * (pull * z + 27 * x - 4 * v.z),
+    }, true);
+  }
+
   grab(id: number, hit: Vector, time: number) {
     const body = this.bodies.get(id);
     if (!body) return;
@@ -184,6 +234,7 @@ export class Room {
   }
 
   release(time?: number) {
+    if (this.well && !this.well.wave) this.well.wave = { radius: 0, hit: new Set() };
     const g = this.grip;
     this.grip = undefined;
     if (!g || time === undefined || time - g.time > .085) return;
@@ -208,13 +259,21 @@ export class Room {
   }
 
   advance() {
+    const well = this.well;
+    if (well) {
+      well.age += step;
+      if (well.wave) well.wave.radius += 18 * step;
+      for (const body of this.bodies.values()) this.influence(well, body);
+      for (const ball of this.balls) this.influence(well, ball);
+      if (well.wave && well.wave.radius >= waveRange) this.well = undefined;
+    }
     if (this.grip) this.pull(this.grip);
     this.world.step();
     if (++this.interval === 24) {
       // Contact impulses can outlast visible movement. Measure displacement
       // over 200 ms, then stop submitting geometry once the room is still.
       this.interval = 0;
-      let still = !this.grip && this.balls.every(ball => {
+      let still = !this.grip && !this.well && this.balls.every(ball => {
         const v = ball.linvel();
         return Math.hypot(v.x, v.y, v.z) < .04;
       });
@@ -228,6 +287,6 @@ export class Room {
       }
       this.quiet = still ? this.quiet + 1 : 0;
     }
-    return this.bodies.size + this.balls.length > 0 && this.quiet < 3;
+    return !!this.well || (this.bodies.size + this.balls.length > 0 && this.quiet < 3);
   }
 }

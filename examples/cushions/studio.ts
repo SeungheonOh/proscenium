@@ -1,23 +1,49 @@
 import {
   BoxGeometry, Color, Matrix4, Mesh, MeshBasicNodeMaterial, PlaneGeometry,
-  SphereGeometry, TSL, Vector3, type Node, type Scene,
+  SphereGeometry, TSL, Vector3, Vector4, type Node, type Scene,
 } from "three/webgpu";
-import { grid, radius, ramp, room } from "./physics.js";
+import { grid, radius, ramp, room, waveRange } from "./physics.js";
 
 const floorLight = TSL.glslFn(`
-  vec3 floorLight(vec3 p, vec3 eye, vec3 sky, vec2 extent) {
-    vec2 fw = max(fwidth(p.xz),vec2(.00001));
-    vec2 d = abs(fract(p.xz+.5)-.5);
+  vec3 floorLight(vec3 p, vec3 eye, vec3 sky, vec2 extent, vec4 field, float reach) {
+    vec2 uv = p.xz;
+    float poolLight = 0., glow = 0.;
+    if (field.z > 0.) {
+      vec2 q = uv - field.xy;
+      float r = length(q), age = field.z, front = field.w;
+      float hold = smoothstep(0.,.26,age)*(1.-smoothstep(0.,4.,front));
+      float spin = hold*exp(-.077*r*r);
+      float theta = -spin*(1.2+.16*sin(age*3.-r));
+      float c = cos(theta), s = sin(theta);
+      uv = field.xy + mat2(c,s,-s,c)*q;
+      vec2 axis = vec2(cos(2.*age-.75*r),sin(2.*age-.75*r));
+      float arcs = pow(abs(dot(axis,q)/max(r,.01)),4.);
+      float ring = abs(r-3.4), width = max(.018,fwidth(r));
+      poolLight = spin + hold*.55*exp(-ring*2.);
+      glow = hold*((.12+arcs)*(.55*exp(-ring*7.) + 1.-smoothstep(.018,.018+width,ring))
+                   + .9*exp(-r*3.) + .65*exp(-abs(r-.63)*24.));
+      if (front >= 0.) {
+        float delta = r-front;
+        float wave = (1.-smoothstep(3.,reach,front))*exp(-delta*delta*3.);
+        uv -= q*wave*.23/max(r,.01);
+        poolLight += wave;
+        glow += wave*(.28+1.2*exp(-abs(delta)*12.));
+      }
+    }
+    vec2 fw = max(fwidth(uv),vec2(.00001));
+    vec2 d = abs(fract(uv+.5)-.5);
     vec2 line = 1. - smoothstep(vec2(.001),fw*1.08+.003,d);
     float grid = max(line.x,line.y) + .55*line.x*line.y;
     float distanceToEye = length(p - eye);
     float pool = exp(-.009*dot(p.xz+vec2(4.,2.),p.xz+vec2(4.,2.)));
     vec3 ground = mix(vec3(.52,.61,.7),vec3(.93,.93,.905),pool);
+    ground = mix(ground,vec3(.016,.14,.29),min(1.,poolLight));
     vec2 edge = abs(p.xz)-extent;
     float limit = max(edge.x,edge.y);
     ground *= 1. - .11*smoothstep(-.06,.06,limit);
     ground *= 1. - .21*grid*(1.-smoothstep(12.,34.,distanceToEye));
     ground *= 1. - .18*(1.-smoothstep(.009,.027,abs(limit)));
+    ground += glow*vec3(.36,.88,1.25);
     return mix(ground,sky,smoothstep(17.,55.,distanceToEye));
   }
 `);
@@ -122,9 +148,10 @@ export function studio(scene: Scene) {
   const sky = new Color(0xc7d9ed);
   scene.background = sky;
   const ground = new MeshBasicNodeMaterial();
+  const field = new Vector4(0, 0, 0, 0);
   ground.colorNode = floorLight({
     p: TSL.positionWorld, eye: TSL.cameraPosition, sky: TSL.uniform(sky),
-    extent: TSL.vec2(room.x, room.z),
+    extent: TSL.vec2(room.x, room.z), field: TSL.uniform(field), reach: TSL.float(waveRange),
   }) as Node<"vec3">;
   const floor = new Mesh(new PlaneGeometry(220, 220), ground);
   floor.rotation.x = -Math.PI / 2;
@@ -158,6 +185,7 @@ export function studio(scene: Scene) {
     }
   }
   return {
+    field,
     moveBalls(points: { x: number; y: number; z: number }[]) {
       trim(points.length);
       for (const [i, p] of points.entries()) {

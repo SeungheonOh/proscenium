@@ -44,7 +44,7 @@ function Workspace({ width, height }: { width: number; height: number }) {
 
   function pick(e: StagePointerEvent) {
     if (e.window) desk.current?.grab(e.window, e.screenX, e.screenY);
-    else desk.current?.background(e.screenX, e.screenY, false);
+    else desk.current?.attract(e.screenX, e.screenY);
   }
   function move(e: StagePointerEvent) { desk.current?.move(e.screenX, e.screenY); }
   function up() { desk.current?.release(); }
@@ -75,15 +75,19 @@ function Workspace({ width, height }: { width: number; height: number }) {
       <Text x={165} y={18} size={15} color="#b8cbd4" font="Ubuntu Sans">Super + Enter</Text>
     </Rect>}
     {error && <Text width={width} y={height / 2 - 16} size={20} align="center" color="#20212b">{error}</Text>}
-    {windows.length > ids.length && <Text width={width} y={8} align="center" size={15} color="#fff">
-      Showing the newest {ids.length} of {windows.length} windows
-    </Text>}
+    {windows.length > ids.length && <Rect x={width / 2 - 154} y={8} width={308} height={32}
+      radius={16} fill="#192935" interactive={false}>
+      <Text width={308} y={6} align="center" size={15} color="#fff">
+        Showing the newest {ids.length} of {windows.length} windows
+      </Text>
+    </Rect>}
     <PointerBinding button="left" modifiers="super" onDown={pick} onMove={move} onUp={up} />
     <PointerBinding button="middle" onDown={pick} onMove={move} onUp={up} />
     <PointerBinding button="right" modifiers="super" onDown={e => desk.current?.ball(e.screenX, e.screenY)} />
     <WheelBinding modifiers="super" onWheel={e => desk.current?.scroll(e.delta)} />
     <Shortcut keys="Super+Return" onPress={terminal} />
     <Shortcut keys="Super+g" onPress={() => desk.current?.gravity()} />
+    <Shortcut keys="Super+Space" onPress={() => desk.current?.pause()} />
     <Shortcut keys="Super+r" onPress={() => desk.current?.sync(ids, true)} />
     <Shortcut keys="Super+q" onPress={() => { if (focused && ids.includes(focused)) close(focused); }} />
   </Screen>;

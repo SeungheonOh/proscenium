@@ -26,18 +26,26 @@ export async function createDesk(width: number, height: number, submit: (frame: 
   const plane = new Plane();
   let yaw = 0, pitch = 0, distance = 0, goal = 0;
   let previous = 0, accumulator = 0;
-  let active = false, simulating = false;
-  type Drag = { kind: "orbit" | "pan" | "grab"; x: number; y: number; moved: boolean };
+  let active = false, simulating = false, paused = false;
+  type Drag = { kind: "orbit" | "pan" | "grab" | "well"; x: number; y: number; moved: boolean };
   let drag: Drag | undefined;
 
   function home() {
+    paused = false;
     yaw = -.205;
     pitch = .415;
-    distance = goal = Math.max(14.35, 24.75 / ratio);
+    distance = Math.max(14.35, 24.75 / ratio);
     target.set(0, 1.35, 0);
+    // Frame the taller stacks on reset. Opening another client during a
+    // session must leave the user's camera alone.
+    for (const body of physics.bodies.values()) {
+      const p = body.centerOfMass();
+      target.y = Math.max(target.y, p.y / 3);
+      distance = Math.max(distance, Math.abs(p.z) + 2 * p.y + 3);
+    }
+    goal = distance;
     drag = undefined;
   }
-  home();
 
   function draw(updateBodies: boolean) {
     camera.position.setFromSphericalCoords(distance, Math.PI / 2 - pitch, yaw).add(target);
@@ -50,11 +58,17 @@ export async function createDesk(width: number, height: number, submit: (frame: 
         cast.update(p);
       }
       stage.moveBalls(physics.balls.map(ball => ball.translation()));
+      // The floor and window shaders share (center XZ, age, wave radius).
+      // A negative radius means the pointer is still holding the well.
+      const well = physics.well;
+      if (well) stage.field.set(well.x, well.z, well.age, well.wave?.radius ?? -1);
+      else stage.field.set(0, 0, 0, 0);
     }
     renderer.render(scene, camera);
   }
 
   function wake(physicsChanged = true) {
+    if (physicsChanged) paused = false;
     simulating ||= physicsChanged;
     if (active) return;
     previous = 0;
@@ -81,8 +95,8 @@ export async function createDesk(width: number, height: number, submit: (frame: 
   }
 
   function sync(ids: readonly number[], reset = false) {
-    if (reset) home();
     physics.sync(ids, reset);
+    if (reset || !distance) home();
     for (const [id, { app, cast }] of views) {
       if (physics.bodies.has(id)) continue;
       scene.remove(app.mesh, cast.floor, cast.slope);
@@ -92,12 +106,12 @@ export async function createDesk(width: number, height: number, submit: (frame: 
     }
     for (const id of ids) {
       if (views.has(id)) continue;
-      const app = pillow(id), cast = shadow();
+      const app = pillow(id, stage.field), cast = shadow();
       views.set(id, { app, cast });
       scene.add(app.mesh, cast.floor, cast.slope);
     }
-    simulating = !!(ids.length || physics.balls.length);
-    active = simulating;
+    simulating = !paused && !!(ids.length || physics.balls.length || physics.well);
+    active = simulating || distance !== goal;
     previous = accumulator = 0;
     draw(true);
   }
@@ -108,6 +122,7 @@ export async function createDesk(width: number, height: number, submit: (frame: 
   }
 
   function grab(id: number, x: number, y: number) {
+    if (drag) return;
     const view = views.get(id);
     if (!view) return;
     aim(x, y);
@@ -121,17 +136,33 @@ export async function createDesk(width: number, height: number, submit: (frame: 
     wake();
   }
 
+  function attract(x: number, y: number) {
+    if (drag) return;
+    plane.setComponents(0, 1, 0, 0);
+    const p = aim(x, y).intersectPlane(plane, new Vector3());
+    if (!p) return;
+    drag = { kind: "well", x, y, moved: false };
+    physics.attract(p.x, p.z);
+    wake();
+  }
+
   function move(x: number, y: number) {
     if (!drag) return;
+    if (drag.kind === "grab" || drag.kind === "well") {
+      const p = aim(x, y).intersectPlane(plane, new Vector3());
+      if (!p) return;
+      if (drag.kind === "grab") physics.move(p, now());
+      else physics.attract(p.x, p.z);
+      drag.x = x;
+      drag.y = y;
+      return;
+    }
     const dx = x - drag.x, dy = y - drag.y;
-    if (drag.kind !== "grab" && !drag.moved && Math.hypot(dx, dy) < 4) return;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
     drag.x = x;
     drag.y = y;
     drag.moved = true;
-    if (drag.kind === "grab") {
-      const p = aim(x, y).intersectPlane(plane, new Vector3());
-      if (p) physics.move(p, now());
-    } else if (drag.kind === "orbit") {
+    if (drag.kind === "orbit") {
       yaw -= dx * 2.65 / height;
       pitch = clamp(pitch + dy * 1.85 / height, .07, 1.49);
     } else {
@@ -139,7 +170,7 @@ export async function createDesk(width: number, height: number, submit: (frame: 
       target.x = clamp(target.x - k * (dx * Math.cos(yaw) + dy * Math.sin(yaw)), -room.x, room.x);
       target.z = clamp(target.z + k * (dx * Math.sin(yaw) - dy * Math.cos(yaw)), -room.z, room.z);
     }
-    wake(drag.kind === "grab");
+    wake(false);
   }
 
   function ball(x: number, y: number) {
@@ -166,9 +197,16 @@ export async function createDesk(width: number, height: number, submit: (frame: 
   }
 
   return {
-    tick, sync, grab, move, ball,
+    tick, sync, grab, move, ball, attract,
+    pause() {
+      // Stop only the simulation clock. The camera and client surfaces can
+      // still repaint, and resuming never integrates the time spent paused.
+      if (paused) wake();
+      else { paused = true; simulating = false; }
+    },
     gravity() { physics.toggleGravity(); wake(); },
     background(x: number, y: number, pan: boolean) {
+      if (drag) return;
       drag = { kind: pan ? "pan" : "orbit", x, y, moved: false };
     },
     scroll(delta: number) {
@@ -181,7 +219,7 @@ export async function createDesk(width: number, height: number, submit: (frame: 
       }
     },
     release() {
-      if (drag?.kind === "grab") physics.release(now());
+      if (drag?.kind === "grab" || drag?.kind === "well") physics.release(now());
       if (drag?.kind === "orbit" && !drag.moved) ball(drag.x, drag.y);
       drag = undefined;
     },

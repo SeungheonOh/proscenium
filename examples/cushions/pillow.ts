@@ -1,5 +1,5 @@
 import {
-  BoxGeometry, Mesh, MeshBasicNodeMaterial, TSL, Vector3, type Node,
+  BoxGeometry, Mesh, MeshBasicNodeMaterial, TSL, Vector3, type Node, type Vector4,
 } from "three/webgpu";
 import { SurfaceTexture } from "proscenium/three";
 import { aspect, depth, grid } from "./physics.js";
@@ -7,7 +7,7 @@ import { aspect, depth, grid } from "./physics.js";
 // Keep the app legible in shadow. The soft key, reflected sky and contact
 // darkening follow the deformed normals, even when the window turns over.
 const print = TSL.glslFn(`
-  vec3 printWindow(vec3 ink, vec3 n, vec3 p, vec3 eye) {
+  vec3 printWindow(vec3 ink, vec3 n, vec3 p, vec3 eye, vec4 field) {
     vec3 v = normalize(eye - p);
     float key = max(dot(n, normalize(vec3(-.62,1.,.42))),0.);
     float fresnel = pow(1. - clamp(dot(n,v),0.,1.),4.);
@@ -16,6 +16,14 @@ const print = TSL.glslFn(`
     float softbox = pow(max(0.,dot(r,normalize(vec3(-.6,1.,.54)))),13.);
     vec3 c = ink * (.69 + key*.34 + n.y*.06);
     vec3 reflection = vec3(.7,.85,1.) * (.115*sheen+.037*fresnel) + vec3(1.,.92,.81)*(.06*softbox);
+    if (field.z > 0.) {
+      vec3 light = vec3(field.x,0.,field.y) - p;
+      float d = length(light.xz);
+      float power = smoothstep(0.,.23,field.z)*(1.-smoothstep(0.,4.,field.w));
+      if (field.w >= 0.) power += exp(-abs(d-field.w));
+      float lambert = max(0., dot(n,light)/max(.001,length(light)));
+      reflection += vec3(.055,.54,.95)*power*lambert/(1.+.059*dot(light,light));
+    }
     c += reflection * (1. - min(c,1.));
     return c * (.69 + .31*smoothstep(0.,.36,p.y));
   }
@@ -61,12 +69,13 @@ for (let i = 0; i < position.count; i++) {
   for (const u of x) for (const v of y) for (const w of z) weights[cursor++] = u * v * w;
 }
 
-export function pillow(id: number) {
+export function pillow(id: number, field: Vector4) {
   const map = new SurfaceTexture(id);
   const geometry = template.clone(), vertices = geometry.getAttribute("position");
   const material = new MeshBasicNodeMaterial({ map });
   material.colorNode = print({
     ink: TSL.texture(map).rgb, n: TSL.normalWorld, p: TSL.positionWorld, eye: TSL.cameraPosition,
+    field: TSL.uniform(field),
   }) as Node<"vec3">;
   const mesh = new Mesh(geometry, material);
   mesh.frustumCulled = false;

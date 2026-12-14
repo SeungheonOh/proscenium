@@ -93,6 +93,43 @@ test("a settled volume wakes in zero gravity and drops when gravity returns", t 
   assert.ok(body.centerOfMass().y < y + .45);
 });
 
+test("the well lifts sleeping windows into orbit and keeps moving after unmap", t => {
+  const scene = settled(t, [1]);
+  const box = scene.bodies.get(1);
+  scene.attract(0, 0);
+  for (let i = 0; i < 120; i++) assert.ok(scene.advance());
+  const p = box.centerOfMass(), v = box.rootBody().linvel();
+  assert.ok(p.y > 2 && p.x < -1);
+  assert.ok(p.x * v.z - p.z * v.x > 8);
+  scene.sync([]);
+  scene.attract(1, -3);
+  assert.ok(scene.advance());
+  assert.equal(scene.well.x, 1);
+  scene.release();
+  for (let i = 0; i < 120; i++) scene.advance();
+  assert.equal(scene.well, undefined);
+  assert.equal(scene.advance(), false);
+});
+
+test("a pulse reaches the near window before the far ball, then clears on reset", t => {
+  const scene = settled(t, [1]);
+  const box = scene.bodies.get(1);
+  scene.throwBall({ x: 6, y: 1, z: 0 }, { x: 0, y: 0, z: 0 });
+  const ball = scene.balls[0];
+  scene.attract(0, 0);
+  scene.release();
+  for (let i = 0; i < 5; i++) scene.advance();
+  assert.ok(Math.abs(box.rootBody().linvel().z) < .1);
+  for (let i = 0; i < 14; i++) scene.advance();
+  assert.ok(box.rootBody().linvel().z > 2);
+  assert.ok(Math.abs(ball.linvel().x) < .1);
+  for (let i = 0; i < 30; i++) scene.advance();
+  assert.ok(ball.linvel().x > 3 && ball.linvel().x < 10);
+  scene.sync([1], true);
+  assert.equal(scene.well, undefined);
+  assert.equal(ball.isValid(), false);
+});
+
 test("unmapping a grabbed app drops the grip without resetting other windows", t => {
   const scene = settled(t, [1]);
   const a = scene.bodies.get(1);

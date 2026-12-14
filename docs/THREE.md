@@ -48,6 +48,10 @@ A positive slot number connects them within the viewport. Several materials
 can sample one slot. A change inside a surface can update the rendered image
 without calling Three again.
 
+For a complete interactive stage, try [Cushions](../examples/cushions/README.md).
+It uses Rapier to deform a Three.js mesh for each Wayland window. You can
+throw one into another or click through any visible face to use the app.
+
 Use a single `Window` for the interactive presentation. For another view
 of the same application, pass `windows={[preview]}` to `Three` or `Gpu`,
 where `preview` is a `new WindowTexture(id, width, height, slot)` imported

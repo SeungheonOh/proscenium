@@ -21,6 +21,13 @@
       "proscenium": [
         "../sdk/src/index.ts"
       ],
+      "proscenium/gpu": ["../sdk/src/gpu/index.ts"],
+      "proscenium/three": ["../sdk/src/three/index.ts"],
+      "proscenium/three/fiber": ["../sdk/src/three/fiber.ts"],
+      "three": ["../sdk/node_modules/@types/three/index.d.ts"],
+      "three/addons/*": ["../sdk/node_modules/@types/three/examples/jsm/*"],
+      "three/tsl": ["../sdk/node_modules/@types/three/build/three.tsl.d.ts"],
+      "three/webgpu": ["../sdk/node_modules/@types/three/build/three.webgpu.d.ts"],
       "proscenium/ui": [
         "../sdk/src/ui/index.ts"
       ],

@@ -169,7 +169,17 @@ export async function run(options: RunOptions): Promise<void> {
         // Resolve optional graphics packages only for worlds that use them.
         // The renderer and its user must share the same Three.js constructors.
         build.onResolve({ filter: /^(three(\/.*)?|@react-three\/fiber)$/ },
-                        (args) => ({ path: import.meta.resolve(args.path), external: true }));
+                        (args) => {
+          try {
+            return { path: import.meta.resolve(args.path), external: true };
+          } catch (error) {
+            // An optional feature may handle a rejected import() itself. A
+            // static import still requires the package at bundle time.
+            if (args.kind === "dynamic-import" && (error as NodeJS.ErrnoException).code === "ERR_MODULE_NOT_FOUND")
+              return { path: args.path, external: true };
+            throw error;
+          }
+        });
         // `import photo from "./photo.jpg"` and `import page from "./page.tsx?url"`
         // yield the file's absolute path, for <Image src> and <Web src>. Images
         // are watched, so editing one reloads the world; pages reload themselves.

@@ -21,6 +21,7 @@ struct wlr_texture;
 struct wlr_xdg_toplevel;
 struct wlr_xdg_toplevel_decoration_v1;
 struct wlr_xwayland_surface;
+struct wlr_linux_drm_syncobj_manager_v1;
 struct renderer;
 struct link;
 struct media;
@@ -359,6 +360,7 @@ struct server {
     struct captures *captures;
     /* The renderer surfaces make their textures with (content.c). */
     struct client_textures *client_textures;
+    struct wlr_linux_drm_syncobj_manager_v1 *syncobj_manager;
 
     /* Options. */
     bool damage_debug;

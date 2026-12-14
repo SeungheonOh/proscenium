@@ -1,9 +1,13 @@
 /*
  * xdg-shell clients as windows, their popups, and activation requests.
  */
+#include <drm/drm.h>
 #include <math.h>
 #include <stdlib.h>
+#include <wlr/render/drm_syncobj.h>
+#include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
@@ -23,6 +27,10 @@ struct surface_watch {
     struct server *server;
     struct wlr_surface *surface;
     struct wl_listener client_commit, commit, destroy;
+    bool acquire_waiting;
+    struct wlr_drm_syncobj_timeline_waiter acquire_waiter;
+    struct wlr_drm_syncobj_timeline *acquire_timeline;
+    uint64_t acquire_point;
 };
 
 /* The window an xdg surface belongs to, through its chain of popup parents. */
@@ -56,12 +64,58 @@ static struct window *window_of_surface(struct wlr_surface *surface) {
     return xsurface ? xwayland_window_of(xsurface) : NULL;
 }
 
-/* Every surface commit: its window's content changed, or a cursor or drag icon moved. */
-static void handle_surface_commit(struct wl_listener *listener, void *data) {
-    struct surface_watch *watch = wl_container_of(listener, watch, commit);
+static void cancel_acquire_wait(struct surface_watch *watch) {
+    if (!watch->acquire_waiting) return;
+    wlr_drm_syncobj_timeline_waiter_finish(&watch->acquire_waiter);
+    wlr_drm_syncobj_timeline_unref(watch->acquire_timeline);
+    watch->acquire_timeline = NULL;
+    watch->acquire_point = 0;
+    watch->acquire_waiting = false;
+}
+
+static void dispatch_surface_commit(struct surface_watch *watch) {
     struct window *window = window_of_surface(watch->surface);
     if (window && window->alive) window_committed(window, watch->surface);
     else input_surface_committed(watch->server, watch->surface);
+}
+
+static void handle_acquire_ready(struct wlr_drm_syncobj_timeline_waiter *waiter) {
+    struct surface_watch *watch = wl_container_of(waiter, watch, acquire_waiter);
+    cancel_acquire_wait(watch);
+    dispatch_surface_commit(watch);
+}
+
+/* Every surface commit: its window's content changed, or a cursor or drag icon moved. */
+static void handle_surface_commit(struct wl_listener *listener, void *data) {
+    struct surface_watch *watch = wl_container_of(listener, watch, commit);
+    struct wlr_surface *surface = watch->surface;
+    struct wlr_linux_drm_syncobj_surface_v1_state *syncobj =
+        watch->server->syncobj_manager ? wlr_linux_drm_syncobj_v1_get_surface_state(surface)
+                                       : NULL;
+    if (surface->current.committed & WLR_SURFACE_STATE_BUFFER) {
+        cancel_acquire_wait(watch);
+        if (syncobj && surface->buffer && surface->buffer->base.n_locks > 0)
+            wlr_linux_drm_syncobj_v1_state_signal_release_with_buffer(syncobj,
+                                                                      &surface->buffer->base);
+        if (syncobj && syncobj->acquire_timeline) {
+            bool signaled = false;
+            bool checked = wlr_drm_syncobj_timeline_check(syncobj->acquire_timeline,
+                                                          syncobj->acquire_point, 0, &signaled);
+            if ((!checked || !signaled) &&
+                wlr_drm_syncobj_timeline_waiter_init(
+                    &watch->acquire_waiter, syncobj->acquire_timeline, syncobj->acquire_point,
+                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, watch->server->loop,
+                    handle_acquire_ready)) {
+                watch->acquire_timeline = wlr_drm_syncobj_timeline_ref(syncobj->acquire_timeline);
+                watch->acquire_point = syncobj->acquire_point;
+                watch->acquire_waiting = true;
+                return;
+            }
+        }
+    } else if (watch->acquire_waiting) {
+        return;
+    }
+    dispatch_surface_commit(watch);
 }
 
 /* Before wlroots applies a commit: what is on screen may have to be kept. */
@@ -73,6 +127,7 @@ static void handle_surface_client_commit(struct wl_listener *listener, void *dat
 
 static void handle_surface_destroy(struct wl_listener *listener, void *data) {
     struct surface_watch *watch = wl_container_of(listener, watch, destroy);
+    cancel_acquire_wait(watch);
     struct window *window = window_of_surface(watch->surface);
     if (window && window->alive) window_surface_destroying(window);
     wl_list_remove(&watch->client_commit.link);

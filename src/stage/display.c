@@ -2,18 +2,25 @@
 #define _GNU_SOURCE
 #include "stage/display.h"
 
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <drm/drm.h>
 #include <math.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <xf86drm.h>
 #include <wlr/render/dmabuf.h>
+#include <wlr/render/drm_syncobj.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_damage_ring.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_presentation_time.h>
 #include <wlr/util/log.h>
@@ -262,6 +269,11 @@ struct frame_report {
     enum skip skip;
 };
 
+struct frame_acquire {
+    struct wlr_drm_syncobj_timeline *timeline;
+    uint64_t point;
+};
+
 struct display_frame {
     struct output *output;
     struct item_set *sets[SET_COUNT];
@@ -269,6 +281,7 @@ struct display_frame {
     struct vec glyphs;           /* struct content_glyph */
     struct vec uploads;          /* struct content_upload */
     struct vec locks;            /* struct wlr_buffer *: buffers it draws from */
+    struct vec acquires;         /* struct frame_acquire: explicit sync points to wait on */
     /* Surfaces it shows, drawn or not: their mipmaps stay (uint64_t item keys). */
     struct vec shown_keys;
     struct vec reports;          /* struct frame_report */
@@ -280,7 +293,7 @@ struct display_frame {
     /* Drawn while the main thread waits: it reads the main thread's state (web pages), or
      * is a capture. CHECK: compared with a full redraw (PROSCENIUM_CHECK). SHOWN: it changes
      * pixels or a client waits for it. */
-    bool sync, check, shown;
+    bool sync, check, shown, has_syncobj;
     /* Built while the session was locked: what cannot draw covers what it would have. */
     bool locked;
     double built_at;
@@ -2860,6 +2873,24 @@ static void prepare_frame(struct display_frame *frame, bool all) {
                     if (held[k])
                         *(struct wlr_buffer **)vec_push(&frame->locks) = wlr_buffer_lock(held[k]);
                 }
+                if (surface && server->syncobj_manager) {
+                    struct wlr_linux_drm_syncobj_surface_v1_state *syncobj =
+                        wlr_linux_drm_syncobj_v1_get_surface_state(surface);
+                    if (syncobj && syncobj->acquire_timeline) {
+                        frame->has_syncobj = true;
+                        bool signaled = false;
+                        if (!wlr_drm_syncobj_timeline_check(syncobj->acquire_timeline,
+                                                            syncobj->acquire_point, 0, &signaled) ||
+                            !signaled) {
+                            *(struct frame_acquire *)vec_push(&frame->acquires) =
+                                (struct frame_acquire){
+                                    .timeline =
+                                        wlr_drm_syncobj_timeline_ref(syncobj->acquire_timeline),
+                                    .point = syncobj->acquire_point,
+                                };
+                        }
+                    }
+                }
                 break;
             }
             case ITEM_TEXT:
@@ -2909,6 +2940,7 @@ static struct display_frame *frame_new(struct output *output) {
     vec_init(&frame->glyphs, sizeof(struct content_glyph));
     vec_init(&frame->uploads, sizeof(struct content_upload));
     vec_init(&frame->locks, sizeof(struct wlr_buffer *));
+    vec_init(&frame->acquires, sizeof(struct frame_acquire));
     vec_init(&frame->shown_keys, sizeof(uint64_t));
     vec_init(&frame->reports, sizeof(struct frame_report));
     vec_init(&frame->passes, sizeof(struct rect));
@@ -2965,6 +2997,9 @@ void display_frame_free(struct display_frame *frame) {
     vec_finish(&frame->glyphs);
     vec_finish(&frame->uploads);
     vec_finish(&frame->locks);
+    VEC_FOR(&frame->acquires, struct frame_acquire, acq)
+        wlr_drm_syncobj_timeline_unref(acq->timeline);
+    vec_finish(&frame->acquires);
     vec_finish(&frame->shown_keys);
     vec_finish(&frame->reports);
     vec_finish(&frame->passes);
@@ -3159,6 +3194,58 @@ static void slow_draw(void) {
         usleep((useconds_t)(left / 1000));
 }
 
+/* Wait for unsignaled explicit-sync acquire points before binding and drawing the frame. */
+static void wait_frame_acquires(const struct display_frame *frame,
+                                const struct renderer *renderer) {
+    if (!frame->acquires.length) return;
+    static int fence_checked;
+    static PFNEGLCREATESYNCKHRPROC create_sync;
+    static PFNEGLDESTROYSYNCKHRPROC destroy_sync;
+    static PFNEGLWAITSYNCKHRPROC wait_sync;
+    if (!fence_checked && !render_is_freedreno(renderer)) {
+        fence_checked = 1;
+        EGLDisplay dpy = eglGetCurrentDisplay();
+        const char *exts = dpy ? eglQueryString(dpy, EGL_EXTENSIONS) : NULL;
+        if (exts && strstr(exts, "EGL_ANDROID_native_fence_sync") &&
+            strstr(exts, "EGL_KHR_wait_sync")) {
+            create_sync = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+            destroy_sync = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+            wait_sync = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
+            if (!create_sync || !destroy_sync || !wait_sync) create_sync = NULL;
+        }
+    }
+    VEC_FOR(&frame->acquires, struct frame_acquire, acq) {
+        bool signaled = false;
+        if (wlr_drm_syncobj_timeline_check(acq->timeline, acq->point, 0, &signaled) && signaled)
+            continue;
+        int sync_fd = wlr_drm_syncobj_timeline_export_sync_file(acq->timeline, acq->point);
+        if (!render_is_freedreno(renderer) && sync_fd >= 0 && create_sync) {
+            EGLDisplay dpy = eglGetCurrentDisplay();
+            EGLint attribs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, sync_fd, EGL_NONE};
+            EGLSyncKHR sync =
+                dpy ? create_sync(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, attribs) : EGL_NO_SYNC_KHR;
+            if (sync != EGL_NO_SYNC_KHR) {
+                wait_sync(dpy, sync, 0);
+                destroy_sync(dpy, sync);
+                continue;
+            }
+            close(sync_fd);
+            sync_fd = -1;
+        }
+        if (sync_fd >= 0) {
+            struct pollfd pfd = {.fd = sync_fd, .events = POLLIN};
+            poll(&pfd, 1, 50);
+            close(sync_fd);
+        } else {
+            int64_t deadline = now_nanoseconds() + 50000000LL;
+            uint32_t handle = acq->timeline->handle;
+            uint64_t point = acq->point;
+            drmSyncobjTimelineWait(acq->timeline->drm_fd, &handle, &point, 1, deadline,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+        }
+    }
+}
+
 static void draw_frame(void *data) {
     struct display_frame *frame = data;
     struct output *output = frame->output;
@@ -3167,6 +3254,7 @@ static void draw_frame(void *data) {
     double started = now_seconds();
     slow_draw();
     content_apply_uploads(renderer, &frame->uploads);
+    wait_frame_acquires(frame, renderer);
     GLuint framebuffer = frame->framebuffer;
     if (server->render_thread)
         framebuffer = render_buffer_framebuffer(renderer, frame->buffer,
@@ -3185,7 +3273,8 @@ static void draw_frame(void *data) {
         /* Wait for the scanout buffer's GPU work to finish before the main thread commits it to
          * DRM: eglWaitSyncKHR only orders main-context GL commands, not drmModeAtomicCommit, and
          * on freedreno/msm an unfinished DMA-BUF can scan out mid-resolve and blink. */
-        if (server->render_thread || render_is_freedreno(renderer)) glFinish();
+        if (server->render_thread || render_is_freedreno(renderer) || frame->has_syncobj)
+            glFinish();
         if (frame->tap) {
             glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             frame->tap(framebuffer, frame->width, frame->height, frame->time, frame->tap_data);

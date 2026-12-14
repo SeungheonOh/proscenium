@@ -201,3 +201,11 @@ What Proscenium does on `freedreno` / `msm`:
   reused UBWC swapchain buffers never expose stale tiles or go uncommitted on callback-only
   ticks, and temporarily disables `GL_SCISSOR_TEST` around full-viewport clears in
   `render_clear()` so Adreno takes the full-buffer fast-clear path without GMEM loads.
+- **Explicit client buffer synchronization** (`main.c`, `xdg.c`, `display.c`): advertises
+  `wp_linux_drm_syncobj_v1` (overridable via `PROSCENIUM_EXPLICIT_SYNC=0`) when the
+  renderer exposes DRM timeline support. `xdg.c` defers commit dispatch with an async
+  `wlr_drm_syncobj_timeline_waiter` until the client's acquire point signals and ties
+  release signaling to buffer unlock; `display.c` also waits on any unsignaled acquire
+  points before binding the scanout framebuffer (CPU wait on `freedreno`, GPU native-fence
+  wait elsewhere) and finishes GL work before unlocking buffers so clients such as Chrome
+  never sample an older DMA-BUF mid-write or reuse one still being read.

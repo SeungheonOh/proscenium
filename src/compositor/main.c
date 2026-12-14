@@ -36,6 +36,7 @@
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_idle_inhibit_v1.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_pointer_gestures_v1.h>
@@ -429,6 +430,15 @@ static bool server_start(struct server *server, const struct options *options) {
     }
     wlr_renderer_init_wl_display(server->wlr_renderer, server->wl_display);
     server->allocator = wlr_allocator_autocreate(server->backend, server->wlr_renderer);
+    const char *explicit_sync = getenv("PROSCENIUM_EXPLICIT_SYNC");
+    int drm_fd = wlr_renderer_get_drm_fd(server->wlr_renderer);
+    if ((!explicit_sync || strcmp(explicit_sync, "0") != 0) && drm_fd >= 0 &&
+        server->wlr_renderer->features.timeline) {
+        server->syncobj_manager =
+            wlr_linux_drm_syncobj_manager_v1_create(server->wl_display, 1, drm_fd);
+        if (server->syncobj_manager)
+            wlr_log(WLR_INFO, "Explicit sync enabled (wp_linux_drm_syncobj_v1)");
+    }
 
     server->compositor =
         wlr_compositor_create(server->wl_display, 6, client_textures_create(server));

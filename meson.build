@@ -19,6 +19,7 @@ wlroots = dependency('wlroots-0.20')
 wayland_server = dependency('wayland-server')
 xkbcommon = dependency('xkbcommon')
 libinput = dependency('libinput')
+libdrm = dependency('libdrm')
 pixman = dependency('pixman-1')
 egl = dependency('egl')
 glesv2 = dependency('glesv2')
@@ -76,7 +77,7 @@ remote_deps = [
 ]
 
 compositor_deps = [
-  wlroots, wayland_server, xkbcommon, libinput, pixman, egl, glesv2, xcb, xcb_icccm,
+  wlroots, wayland_server, xkbcommon, libinput, libdrm, pixman, egl, glesv2, xcb, xcb_icccm,
   glib, gio, gio_unix, pipewire, threads, math,
 ] + media_deps + remote_deps
 

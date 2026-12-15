@@ -34,13 +34,14 @@ import { openTerminal } from "./terminal.js";
 import { themes, type Palette } from "./themes.js";
 import { glyph, innerRadius, type GlyphName } from "./ui.js";
 
-export function Launcher() {
+/** Worlds without Omarchy's workspace manager can use just the app picker. */
+export function Launcher({ appsOnly = false }: { appsOnly?: boolean } = {}) {
   const mode = useSurfaceIs((surface) => (surface?.kind === "launcher" ? surface.mode : null));
   return (
     <OverlayLayer>
       <ListIcons />
       <Presence open={mode === "apps"}>
-        <Applications key="apps" />
+        {appsOnly ? <Applications key="apps" /> : <DesktopApplications key="apps" />}
       </Presence>
       <Presence open={mode === "themes"}>
         <Themes key="themes" />
@@ -102,17 +103,19 @@ interface Command {
   run: (session: SessionValue, look: Look, desk: DeskActions) => void;
 }
 
-const commands: readonly Command[] = [
-  {
-    id: "terminal",
-    label: "Terminal",
-    icon: "terminal",
-    keywords: ["shell", "console", "foot"],
-    run: (session) => {
-      session.close();
-      openTerminal(session.theme);
-    },
+const terminal = {
+  id: "terminal",
+  label: "Terminal",
+  icon: "terminal",
+  keywords: ["shell", "console", "foot"],
+  run: (session) => {
+    session.close();
+    openTerminal(session.theme);
   },
+} satisfies Command;
+
+const commands: readonly Command[] = [
+  terminal,
   {
     id: "themes",
     label: "Themes",
@@ -249,7 +252,6 @@ type Entry =
   | { kind: "command"; key: string; command: Command }
   | { kind: "result"; key: string; value: number };
 
-const terminal = commands[0]!;
 const commandEntry = (command: Command): Entry => ({ kind: "command", key: `command:${command.id}`, command });
 const applicationEntry = (application: Application): Entry => ({
   kind: "application",
@@ -278,7 +280,7 @@ function applicationOf(program: string, installed: readonly Application[]): Appl
  * that match as well, never before one that matches better. Arithmetic puts
  * its result on top.
  */
-function entriesFor(query: string, installed: readonly Application[], recent: readonly string[]): Entry[] {
+function entriesFor(query: string, installed: readonly Application[], recent: readonly string[], available: readonly Command[]): Entry[] {
   // The shell's Terminal is the terminal here: an application of that very
   // name would be a second row that reads the same and opens something else.
   const listed = installed.filter((application) => fold(application.name) !== fold(terminal.label));
@@ -300,7 +302,7 @@ function entriesFor(query: string, installed: readonly Application[], recent: re
   const applications = byRecency.map(applicationEntry);
 
   const scored: { entry: Entry; score: number }[] = [];
-  for (const command of commands) {
+  for (const command of available) {
     const found = score(query, command.label, command.keywords);
     if (found > 0) scored.push({ entry: commandEntry(command), score: found });
   }
@@ -319,20 +321,29 @@ function entriesFor(query: string, installed: readonly Application[], recent: re
   return value === null ? matched : [{ kind: "result", key: "result", value }, ...matched];
 }
 
-function Applications() {
+function DesktopApplications() {
+  const desk = useDeskActions();
+  return <Applications desk={desk} />;
+}
+
+function Applications({ desk }: { desk?: DeskActions }) {
   const session = useSession();
   const look = useLook();
-  const desk = useDeskActions();
   const { copy } = useClipboard();
   const installed = useInstalled();
   const [recent, remember] = useRecent();
   // The order the list opened with: launching does not reshuffle it under the pointer.
   const opened = useRef(recent);
-  const itemsFor = useCallback((query: string) => entriesFor(query, installed, opened.current), [installed]);
+  const withDesk = !!desk;
+  const itemsFor = useCallback(
+    (query: string) => entriesFor(query, installed, opened.current, withDesk ? commands : [terminal]),
+    [installed, withDesk],
+  );
 
   const activate = (entry: Entry) => {
     if (entry.kind === "command") {
-      entry.command.run(session, look, desk);
+      if (desk) entry.command.run(session, look, desk);
+      else if (entry.command === terminal) terminal.run(session);
     } else if (entry.kind === "application") {
       remember(entry.application.id);
       launchApplication(entry.application.id);

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Proscenium Room</title>
+<style>
+  body { margin:0; background:#181b20; color:#f9f6ee; font:15px system-ui,sans-serif }
+  proscenium-remote { position:fixed; inset:0 }
+  nav { position:fixed; left:50%; top:50%; transform:translate(-50%,-50%); text-align:center }
+  proscenium-remote + nav { top:calc(10px + env(safe-area-inset-top)); transform:translateX(-50%) }
+  div, output { background:#15181eeb; border-radius:28px; padding:4px; display:flex; gap:4px }
+  output { justify-content:center; margin-bottom:6px; padding:8px 12px }
+  output:empty { display:none }
+  button { border:0; padding:0 16px; height:44px; border-radius:22px; background:#373c42;
+    color:inherit; font:inherit; white-space:nowrap; touch-action:manipulation }
+  #motion, [aria-pressed=true] { background:#b5eed5; color:#11221a }
+  #terminal { font:600 16px monospace }
+  button:active { filter:brightness(1.3) }
+</style>
+<nav>
+  <output></output>
+  <div>
+    <button id="motion">Start motion</button>
+    <button id="center" hidden>Center</button>
+    <button id="grab" aria-pressed="false" hidden>Grab</button>
+    <button id="terminal" title="Open terminal" aria-label="Open terminal" hidden>&gt;_</button>
+  </div>
+</nav>
+<script type="module">
+  const motion = document.querySelector("#motion");
+  const center = document.querySelector("#center");
+  const grab = document.querySelector("#grab");
+  const status = document.querySelector("output");
+  let running = false, timeout, pending;
+
+  function disable(message) {
+    running = false;
+    window.removeEventListener("devicemotion", sample);
+    clearTimeout(timeout);
+    center.hidden = true;
+    motion.textContent = "Start motion";
+    status.textContent = message;
+  }
+
+  // Drop stale samples while a POST is in flight. Keep control changes
+  // ordered so the previous pose can never arrive after Stop or Center.
+  function send(packet) {
+    const current = Promise.resolve(pending).then(async () => {
+      const response = await fetch("/motion", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(packet), keepalive: true, signal: AbortSignal.timeout(2500),
+      });
+      if (!response.ok) throw new Error();
+    }).catch(() => disable("Room disconnected")).finally(() => {
+      if (pending === current) pending = undefined;
+    });
+    pending = current;
+  }
+
+  function sample(event) {
+    const a = event.accelerationIncludingGravity, r = event.rotationRate;
+    if (pending || !a || ![a.x, a.y, a.z].every(Number.isFinite)) return;
+    if (timeout) {
+      clearTimeout(timeout);
+      timeout = undefined;
+      status.textContent = "";
+    }
+    send({
+      accel: [a.x, a.y, a.z],
+      gyro: [r?.beta ?? 0, r?.gamma ?? 0, r?.alpha ?? 0],
+      angle: screen.orientation?.angle ?? window.orientation ?? 0,
+    });
+  }
+
+  function stop() {
+    if (!running) return;
+    disable("");
+    send({ stop: true });
+  }
+
+  motion.onclick = async () => {
+    if (running) return stop();
+    if (!window.DeviceMotionEvent) return disable("Motion is unavailable in this browser");
+    try {
+      if (DeviceMotionEvent.requestPermission && await DeviceMotionEvent.requestPermission() !== "granted")
+        return disable("Allow motion access to tilt the room");
+    } catch { return disable("Motion access was denied"); }
+    running = true;
+    status.textContent = "Waiting for motion";
+    motion.textContent = "Stop";
+    center.hidden = false;
+    timeout = setTimeout(() => disable("No accelerometer data received"), 3000);
+    window.addEventListener("devicemotion", sample);
+  };
+  center.onclick = () => send({ center: true });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); });
+
+  async function connect(port) {
+    const src = "http://127.0.0.1:" + port;
+    const { MOUSE_BUTTONS } = await import(src + "/remote.js");
+    const viewer = document.createElement("proscenium-remote");
+    viewer.setAttribute("src", src);
+    viewer.setAttribute("fit", "contain");
+    viewer.setAttribute("touch-mode", "direct");
+    document.body.prepend(viewer);
+    const terminal = document.querySelector("#terminal");
+    terminal.onclick = () => viewer.remote.sendShortcut(["MetaLeft", "Enter"]);
+
+    // Capture only the video surface. Leave the remote's authentication
+    // form, controls and keyboard alone even while grabbing a window.
+    let pointer;
+    function release() {
+      if (pointer !== undefined) viewer.remote.sendButton(false, MOUSE_BUTTONS[1]);
+      pointer = undefined;
+    }
+    function drag(e) {
+      if (grab.ariaPressed !== "true") return;
+      const target = e.composedPath()[0];
+      if (!(target instanceof HTMLCanvasElement)) return;
+      e.stopPropagation();
+      e.preventDefault();
+      if (e.type === "pointerdown" && pointer === undefined) {
+        pointer = e.pointerId;
+        target.setPointerCapture(pointer);
+      }
+      if (e.pointerId !== pointer) return;
+      if (e.type === "pointerup" || e.type === "pointercancel") return release();
+      const rect = target.getBoundingClientRect();
+      viewer.remote.sendMotion((e.clientX - rect.left) / rect.width, (e.clientY - rect.top) / rect.height);
+      if (e.type === "pointerdown") viewer.remote.sendButton(true, MOUSE_BUTTONS[1]);
+    }
+    viewer.remote.addEventListener("state", e => {
+      const live = e.detail.state === "live";
+      terminal.hidden = grab.hidden = !live;
+      if (!live) release();
+    });
+    grab.onclick = () => {
+      release();
+      grab.ariaPressed = String(grab.ariaPressed !== "true");
+    };
+    for (const event of ["pointerdown", "pointermove", "pointerup", "pointercancel"])
+      viewer.addEventListener(event, drag, true);
+    viewer.addEventListener("lostpointercapture", e => { if (e.pointerId === pointer) release(); });
+    window.addEventListener("blur", release);
+  }
+
+  const remote = ROOM_REMOTE_PORT;
+  if (remote) connect(remote).catch(() => { status.textContent = "Could not reach the room viewer"; });
+</script>
+</html>

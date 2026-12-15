@@ -1,5 +1,7 @@
 # Proscenium
 
+**[Try the Three.js room](examples/cushions/README.md#screen-as-a-window)** · Drag, throw and type into live Wayland windows in a soft-body simulation. Move your head to look around them or tilt the display to change gravity. The demo also works with just a mouse.
+
 [![CI](https://github.com/SeungheonOh/proscenium/actions/workflows/ci.yml/badge.svg)](https://github.com/SeungheonOh/proscenium/actions/workflows/ci.yml)
 [![Release](https://github.com/SeungheonOh/proscenium/actions/workflows/release.yml/badge.svg)](https://github.com/SeungheonOh/proscenium/actions/workflows/release.yml)
 [![Docs](https://github.com/SeungheonOh/proscenium/actions/workflows/docs.yml/badge.svg)](https://seungheonoh.github.io/proscenium/)

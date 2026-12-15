@@ -2,12 +2,15 @@ import {
   BoxGeometry, Mesh, MeshBasicNodeMaterial, TSL, Vector3, type Node, type Vector4,
 } from "three/webgpu";
 import { SurfaceTexture } from "proscenium/three";
-import { aspect, depth, grid } from "./physics.js";
+import { aspect, depth } from "./physics.js";
+import { smoothNormals } from "./normals.js";
+import { bind } from "./binding.js";
 
 // Keep the app legible in shadow. The soft key, reflected sky and contact
 // darkening follow the deformed normals, even when the window turns over.
 const print = TSL.glslFn(`
   vec3 printWindow(vec3 ink, vec3 n, vec3 p, vec3 eye, vec4 field) {
+    if (p.y < 0.) return ink*(.84*exp(.43*p.y));
     vec3 v = normalize(eye - p);
     float key = max(dot(n, normalize(vec3(-.62,1.,.42))),0.);
     float fresnel = pow(1. - clamp(dot(n,v),0.,1.),4.);
@@ -29,72 +32,44 @@ const print = TSL.glslFn(`
   }
 `);
 
-// Cubic Hermite interpolation with centered tangents. Each particle lies
-// on the curve so a localized contact produces a dent at the hit point.
-function weightsAt(t: number, count: number) {
-  const x = Math.max(0, Math.min(1, t)) * (count - 1);
-  const i = Math.min(Math.floor(x), count - 2), u = x - i;
-  const basis = new Array<number>(count).fill(0);
-  function tangent(at: number, scale: number) {
-    const left = Math.max(0, at - 1), right = Math.min(count - 1, at + 1);
-    basis[left] -= scale / (right - left);
-    basis[right] += scale / (right - left);
-  }
-  basis[i + 1] = u * u * (3 - 2 * u);
-  basis[i] = 1 - basis[i + 1];
-  tangent(i, u * (1 - u) ** 2);
-  tangent(i + 1, u * u * (u - 1));
-  return basis;
-}
-
 // The six UV charts of a single closed box all sample the same Wayland
 // surface. Build the binding once, then deform the actual pick mesh too.
 const template = new BoxGeometry(aspect, 1, depth, 24, 16, 14);
 const position = template.getAttribute("position"), uv = template.getAttribute("uv");
-const weights = new Float32Array(position.count * grid.x * grid.y * grid.z);
-const half = new Vector3(aspect, 1, depth).multiplyScalar(.5);
-const round = .084;
-const hi = half.clone().subScalar(round), lo = hi.clone().negate();
+const points: Vector3[] = [], half = new Vector3(aspect, 1, depth).multiplyScalar(.5);
 const spread = (t: number) => t * (1.4 - .4 * t * t);
-let cursor = 0;
 for (let i = 0; i < position.count; i++) {
   // Concentrate vertices near the fillets without stretching app content.
   const p = new Vector3().fromBufferAttribute(position, i).divide(half);
-  p.set(spread(p.x), spread(p.y), spread(p.z)).multiply(half);
+  points.push(p.set(spread(p.x), spread(p.y), spread(p.z)).multiplyScalar(.5).addScalar(.5));
   uv.setXY(i, .5 + .5 * spread(2 * uv.getX(i) - 1), .5 + .5 * spread(2 * uv.getY(i) - 1));
-  const core = p.clone().clamp(lo, hi);
-  p.sub(core).setLength(round).add(core).divide(half).multiplyScalar(.5).addScalar(.5);
-  // Rapier stores this lattice x-major, then y, then z.
-  const x = weightsAt(p.x, grid.x), y = weightsAt(p.y, grid.y), z = weightsAt(p.z, grid.z);
-  for (const u of x) for (const v of y) for (const w of z) weights[cursor++] = u * v * w;
 }
+const deform = bind(points);
 
 export function pillow(id: number, field: Vector4) {
   const map = new SurfaceTexture(id);
   const geometry = template.clone(), vertices = geometry.getAttribute("position");
+  const normals = smoothNormals(geometry);
   const material = new MeshBasicNodeMaterial({ map });
   material.colorNode = print({
     ink: TSL.texture(map).rgb, n: TSL.normalWorld, p: TSL.positionWorld, eye: TSL.cameraPosition,
     field: TSL.uniform(field),
   }) as Node<"vec3">;
-  const mesh = new Mesh(geometry, material);
+  const mesh: Mesh = new Mesh(geometry, material);
   mesh.frustumCulled = false;
+  // Reuse the vertex buffers and the live surface for the floor reflection.
+  const reflection: Mesh = new Mesh(geometry, material);
+  reflection.layers.set(1);
+  reflection.scale.y = -1;
+  reflection.userData.pick = false;
+  reflection.frustumCulled = false;
+  reflection.visible = false;
   return {
-    mesh,
+    mesh, reflection, material,
     update(particles: Float32Array) {
-      let k = 0;
-      for (let i = 0; i < vertices.count; i++) {
-        let x = 0, y = 0, z = 0;
-        for (let j = 0; j < particles.length; j += 3) {
-          const w = weights[k++];
-          x += w * particles[j];
-          y += w * particles[j + 1];
-          z += w * particles[j + 2];
-        }
-        vertices.setXYZ(i, x, y, z);
-      }
+      deform(particles, vertices.array as Float32Array);
       vertices.needsUpdate = true;
-      geometry.computeVertexNormals();
+      normals();
       geometry.boundingSphere = null;
     },
     dispose() {

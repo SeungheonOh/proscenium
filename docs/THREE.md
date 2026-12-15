@@ -51,6 +51,9 @@ without calling Three again.
 For a complete interactive stage, try [Cushions](../examples/cushions/README.md).
 It uses Rapier to deform a Three.js mesh for each Wayland window. You can
 throw one into another or click through any visible face to use the app.
+The [Room variant](../examples/cushions/README.md#screen-as-a-window)
+uses a simulated or attached motion sensor to shift the view and change
+gravity while the windows stay interactive.
 
 Use a single `Window` for the interactive presentation. For another view
 of the same application, pass `windows={[preview]}` to `Three` or `Gpu`,

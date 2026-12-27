@@ -41,7 +41,7 @@ export default function Strip() {
 build/meson/proscenium --script examples/strip.tsx
 ```
 
-Press **F8** twice to open two `foot` terminals. Drag the empty background to pan. Hold **Ctrl** and scroll to zoom around the pointer. **F9** returns to the first terminal. The count stays in the same corner throughout.
+Press `F8` twice to open two `foot` terminals. Drag the empty background to pan. Hold `Ctrl` and scroll to zoom around the pointer. `F9` returns to the first terminal. The count stays in the same corner throughout.
 
 ## Choose a coordinate system
 

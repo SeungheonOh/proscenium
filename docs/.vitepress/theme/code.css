@@ -1,0 +1,90 @@
+/* Give examples a single toolbar. One-line commands stay on a single line. */
+.manual div[class*="language-"] {
+  position: relative;
+  background: var(--panel);
+  margin: 18px 0 24px;
+  border: 1px solid var(--rule);
+  overflow: hidden;
+  border-radius: 11px;
+}
+.manual div[class*="language-"] .lang {
+  display: flex;
+  align-items: center;
+  text-transform: uppercase;
+  font: 500 .73rem var(--mono);
+  letter-spacing: .045em;
+  height: 42px;
+  color: var(--muted);
+  gap: .8em;
+  padding-left: 19px;
+  background: var(--hover);
+  border-bottom: 1px solid var(--rule);
+}
+.manual .lang::before { content: "</>"; color: var(--link); letter-spacing: -.08em; font-size: .84rem; }
+.manual .language-sh .lang::before { content: ">_"; }
+.manual .language-json .lang::before { content: "{ }"; }
+
+.manual pre {
+  margin: 0;
+  padding: 18px 20px;
+  line-height: 1.65;
+  overflow: auto;
+  scrollbar-width: thin;
+  background: transparent !important;
+  font-size: .85rem;
+}
+.shiki span { color: var(--shiki-light); }
+.dark .shiki span { color: var(--shiki-dark); }
+/* Preserve authored newlines and indent wrapped continuations. */
+.shiki code { white-space: normal; }
+.shiki .line {
+  display: block;
+  min-height: 1lh;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-left: 3ch;
+  text-indent: -3ch;
+}
+.manual .line.highlighted {
+  background: color-mix(in srgb, var(--link) 9%, transparent);
+  padding-left: calc(20px + 3ch);
+  padding-right: 20px;
+  margin-inline: -20px;
+  box-shadow: inset 2px 0 var(--link);
+}
+
+.copy {
+  position: absolute;
+  top: 5px;
+  right: 9px;
+  width: 32px;
+  height: 32px;
+  border-radius: 4px;
+  color: var(--muted);
+}
+.copy::before, .copy::after {
+  content: "";
+  position: absolute;
+  border-radius: 2px;
+  width: 11px;
+  height: 13px;
+  left: 9px;
+  top: 8px;
+  border: 1.4px solid;
+  background: var(--panel);
+}
+.copy::after { top: 12px; left: 13px; }
+.copy.copied::before { display: none; }
+.copy.copied::after { content: "✓"; border: 0; top: 4px; left: 8px; color: var(--link); }
+
+@media (min-width: 661px) {
+  .manual .language-sh:not(:has(.line:nth-child(2))) .lang { display: none; }
+  .manual .language-sh:not(:has(.line:nth-child(2))) pre { padding: 15px 8px 15px 20px; margin-right: 46px; }
+  .manual .language-sh:not(:has(.line:nth-child(2))) .copy { top: 10px; }
+  .manual .language-sh:not(:has(.line:nth-child(2))) pre .line::before { content: "$ "; color: var(--link); }
+}
+@media (max-width: 660px) {
+  .manual pre { margin-right: 0; padding: 14px; font-size: .78rem; overflow-wrap: anywhere; }
+  .manual div[class*="language-"] .lang { padding-left: 14px; }
+  .manual .line.highlighted { margin-inline: -14px; padding-left: calc(14px + 3ch); padding-right: 14px; }
+}

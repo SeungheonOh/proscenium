@@ -1,6 +1,8 @@
-# Tile windows and reserve a bar
+# Window layouts
 
-Use a tiling helper to divide an output between clients. Use `Box` for the controls inside a bar or panel.
+Split an 800 × 420 desktop three ways. Add or remove windows to see how the SDK recalculates their sizes.
+
+<LayoutExample />
 
 ## Tile the first display
 
@@ -38,7 +40,7 @@ export default function Tiles() {
 }
 ```
 
-Run `build/meson/proscenium --script examples/tiles.tsx` and press **F8** twice. You should see two terminals below the bar.
+Run `build/meson/proscenium --script examples/tiles.tsx` and press `F8` twice. You should see two terminals below the bar.
 
 `Reserve` changes the `workArea` reported by `useOutputs()`. Pass that area to the layout so windows clear the bar. Subtracting 36 again would leave an extra gap.
 

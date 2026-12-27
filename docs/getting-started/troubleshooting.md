@@ -4,7 +4,7 @@ Start with the terminal that launched Proscenium. For a TTY session, read `~/.lo
 
 ## No terminal
 
-- Check `command -v foot` on the host. The [first stage](./quickstart.md) launches it with **F8**. The other stages have [their own shortcuts](./running.md#example-stages).
+- Check `command -v foot` on the host. The [first stage](./quickstart.md) launches it with `F8`. The other stages have [their own shortcuts](./running.md#example-stages).
 - Click inside the nested window. If your host intercepts the key, [start a client on the printed Wayland display](./running.md#inside-your-desktop).
 - Look for `[stage] loaded` in the log. If you see a build error, fix the first failed import and save again.
 
@@ -52,7 +52,7 @@ Look for `XDG_CURRENT_DESKTOP=proscenium` and the correct display. If present, r
 
 ## Displays and rendering
 
-In Omarchy, press **Super+Shift+D** to [check the layout](../omarchy/displays-and-remote.md). Back up `~/.config/proscenium/displays.json` before resetting saved settings.
+In Omarchy, press `Super+Shift+D` to [check the layout](../omarchy/displays-and-remote.md). Back up `~/.config/proscenium/displays.json` before resetting saved settings.
 
 Set `PROSCENIUM_DEBUG=1` for wlroots logs. For a flicker or stale frame, see [frame diagnostics](../guide/architecture.md#diagnose-a-bad-frame).
 

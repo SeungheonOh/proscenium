@@ -4,8 +4,10 @@ export const repo = "https://github.com/SeungheonOh/proscenium";
 export const sections = [
   {
     text: "Get started",
+    id: "getting-started",
+    icon: "M3 3h17v14H3z M3 7h17 M7 11l2.5 2L7 15 M12 15h3",
     items: [
-      { text: "Overview", link: "/" },
+      { text: "Overview", link: "/getting-started/overview" },
       { text: "Installation", link: "/getting-started/installation" },
       { text: "Run Proscenium", link: "/getting-started/running" },
       { text: "Your first stage", link: "/getting-started/quickstart" },
@@ -14,6 +16,8 @@ export const sections = [
   },
   {
     text: "Guides",
+    id: "guide",
+    icon: "M3 4q5-1 9 2 4-3 9-2v15q-5-1-9 2-4-3-9-2z M12 6v15",
     items: [
       { text: "Windows and cameras", link: "/guide/scene" },
       { text: "Layout", link: "/guide/layout" },
@@ -28,6 +32,8 @@ export const sections = [
   },
   {
     text: "SDK",
+    id: "sdk",
+    icon: "M12 2l9 5v10l-9 5-9-5V7z M3 7l9 5 9-5 M12 12v10",
     items: [
       { text: "Components", link: "/sdk/components" },
       { text: "Hooks and actions", link: "/sdk/hooks-and-actions" },
@@ -37,6 +43,8 @@ export const sections = [
   },
   {
     text: "Protocol v3",
+    id: "protocol",
+    icon: "M3 8h17l-4-4 M21 16H4l4 4",
     items: [
       { text: "Connection", link: "/protocol/overview" },
       { text: "Messages", link: "/protocol/messages" },
@@ -45,6 +53,8 @@ export const sections = [
   },
   {
     text: "Omarchy",
+    id: "omarchy",
+    icon: "M2 4h20v13H2z M12 17v4 M7 21h10",
     items: [
       { text: "Desktop", link: "/omarchy/overview" },
       { text: "Shortcuts", link: "/omarchy/shortcuts" },

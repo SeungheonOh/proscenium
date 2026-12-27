@@ -73,6 +73,6 @@ Run `scripts/proscenium-ui catalog` for the schema or browse the [component gall
 
 ## Use the assistant
 
-**Super+A** opens chat in stages with `GenerativeUI`. The assistant can build cards or write apps. Review commands and app code before approving. Apps run as your user and can keep running after you close chat. **Allow all in this chat** also applies to later commands and app writes in that conversation.
+`Super+A` opens chat in stages with `GenerativeUI`. The assistant can build cards or write apps. Review commands and app code before approving. Apps run as your user and can keep running after you close chat. **Allow all in this chat** also applies to later commands and app writes in that conversation.
 
 Set `PROSCENIUM_ASSISTANT_MODEL` to a supported `provider/model` before launch to override the [default model](https://github.com/SeungheonOh/proscenium/blob/master/examples/genui/agent/models.ts). See [app lifecycle and agent integrations](https://github.com/SeungheonOh/proscenium/blob/master/docs/GENUI.md) for storage, feeds, hooks and MCP.

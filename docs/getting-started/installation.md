@@ -19,7 +19,7 @@ sudo pacman -S --needed npm foot
 npm --prefix ~/.local/share/proscenium/examples ci
 ```
 
-Try the desktop in a window first. Press **Super+Return** to open a terminal.
+Try the desktop in a window first. Press `Super+Return` to open a terminal.
 
 ```sh
 cd ~/.local/share/proscenium
@@ -105,7 +105,7 @@ meson setup build/meson
 ninja -C build/meson
 ```
 
-Start the [Hypr stage](./running.md). Press **Super+Return** twice to split the screen.
+Start the [Hypr stage](./running.md). Press `Super+Return` twice to split the screen.
 
 ```sh
 build/meson/proscenium --script examples/hypr.tsx

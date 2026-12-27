@@ -20,7 +20,9 @@ function collectDocs(srcDir: string, render: (name: string, source: string) => s
     const source = readFileSync(join(srcDir, file), "utf8");
     const url = origin + path;
     const body = source.replace(/^---\n[\s\S]*?\n---\n/, "")
-      .replace(/^<\/?WindowExample>\n\n|^<StageGallery \/>\n\n/gm, "")
+      .replace(/^<\/?WindowExample>\n\n|^<(?:StageGallery offsets|LayoutExample|SpringExample) \/>\n\n/gm, "")
+      .replace(/<StageGallery v-slot=.*?>[\s\S]*?<\/StageGallery>/g, gallery =>
+        gallery.replace(/^(?:<\/?StageGallery.*>|<div v-show=.*>|<\/div>)\n?/gm, "").replace(/\n{3,}/g, "\n\n").trim())
       .replace(/^<details>\n<summary>(.+)<\/summary>$/gm, "**$1**")
       .replace(/^\n<\/details>\n/gm, "")
       .replace(/\]\(((?:\.\.?\/|\/|#)[^)]+)\)/g, (_, href: string) => {
@@ -60,6 +62,7 @@ function collectDocs(srcDir: string, render: (name: string, source: string) => s
     });
   }
 
+  emitPage("/");
   for (const section of sections) {
     index.push("", "## " + section.text, "");
     for (const item of section.items) emitPage(item.link);

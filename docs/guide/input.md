@@ -35,9 +35,9 @@ function Floating({ id, offset }: { id: number; offset: number }) {
 }
 ```
 
-Run `build/meson/proscenium --script examples/floating.tsx` and press **F8** to open a terminal.
+Run `build/meson/proscenium --script examples/floating.tsx` and press `F8` to open a terminal.
 
-**Super+left drag** moves a window. **Super+right drag** resizes it. The six-unit strip outside the window also accepts a left drag without modifiers.
+`Super+left drag` moves a window. `Super+right drag` resizes it. The six-unit strip outside the window also accepts a left drag without modifiers.
 
 For a tiler, set `resizable="request"`. The window stays in its declared box while `onResize` reports the requested geometry. Use `edges` to adjust the split. The bits are 1 for top, 2 for bottom, 4 for left and 8 for right. A top-left resize sets both 1 and 4.
 
@@ -66,4 +66,4 @@ Use `useInput` for passive notifications, such as dismissing a hint after the ne
 - The lock survives a reload or director crash. A new director that finds `useSessionLocked()` true must take the lock again before it can unlock.
 - After successful authentication, call `setSessionLocked(false)` or render with `useSessionLock(false)`. Unmounting leaves the lock in place.
 
-Existing window shares can keep streaming while locked. The lock leaves local programs' clipboard and director socket access intact. Review [Omarchy's lock screen](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy/Lock.tsx) before adapting it. If the lock UI fails on a physical seat, switch to another virtual terminal with **Ctrl+Alt+F2** to repair the stage.
+Existing window shares can keep streaming while locked. The lock leaves local programs' clipboard and director socket access intact. Review [Omarchy's lock screen](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy/Lock.tsx) before adapting it. If the lock UI fails on a physical seat, switch to another virtual terminal with `Ctrl+Alt+F2` to repair the stage.

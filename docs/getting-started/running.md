@@ -17,7 +17,7 @@ cd ~/.local/share/proscenium
 ~/.local/bin/proscenium --script examples/hypr.tsx
 ```
 
-Focus the new window and press **Super+Return** twice. Hypr tiles two terminals. It uses `foot` by default. Set `TERMINAL` before launch to use another terminal.
+Focus the new window and press `Super+Return` twice. Hypr tiles two terminals. It uses `foot` by default. Set `TERMINAL` before launch to use another terminal.
 
 If your host desktop takes the shortcut, find `WAYLAND_DISPLAY` in the startup log. In a second host terminal, run the following with the printed display name.
 
@@ -25,19 +25,43 @@ If your host desktop takes the shortcut, find `WAYLAND_DISPLAY` in the startup l
 WAYLAND_DISPLAY=wayland-1 foot
 ```
 
-Stop the nested compositor with **Ctrl+C** in its original terminal. Closing the compositor ends the clients inside it. To change a layout while they run, [edit the stage](./quickstart.md).
+Stop the nested compositor with `Ctrl+C` in its original terminal. Closing the compositor ends the clients inside it. To change a layout while they run, [edit the stage](./quickstart.md).
 
 ## Example stages
 
-<StageGallery />
+<StageGallery v-slot="{ stage }">
 
-| Stage | Try this |
-| --- | --- |
-| [Hypr](https://github.com/SeungheonOh/proscenium/blob/master/examples/hypr.tsx) | Open three terminals and press **Super+T** to change the split. |
-| [Niri](https://github.com/SeungheonOh/proscenium/blob/master/examples/niri.tsx) | Open columns with **Super+T**. Press **Super+O** for the overview. |
-| [Deck](https://github.com/SeungheonOh/proscenium/blob/master/examples/deck.tsx) | Hold **Super** and tap **Tab**. Release **Super** to pick a window. |
-| [Canvas](https://github.com/SeungheonOh/proscenium/blob/master/examples/canvas.tsx) | Drag the background to pan. Use **Super+wheel** to zoom. |
-| [Omarchy](../omarchy/overview.md) | Switch between workspaces and a canvas with **Super+S**. |
+<div v-show="stage === 'hypr'">
+
+[hypr.tsx ↗](https://github.com/SeungheonOh/proscenium/blob/master/examples/hypr.tsx) Open three terminals and press `Super+T` to change the split.
+
+</div>
+
+<div v-show="stage === 'niri'">
+
+[niri.tsx ↗](https://github.com/SeungheonOh/proscenium/blob/master/examples/niri.tsx) Open columns with `Super+T`. Press `Super+O` for the overview.
+
+</div>
+
+<div v-show="stage === 'deck'">
+
+[deck.tsx ↗](https://github.com/SeungheonOh/proscenium/blob/master/examples/deck.tsx) Hold `Super` and tap `Tab`. Release `Super` to pick a window.
+
+</div>
+
+<div v-show="stage === 'canvas'">
+
+[canvas.tsx ↗](https://github.com/SeungheonOh/proscenium/blob/master/examples/canvas.tsx) Drag the background to pan. Use `Super+wheel` to zoom.
+
+</div>
+
+<div v-show="stage === 'omarchy'">
+
+[omarchy.tsx ↗](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy.tsx) Switch between workspaces and the canvas with `Super+S`.
+
+</div>
+
+</StageGallery>
 
 Browse [all examples](https://github.com/SeungheonOh/proscenium/tree/master/examples), including Shelf, Cube, Meta and Herdr.
 

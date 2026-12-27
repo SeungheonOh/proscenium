@@ -5,6 +5,8 @@ on:
     branches: [master]
     paths:
       - "docs/**"
+      - "sdk/src/layouts.ts"
+      - "sdk/src/motion.ts"
       - "install.sh"
       - ".github/workflows/docs.yml"
   workflow_dispatch:

@@ -1,14 +1,18 @@
 # Animate a window
 
-Use `transition` when the destination changes. Use `animate` when you know the path, such as a shake or pulse. The compositor plays both on its frame clock.
+Move a window from x = 40 to x = 360 with a spring. Increase the bounce to see how far the window overshoots.
+
+<SpringExample />
 
 ## Fade in and out
 
-Save this stage in `examples/slide.tsx`. It fades in new terminals and moves them between two positions.
+Use `transition` when the destination changes. Save this stage in `examples/slide.tsx`. It fades in new terminals and moves them between two positions.
 
 ```tsx
 import { useState } from "react";
-import { Shortcut, Window, launch, scale, spring, tween, useWindowIds } from "proscenium";
+import {
+  Shortcut, Window, launch, scale, spring, tween, useWindowIds,
+} from "proscenium";
 
 export default function Slide() {
   const ids = useWindowIds();
@@ -23,7 +27,7 @@ export default function Slide() {
           initial={{ opacity: 0, transform: scale(0.94) }}
           transform={scale(1)}
           transition={{
-            default: spring({ duration: 0.4, bounce: 0.1 }),
+            default: spring({ duration: 0.4, bounce: 0.4 }),
             opacity: tween(0.15, "ease-out"),
           }}
           exit={{ opacity: 0, transition: tween(0.12, "ease-in") }}
@@ -34,7 +38,7 @@ export default function Slide() {
 }
 ```
 
-Run `build/meson/proscenium --script examples/slide.tsx`. Press **F8** to open a terminal, then tap **F9** twice quickly. The spring carries its speed into the return trip.
+Run `build/meson/proscenium --script examples/slide.tsx`. Press `F8` to open a terminal, then tap `F9` twice quickly. The spring carries its speed into the return trip.
 
 `initial` applies only on mount. Removing a window starts its `exit`. If the client has already closed, the compositor can finish the fade with the last frame.
 
@@ -42,7 +46,7 @@ Run `build/meson/proscenium --script examples/slide.tsx`. Press **F8** to open a
 
 | Motion | Use it for |
 | --- | --- |
-| `spring({ duration: 0.4, bounce: 0.1 })` | Interruptible moves. Duration shapes the spring and gives an approximate settling time. |
+| `spring({ duration: 0.4, bounce: 0.4 })` | Interruptible moves. Duration shapes the spring and gives an approximate settling time. |
 | `tween(0.15, "ease-out")` | A fade that takes exactly 150 ms. |
 | `decay(0.325)` | Coasting toward a target. The argument is the time constant in seconds. |
 | `instant` | Following a drag without lag. |
@@ -51,7 +55,7 @@ To start a spring at a particular speed, pass `velocity` in units per second on 
 
 ## Replay a shake
 
-Add this prop to the window. Increment `attempt` after a failed action. A new animation key restarts the track without remounting the window.
+Use `animate` when you know the path. Add this prop to the window. Increment `attempt` after a failed action. A new animation key restarts the track without remounting the window.
 
 ```tsx
 animate={{

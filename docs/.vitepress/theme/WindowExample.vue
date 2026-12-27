@@ -5,7 +5,7 @@ const wide = {
   width: 800, height: 380,
   windows: [
     { id: 1, title: "ridge.png", x: 65, y: 38, width: 404, height: 248 },
-    { id: 2, title: "knot", x: 450, y: 77, width: 280, height: 237 },
+    { id: 2, title: "frames", x: 450, y: 77, width: 280, height: 237 },
     { id: 3, title: "foot", x: 224, y: 204, width: 290, height: 134 },
   ],
 };
@@ -13,7 +13,7 @@ const narrow = {
   width: 480, height: 364,
   windows: [
     { id: 1, title: "ridge.png", x: 24, y: 24, width: 310, height: 187 },
-    { id: 2, title: "knot", x: 236, y: 136, width: 220, height: 188 },
+    { id: 2, title: "frames", x: 236, y: 136, width: 220, height: 188 },
     { id: 3, title: "foot", x: 46, y: 208, width: 208, height: 122 },
   ],
 };
@@ -112,7 +112,7 @@ onUnmounted(() => observer.disconnect());
           <svg v-else viewBox="0 0 16 16"><path d="m2 4 4 4-4 4m6 0h6"/></svg>
           {{ item.title }}
         </span>
-        <img v-if="item.id !== 3" :src="item.id === 1 ? '/images/ridge.png' : '/images/knot.png'"
+        <img v-if="item.id !== 3" :src="item.id === 1 ? '/images/ridge.png' : '/images/frames.webp'"
           alt="" draggable="false" />
         <span v-else class="terminal">
           <span>~ $</span> <template v-if="desktop.width === wide.width">echo $XDG_SESSION_TYPE<br>wayland</template>
@@ -130,7 +130,10 @@ onUnmounted(() => observer.disconnect());
       </button>
     </figcaption>
   </figure>
-  <div data-demo class="hint">Drag a window or use the arrow keys to change its position.</div>
+  <div data-demo class="hint">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v20M9 5l3-3 3 3m-6 14 3 3 3-3M2 12h20M5 9l-3 3 3 3m14-6 3 3-3 3"/></svg>
+    Drag a window or use the arrow keys to move it.
+  </div>
 </template>
 
 <style scoped>
@@ -139,17 +142,18 @@ onUnmounted(() => observer.disconnect());
   margin: 26px 0 10px;
   overflow: hidden;
   border: 1px solid var(--rule);
-  border-radius: 9px;
+  border-radius: 13px;
   background: var(--panel);
 }
-.hint { margin-bottom: 22px; font-size: .85rem; color: var(--muted); }
+.hint { display: flex; gap: 9px; align-items: center; margin-bottom: 22px; font-size: .85rem; color: var(--muted); }
 .stage {
   aspect-ratio: 800 / 380;
   isolation: isolate;
   position: relative;
   background-color: color-mix(in srgb, var(--bg) 91%, black);
-  background-image: radial-gradient(var(--rule) .8px, transparent 1.1px);
-  background-size: 2.5cqw 2.5cqw;
+  background-image: radial-gradient(var(--rule) .85px, transparent 1.15px),
+    radial-gradient(ellipse at center, color-mix(in srgb, var(--link) 10%, transparent), transparent 80%);
+  background-size: 2.5cqw 2.5cqw, 100% 100%;
   background-position: center;
 }
 .client {
@@ -160,7 +164,7 @@ onUnmounted(() => observer.disconnect());
   touch-action: none;
   user-select: none;
   cursor: grab;
-  background: #101319;
+  background: #0d0c10;
   outline: 1px solid #626972;
   outline-offset: 0;
   border-radius: .72cqw;
@@ -169,8 +173,8 @@ onUnmounted(() => observer.disconnect());
   font: 400 1.72cqw/1.5 var(--mono);
   color: #e4e8eb;
 }
-.client[aria-pressed="true"] { outline: 1.5px solid #84d8df; }
-.client:focus-visible { outline: 3px solid #84d8df; outline-offset: 3px; }
+.client[aria-pressed="true"] { outline: 1.5px solid var(--tone); }
+.client:focus-visible { outline: 3px solid var(--tone); outline-offset: 3px; }
 .client:active { cursor: grabbing; }
 .titlebar {
   width: 100%;
@@ -182,7 +186,7 @@ onUnmounted(() => observer.disconnect());
   flex: none;
   font-size: 1.42cqw;
   color: #c8cdd3;
-  background: #23272d;
+  background: #232327;
 }
 .titlebar svg { height: 1.6cqw; width: 1.6cqw; }
 .titlebar::after {
@@ -195,7 +199,7 @@ onUnmounted(() => observer.disconnect());
   opacity: .6;
 }
 .client .terminal { padding: 1.6cqw 1.9cqw; }
-.terminal span { color: #90e0d4; }
+.terminal span { color: var(--tone); }
 .manual .doc-content .client img {
   display: block;
   width: 100%;
@@ -206,6 +210,7 @@ onUnmounted(() => observer.disconnect());
   border-radius: 0;
   pointer-events: none;
 }
+.client:nth-child(2) img { object-fit: contain; padding: 1.5cqw; }
 figcaption {
   display: flex;
   align-items: center;
@@ -228,7 +233,7 @@ figcaption {
   .reset { padding: 8px; }
 }
 @container (width < 540px) {
-  .stage { aspect-ratio: 480 / 364; background-size: 4cqw 4cqw; }
+  .stage { aspect-ratio: 480 / 364; background-size: 4cqw 4cqw, 100% 100%; }
   .client { font-size: 3cqw; border-radius: 1.2cqw; }
   .titlebar { gap: 1.3cqw; height: 5.4cqw; padding-inline: 2cqw; font-size: 2.6cqw; }
   .titlebar svg { width: 2.7cqw; height: 2.7cqw; }

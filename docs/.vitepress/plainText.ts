@@ -20,6 +20,7 @@ function collectDocs(srcDir: string, render: (name: string, source: string) => s
     const source = readFileSync(join(srcDir, file), "utf8");
     const url = origin + path;
     const body = source.replace(/^---\n[\s\S]*?\n---\n/, "")
+      .replace(/^<\/?WindowExample>\n\n|^<StageGallery \/>\n\n/gm, "")
       .replace(/^<details>\n<summary>(.+)<\/summary>$/gm, "**$1**")
       .replace(/^\n<\/details>\n/gm, "")
       .replace(/\]\(((?:\.\.?\/|\/|#)[^)]+)\)/g, (_, href: string) => {
@@ -36,7 +37,7 @@ function collectDocs(srcDir: string, render: (name: string, source: string) => s
     }
 
     const article = document.querySelector(".doc-content")!;
-    article.querySelectorAll(".header-anchor, .copy, .lang").forEach((el) => el.remove());
+    article.querySelectorAll(".header-anchor, .copy, .lang, [data-demo]").forEach((el) => el.remove());
     article.querySelectorAll("td, th, li, summary, p, pre").forEach((el) => el.append(" "));
     const headings = article.querySelectorAll("h1,h2,h3");
     const page = headings[0].textContent!.trim();
@@ -59,7 +60,6 @@ function collectDocs(srcDir: string, render: (name: string, source: string) => s
     });
   }
 
-  emitPage("/");
   for (const section of sections) {
     index.push("", "## " + section.text, "");
     for (const item of section.items) emitPage(item.link);

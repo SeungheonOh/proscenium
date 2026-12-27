@@ -29,6 +29,8 @@ Stop the nested compositor with **Ctrl+C** in its original terminal. Closing the
 
 ## Example stages
 
+<StageGallery />
+
 | Stage | Try this |
 | --- | --- |
 | [Hypr](https://github.com/SeungheonOh/proscenium/blob/master/examples/hypr.tsx) | Open three terminals and press **Super+T** to change the split. |

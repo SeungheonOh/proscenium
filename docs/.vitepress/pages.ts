@@ -5,6 +5,7 @@ export const sections = [
   {
     text: "Get started",
     items: [
+      { text: "Overview", link: "/" },
       { text: "Installation", link: "/getting-started/installation" },
       { text: "Run Proscenium", link: "/getting-started/running" },
       { text: "Your first stage", link: "/getting-started/quickstart" },

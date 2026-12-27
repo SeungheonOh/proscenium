@@ -7,7 +7,7 @@ export default defineConfig({
   description: "A Wayland compositor for Linux. Write your desktop in React and reload it while your apps keep running.",
   appearance: "dark",
   cleanUrls: true,
-  scrollOffset: { selector: ".masthead", padding: 22 },
+  scrollOffset: { selector: ".menu-trigger", padding: 30 },
   srcExclude: Object.keys(moved).map((name) => name + ".md"),
   sitemap: { hostname: origin },
   head: [

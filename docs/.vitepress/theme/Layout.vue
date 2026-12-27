@@ -1,171 +1,160 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { Content, useData, useRoute, withBase } from "vitepress";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { Content, useData, useRoute } from "vitepress";
+import { sections, repo } from "../pages";
 import SearchDialog from "./SearchDialog.vue";
+import Home from "./Home.vue";
+import PageLinks from "./PageLinks.vue";
 
-interface SidebarItem {
-  text: string;
-  link: string;
-}
-
-interface SidebarGroup {
-  text: string;
-  items: SidebarItem[];
-}
-
-const { page, site, theme } = useData();
+const { page, frontmatter, isDark } = useData();
 const route = useRoute();
+const home = computed(() => frontmatter.value.layout === "home");
+const search = ref(false);
+const menu = ref<HTMLDialogElement>();
+const searchKey = ref("Ctrl K");
+const activeHeading = ref("");
+const pages = sections.flatMap(group => group.items);
+const current = computed(() => pages.findIndex(item => item.link === route.path));
+const group = computed(() => sections.find(section => section.items.includes(pages[current.value])));
+const nav = [
+  { text: "Docs", link: "/getting-started/installation" },
+  { text: "SDK", link: "/sdk/components" },
+  { text: "Omarchy", link: "/omarchy/overview" },
+];
 
-const searchOpen = ref(false);
-const mobileMenuOpen = ref(false);
-const isDark = ref(false);
-
-const groups = computed<SidebarGroup[]>(() => (theme.value.sidebar ?? []) as SidebarGroup[]);
-const flatItems = computed<SidebarItem[]>(() => groups.value.flatMap((g) => g.items));
-
-function normalize(p: string): string {
-  const clean = p.replace(/\.html$/, "").replace(/\/index$/, "/");
-  return clean === "" ? "/" : clean;
-}
-
-const currentPath = computed(() => normalize(route.path.replace(site.value.base.replace(/\/$/, ""), "") || "/"));
-
-function isActive(link: string): boolean {
-  return normalize(link) === currentPath.value;
-}
-
-const pager = computed(() => {
-  const list = flatItems.value;
-  const idx = list.findIndex((item) => isActive(item.link));
-  return {
-    prev: idx > 0 ? list[idx - 1] : null,
-    next: idx >= 0 && idx < list.length - 1 ? list[idx + 1] : null,
-  };
-});
-
-const mdHref = computed(() => withBase(`/${page.value.relativePath}`));
-const llmsHref = withBase("/llms.txt");
-
-function applyTheme(dark: boolean) {
-  isDark.value = dark;
-  document.documentElement.classList.toggle("dark", dark);
-  try {
-    localStorage.setItem("proscenium-theme", dark ? "dark" : "light");
-  } catch {
-    // ignore storage failures
+function onKey(event: KeyboardEvent) {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    menu.value?.close();
+    search.value = !search.value;
   }
 }
 
-function toggleTheme() {
-  applyTheme(!isDark.value);
+let headings: HTMLElement[] = [];
+function updateSection() {
+  const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+  let id = "";
+  for (const heading of headings) {
+    if (!atEnd && heading.getBoundingClientRect().top > 134) break;
+    id = heading.id;
+  }
+  activeHeading.value = id;
 }
 
-function onGlobalKey(e: KeyboardEvent) {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-    e.preventDefault();
-    searchOpen.value = !searchOpen.value;
+async function onPage() {
+  menu.value?.close();
+  if (menu.value) menu.value.scrollTop = 0;
+  await nextTick();
+  headings = Array.from(document.querySelectorAll<HTMLElement>(".doc-content h2"));
+  updateSection();
+  const sidebar = document.querySelector<HTMLElement>(".sidebar");
+  const active = sidebar?.querySelector<HTMLElement>("a[aria-current]");
+  if (sidebar && active) {
+    const top = active.offsetTop - sidebar.scrollTop;
+    if (top < 0 || top + active.offsetHeight > sidebar.clientHeight) {
+      sidebar.scrollTop = active.offsetTop - sidebar.clientHeight / 2;
+    }
   }
 }
 
-watch(
-  () => route.path,
-  () => {
-    mobileMenuOpen.value = false;
-  },
-);
-
+watch(() => route.path, onPage);
 onMounted(() => {
-  let dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  try {
-    const saved = localStorage.getItem("proscenium-theme");
-    if (saved === "dark" || saved === "light") dark = saved === "dark";
-  } catch {
-    // ignore
-  }
-  isDark.value = dark;
-  document.documentElement.classList.toggle("dark", dark);
-  window.addEventListener("keydown", onGlobalKey);
+  if (/Mac|iPhone|iPad/.test(navigator.platform)) searchKey.value = "⌘ K";
+  window.addEventListener("keydown", onKey);
+  window.addEventListener("scroll", updateSection, { passive: true });
+  onPage();
 });
-
-onBeforeUnmount(() => {
-  window.removeEventListener("keydown", onGlobalKey);
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKey);
+  window.removeEventListener("scroll", updateSection);
 });
 </script>
 
 <template>
-  <div class="shell">
-    <header class="mobile-bar">
-      <button type="button" class="mobile-btn" aria-label="Menu" @click="mobileMenuOpen = !mobileMenuOpen">
-        Menu
+  <a href="#main" class="skip">Skip to content</a>
+  <header class="masthead">
+    <a class="brand" href="/" aria-label="Proscenium home">
+      <img src="/mark.svg" width="31" height="31" alt="" />
+      Proscenium
+    </a>
+    <nav class="primary" aria-label="Main">
+      <a v-for="item in nav" :key="item.link" :href="item.link">{{ item.text }}</a>
+      <a :href="repo">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+    <div class="tools">
+      <button class="search-trigger" type="button" aria-label="Search docs" @click="search = true">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+        <span>Search</span><kbd>{{ searchKey }}</kbd>
       </button>
-      <a :href="withBase('/')" class="wordmark">Proscenium</a>
-      <button type="button" class="mobile-btn" aria-label="Search" @click="searchOpen = true">
-        Search
+      <button type="button" class="appearance" aria-label="Toggle light and dark theme" @click="isDark = !isDark">
+        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="4.5"/>
+          <path d="M12 1v2.5m0 17V23M1 12h2.5m17 0H23M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/>
+        </svg>
+        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></svg>
       </button>
-    </header>
+      <button type="button" class="menu-trigger" aria-label="Open navigation" @click="menu?.showModal()">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h20M2 12h20M2 18h20"/></svg>
+      </button>
+    </div>
+  </header>
 
-    <div v-if="mobileMenuOpen" class="mobile-backdrop" @click="mobileMenuOpen = false" />
-
-    <aside class="sidebar" :class="{ open: mobileMenuOpen }">
-      <div class="sidebar-top">
-        <a :href="withBase('/')" class="wordmark">Proscenium</a>
-        <button type="button" class="search-trigger" @click="searchOpen = true">
-          <svg viewBox="0 0 16 16" aria-hidden="true" class="nav-search-icon">
-            <circle cx="7" cy="7" r="4.75" fill="none" stroke="currentColor" stroke-width="1.5" />
-            <path d="m10.5 10.5 3.25 3.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          </svg>
-          <span>Search</span>
-          <kbd>⌘K</kbd>
-        </button>
+  <dialog class="drawer" ref="menu" aria-label="Documentation menu" @click.self="menu?.close()">
+    <div>
+      <div class="drawer-top">
+        <a href="/" @click="menu?.close()">Proscenium</a>
+        <button type="button" aria-label="Close menu" @click="menu?.close()">×</button>
       </div>
-
-      <nav class="sidebar-nav" aria-label="Documentation">
-        <div v-for="(group, i) in groups" :key="group.text" class="nav-group">
-          <div v-if="i > 0" class="nav-group-label">{{ group.text }}</div>
-          <ul>
-            <li v-for="item in group.items" :key="item.link">
-              <a :href="withBase(item.link)" :class="{ active: isActive(item.link) }">{{ item.text }}</a>
-            </li>
-          </ul>
+      <nav aria-label="Mobile" @click="menu?.close()">
+        <div v-if="page.headers?.length" class="nav-group">
+          <div class="label">On this page</div>
+          <a v-for="header in page.headers" :key="header.slug" :href="header.link"
+            :aria-current="header.slug === activeHeading ? 'location' : undefined">
+            {{ header.title }}
+          </a>
         </div>
+        <PageLinks />
+        <a :href="repo">GitHub ↗</a>
       </nav>
+    </div>
+  </dialog>
 
-      <div class="sidebar-meta">
-        <a :href="mdHref" target="_self">Markdown</a>
-        <span aria-hidden="true">·</span>
-        <a :href="llmsHref" target="_self">llms.txt</a>
-        <span aria-hidden="true">·</span>
-        <a href="https://github.com/SeungheonOh/proscenium" target="_blank" rel="noreferrer">GitHub</a>
-        <span aria-hidden="true">·</span>
-        <button type="button" class="theme-toggle" @click="toggleTheme">
-          {{ isDark ? "Light" : "Dark" }}
-        </button>
+  <main v-if="home" id="main" class="landing"><Home /></main>
+  <main v-else id="main" class="manual">
+    <nav class="sidebar" aria-label="Documentation">
+      <PageLinks />
+    </nav>
+
+    <article v-if="page.isNotFound" class="doc-content">
+      <div class="label">404</div>
+      <h1>Page not found</h1>
+      <p>Try <a href="/getting-started/installation">the guide</a> or <button class="inline" @click="search = true">search the docs</button>.</p>
+    </article>
+    <div v-else class="reading">
+      <div class="eyebrow label">{{ group?.text }}</div>
+      <Content class="doc-content" />
+      <nav class="pager" aria-label="Previous and next">
+        <a v-if="pages[current - 1]" :href="pages[current - 1].link">
+          <span>← Previous</span>{{ pages[current - 1].text }}
+        </a>
+        <a v-if="pages[current + 1]" class="next" :href="pages[current + 1].link">
+          <span>Next →</span>{{ pages[current + 1].text }}
+        </a>
+      </nav>
+      <div class="sources">
+        <a :href="'/' + page.relativePath" target="_self">Markdown</a>
+        <a :href="repo + '/blob/master/docs/' + page.relativePath">Source ↗</a>
+        <a href="/llms.txt" target="_self">llms.txt</a>
       </div>
-    </aside>
+    </div>
 
-    <main class="main">
-      <article v-if="page.isNotFound" class="doc-content">
-        <h1>Page not found</h1>
-        <p><a :href="withBase('/')">Return to Proscenium docs</a>.</p>
-      </article>
-      <article v-else class="doc-content">
-        <Content />
-      </article>
-
-      <footer v-if="!page.isNotFound" class="doc-footer">
-        <div class="pager">
-          <a v-if="pager.prev" :href="withBase(pager.prev.link)" class="pager-prev">
-            ← {{ pager.prev.text }}
-          </a>
-          <span v-else />
-          <a v-if="pager.next" :href="withBase(pager.next.link)" class="pager-next">
-            {{ pager.next.text }} →
-          </a>
-        </div>
-        <div class="colophon">BSD 3-Clause License · Copyright © 2026 Seungheon Oh</div>
-      </footer>
-    </main>
-
-    <SearchDialog :open="searchOpen" @close="searchOpen = false" />
-  </div>
+    <nav v-if="page.headers?.length" class="outline" aria-label="On this page">
+      <div class="label">On this page</div>
+      <a v-for="header in page.headers" :key="header.slug" :href="header.link"
+        :aria-current="header.slug === activeHeading ? 'location' : undefined">
+        {{ header.title }}
+      </a>
+    </nav>
+  </main>
+  <SearchDialog :open="search" @close="search = false" />
 </template>

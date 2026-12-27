@@ -1,34 +1,29 @@
 # Trellis
 
-A fractal desktop for Proscenium, after [**TrellisUI**](https://trellisui.com)
-([source](https://github.com/DanFessler/trellis)) by
-[**Dan Fessler**](https://github.com/DanFessler) and
-[TrellisWM](https://trelliswm.app). Panels nest inside panels as deep as you
-like, the view zooms to whichever part you need, and windows take the size they
-get there. This world rebuilds that idea as a window manager in React on
-Proscenium.
-
-## Running
+[`trellis.tsx`](../trellis.tsx) arranges windows in nested panels on the first display. Zoom in on a panel or step back to see the whole layout.
 
 ```sh
-build/meson/proscenium --script examples/trellis.tsx  # or scripts/run-session examples/trellis.tsx
+build/meson/proscenium --script examples/trellis.tsx
 ```
 
-The keys are listed at the top of [`trellis.tsx`](../trellis.tsx).
+Press `Super+Return` twice to open two terminals. Hold `Super` and drag one to the screen edge to dock it. Drop the other on the docked panel's edge for a split or in its center for tabs. Drag a divider to resize both sides, or double-click it to even them out.
 
-## Thanks
+## Navigate
 
-Thank you to **Dan Fessler** for TrellisUI. The logic here comes from its code
-and documentation: the arrangement as a tree of weighted splits with tabbed
-panels for leaves, how drops dock, split, join and stack, framing any space or
-run of neighbours, and the timings the layout moves with. See his
-[2-minute video](https://www.youtube.com/watch?v=Kd9AbKawwhg) for the idea that
-started it.
+| Action | Shortcut |
+| --- | --- |
+| Toggle the whole layout | `Ctrl+Alt+Space` |
+| Frame the focused window | `Ctrl+Alt+Return` |
+| Step out or in one level | `Ctrl+Alt+Up` or `Ctrl+Alt+Down` |
+| Visit a neighboring space | `Ctrl+Alt+Left` or `Ctrl+Alt+Right` |
+| Go back or forward | `Ctrl+Alt+[` or `Ctrl+Alt+]` |
+| Save a view in slots 1–9 | `Ctrl+Alt+Shift+number` |
+| Recall a view | `Ctrl+Alt+number` |
 
-## License
+Pinch or hold `Super` and scroll to zoom. Swipe with three fingers to pan. `Super+Shift` + drag frames a region. See [Keybindings.tsx](Keybindings.tsx) for window commands. The app launcher (`Super+D`) requires the [Chromium helper](../../docs/getting-started/installation.md).
 
-Since its logic comes from TrellisUI, this world (`trellis.tsx` and this
-directory) is for non-commercial use only, under TrellisUI's
-[license](https://github.com/DanFessler/trellis/blob/main/LICENSE.md), not
-Proscenium's BSD 3-Clause License. Commercial use needs a license from Dan
-Fessler, through [GitHub Sponsors](https://github.com/sponsors/danfessler).
+## Credits and license
+
+This example adapts the layout tree, docking rules, navigation and animation timings from [TrellisUI](https://github.com/DanFessler/trellis) by [Dan Fessler](https://github.com/DanFessler) and takes inspiration from [TrellisWM](https://trelliswm.app). See [Dan's two-minute demo](https://www.youtube.com/watch?v=Kd9AbKawwhg).
+
+**Non-commercial use only.** [TrellisUI's license](https://github.com/DanFessler/trellis/blob/main/LICENSE.md) covers `trellis.tsx` and this directory in place of Proscenium's BSD 3-Clause license. Commercial use requires a license from Dan Fessler through [GitHub Sponsors](https://github.com/sponsors/danfessler).

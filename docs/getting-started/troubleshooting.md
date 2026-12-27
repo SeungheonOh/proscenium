@@ -1,83 +1,70 @@
-# Troubleshooting & Hardware Notes
+# Troubleshooting
 
-Build fixes, log locations, GPU defaults, and compositor diagnostic environment variables.
+Start with the terminal that launched Proscenium. For a TTY session, read `~/.local/state/proscenium/run.log`. For a login session, check `journalctl --user -b`.
 
-## Build Issues
+## No terminal
 
-### `wlroots-0.20` not found during `meson setup`
+- Check `command -v foot` on the host. The [first stage](./quickstart.md) launches it with **F8**. The other stages have [their own shortcuts](./running.md#example-stages).
+- Click inside the nested window. If your host intercepts the key, [start a client on the printed Wayland display](./running.md#inside-your-desktop).
+- Look for `[stage] loaded` in the log. If you see a build error, fix the first failed import and save again.
 
-Check that `pkg-config` resolves `wlroots-0.20`:
+## Missing JavaScript package
+
+Check `node -v` for Node.js 22 or newer. If Omarchy reports `Could not resolve "fractional-indexing"` after a package install, run the following.
 
 ```sh
+npm --prefix ~/.local/share/proscenium/examples ci
+```
+
+From a source checkout, run `npm --prefix examples ci`. After SDK changes, rebuild with `npm --prefix sdk run build`. Restart the stage.
+
+## Missing native libraries
+
+Meson looks for `wlroots-0.20.pc`. If you installed wlroots under `/usr/local`, check the version and run setup in the same shell.
+
+```sh
+export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/lib/$(gcc -dumpmachine)/pkgconfig:$PKG_CONFIG_PATH"
 pkg-config --modversion wlroots-0.20
+meson setup build/meson
 ```
 
-If wlroots 0.20 is installed under `/usr/local` or a custom prefix, set `PKG_CONFIG_PATH`:
+For missing Pango, Cairo, GdkPixbuf or PipeWire headers on Debian or Ubuntu, `scripts/fetch-deps` unpacks local headers into `build/deps/root`. Rerun Meson after fetching.
 
-```sh
-PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig \
-  meson setup build/meson
-```
+If the prebuilt executable reports a missing shared library, check `ldd ~/.local/bin/proscenium`. [Build against your system libraries](./installation.md#build-from-source) if the versions differ.
 
-### Missing Pango, Cairo, gdk-pixbuf, or PipeWire headers on Debian/Ubuntu
+## Chromium sandbox
 
-Run `scripts/fetch-deps` to unpack `.deb` headers under `build/deps/root`, then reconfigure Meson:
-
-```sh
-scripts/fetch-deps
-meson setup --wipe build/meson
-```
-
-### Chromium `<Web>` helper fails to start its sandbox
-
-On Ubuntu 24.04+ and other kernels with unprivileged userns restrictions, install the sandbox binary:
+Check that you [built the helper](./installation.md#chromium-helper). On systems that restrict unprivileged user namespaces, install its sandbox from the checkout.
 
 ```sh
 sudo scripts/install-web-sandbox
 ```
 
-## Runtime Issues
+## Missing screen picker
 
-### Log locations
+In a [desktop session](./running.md#screen-sharing), check that `xdg-desktop-portal` and `xdg-desktop-portal-gtk` are installed and sharing is enabled. Inspect the activation environment.
 
-- `scripts/run-session`: `~/.local/state/proscenium/run.log` and `journalctl --user -u proscenium-compositor.service`.
-- Display Manager (`scripts/install-session`): display manager logs or `journalctl --user`.
-- Verbose logs: run with `PROSCENIUM_DEBUG=1`.
+```sh
+systemctl --user show-environment | grep -E 'WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_DESKTOP_PORTAL_DIR'
+```
 
-### Screen sharing does not show windows in browsers
+Look for `XDG_CURRENT_DESKTOP=proscenium` and the correct display. If present, restart the portal with `systemctl --user restart xdg-desktop-portal.service`.
 
-1. Verify `xdg-desktop-portal` and `xdg-desktop-portal-gtk` are installed and you did not pass `--no-screen-sharing` (or `--headless` without `--screen-sharing`).
-2. Confirm the activation environment received Proscenium's desktop variables:
-   ```sh
-   systemctl --user show-environment | grep -E 'WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_DESKTOP_PORTAL_DIR'
-   ```
-3. Restart the portal service if needed:
-   ```sh
-   systemctl --user restart xdg-desktop-portal.service
-   ```
+## Displays and rendering
 
-### External display does not appear or has an unwanted saved layout
+In Omarchy, press **Super+Shift+D** to [check the layout](../omarchy/displays-and-remote.md). Back up `~/.config/proscenium/displays.json` before resetting saved settings.
 
-1. Press `Super+Shift+D` in `examples/omarchy.tsx` to check whether the output is detected and enabled.
-2. Remove stale topology entries in `~/.config/proscenium/displays.json` to reset to defaults.
-3. Inspect DRM/atomic commit output with `PROSCENIUM_DEBUG=1`.
+Set `PROSCENIUM_DEBUG=1` for wlroots logs. For a flicker or stale frame, see [frame diagnostics](../guide/architecture.md#diagnose-a-bad-frame).
 
-## Qualcomm Adreno (`freedreno` / `msm`)
+<details>
+<summary>Adreno and driver overrides</summary>
 
-At startup, Proscenium automatically adjusts two defaults when it detects `freedreno` / `msm` drivers:
+Proscenium needs the GLES2 renderer. On `freedreno` it draws on the main thread by default. On `msm` it uses software cursors.
 
-- **Main-thread rendering on `freedreno`**: Disables the render thread (`PROSCENIUM_RENDER_THREAD=0` equivalent) so EGL rendering and KMS commits share one thread and timeline. Override with `PROSCENIUM_RENDER_THREAD=1`.
-- **Software cursors on `msm`**: Disables hardware DRM cursor planes (`PROSCENIUM_HARDWARE_CURSOR=0` equivalent) so rotated/scaled outputs and damage tracking stay consistent. Override with `PROSCENIUM_HARDWARE_CURSOR=1`.
-- Keep `WLR_RENDERER=gles2`.
-
-## Diagnostic Environment Variables
-
-| Variable | Behavior |
+| Setting | Effect |
 | --- | --- |
-| `PROSCENIUM_DEBUG=1` | Enable `WLR_DEBUG` compositor logs |
-| `PROSCENIUM_FRAME_LOG=1` | Log frame render duration and interval timing |
-| `PROSCENIUM_CHECK=1` | Compare every partial-damage frame pixel-for-pixel against full redraw |
-| `PROSCENIUM_TRACE_STALLS=MS` | Log main-loop or render-thread turns slower than `MS` ms |
-| `PROSCENIUM_RENDER_THREAD=0 \| 1` | Force main-thread (`0`) or dedicated render-thread (`1`) rendering |
-| `PROSCENIUM_HARDWARE_CURSOR=0 \| 1` | Force software (`0`) or hardware DRM (`1`) cursor planes |
-| `PROSCENIUM_FLIP_SETTLE=NS` | Override post-pageflip settle nanoseconds before commit |
+| `PROSCENIUM_RENDER_THREAD=0` or `1` | Use the main thread or request the render thread. |
+| `PROSCENIUM_HARDWARE_CURSOR=0` or `1` | Disable or allow hardware cursors. |
+| `PROSCENIUM_FLIP_SETTLE=NS` | Override the delay after a page flip in nanoseconds. |
+
+</details>

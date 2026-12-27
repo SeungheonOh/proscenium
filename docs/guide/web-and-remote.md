@@ -1,68 +1,80 @@
-# Web Views, Sharing & Remote
+# Web views and remote access
 
-## Embedded Web Views (`<Web>`)
+Use `Web` to put a browser **inside a stage**. Use [remote access](#control-a-session-from-a-browser) to show the **desktop in a browser**. For video calls and recording, use [screen sharing](#handle-a-screen-share).
 
-When built with `-Dweb=enabled`, `<Web>` embeds offscreen Chromium (CEF) pages as ordinary scene nodes sharing transforms, rounded clipping, blur, and input routing:
+## Embed a web page
 
-```tsx
-// In stage:
-<Web
-  src="./panel.tsx"
-  x={40}
-  y={40}
-  width={360}
-  height={480}
-  radius={14}
-  blur={24}
-  props={{ count }}
-  onMessage={(name, value) => name === "increment" && setCount(count + 1)}
-/>
-```
+[Build the Chromium helper](../getting-started/installation.md) with `-Dweb=enabled`. Save these files side by side in `examples/`.
 
 ```tsx
-// panel.tsx (bundled with React DOM for the browser):
-import { send } from "proscenium/page";
-export default function Panel({ count }: { count: number }) {
-  return <button onClick={() => send("increment")}>Clicked {count} times</button>;
+// counter.tsx
+import { useState } from "react";
+import { Web } from "proscenium";
+
+export default function Counter() {
+  const [count, setCount] = useState(0);
+  return (
+    <Web src="./panel.tsx" width={320} height={160} props={{ count }}
+      onMessage={(name) => {
+        if (name === "increment") setCount(n => n + 1);
+      }}
+    />
+  );
 }
 ```
 
-- **Sources**: Relative `.tsx` modules (or `./page.tsx?url`), `.html` files, built directories, or URLs. Editing a `.tsx` page hot-reloads only that page.
-- **Process lifecycle**: One `proscenium-web-helper` child process launches on demand when the first `<Web>` mounts and suspends (`SIGSTOP`) when no page is visible.
-- **Synchronized frames**: Pages synchronizing geometry to scene transforms use `frameTag` + `tagFrames(tag)`.
-- **Performance**: Frames arrive as dma-bufs with changed-rect damage. Reserve `<Web>` for discrete widgets, markdown/code viewers, or interactive tools; export static results as `<Image>` PNGs (as `examples/canvas.tsx` does when Excalidraw paper closes) instead of running continuous 60 fps HTML animations.
-
-## Screen Sharing (`xdg-desktop-portal`)
-
-On physical seats, Proscenium registers `org.freedesktop.impl.portal.desktop.proscenium` via `scripts/setup-desktop-session` (`--no-screen-sharing` disables it; off by default in `--headless`).
-
-Pending and active requests arrive via `useShares()`:
-
-- `acceptShare(id, source)` streams a `window`, an `output`, or an output `region`.
-- `cancelShare(id)` declines or stops a stream.
-
-Captured frames encode over PipeWire only while consumers are attached and the source changed (capped at `30` Hz, plus `4` Hz keepalive while static).
-
-## Remote Access (`--remote`)
-
-Starting with `--remote [ADDRESS:]PORT` (or `PROSCENIUM_REMOTE`) streams an output as low-latency H.264 over HTTPS using WebCodecs in browsers (`--remote-token` / `PROSCENIUM_REMOTE_TOKEN` enforces access authentication).
-
-- A self-signed certificate is created once in `$XDG_STATE_HOME/proscenium/remote.pem`.
-- Frames are scaled and converted to I420 on the GPU and encoded on a dedicated thread using hardware `h264_vaapi`, NVENC, or V4L2 when available, falling back to zero-latency `libx264`.
-- Overrides: `PROSCENIUM_REMOTE_FPS` (default `60`), `PROSCENIUM_REMOTE_ENCODER`, `PROSCENIUM_REMOTE_BITRATE` (kbps), and `PROSCENIUM_REMOTE_OUTPUT`.
-
-Stages can customize browser page metadata and PWA icons by exporting `remoteIdentity`:
-
 ```tsx
-import type { RemoteIdentity } from "proscenium";
+// panel.tsx
+import { send } from "proscenium/page";
 
-export const remoteIdentity: RemoteIdentity = {
-  name: "Proscenium Remote",
-  shortName: "Proscenium",
-  icon: ["icons/192.png", "icons/512.png"],
-};
+export default function Panel({ count = 0 }: { count?: number }) {
+  return <button onClick={() => send("increment")}>Count {count}</button>;
+}
 ```
 
-## Computer Use MCP
+Run `build/meson/proscenium --script examples/counter.tsx`. Each click sends a message to the stage. The new count returns as JSON in `props`. Saving `panel.tsx` reloads only the page.
 
-Stages rendering `ComputerUseService` + `AgentSurface` from [`examples/lib/computer-use.ts`](../examples/lib/computer-use.ts) expose `$XDG_RUNTIME_DIR/proscenium-computer-use.sock` for [`scripts/computer-use-mcp.mjs`](../scripts/computer-use-mcp.mjs), giving agents isolated per-agent pointers (`injectPointer`), region screenshots, virtual keyboard typing, and shared surface drawing without taking over the user's pointer.
+`src` accepts a URL, HTML file, built directory or React module. Paths resolve from the stage entry. Inside another module, use `import panel from "./panel.tsx?url"` for a path relative to that module.
+
+### Keep drawings aligned
+
+When a page redraws for a new location, give `Web` a new `frameTag` from 1 to 4095. Pass the number in `props` too. Call `tagFrames(tag)` from `proscenium/page` in the same task that draws the new content. The compositor remembers the last four placements to match arriving frames.
+
+[Canvas paper](https://github.com/SeungheonOh/proscenium/blob/master/examples/canvas/paper/Paper.tsx) uses this to keep lines aligned with windows during a pan.
+
+## Control a session from a browser
+
+For a local test, set `PROSCENIUM_REMOTE_TOKEN` in your shell. Start Hypr from the repo root with a listener on loopback.
+
+```sh
+PROSCENIUM_REMOTE_TOKEN="${PROSCENIUM_REMOTE_TOKEN:?Set a remote access token first}" \
+  build/meson/proscenium --script examples/hypr.tsx --remote 127.0.0.1:8080
+```
+
+Open `http://127.0.0.1:8080/` and enter the token. The viewer needs WebCodecs with H.264 decoding. It can send pointer, keyboard and touch input.
+
+**A bare port listens on all interfaces.** Without a token, anyone who can reach the listener can control the desktop. For another host, use HTTPS or forward the loopback port over SSH. See [Omarchy's launcher settings](../omarchy/displays-and-remote.md#browser-access).
+
+| Environment variable | Purpose |
+| --- | --- |
+| `PROSCENIUM_REMOTE` | Listen address and port, like `--remote` |
+| `PROSCENIUM_REMOTE_OUTPUT` | Output name, defaulting to the first |
+| `PROSCENIUM_REMOTE_FPS` | Frame rate limit, 60 by default |
+| `PROSCENIUM_REMOTE_ENCODER` | Force an encoder such as `h264_vaapi` |
+| `PROSCENIUM_REMOTE_BITRATE` | Target kilobits per second |
+| `PROSCENIUM_REMOTE_CERT` and `PROSCENIUM_REMOTE_KEY` | TLS certificate and key. The default self-signed pair lives in `$XDG_STATE_HOME/proscenium/remote.pem`. |
+
+To customize the viewer's name and icons, export [`remoteIdentity`](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy/system/remote.ts) from the stage. To embed it in another page, use [`proscenium/remote`](../sdk/packages.md).
+
+## Handle a screen share
+
+The desktop portal sends PipeWire sharing requests to the stage through `useShares()`. A pending request has `source === null`. Show the user a picker for the allowed `types`, as in [ShareChooser](https://github.com/SeungheonOh/proscenium/blob/master/examples/components/ShareChooser.tsx).
+
+| User choice | Call |
+| --- | --- |
+| Window, even if covered | `acceptShare(id, { window })` |
+| Whole output | `acceptShare(id, { output })` |
+| Area in output logical pixels | `acceptShare(id, { output, region })` |
+| Decline or stop | `cancelShare(id)` |
+
+`--no-screen-sharing` disables the portal backend. Headless sessions leave it off by default. See [portal setup](https://github.com/SeungheonOh/proscenium/blob/master/data/README.md).

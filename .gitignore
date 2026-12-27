@@ -10,3 +10,4 @@ examples/omarchy/assets/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
 /dist/
+docs/.wrangler/

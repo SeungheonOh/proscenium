@@ -5,9 +5,15 @@
   "scripts": {
     "dev": "vitepress dev .",
     "build": "vitepress build .",
-    "preview": "vitepress preview ."
+    "preview": "vitepress preview .",
+    "deploy": "npm run build && wrangler deploy",
+    "check": "wrangler deploy --dry-run"
   },
   "devDependencies": {
-    "vitepress": "^1.6.3"
+    "@fontsource-variable/jetbrains-mono": "^6.0.1",
+    "@fontsource-variable/manrope": "^6.0.0",
+    "linkedom": "^0.18.12",
+    "vitepress": "^1.6.3",
+    "wrangler": "^4.177.0"
   }
 }

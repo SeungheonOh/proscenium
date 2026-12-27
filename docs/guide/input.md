@@ -1,63 +1,69 @@
-# Input, Locking & Hot Reload
+# Move and resize windows
 
-Input routing executes synchronously inside the C compositor against the currently presented scene so interactions never stall on Node.js.
+The compositor can move a window on every pointer update. Your stage decides where the window stays after release.
 
-![Synchronous compositor input routing](/diagrams/input-routing.svg)
+## Save the final position
 
-## Routing Order
-
-1. Matching `<Shortcut>` components consume key events before any client sees them. Remaining keys go to the active `useKeyboardGrab` handler, then to the focused `<Web>` page, then to the focused `<Window>`.
-2. Pointer presses check `<PointerBinding>` rules first (exact modifier match), then dispatch to the topmost interactive node, `<Web>` page, or `<Window>`.
-3. `onPointerDown`, `onPointerMove`, `onPointerUp`, and `onWheel` bubble with `event.target`, `event.currentTarget`, and `event.stopPropagation()`. `onPointerEnter` / `onPointerLeave` fire as the pointer crosses a node's box (including when the scene moves under a stationary pointer).
-4. Pointer presses capture the pointer until all buttons release.
-
-Pointer events include `screenX` / `screenY` (output pixels), `worldX` / `worldY` (stage coordinates), `x` / `y` (parent coordinates), and `localX` / `localY` (node coordinates). Updates triggered from button presses render before the next input event is processed; move, wheel, and drag updates coalesce.
-
-## Native Resizes and `resizeBorder`
-
-Setting `resizeBorder={width}` surrounds a `<Window>` with an outer resize band in local stage units (edges or corners within `18px`), setting appropriate resize cursor shapes automatically.
-
-- `resizable`: Resizes the window natively in C during the drag.
-- `resizable="request"`: Emits requested geometry via `onResizeStart`, `onResize`, and `onResizeEnd` with active `edges` bitflags (`top = 1`, `bottom = 2`, `left = 4`, `right = 8`) so tiling layouts can resize split ratios smoothly.
-
-## Keyboard Grabs, `sendKeys`, and Cursors
-
-- **`useKeyboardGrab(handler | null)`**: Captures keyboard input for overlays, search pickers, and text fields (`{ key, text, code, pressed, repeat, modifiers }`). The most recently mounted grab holds focus until released.
-- **`sendKeys(chord, window?)`**: Injects a synthesized key chord (such as `"Shift+Insert"`) after current turn messages complete, restoring modifier state cleanly afterward.
-- **`useInput(handler | null)`**: Observes input events passively without consuming them.
-- **Cursors**: Over clients, the compositor renders the client's cursor surface (`XCURSOR_THEME`, `XCURSOR_SIZE`); elsewhere it inherits the hovered node's CSS `cursor` (`"pointer"`, `"text"`, `"grab"`, `"none"`, ...).
-
-`Ctrl+Alt+F1`–`F12` VT switching always goes through to the seat regardless of grabs or session lock.
-
-## Session Locking (`useSessionLock`)
-
-Calling `useSessionLock(true)` locks the session inside the C compositor (`"session-lock"` feature):
-
-- Blocks client input, client focus changes, `<PointerBinding>`s, camera panning, and non-`whileLocked` shortcuts.
-- Allows `whileLocked` shortcuts (volume, brightness) and keyboard grabs (password prompts) to remain active.
-- Preserves the lock across stage hot-reloads, director crashes, or director restarts: only a director holding the lock can open it via `useSessionLock(false)` or `setSessionLocked(false)`. If a stage crashes while locked, the SDK enters safe mode and renders a black locked screen until fixed or terminated via VT/logind.
+Save this stage as `examples/floating.tsx`. Each window keeps its own position and size.
 
 ```tsx
-const found = useSessionLocked();
-const [locked, setLocked] = usePersistentState("locked", false);
-useEffect(() => { if (found && !locked) setLocked(true); }, [found]);
-useSessionLock(hasFeature("session-lock") ? locked : undefined);
+import { useState } from "react";
+import { PointerBinding, Shortcut, Window, launch, useWindowIds } from "proscenium";
+
+export default function Stage() {
+  const ids = useWindowIds();
+  return (
+    <>
+      <Shortcut keys="F8" onPress={() => launch(["foot"])} />
+      <PointerBinding modifiers="super" button="left" action="move" />
+      <PointerBinding modifiers="super" button="right" action="resize" />
+      {ids.map((id, i) => <Floating key={id} id={id} offset={32 * i} />)}
+    </>
+  );
+}
+
+function Floating({ id, offset }: { id: number; offset: number }) {
+  const [box, setBox] = useState({
+    x: 40 + offset, y: 60 + offset, width: 560, height: 360,
+  });
+  return (
+    <Window window={id} {...box} movable resizable resizeBorder={6}
+      onDragEnd={({ x, y }) => setBox({ ...box, x, y })}
+      onResizeEnd={({ x, y, width, height }) => setBox({ x, y, width, height })}
+    />
+  );
+}
 ```
 
-## Hot Reload and Chrome Bars
+Run `build/meson/proscenium --script examples/floating.tsx` and press **F8** to open a terminal.
 
-The director bundles stage modules with esbuild and watches imported directories via `inotify` (stopping the esbuild service after build so idle stages consume zero polling wakeups).
+**Super+left drag** moves a window. **Super+right drag** resizes it. The six-unit strip outside the window also accepts a left drag without modifiers.
 
-- **Failed builds**: Keep running the previous working stage.
-- **Render errors**: Roll back to the last rendered version, or fall back to safe cascade mode without closing client windows.
-- **Bars and reserved space**: Render bars inside `<Screen>` paired with `<Reserve top={...} />` so `output.workArea` leaves room automatically.
+For a tiler, set `resizable="request"`. The window stays in its declared box while `onResize` reports the requested geometry. Use `edges` to adjust the split. The bits are 1 for top, 2 for bottom, 4 for left and 8 for right. A top-left resize sets both 1 and 4.
 
-```tsx
-<Reserve top={44} />
-<Screen output={output.name}>
-  <Box x={8} y={8} width={output.width - 16} height={32} justifyContent="center" alignItems="center"
-       radius={10} fill="#ffffffd9" blur={18}>
-    <Text size={13} weight={600} maxLines={1}>{title}</Text>
-  </Box>
-</Screen>
-```
+## Find the event handler
+
+[![Input routing through shortcuts, keyboard grabs, pointer bindings and client focus](../public/diagrams/input-routing.svg)](../public/diagrams/input-routing.svg)
+
+**Keys** go to a matching `Shortcut` first. Later declarations win a tie. The latest active `useKeyboardGrab(handler)` gets the remaining keys. Pass `null` to release the grab. Without a grab, keys go to the focused web page or window.
+
+**Pointer presses** check bindings for an exact modifier match, then hit-test front to back. A press captures the pointer until release. Down, move, up and wheel events bubble. Call `event.stopPropagation()` to stop an ancestor handling the same event.
+
+| Read | For |
+| --- | --- |
+| `screenX`, `screenY` | Position on the output, in logical pixels |
+| `worldX`, `worldY` | Position through the camera |
+| `x`, `y` | Position in the target's parent |
+| `localX`, `localY` | Position in the target's own box |
+
+Use `useInput` for passive notifications, such as dismissing a hint after the next key press. See [hooks and events](../sdk/hooks-and-actions.md).
+
+## Lock a session
+
+`useSessionLock(true)` asks the compositor to block client input and ordinary bindings. The stage still has to cover every output, grab the keyboard, and authenticate the user. Check `useFeature("session-lock")` before relying on it.
+
+- Only shortcuts marked `whileLocked` stay active. Reserve those for functions such as volume keys.
+- The lock survives a reload or director crash. A new director that finds `useSessionLocked()` true must take the lock again before it can unlock.
+- After successful authentication, call `setSessionLocked(false)` or render with `useSessionLock(false)`. Unmounting leaves the lock in place.
+
+Existing window shares can keep streaming while locked. The lock leaves local programs' clipboard and director socket access intact. Review [Omarchy's lock screen](https://github.com/SeungheonOh/proscenium/blob/master/examples/omarchy/Lock.tsx) before adapting it. If the lock UI fails on a physical seat, switch to another virtual terminal with **Ctrl+Alt+F2** to repair the stage.

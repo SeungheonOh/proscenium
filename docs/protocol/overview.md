@@ -1,69 +1,74 @@
-# Protocol v3: Transport, Handshake & Features
+# Director protocol v3
 
-Proscenium separates desktop policy (the Node director) from mechanism (the C compositor) across a local stream Unix socket using newline-delimited JSON (**NDJSON**). Current protocol version: **`3`** (`PROTOCOL_VERSION = 3`).
+The director sends scene updates to the compositor over a local Unix stream socket. The React SDK handles this exchange automatically.
 
-![Protocol v3 handshake and lifecycle sequence](/diagrams/protocol-flow.svg)
+**Connecting replaces the running director immediately**, even before the new director sends its first message. Test against a separate [nested compositor](../getting-started/running.md).
 
-## Socket & Framing Guarantees
+## Handshake
 
-- **Address**: `$XDG_RUNTIME_DIR/proscenium-<pid>.sock` (`0600`), exported to launched directors via `PROSCENIUM_SOCKET` alongside `PROSCENIUM_PARENT`.
-- **Framing**: UTF-8 JSON objects terminated cleanly by `\n`. Both read and write directions use bounded non-blocking queues so slow clients never stall the compositor's event loop.
-- **Event coalescing**: Continuous telemetry (`camera`, pointer drags, continuous motion updates) coalesces in C to at most one report per quarter refresh interval.
-- **Director hand-over**: Connecting a new director and sending `hello` atomically replaces the prior director (sending a `fatal: true` error before disconnecting the old socket). While no director holds a scene, unplaced mapped windows fall back to a compositor-managed cascade layout.
-- **Session-lock barrier**: While `server->seat_state.locked` is `true`, commits and window mutations from any director that does not currently hold the lock are dropped/deferred (`set_aside`) until that director acquires the lock via `session-lock`.
-
-## Handshake (`hello` → `welcome`)
-
-The director must open the handshake with a `hello` frame before sending any scene commit or command:
+Open `$PROSCENIUM_SOCKET`. The default is `$XDG_RUNTIME_DIR/proscenium-<pid>.sock` (mode `0600`). Send one UTF-8 JSON object per line, ending each with `\n`. Start with `hello`.
 
 ```json
-{
-  "type": "hello",
-  "protocol": 3,
-  "client": "proscenium-sdk"
-}
+{"type":"hello","protocol":3,"client":"proscenium"}
 ```
 
-If `protocol` is not `3` or `client` is invalid, the compositor emits `{ "type": "error", "message": "...", "fatal": true }` and drops the connection. Otherwise it replies with a `welcome` snapshot capturing all connected outputs, mapped windows, camera state, seat focus, held modifiers, shares, remote peers, lock status, and runtime capability flags.
+Wait for [`welcome`](./messages.md#snapshot) and check `features`. The protocol version must match exactly. The compositor uses `client` for logging.
 
-## Canonical Wire Encodings
+Start the first [`commit`](./scene-ops.md) with `reset`, then send the entire scene in that commit. This replaces the fallback layout. Later commits can change individual nodes.
 
-All unit conversions happen in the SDK before crossing the wire; the C parser rejects out-of-range values:
+[![The director sends hello, receives the initial state, then exchanges commits and events.](../public/diagrams/protocol-flow.svg)](../public/diagrams/protocol-flow.svg)
 
-| Domain | Canonical Wire Format |
+When launched with `--script`, the director also inherits `PROSCENIUM_PARENT` (compositor PID) and `WAYLAND_DISPLAY` (for clients it starts).
+
+## Wire units
+
+| Value | Encoding |
 | --- | --- |
-| Colors | `[r, g, b, a]` straight (non-premultiplied) floats in `0..1` |
-| Angles | Radians (`rotation`, transform `rotate` / `skew`, shader gradient angles) |
-| Durations | Seconds (`transition`, `animate`, `crossfade`, `idle-watch`) |
-| Rectangles (`WireRect`) | `{ "x": number, "y": number, "width": number, "height": number }` in logical px |
-| Modifiers (`Modifier`) | `"shift" \| "control" \| "alt" \| "logo"` |
-| Mouse buttons | Linux evdev codes (`272` left, `273` right, `274` middle) |
-| Transforms (`OutputTransform`) | `"normal"`, `"90"`, `"180"`, `"270"`, `"flipped"`, `"flipped-90"`, `"flipped-180"`, `"flipped-270"` |
+| Geometry | Logical pixels. Rectangles have `x`, `y`, `width` and `height`. |
+| Camera and transform angles | Radians. The SDK accepts degrees. |
+| Motion and idle times | Seconds |
+| Colors | Straight alpha `[r, g, b, a]`, each 0–1. Shader outputs use premultiplied alpha. |
+| Modifiers | Array of `shift`, `control`, `alt` and `logo` |
+| Buttons | Linux evdev codes, e.g. 272 left, 273 right, 274 middle |
 
-## Capability Negotiation (`welcome.features`)
+## Features
 
-Protocol extensions added after initial Protocol 3 advertise strings in `welcome.features` rather than bumping `PROTOCOL_VERSION`. Directors inspect `features` so newer stages degrade gracefully on older compositor builds:
+Read `welcome.features` on every connection. Treat a missing list as empty. An unsupported field can invalidate the entire operation.
 
-| Capability Flag | Gate For |
+| Feature | Enables |
 | --- | --- |
-| `resize-border` | `Window.resizeBorder`, `Window.resizeRequest`, and `edges` on resize events |
-| `exit-transition` | `exit.transition` override inside removed nodes |
-| `set-input` | `set-input` configuration message |
-| `idle` | `idle-watch` request; `idle` and `idle-inhibited` notifications |
-| `warp-window` | Window-targeted `warp-pointer` (`{ "type": "warp-pointer", "window": id }`) |
-| `window-pid` | Optional `pid` and `xwayland` metadata fields on `WireWindow` |
-| `key-codes` | `code:N` xkb keycode shortcuts and Shift chords matching base keysym |
-| `session-lock` | `session-lock` message, `welcome.locked`, and `whileLocked` shortcuts |
-| `send-keys` | `send-keys` request and `keys-sent` reply |
-| `idle-inhibit` | `idle-inhibit` assertion |
-| `output-power` | `output-power` DPMS toggle and `WireOutput.power` |
-| `output-config` | `configure-output` message and full 2D geometry, modes, and EDID metadata |
-| `image-preload` | `<Image preload>` texture pinning |
-| `scroll-settings` | Per-device `touchpad` / `mouse` scroll settings and per-window multipliers |
-| `frame-fit` | `<Window frameFit>` (`"auto" \| "stretch" \| "anchor"`) |
+| `resize-border` | `resizeBorder`, `resizeRequest` and resize event `edges` |
+| `exit-transition` | `exit.transition` |
+| `frame-fit` | Window `frameFit` |
+| `image-preload` | Image `preload` |
+| `window-pid` | Window `pid` and `xwayland` |
+| `set-input` | Input settings |
+| `scroll-settings` | Per-device scroll settings and window overrides |
+| `key-codes` | `code:N` shortcuts and matching a key’s base symbol |
+| `send-keys` | `send-keys` and `keys-sent` |
+| `warp-window` | `warp-pointer` by window ID |
+| `output-config` | `configure-output`, 2D positions, modes and display metadata |
+| `output-power` | `output-power` and output `power` |
+| `idle` | `idle-watch`, `idle` and `idle-inhibited` |
+| `idle-inhibit` | Director idle inhibition |
+| `session-lock` | `session-lock`, `welcome.locked` and `whileLocked` shortcuts |
 
-## Error Semantics
+## Limits and errors
 
-- **Recoverable errors**: Invalid JSON syntax or unknown message types emit `{ "type": "error", "message": "..." }` (`fatal` omitted) without breaking framing.
-- **Per-op isolation**: If an op inside `commit.ops` fails validation, the invalid op is skipped, valid ops still execute, and one `error` message summarizes the rejection count and first failure reason.
-- **Fatal errors**: Handshake mismatch or replacement by a new director sets `"fatal": true` before closing the socket.
+The compositor sends `{"type":"error","message":"…"}` for invalid fields, unknown messages and malformed JSON after the handshake. A rejected operation leaves the rest of its commit in effect. One error gives the count and first reason.
+
+| Condition | Result |
+| --- | --- |
+| Bad handshake, non-object message, newer connection or more than 8 MiB waiting for a newline | `fatal: true`, then disconnect |
+| More than 16 MiB of unread output queued | Disconnect |
+| Duplicate JSON keys, depth over 16, over 1,000,000 values, string over 8 MiB or number outside ±2⁵³ | Invalid JSON |
+
+For continuous `pointermove`, `move`, `drag` and `resize` events, only the latest pending sample per node and event survives. Camera updates coalesce per output. The usual flush interval is a quarter of the shortest refresh period, clamped to 2–16 ms.
+
+## Reconnecting
+
+On disconnect the compositor releases pointer captures and restores its fallback layout. **A session lock survives disconnect.** If `welcome.locked` is true, see [lock ownership](./messages.md#session-lock) before sending a scene.
+
+The SDK stops on fatal errors. For a dropped socket it retries after 100 ms, doubling up to 2 s, unless the parent compositor exited. After the next `welcome`, replay the full scene. Discard cached window IDs if `instance` changed.
+
+[SDK connection](https://github.com/SeungheonOh/proscenium/blob/master/sdk/src/connection.ts) · [Compositor socket](https://github.com/SeungheonOh/proscenium/blob/master/src/stage/link.c)

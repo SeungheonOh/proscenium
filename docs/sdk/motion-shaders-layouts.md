@@ -1,120 +1,111 @@
-# Motion, Transforms, Shaders & Layouts (`proscenium`)
+# Motion, shaders and layouts
 
-All animations and GLSL shaders run inside the C compositor against output refresh intervals. Once declared in a commit, curves and uniform interpolations require zero per-frame IPC from Node.js.
+Import these helpers from `proscenium`. Durations are in seconds, angles in degrees and distances in logical pixels.
 
-## Motion & Keyframes
+## Transitions
 
-### Transition Builders
-
-| Builder | Parameters & Semantics |
-| --- | --- |
-| `spring(options?)` | Physics spring defaulting to `stiffness = 170`, `damping = 26`, `mass = 1`. Passing `duration` (seconds) + `bounce` (`-1..1`) computes matching stiffness and damping. `velocity` overrides initial speed (for pointer flings—omit after the fling commits). |
-| `tween(duration, ease?, opts?)` | Timed curve in seconds (`duration <= 0` returns `instant`). Accepts `"linear"`, `"ease"`, `"ease-in"`, `"ease-out"`, `"ease-in-out"`, `[x1, y1, x2, y2]`, or progress function (sampled at 120 Hz up to `511` points). `opts.repeat = Infinity` loops continuously. |
-| `decay(timeConstant?, opts?)` | Exponential deceleration (`0.325` s default) settling within `opts.rest` units. |
-| `instant` | Snaps immediately (`{ type: "instant" }`). |
-| `ease` | Built-in functions: `anticipate(overshoot?)`, `back(overshoot?)`, `bounce`, `elastic(period?)`, `steps(count)`. |
-
-Pass either one `Motion` for all animated props or a map targeting individual channels (`default`, `x`, `y`, `width`, `height`, `transform`, `opacity`, `radius`, `fill`, `color`, `border`, `shadow`, `grid`, `blur`, `dim`, `borderAngle`, `fillAngle`, or `shaders`):
+`transition` takes one motion or a map with a `default` and overrides per property. The compositor starts from the displayed value when a target changes.
 
 ```tsx
-<Window
-  window={id}
-  transition={{
-    default: spring(),
-    opacity: tween(0.15, "ease-out"),
-    borderAngle: tween(4, "linear", { repeat: Infinity }),
-    shaders: spring({ duration: 0.25 }),
-  }}
-/>
+import { Rect, spring, tween } from "proscenium";
+
+export function Handle({ active }: { active: boolean }) {
+  return (
+    <Rect x={active ? 24 : 0} width={20} height={20} radius={10}
+      fill={active ? "#e27632" : "#9c9c9c"}
+      transition={{ x: spring(), fill: tween(0.12) }} />
+  );
+}
 ```
 
-### Mount, Unmount & Keyframe Tracks
-
-- **`initial`**: Props the node starts from on creation before animating to its declared state.
-- **`exit`**: Props the node animates toward before destruction, optionally carrying its own `transition` (`exit={{ opacity: 0, transition: tween(0.12) }}`). Windows with `exit` stay alive visually until settled even after the Wayland client disconnects.
-- **`layoutId`**: Nodes sharing the same `layoutId` across a single commit hand over their in-flight displayed state to the incoming node (windows implicitly carry `window:<id>`).
-- **`animate`**: Plays keyframe tracks (`duration`, `delay`, `ease`, `iterations`, `direction`, `offsets`, `composite: "replace" | "add"`, and `key` to restart). Use `"add"` for transient offsets such as nudges or shakes relative to layout coordinates.
-
-```tsx
-<Window
-  window={id}
-  animate={{
-    x: [0, -14, 8, 0],
-    composite: "add",
-    duration: 0.32,
-    key: nudgeCount,
-  }}
-/>
-```
-
----
-
-## 3D Transforms
-
-| Helper | Output & Units |
+| Helper | Options |
 | --- | --- |
-| `translate(x, y?, z?)` / `translateZ(z)` | Translation in parent logical pixels |
-| `scale(x, y?, z?)` | Axis scale (`y` defaults to `x`, `z` to `1`) |
-| `rotate(deg)` / `rotateZ(deg)` | In-plane rotation (degrees converted to wire radians) |
-| `rotateX(deg)` / `rotateY(deg)` | 3D pitch/yaw (`+rotateX` tilts top edge away; `+rotateY` right edge away) |
-| `rotate3d(x, y, z, deg)` | Axis-angle 3D rotation |
-| `skew(xDeg, yDeg?)` | Planar shear in degrees |
-| `perspective(distance)` | Perspective projection distance (`0` disables) |
-| `matrix3d(...values)` | Arbitrary column-major 4×4 matrix (requires 16 numbers) |
+| `spring(options?)` | `stiffness` 170, `damping` 26, `mass` 1. Set `duration` and `bounce` (−1 to 1) to calculate stiffness and damping. `velocity` overrides the initial speed in units per second. |
+| `tween(duration, easing?, options?)` | Default easing `"ease"`. Nonpositive duration returns `instant`. `repeat` counts extra runs, or use `Infinity`. |
+| `decay(timeConstant?, options?)` | Exponential approach to a target. Time constant defaults to 0.325, `rest` distance to 0.5. |
+| `instant` | Apply immediately |
 
-Transform lists apply **last entry first** around `(originX, originY)` and compose multiplicatively through ancestor `<Group>` and `<Box>` nodes.
+Timed motions accept `delay`. Easing accepts `"linear"`, `"ease"`, `"ease-in"`, `"ease-out"`, `"ease-in-out"`, a cubic Bézier `[x1, y1, x2, y2]` or a progress function. Built-ins include `ease.anticipate()`, `ease.back()`, `ease.bounce`, `ease.elastic()` and `ease.steps(n)`.
 
----
+<details>
+<summary>Transition properties</summary>
 
-## Shaders (`paintShader`, `filterShader`, `effectShader`)
+- Geometry — `x`, `y`, `width`, `height`, `transform` and `radius`
+- Appearance — `opacity`, `color`, `fill`, `border`, `shadow`, `grid`, `blur`, `dim` and `shaders`
+- Gradient angles alone — `fillAngle` and `borderAngle`
 
-![Per-node GLES2 shader and compositing pipeline](/diagrams/shader-pipeline.svg)
+`initial` and `exit` set mount and removal targets. An `exit.transition` overrides the normal motion. An incoming node with the same `layoutId` (up to 120 bytes) as a departing node in one commit inherits its motion. Windows share by client ID automatically.
 
-Every shader writes GLSL ES 1.0 targeting one of three compositor stages:
+</details>
 
-| Helper | GLSL Entrypoint | Execution & Cost |
+## Keyframes
+
+`animate` takes an animation or a list. Supply values as arrays or functions of progress. To replay an animation, change its `key`. See [replay a shake](../guide/animation.md#replay-a-shake).
+
+| Option | Default |
+| --- | --- |
+| `duration`, `delay`, `ease` | 0.5, 0, `"linear"` |
+| `iterations` | 1, or `Infinity` to loop |
+| `direction` | `"normal"`, also `"reverse"`, `"alternate"` or `"alternate-reverse"` |
+| `offsets` | Evenly spaced, increasing from 0 to 1 |
+| `composite` | `"replace"` overrides the property. `"add"` offsets it. |
+
+Use flat keys for decorations, e.g. `borderWidth` or `shadowBlur`. For uniforms, use `shaders: { light: { amount: [0, 1, 0] } }`. See [all keyframe fields](https://github.com/SeungheonOh/proscenium/blob/master/sdk/src/animation.ts).
+
+## Transforms
+
+`transform={[perspective(800), rotateY(20), scale(1.1)]}` scales first, then turns, then projects. Keep function order consistent between targets for interpolation.
+
+| Helper | Meaning |
+| --- | --- |
+| `translate(x, y?, z?)`, `translateZ(z)` | Offset in parent units. Positive z points toward the viewer. |
+| `scale(x, y?, z?)` | `y` defaults to `x` and `z` to 1 |
+| `rotate(deg)`, `rotateZ(deg)` | Clockwise on screen |
+| `rotateX(deg)`, `rotateY(deg)` | Positive turns move the top or right edge away |
+| `rotate3d(x, y, z, deg)` | Rotate about a vector |
+| `skew(xDeg, yDeg?)` | Shear in the plane |
+| `perspective(distance)` | Smaller positive values deepen perspective. Zero disables it. |
+| `matrix3d(...values)` | 16 numbers in column-major order |
+
+## Shaders
+
+Define a GLSL ES 1.0 shader once. Attach it with `shaders={[{ id, shader, uniforms }]}`. See [a pointer highlight](../guide/shaders.md) for a complete example.
+
+| Helper | Entry point | Input |
 | --- | --- | --- |
-| `paintShader(def)` | `vec4 paint(vec2 position)` | Draws premultiplied RGBA under (`layer: "under"`) or over (`layer: "over"`) node content |
-| `filterShader(def)` | `vec4 filter(vec4 color, vec2 position)` | Fuses directly into content draw with zero offscreen passes |
-| `effectShader(def)` | `vec4 effect(vec2 position)` | Renders subtree into pooled offscreen FBO, reading pixels via `content(position)` |
+| `paintShader` | `vec4 paint(vec2 p)` | Local position, `layer` under or over content |
+| `filterShader` | `vec4 filter(vec4 color, vec2 p)` | Content pixel |
+| `effectShader` | `vec4 effect(vec2 p)` | Offscreen subtree via `content(p)` |
 
-### Built-In Shader Environment
+Return premultiplied RGBA. The shader can read `size`, `radius` and `pixel` (local units per output pixel). Declare `uniforms` by width — 1 for `float`, 2 for `vec2`, 4 for `vec4`. Omitted uniform values are zero.
 
-- **Coordinates**: `size` (box `[w, h]` in local units), `radius` (corner radius), `pixel` (local units per output pixel).
-- **Optional reads (`reads`)**:
-  - `time`: Seconds clock (continuous repaint while `time !== false`).
-  - `pointer`: Live local cursor coordinate tracked in C without director IPC.
-  - `output`: Enables `to_output(p)`, `from_output(p)`, and `output_size`.
-  - `backdrop`: Enables `backdrop(p)` behind the node (paints support `{ blur: "uniformName" }` dual Kawase blur).
-  - `local`: Declares an `effectShader` reads `content(p)` only at `p`, keeping damage localized.
-- **Bounds, gating & occlusion**: `extent` bounds shader quads and damage (`pad`, `pixel`, `radius`, `uniforms`, `floor`); `opaque` lets the renderer cull nodes hidden behind solid fills; `hole` punches out unshaded interiors (e.g. hollow border rings); `gate` skips shader evaluation at zero cost whenever listed uniform components are `<= 0`.
+### Optional reads
 
-```tsx
-const ring = paintShader({
-  uniforms: { tint: 4, width: 1 },
-  extent: { pixel: 2, uniforms: { width: 2 } },
-  gate: "width",
-  source: `vec4 paint(vec2 p) {
-    vec2 q = abs(p - size * 0.5) - size * 0.5 + radius;
-    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
-    float a = clamp(0.5 - abs(d) / pixel + 2.0 * width, 0.0, 1.0);
-    return vec4(tint.rgb * tint.a, tint.a) * a;
-  }`,
-});
-```
-
-Built-in shaders `boxPaint`, `boxShadow`, `backdropBlur`, `dimFilter`, and `planePaint` are exported directly from `"proscenium"`.
-
----
-
-## Pure Tiling Layouts
-
-Pure layout utilities compute `{ key, x, y, width, height }[]` placements from an ordered key array and bounding `Area`:
-
-| Function | Algorithm & Options |
+| `reads` field | Enables |
 | --- | --- |
-| `inset(area, amount)` | Shrinks `area` evenly on all four sides (clamped at `0`) |
-| `dwindle(keys, area, opts?)` | Hyprland-style BSP splits along each remaining rectangle's longest axis (`gap`, `outer`, `ratio = 0.5`) |
-| `masterStack(keys, area, opts?)` | Places `masters` (default `1`) on `side` (`"left" \| "right" \| "top" \| "bottom"`, `ratio = 0.55`), stacking remaining keys opposite |
-| `columns(keys, area, opts?)` | Niri-style full-height columns returning `{ placements, scroll }`, minimally scrolling to keep `focused` visible (`width <= 1` fraction or pixels) |
-| `grid(keys, area, opts?)` | Balanced 2D overview grid matching container aspect ratio |
+| `time: true` | Elapsed seconds. Set `time: false` on a use to pause. |
+| `pointer: true` | Local pointer position |
+| `output: true` | `to_output(p)`, `from_output(p)` and `output_size` |
+| `backdrop: true` | `backdrop(p)` for paints and effects. A paint can use `{ blur: "uniformName" }`. |
+| `local: true` | Partial redraws for effects that sample `content(p)` only at the current pixel |
+
+### Bounds
+
+- `extent` adds space for a paint or effect, e.g. `{ pad: 8 }`. Supply one value per side in left, top, right, bottom order for uneven padding.
+- `opaque` identifies solid coverage. `hole` identifies an empty interior. Both accept `when` conditions. Only paints take `hole`.
+- `gate` skips a shader unless at least one listed uniform component is positive.
+
+See [bound and region types](https://github.com/SeungheonOh/proscenium/blob/master/sdk/src/shader.ts) and the built-ins `boxPaint`, `boxShadow`, `backdropBlur`, `dimFilter` and `planePaint`.
+
+## Layouts
+
+Pass `(keys, area, options?)` with `area` shaped like `{ x, y, width, height }`. Set `gap` between items and `outer` around them. Each placement adds `key` to a rectangle.
+
+| Helper | Result |
+| --- | --- |
+| `dwindle` | Split the longer side of each remaining rectangle. `ratio` defaults to 0.5. |
+| `masterStack` | Give `masters` items (default 1) a `ratio` of the area (0.55) on `side` (`"left"`, `"right"`, `"top"` or `"bottom"`). Stack the rest opposite. |
+| `grid` | Equal cells shaped to fit the area |
+| `columns` | Full-height columns. `width` up to 1 is fractional (default 0.5), larger values are pixels. Pass `focused` and the previous `scroll` to keep a key in view. |
+
+`columns` returns `{ placements, scroll }`. The others return placement arrays. `inset(area, amount)` shrinks a rectangle evenly. See [tile the first display](../guide/layout.md#tile-the-first-display).

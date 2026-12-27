@@ -1,54 +1,55 @@
-name: Deploy documentation to GitHub Pages
+name: Build and publish documentation
 
 on:
   push:
-    branches: ["master"]
+    branches: [master]
+    paths:
+      - "docs/**"
+      - "install.sh"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: "pages"
+  group: proscenium-docs
   cancel-in-progress: false
 
 jobs:
-  build:
+  docs:
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    env:
+      CAN_PUBLISH: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+    defaults:
+      run:
+        working-directory: docs
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: docs/package-lock.json
-
-      - name: Install documentation dependencies
-        run: npm --prefix docs ci
-
-      - name: Build VitePress site
-        run: npm --prefix docs run build
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+      - run: npm ci
+      - run: npm run build
+      - run: npm run check
+      - name: Save site while Cloudflare access is pending
+        if: env.CAN_PUBLISH != 'true'
+        uses: actions/upload-artifact@v4
         with:
+          name: proscenium-docs
           path: docs/.vitepress/dist
-
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          if-no-files-found: error
+      - name: Report missing deployment credentials
+        if: env.CAN_PUBLISH != 'true'
+        run: echo "::warning::Built only. Configure CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in Proscenium Actions secrets and rerun."
+      - name: Deploy proscenium.isotopy.xyz
+        if: env.CAN_PUBLISH == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: ./node_modules/.bin/wrangler deploy

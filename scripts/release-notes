@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 DEFAULT_REPO = "SeungheonOh/proscenium"
-DOCS_URL = "https://seungheonoh.github.io/proscenium"
+DOCS_URL = "https://proscenium.isotopy.xyz"
 
 
 def extract_changelog_section(changelog_path: pathlib.Path, tag: str) -> str:
@@ -109,21 +109,18 @@ def render_notes(
     if changelog_body:
         sections.append(changelog_body)
     else:
-        sections.append(f"## Proscenium {tag}\n\nPrebuilt self-contained release for Omarchy 4.6 (`x86_64` and `aarch64`).")
+        sections.append(f"## Proscenium {tag}\n\nPrebuilt release for Omarchy 4.6 (`x86_64` and `aarch64`).")
 
     sections.append(
         "\n".join(
             [
-                "### Quick Install (Omarchy 4.6)",
+                "### Install on Omarchy 4.6",
                 "",
                 "```sh",
-                f"curl -fsSL https://raw.githubusercontent.com/{repo}/master/install.sh | bash",
-                "```",
-                "",
-                f"Pin this exact release (`{tag}`):",
-                "",
-                "```sh",
-                f"curl -fsSL https://raw.githubusercontent.com/{repo}/master/install.sh | bash -s -- --version {tag}",
+                f"curl -fsSLo install.sh https://raw.githubusercontent.com/{repo}/{tag}/install.sh",
+                f"bash install.sh --version {tag}",
+                "sudo pacman -S --needed npm foot",
+                "npm --prefix ~/.local/share/proscenium/examples ci",
                 "```",
             ]
         )
@@ -134,7 +131,7 @@ def render_notes(
         if archives:
             sums = load_checksums(artifacts_dir)
             rows = [
-                "### Downloads & Checksums",
+                "### Downloads and checksums",
                 "",
                 "| Archive | Target | Size | SHA-256 |",
                 "| --- | --- | --- | --- |",
@@ -147,7 +144,7 @@ def render_notes(
             rows.extend(
                 [
                     "",
-                    "Verify downloaded archives:",
+                    "To check the archives, download `SHA256SUMS.txt` to the same directory and run the following.",
                     "",
                     "```sh",
                     "sha256sum -c SHA256SUMS.txt --ignore-missing",
@@ -169,10 +166,10 @@ def render_notes(
             [
                 "### Links",
                 "",
-                f"- **Documentation**: [{DOCS_URL.removeprefix('https://')}]({DOCS_URL}/)",
-                f"- **Agent / Plain-Text Docs**: [`llms.txt`]({DOCS_URL}/llms.txt)",
-                f"- **Changelog**: [`CHANGELOG.md`](https://github.com/{repo}/blob/{tag}/CHANGELOG.md)",
-                f"- **Full Changelog**: [{compare_label}]({compare_url})",
+                f"[Installation]({DOCS_URL}/getting-started/installation) · "
+                f"[Documentation]({DOCS_URL}/) · [Plain text]({DOCS_URL}/llms.txt) · "
+                f"[Changelog](https://github.com/{repo}/blob/{tag}/CHANGELOG.md) · "
+                f"[{compare_label}]({compare_url})",
             ]
         )
     )

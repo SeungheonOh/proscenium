@@ -1,34 +1,16 @@
-# Desktop portal files
+# Desktop portal
 
-Proscenium serves the desktop portal's ScreenCast backend itself, as
-`org.freedesktop.impl.portal.desktop.proscenium` on the session bus
-(`src/screencast.c`). These files make the portal frontend (`xdg-desktop-portal`)
-route ScreenCast there:
+The [ScreenCast backend](../src/remote/screencast.c) runs inside Proscenium. It owns `org.freedesktop.impl.portal.desktop.proscenium` on the session bus. The GTK backend handles other requests, including file dialogs.
 
-| File | Installed to |
-| --- | --- |
-| `proscenium.portal` | `/usr/share/xdg-desktop-portal/portals/` |
-| `proscenium-portals.conf` | `/usr/share/xdg-desktop-portal/`, or per user `~/.config/xdg-desktop-portal/` |
+On a physical seat, [setup-desktop-session](../scripts/setup-desktop-session) prepares both files before restarting the portal services.
 
-The frontend reads `.portal` files only from its compiled-in directory
-(`/usr/share/xdg-desktop-portal/portals`) or from `$XDG_DESKTOP_PORTAL_DIR` when
-that is set, so an installation under another prefix (or a development
-checkout) needs a directory holding the system's `.portal` files plus ours, with
-`XDG_DESKTOP_PORTAL_DIR` pointing at it in the frontend's environment. The
-configuration routes ScreenCast to Proscenium and everything else to the GTK
-backend; a copy in `~/.config/xdg-desktop-portal/` takes precedence over the
-system one.
+| File | Purpose | Default user location |
+| --- | --- | --- |
+| [proscenium.portal](proscenium.portal) | Advertises the ScreenCast backend | `~/.local/share/proscenium/portals/` |
+| [proscenium-portals.conf](proscenium-portals.conf) | Selects the backend for each interface | `~/.config/xdg-desktop-portal/` |
 
-The frontend picks `<desktop>-portals.conf` from `XDG_CURRENT_DESKTOP`, so the
-compositor sets `XDG_CURRENT_DESKTOP=proscenium` (lowercase, matching the file
-name and `UseIn`) for the clients it starts, and exports it, with
-`WAYLAND_DISPLAY`, to the D-Bus and systemd activation environment:
+The frontend reads descriptors from one directory. The script links the system descriptors into the user directory, adds Proscenium’s descriptor and exports `XDG_DESKTOP_PORTAL_DIR` to D-Bus and systemd. It preserves an existing user configuration.
 
-```sh
-dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
-systemctl --user restart xdg-desktop-portal.service
-```
+For system packaging, install the descriptor under `/usr/share/xdg-desktop-portal/portals/` and the configuration one level above it. The lowercase desktop name in `XDG_CURRENT_DESKTOP=proscenium` selects the configuration. User settings take precedence.
 
-There is no D-Bus activation file: the backend lives inside the compositor. The
-frontend reads its configuration and backends when it starts, so it should
-start, or be restarted as above, after the compositor owns the name.
+See [troubleshooting](../docs/getting-started/troubleshooting.md#missing-screen-picker) if the picker fails to open.

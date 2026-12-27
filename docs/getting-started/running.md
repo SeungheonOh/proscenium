@@ -1,88 +1,97 @@
-# Running Proscenium
+# Run Proscenium
 
-Proscenium runs nested inside an existing Wayland/X11 session, directly on a TTY via a systemd user unit, from a Display Manager (GDM / SDDM / greetd), or headless.
+A **stage** is a TSX file that describes your desktop. Start one in a window to try it without leaving your Wayland or X11 session.
 
-## Nested in an Existing Session
+## Inside your desktop
+
+From the root of a [source build](./installation.md#build-from-source), run Hypr.
 
 ```sh
-build/meson/proscenium --script examples/deck.tsx
-# or:
-build/meson/proscenium --script examples/omarchy.tsx
+build/meson/proscenium --script examples/hypr.tsx
 ```
 
-The compositor opens a host window, launches the director (`node sdk/bin/proscenium.mjs`), and prints `WAYLAND_DISPLAY=...` and `PROSCENIUM_SOCKET=...`. Start apps inside the nested session using that display socket:
+For the default Omarchy package, use the installed paths instead.
+
+```sh
+cd ~/.local/share/proscenium
+~/.local/bin/proscenium --script examples/hypr.tsx
+```
+
+Focus the new window and press **Super+Return** twice. Hypr tiles two terminals. It uses `foot` by default. Set `TERMINAL` before launch to use another terminal.
+
+If your host desktop takes the shortcut, find `WAYLAND_DISPLAY` in the startup log. In a second host terminal, run the following with the printed display name.
 
 ```sh
 WAYLAND_DISPLAY=wayland-1 foot
 ```
 
-## Display Manager Session (GDM / SDDM / greetd)
+Stop the nested compositor with **Ctrl+C** in its original terminal. Closing the compositor ends the clients inside it. To change a layout while they run, [edit the stage](./quickstart.md).
 
-Install a portable Wayland session entry (`proscenium-session` and `/usr/share/wayland-sessions/proscenium.desktop`):
+## Example stages
+
+| Stage | Try this |
+| --- | --- |
+| [Hypr](https://github.com/SeungheonOh/proscenium/blob/master/examples/hypr.tsx) | Open three terminals and press **Super+T** to change the split. |
+| [Niri](https://github.com/SeungheonOh/proscenium/blob/master/examples/niri.tsx) | Open columns with **Super+T**. Press **Super+O** for the overview. |
+| [Deck](https://github.com/SeungheonOh/proscenium/blob/master/examples/deck.tsx) | Hold **Super** and tap **Tab**. Release **Super** to pick a window. |
+| [Canvas](https://github.com/SeungheonOh/proscenium/blob/master/examples/canvas.tsx) | Drag the background to pan. Use **Super+wheel** to zoom. |
+| [Omarchy](../omarchy/overview.md) | Switch between workspaces and a canvas with **Super+S**. |
+
+Browse [all examples](https://github.com/SeungheonOh/proscenium/tree/master/examples), including Shelf, Cube, Meta and Herdr.
+
+## Login screen
+
+The Omarchy installer registers **Proscenium (Omarchy)** unless you pass `--no-session`. To register a source build, run this once and keep the checkout in place.
 
 ```sh
 sudo scripts/install-session --stage examples/omarchy.tsx
 ```
 
-Run `scripts/install-session --help` for `--name`, `--prefix`, and `--uninstall`.
-
-The generated launcher sources `~/.config/proscenium/env` (`$XDG_CONFIG_HOME/proscenium/env`) on startup when readable:
+The launcher reads `~/.config/proscenium/env` as shell code. It enables a [browser viewer](../omarchy/displays-and-remote.md#browser-access) on `127.0.0.1:8080` by default. To turn it off and load your own stage, put these lines in that file.
 
 ```sh
-# ~/.config/proscenium/env
-PROSCENIUM_STAGE=/path/to/proscenium/examples/omarchy.tsx
-PROSCENIUM_REMOTE=127.0.0.1:8080
-PROSCENIUM_REMOTE_TOKEN=replace-with-a-secret
-WLR_RENDERER=gles2
-OMARCHY_THEME=tokyo-night
+PROSCENIUM_REMOTE=off
+PROSCENIUM_STAGE="$HOME/hello.tsx"
 ```
 
-> **Security**: `proscenium-session` defaults `PROSCENIUM_REMOTE` to loopback (`127.0.0.1:8080`, for local access, SSH tunnels, or Tailscale). If you bind to `0.0.0.0:8080` or another reachable address, always set `PROSCENIUM_REMOTE_TOKEN`. Set `PROSCENIUM_REMOTE=off` to disable remote access.
+Remove the login entry with `sudo scripts/install-session --uninstall`.
 
-## TTY / systemd User Unit
+## From a TTY
 
-From a free TTY where no other compositor owns the DRM seat:
+On a free seat with a systemd user session, run the following from the checkout. **Keep the explicit `off`** unless you want a remote viewer. Without it, `run-session` defaults to port 8080 on all interfaces.
 
 ```sh
-scripts/run-session examples/omarchy.tsx
+PROSCENIUM_REMOTE=off scripts/run-session examples/omarchy.tsx
 ```
 
-This starts `proscenium-compositor.service` via `systemd-run --user` with `WLR_BACKENDS=drm,libinput` and `--remote` on port `8080` (override with `PROSCENIUM_REMOTE=off` or `[ADDRESS:]PORT`). Logs append to `${XDG_STATE_HOME:-$HOME/.local/state}/proscenium/run.log`.
+Follow `~/.local/state/proscenium/run.log`. To exit from another TTY, run `systemctl --user stop proscenium-compositor.service`.
 
-Inspect or stop the service from another TTY or SSH session:
+## Screen sharing
+
+On a physical seat, [the session script](https://github.com/SeungheonOh/proscenium/blob/master/scripts/setup-desktop-session) configures the desktop portal and restarts it. Proscenium handles ScreenCast requests and GTK handles file dialogs. Nested and headless launches skip that setup.
+
+## Headless runs
+
+Start two virtual outputs for five seconds. For input and screenshots, see [testing a stage](../guide/architecture.md#test-a-change).
 
 ```sh
-journalctl --user -u proscenium-compositor.service -f
-tail -f ~/.local/state/proscenium/run.log
-systemctl --user stop proscenium-compositor.service
+build/meson/proscenium --headless --size 1280x720 --outputs 2 \
+  --no-xwayland --run-for 5 --script examples/hypr.tsx
 ```
 
-## Portals and Screen Sharing
+## Command-line options
 
-When owning a physical seat (not nested or headless), Proscenium executes `scripts/setup-desktop-session` after binding its socket. It exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=proscenium`, `XDG_SESSION_TYPE=wayland`, and `XDG_DESKTOP_PORTAL_DIR` to `dbus-update-activation-environment --systemd`, finalizes UWSM if active, routes `ScreenCast` requests to Proscenium's built-in portal (showing the active stage's share picker), and falls back to `xdg-desktop-portal-gtk` for file choosers and standard dialogs.
-
-## Headless Mode
-
-```sh
-build/meson/proscenium --headless --size 1280x720 --outputs 2 --script examples/omarchy.tsx
-```
-
-Headless outputs expose `wlr-virtual-pointer-unstable-v1` and `zwp-virtual-keyboard-v1` for scripted runs with `build/meson/proscenium-drive` (`tests/headless.sh`).
-
-## CLI Flags
-
-| Flag | Description |
+| Flag | Effect |
 | --- | --- |
-| `-s`, `--script STAGE.tsx` | Stage file loaded by `node sdk/bin/proscenium.mjs` |
-| `--socket PATH` | Override Wayland socket name or path |
-| `--headless` | Use headless backend with virtual pointer and keyboard |
-| `--size WxH` | Output size in headless mode (default `1280x720`) |
-| `--outputs N` | Number of outputs in headless mode (`1`–`8`, default `1`) |
-| `--no-xwayland` | Disable Xwayland |
-| `--screen-sharing` / `--no-screen-sharing` | Enable or disable PipeWire ScreenCast portal (on by default except headless) |
-| `--damage-debug` | Tint damaged regions repainted each frame |
-| `--run-for SECONDS` | Exit automatically after `SECONDS` |
-| `--once` | Disable hot-reload file watching in the director |
-| `--dev` | Use React development build and DevTools support |
-| `--remote [ADDRESS:]PORT` | Serve HTTPS H.264 remote desktop viewer (or `PROSCENIUM_REMOTE`) |
-| `--remote-token TOKEN` | Require authentication token for `--remote` (or `PROSCENIUM_REMOTE_TOKEN`) |
+| `-s`, `--script FILE` | Start a stage with the Node.js director. |
+| `--socket PATH` | Choose the director socket (`PROSCENIUM_SOCKET`). Wayland gets a separate socket. |
+| `--once` | Stop watching for stage edits. |
+| `--dev` | Enable React development mode and DevTools support. |
+| `--headless` | Create virtual outputs with scripted pointer and keyboard input. |
+| `--size WxH`, `--outputs N` | Set headless size and count. Defaults to one 1280×720 output, up to eight. |
+| `--run-for SECONDS` | Exit after a time limit. |
+| `--no-xwayland` | Disable X11 clients. |
+| `--screen-sharing`, `--no-screen-sharing` | Toggle the ScreenCast backend. Defaults to off when headless, on otherwise. |
+| `--damage-debug` | Tint repainted regions. |
+| `--remote [ADDRESS:]PORT` | Start the browser viewer. A bare port binds all interfaces. |
+| `--remote-token TOKEN` | Require a token. Use `PROSCENIUM_REMOTE_TOKEN` to keep it out of process arguments. |

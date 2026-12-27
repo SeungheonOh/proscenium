@@ -1,15 +1,14 @@
 ---
 name: Feature request
-about: Propose a compositor primitive, SDK API, or stage capability
-title: "[Feature]: "
+about: Suggest a change to the compositor, SDK or a stage
+title: "[Feature] "
 labels: enhancement
 ---
 
-## Problem or Use Case
-What are you trying to build or automate in a Proscenium stage?
+## What are you trying to do?
 
-## Proposed Design
-Describe the API, protocol extension, or UX behavior you have in mind.
+Describe the stage or workflow and where you get stuck.
 
-## Alternatives Considered
-Any workarounds or alternative approaches you evaluated.
+## How should it work?
+
+A short example, TSX snippet or sketch is enough. Mention any workaround you use today.

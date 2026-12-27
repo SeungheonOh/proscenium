@@ -1,80 +1,73 @@
-# Shaders
+# Write a shader
 
-Everything drawn around or over a node—fills, borders, shadows, frosted glass blur, dimming, and screen transitions—is a GLSL ES 1.0 shader. Custom stage shaders use the exact same pipeline.
+For a border, blur, shadow, gradient or dimmed window, use [component props](../sdk/components.md). The SDK already supplies the shaders for those.
 
-![Per-node GLES2 shader and compositing pipeline](/diagrams/shader-pipeline.svg)
+## Add a pointer highlight
 
-## Shader Stages
-
-| Helper | Function Signature | Cost |
-| --- | --- | --- |
-| `paintShader` | `vec4 paint(vec2 position)` | One draw straight into the frame (under or over content) |
-| `filterShader` | `vec4 filter(vec4 color, vec2 position)` | Zero extra passes; compiled directly into content draw |
-| `effectShader` | `vec4 effect(vec2 position)` | Renders subtree offscreen first, reading via `content(p)` |
-
-Choose the cheapest stage that works: `paintShader` unless reading node pixels, `filterShader` if sampling only at the fragment's own coordinate, `effectShader` when reading neighboring pixels or transforming a subtree as one layer.
+Save this stage as `examples/light.tsx`. The compositor updates `pointer` directly, so the stage needs no move handler.
 
 ```tsx
-import { paintShader, Rect, spring } from "proscenium";
+import { Rect, paintShader } from "proscenium";
 
-const ring = paintShader({
-  uniforms: { tint: 4, width: 1 },
-  extent: { pixel: 2, uniforms: { width: 2 } },
-  gate: "width",
+const light = paintShader({
+  reads: { pointer: true },
+  uniforms: { tint: 4 },
   source: `vec4 paint(vec2 p) {
-    vec2 q = abs(p - size * 0.5) - size * 0.5 + radius;
-    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
-    float edge = clamp(0.5 - abs(d) / pixel + 2.0 * width, 0.0, 1.0);
-    return vec4(tint.rgb * tint.a, tint.a) * edge;
+    float d = distance(p, pointer);
+    float a = tint.a * (1.0 - smoothstep(0.0, 80.0, d));
+    return vec4(tint.rgb * a, a);
   }`,
 });
 
-<Rect
-  width={200}
-  height={120}
-  radius={16}
-  fill="#334155"
-  shaders={[{ id: "ring", shader: ring, layer: "over", uniforms: { tint: "#f59e0b", width: focused ? 1 : 0 } }]}
-  transition={{ shaders: spring() }}
-/>;
+export default function Highlight() {
+  return (
+    <Rect x={32} y={32} width={360} height={200} fill="#202328"
+      shaders={[{
+        id: "light", shader: light, layer: "over",
+        uniforms: { tint: "#ffae6099" },
+      }]}
+      onError={({ message }) => console.error(message)}
+    />
+  );
+}
 ```
 
-## Built-In Inputs and Output
+Run `build/meson/proscenium --script examples/light.tsx`. Move the pointer across the rectangle to see the highlight follow it.
 
-Shaders automatically receive `size` (node box in local coordinates), `radius` (corner radius), `pixel` (local units per output pixel), and their declared `uniforms` (scalars, vec2s, vec4s, or colors in straight alpha). Paint and effect outputs must return premultiplied alpha; the compositor multiplies by node `opacity`.
+The `4` declares a `vec4`. The SDK sends colors as straight RGBA. Return premultiplied RGBA, multiplying RGB by the final alpha exactly once. The example uses `layer: "over"` because an opaque fill would cover a paint underneath.
 
-Shaders compile asynchronously via `KHR_parallel_shader_compile` where supported (or on the render thread otherwise). Compilation failures skip the broken shader cleanly and report errors via `onError` with source line numbers intact.
+## Choose a stage
 
-## Definition Options
+[![Where paint, filter and effect shaders run relative to content and children](../public/diagrams/shader-pipeline.svg)](../public/diagrams/shader-pipeline.svg)
 
-| Field | Purpose |
-| --- | --- |
-| `uniforms` | Component count per uniform: `1`, `2`, or `4` |
-| `reads` | Optional reads: `time`, `pointer` (local units, tracked without director IPC), `output` (`to_output(p)`, `from_output(p)`, `output_size` in output pixels), `backdrop` (`backdrop(p)`; paint supports `{ blur: "uniform" }`), `local` (declares an `effectShader` reads `content(p)` only at `p`) |
-| `extent` | Outward margin per side (`pad`, `pixel`, `radius`, `uniforms`, or array maximum) clipping shader quads and damage |
-| `opaque` | For `paintShader`: `{ inset, when }` letting the renderer cull covered items. For `filterShader`: `true` if opaque pixels remain opaque |
-| `hole` | For `paintShader`: `{ inset, when }` marking an unshaded interior so border rings repaint only edges |
-| `gate` | Uniform name(s); shader is skipped at zero cost whenever gated components are `<= 0` |
+| Helper | GLSL ES 1.0 entry point | What it draws |
+| --- | --- | --- |
+| `paintShader` | `vec4 paint(vec2 p)` | A layer below or above content, before children. |
+| `filterShader` | `vec4 filter(vec4 color, vec2 p)` | A new color for each content pixel in the same draw. |
+| `effectShader` | `vec4 effect(vec2 p)` | The subtree, rendered offscreen first. Read it with `content(p)`. |
 
-## Use Props and Uniform Animation
+A node takes up to eight shader uses, including decorations. You get one filter and one effect. `dim` already occupies the filter on a window. A `Group`, `Rect` or `Box` has no content to filter. A `Background` takes paints only.
 
-Each entry in `shaders={[...]}` specifies:
+## Animate a uniform
 
-- `id`: Stable name across renders so uniform changes animate cleanly (`"box"`, `"shadow"`, `"blur"`, `"dim"`, `"plane"` are reserved by standard decorations).
-- `uniforms`: Values or colors (`number`, `[x, y]`, `[r, g, b, a]`, CSS color string).
-- `layer`: `"under"` (default) or `"over"` node content for paint shaders.
-- `area`: `"output"` expands coordinates to full output pixels.
-- `time`: Set `false` to pause `time` (a running `time` uniform repaints every frame while visible).
-
-Newly added shaders fade uniforms in from `0`; removed shaders animate uniforms down to `0` before detaching. `initial`, `exit`, and `animate` can target shader uniforms by `id`:
+Give each use a stable `id`. For a fade, set `transition={{ shaders: tween(0.2) }}` on the node and change `tint`. For a pulse, target the use and uniform by name.
 
 ```tsx
-<Window
-  window={id}
-  shaders={[{ id: "dissolve", shader: dissolve, uniforms: { amount: 0, margin: 64 } }]}
-  initial={{ shaders: { dissolve: { amount: 1 } } }}
-  exit={{ shaders: { dissolve: { amount: 1 } } }}
-/>
+animate={{
+  shaders: { light: { tint: ["#ffae6099", "#ffae60ff", "#ffae6099"] } },
+  duration: 0.6,
+}}
 ```
 
-Standard decoration props (`fill`, `border`, `shadow`, `blur`, `dim`) compile down to the SDK's built-in shader definitions in [`sdk/src/shader.ts`](../sdk/src/shader.ts). See [Shader Spec](/SHADERS) for full details.
+Avoid the decoration IDs `box`, `shadow`, `blur`, `dim` and `plane`. When adding or removing a use on an existing node, its uniforms transition from or to zero.
+
+## Fix common rendering issues
+
+| Symptom | Check |
+| --- | --- |
+| A glow stops at the box edge | Set `extent` on the definition. `{ pad: 12 }` adds 12 local units on each side. |
+| An idle scene keeps painting | A shader reading `time` needs frames. Set `time: false` on the use to pause it. |
+| Clicks miss a distorted image | Hit testing follows node transforms. A shader can move pixels independently. |
+| A shader disappears | Log `onError`. The compiler reports lines relative to `source`. |
+
+See [optional inputs and bounds](../sdk/motion-shaders-layouts.md) and [the built-in shaders](https://github.com/SeungheonOh/proscenium/blob/master/sdk/src/shader.ts).

@@ -1,52 +1,81 @@
-# Layout & HTML
+# Tile windows and reserve a bar
 
-## Flexbox Layout (`<Box>`)
+Use a tiling helper to divide an output between clients. Use `Box` for the controls inside a bar or panel.
 
-`<Box>` lays out its children using [Yoga](https://www.yogalayout.dev/) with web defaults (`flexDirection: "row"`, `alignItems: "stretch"`):
+## Tile the first display
 
-- **Container props**: `flexDirection`, `justifyContent`, `alignItems`, `alignContent`, `flexWrap`, `gap` / `rowGap` / `columnGap`, and `padding` (`paddingX`, `paddingY`, `paddingTop`, ...).
-- **Child props**: `flexGrow`, `flexShrink`, `flexBasis`, `alignSelf`, `margin`, `minWidth` / `maxWidth`, `minHeight` / `maxHeight`, `aspectRatio`, `width` / `height` (pixels or `%`), `display="none"`, and `position="absolute"` with `x` / `y`.
-- **`<Spacer>`**: Fills available free space along the container's main axis.
-
-Any visual node can sit inside a `<Box>`. Only `<Box>` computes flex layout for its children; a `<Rect>` or `<Group>` places its own children by explicit `x` / `y`.
+Save this stage in `examples/tiles.tsx`. Each new window splits the remaining space along its longer side.
 
 ```tsx
-<Box x={8} y={8} width={output.width - 16} height={34} paddingX={8} alignItems="center"
-     radius={12} fill="#ffffffc7" blur={22}>
-  <WorkspacePills />
-  <Spacer />
-  <Image src={volumeIcon} width={16} height={16} />
-  <Text size={13} maxLines={1} marginLeft={6}>{`${volume}%`}</Text>
-</Box>
+import {
+  Box, Reserve, Screen, Shortcut, Spacer, Text, Window,
+  dwindle, launch, useOutputs, useWindowIds,
+} from "proscenium";
+
+export default function Tiles() {
+  const [output] = useOutputs();
+  const ids = useWindowIds();
+  if (!output) return null;
+
+  const tiles = dwindle(ids, output.workArea, { gap: 8, outer: 8 });
+  return (
+    <>
+      <Shortcut keys="F8" onPress={() => launch(["foot"])} />
+      <Reserve output={output.name} top={36} />
+      <Screen output={output.name}>
+        {tiles.map(({ key, ...box }) => (
+          <Window key={key} window={key} {...box} tiled />
+        ))}
+        <Box width={output.width} height={36} fill="#202328"
+          paddingX={12} alignItems="center">
+          <Text color="white">{output.name}</Text>
+          <Spacer />
+          <Text color="white">{ids.length} open</Text>
+        </Box>
+      </Screen>
+    </>
+  );
+}
 ```
 
-Layout resolves in the director before each commit and arrives in the compositor as plain `x`, `y`, `width`, and `height` numbers, so `transition` animates layout changes like any other prop. Unmeasured `<Text>` blocks are measured by the compositor's Pango worker in one round trip and cached so text never jumps after first paint. `onLayout` reports the final computed box after commit.
+Run `build/meson/proscenium --script examples/tiles.tsx` and press **F8** twice. You should see two terminals below the bar.
 
-## Web Elements
+`Reserve` changes the `workArea` reported by `useOutputs()`. Pass that area to the layout so windows clear the bar. Subtracting 36 again would leave an extra gap.
 
-Components written with standard React DOM tags (`div`, `span`, `img`, `button`, `p`, `h1`–`h6`) and inline `style` objects also render directly as scene nodes via [`sdk/src/html.ts`](../sdk/src/html.ts), letting one UI module run inside both the compositor and a browser ([`examples/html.tsx`](../examples/html.tsx)):
+## Change the split
+
+| Layout | Result |
+| --- | --- |
+| `dwindle(ids, area, { ratio: 0.6 })` | Each split gives the next window 60% of the space left after the gap. |
+| `masterStack(ids, area, { masters: 1 })` | One main window on the left, the rest stacked on the right. |
+| `grid(ids, area)` | Equal cells for an overview. |
+| `columns(ids, area, { focused, scroll })` | A horizontal strip. Keep the returned `scroll` for the next layout and render `placements`. |
+
+The first three return an array of `{ key, x, y, width, height }`. The helpers only calculate rectangles. Add [transitions](./animation.md) to `Window` to animate the result.
+
+## Align controls
+
+`Box` uses Yoga flexbox. It starts as a row with stretched children. `Spacer` takes up spare room, pushing the count to the right in the example.
+
+- Use `flexDirection="column"` to stack items and `gap` to space them.
+- Use `paddingX` and `paddingY` for separate horizontal and vertical insets. A single `padding` takes a number.
+- Use `position="absolute"` with `x` and `y` to take an item out of the flow. Children of `Rect` or `Group` already use explicit positions.
+- Read `onLayout` for a child's final box in parent coordinates. Use it to anchor a menu under a button.
+
+## Reuse a browser component
+
+The SDK translates a subset of HTML tags into scene nodes. Inline styles work for flex layout, colors, rounded corners, transforms and simple transitions.
 
 ```tsx
-<div style={{ width: 320, padding: 16, borderRadius: 12, backgroundColor: "#fff", boxShadow: "0 8px 24px #0003" }}>
-  <h2 style={{ fontSize: 17, fontWeight: 700 }}>Title</h2>
-  <p style={{ lineHeight: 1.5 }}>Some <b>bold</b> text.</p>
-  <button style={{ padding: "8px 14px" }} onClick={save}>Save</button>
-</div>
+export function Status() {
+  return (
+    <div style={{ width: 240, padding: 12, backgroundColor: "#fff" }}>
+      <p>Recording <b>paused</b></p>
+    </div>
+  );
+}
 ```
 
-Supported subset:
+A `div` stacks children vertically by default. To match these defaults in a browser, render `<style>{webBaseCss}</style>` there with `webBaseCss` from `proscenium/page`.
 
-- **Containers** (`div`, `section`, `button`, `ul`, `li`, ...): Block containers (`flexDirection: "column"`) by default, or flex containers with `display: "flex"`. Border-box sizing, `position: "absolute"`, `left` / `top` / `right` / `bottom`, margins, padding, gaps, and flex properties apply.
-- **Text** (`span`, `p`, `h1`–`h6`, `b`, `i`, `a`, `code`, ...): Inline text spans with `<br>` line breaks and inherited `color`, `font*`, `lineHeight`, `textAlign`, and `whiteSpace: "nowrap"`.
-- **Styling**: `backgroundColor` (or two-stop `linear-gradient`), uniform `border`, `borderRadius`, first `boxShadow`, `opacity`, `transform`, `overflow: "hidden"`, `backdropFilter: "blur()"`, `cursor`, and `transition` of opacity, transform, colors, shadow, and radius.
-- **Events**: `onClick`, `onContextMenu`, `onMouse*`, `onPointer*`, and `onWheel` with `clientX` / `clientY`, `button`, and modifier flags.
-
-CSS cascades (`className`, external stylesheets, `:hover`, grid, floats, form controls, scrolling) are not translated and log a one-time warning. When rendering the same module in a browser, import `webBaseCss` from `"proscenium/page"` inside a `<style>` tag so default spacing matches.
-
-## Tiling Helpers
-
-The SDK exports pure tiling functions (`dwindle`, `masterStack`, `columns`, `grid`, `inset`) that map window IDs and a `workArea` box to target rectangles:
-
-```ts
-const boxes = dwindle(ids, output.workArea, { gap: 8, ratios });
-```
+See [the shared HTML example](https://github.com/SeungheonOh/proscenium/blob/master/examples/html.tsx) and the [tag translator](https://github.com/SeungheonOh/proscenium/blob/master/sdk/src/html.ts). For stylesheets, native browser form controls or DOM scrolling, use [Web](./web-and-remote.md).

@@ -1,12 +1,7 @@
-## Summary
-What does this pull request change and why?
+## What changed and why?
 
-## Related Issues
-Closes #
+Link the issue if there is one. For a visual change, include a screenshot or a stage we can run.
 
-## Verification
-- [ ] `ninja -C build/meson && meson test -C build/meson`
-- [ ] `(cd sdk && npm test)`
-- [ ] `./sdk/node_modules/.bin/tsc -p examples/tsconfig.json --noEmit`
-- [ ] `npm --prefix docs run build` (if docs changed)
-- [ ] Tested live/nested or via `tests/headless.sh`
+## How did you test it?
+
+List the commands you ran and what you saw. See [Contributing](https://github.com/SeungheonOh/proscenium/blob/master/CONTRIBUTING.md#checks) for checks by area.

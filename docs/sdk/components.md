@@ -1,176 +1,169 @@
-# Components & Props (`proscenium`)
+# Components
 
-A Proscenium **stage** is a React tree whose host elements represent compositor scene nodes rather than DOM nodes. Every render batch (including `useLayoutEffect` and `onLayout` adjustments) travels to the C compositor in one atomic commit, so intermediate states never appear on screen.
+Import scene components from `proscenium`. For a working stage, see [Place windows on a canvas](../guide/scene.md). For buttons, menus and text fields, see [`proscenium/ui`](./packages.md#ui).
 
-![Retained scene tree and pointer coordinate spaces](/diagrams/scene-coordinates.svg)
+## Window
 
-## Package Entrypoints
-
-| Package | Role |
-| --- | --- |
-| `proscenium` | Scene components, compositor hooks, imperative actions, motion, transforms, shaders, tiling layouts |
-| `proscenium/ui` | Theme tokens, `StyleSheet` styling, focus manager, UI controls, split/dock containers |
-| `proscenium/page` | Browser-side React DOM bridge for `<Web>` modules (`mount`, `send`, `tagFrames`, `webBaseCss`) |
-| `proscenium/genui` | Streaming `json-render` UI catalog, `Surface`, `GeneratedView`, and `MarkdownView` |
-| `proscenium/runtime` | Stage bundler (`esbuild`), `inotify` watcher, hot-reload session, and fallback boundary |
-| `proscenium/remote` | `<proscenium-remote>` browser element, WebCodecs client, touch/IME/HUD controllers |
-
----
-
-## Shared Component Contracts
-
-Most visual scene primitives share common property groups for transforms, box geometry, animations, shaders, flex sizing, and pointer interaction.
-
-### Transform, Visibility & Level of Detail (`TransformProps`)
-
-Transforms compose down the scene tree as 4×4 matrices about `(originX, originY)`. Because pointer hit-testing projects coordinates through the inverse scene matrix, transformed, rotated, and perspective-tilted windows remain pixel-exact under the cursor.
-
-| Prop | Type | Default | Semantics |
-| --- | --- | --- | --- |
-| `x`, `y` | `number` | `0` | Top-left offset in parent coordinates (`Box` overrides when in flow) |
-| `transform` | `Transform` | — | Matrix operation or list applied last-first (`[perspective(900), rotateY(12)]`) |
-| `opacity` | `number` | `1` | Alpha multiplier (`0..1`); multiplies children unless an `effectShader` is present |
-| `originX`, `originY` | `number` | `0.5` | Fractional pivot inside the node's own box (`0..1`) |
-| `visible` | `boolean` | `true` | Skips rendering and input while preserving node state and identity |
-| `backface` | `"visible" \| "hidden"` | `"visible"` | Culls back-facing 3D planes/cards when turned past `90°` |
-| `minZoom`, `maxZoom` | `number` | — | Semantic zoom LOD thresholds hiding subtrees outside camera zoom range |
-| `lodFade` | `number` | `0.25` | Smooth cross-fade band around `minZoom` / `maxZoom` |
-| `cull` | `boolean` | `false` | Explicitly frustum-culls sized subtrees off-screen in C |
-
-### Decoration & Box Shape (`ShapeProps`)
-
-| Prop | Type | Semantics |
-| --- | --- | --- |
-| `width`, `height` | `number \| "${number}%"` | Box dimensions in logical pixels (percentages resolve inside `<Box>`) |
-| `radius` | `number` | Rounded corner radius clipped in shaders (`boxPaint`) |
-| `border` | `{ width?: number; color?: Paint }` | SDF ring drawn only over edges (`color` accepts gradient `{ from, to, angle }`) |
-| `shadow` | `{ color?; blur?; x?; y?; spread? }` | Soft drop shadow expanding damage bounds only by visible spread/blur |
-| `blur` | `number` | Dual Kawase frosted-glass blur over content rendered behind the node |
-
-### Animation, Shaders, Input & Layout Item Props
-
-- **Motion (`MotionProps`)**: `transition` (global or per-prop `Motion`), `initial` (mount-time starting values), `exit` (unmount animation values + optional override `transition`), `layoutId` (carries in-flight visual state across commits/parents, max 120 bytes), and `animate` (keyframe track or array).
-- **Shaders (`ShaderProps`)**: `shaders?: Shading[]` attaches custom `paintShader`, `filterShader`, or `effectShader` instances; `onError` reports GLSL compile diagnostics with local line numbers.
-- **Pointer & Drag**: `cursor` inherits down the tree (`"none"`, `"pointer"`, `"text"`, `"grab"`, etc.); `interactive={false}` lets pointer presses pass through to nodes behind while allowing children to remain interactive; `draggable` moves nodes natively in C without round trips until `onDragEnd`.
-- **Flex & Identity**: Every layout node accepts `ref?: Ref<StageElement>`, `onLayout?: (layout: LayoutBox) => void`, `style?: Style<P>` (arrays skip falsy items), and Yoga item props (`flexGrow`, `flexShrink`, `flexBasis`, `alignSelf`, `position`, `margin*`, `min*`/`max*`, `aspectRatio`, `display`).
-
----
-
-## Window & Display Primitives
-
-### `<Window>`
-
-Binds a mapped Wayland or Xwayland window into the scene tree. Setting `width` and `height` sends an explicit `xdg_toplevel` configure request to the client; omitting them lets the client keep its preferred size. Removing a `<Window>` that declares `exit` animates out from the client's final buffer even after the process exits.
-
-| Prop | Type | Default | Semantics |
-| --- | --- | --- | --- |
-| `window` | `number` | required | Window ID returned by `useWindows()` |
-| `movable` | `boolean` | `false` | Enables compositor `"move"` bindings and client-initiated move requests |
-| `resizable` | `boolean \| "request"` | `false` | `true` resizes natively in C; `"request"` emits `onResize*` bounds without mutating props |
-| `resizeBorder` | `number` | `0` | Invisible outer resize band width (`18px` corners) in local coordinates (`"resize-border"`) |
-| `frameFit` | `"auto" \| "stretch" \| "anchor"` | `"auto"` | Controls display of buffers whose size lags a box animation (`"frame-fit"`) |
-| `scrollTouchpad`, `scrollMouse` | `number` | — | Per-window scroll speed multipliers (`"scroll-settings"`) |
-| `dim` | `number` | `0` | Content darkening filter (`0..1`) without altering decorations |
-| `fullscreen`, `maximized`, `tiled` | `boolean` | `false` | State flags sent in client configure events (`tiled` hides CSD shadows) |
-| `focusable`, `interactive` | `boolean` | `true` | Controls keyboard focus eligibility and pointer delivery |
-| `scrollAxis` | `ScrollAxis` | — | Touch scroll directions claimed by this node |
-
-Client-side decoration requests and manipulation fire `onDragStart` / `onDrag` / `onDragEnd`, `onResizeStart` / `onResize` / `onResizeEnd`, `onMoveRequest`, `onResizeRequest`, `onFullscreenRequest`, `onMaximizeRequest`, `onMinimizeRequest`, and `onActivateRequest` (unhandled activation requests focus the window directly).
-
-### `<Mirror>`
-
-Draws a secondary live view of `window` at any size or 3D transform with full decorations and `dim` support. Mirrors never accept input and never send client configure events, making them suitable for task switchers, exposés, and picture-in-picture thumbnails.
-
-### `<Group>`, `<Rect>`, `<Box>`, and `<Spacer>`
-
-- **`<Group>`**: Transform container (`TransformProps`, `MotionProps`, `ShaderProps`, `PointerHandlers`, `DragProps`). Setting `width` and `height` enables pivot scaling, `clip={true}`, and bounding-box hit-testing when pointer handlers are attached.
-- **`<Rect>`**: `<Group>` plus rounded visual box properties (`fill?: Paint`, `border`, `shadow`, `blur`, `clip`).
-- **`<Box>`**: `<Rect>` running Yoga flexbox layout over children (`flexDirection`, `flexWrap`, `justifyContent`, `alignItems`, `alignContent`, `gap`, `rowGap`, `columnGap`, `padding*`).
-- **`<Spacer>`**: Flexible filler expanding along `<Box>` main axis free space.
+Pass a mapped client ID as `window`. Set both `width` and `height` to request a size. Omit them to use the client’s size. Children draw over the client in window coordinates.
 
 ```tsx
-<Box
-  x={12}
-  y={12}
-  width={output.width - 24}
-  height={36}
-  paddingX={10}
-  alignItems="center"
-  fill="#ffffffcc"
-  blur={18}
-  radius={10}
->
-  <Text size={13} weight={600}>{windowTitle}</Text>
-  <Spacer />
-  <Text size={12} color="#575a55">{clock}</Text>
-</Box>
+import { Window, useFocusedWindow } from "proscenium";
+
+export function Tile({ id }: { id: number }) {
+  const focused = useFocusedWindow() === id;
+  return (
+    <Window window={id} width={600} height={400} tiled
+      radius={8} dim={focused ? 0 : 0.25}
+      border={{ width: 2, color: focused ? "#da6832" : "#555" }} />
+  );
+}
 ```
 
-### `<Text>`
+| Prop | Behavior |
+| --- | --- |
+| `movable` | Allow a move binding or client title bar to drag the window |
+| `resizable` | `true` resizes directly. `"request"` sends proposed bounds to the stage. Defaults to `false`. |
+| `resizeBorder` | Outer strip for left-button resizing, in local units. Defaults to 0. |
+| `frameFit` | `"auto"` anchors the client frame at top left during size animation and stretches it at rest. Force either with `"anchor"` or `"stretch"`. |
+| `scrollTouchpad`, `scrollMouse` | Override the device’s scroll multiplier |
+| `dim` | Darken content from 0 to 1. Leaves decorations unchanged. |
+| `fullscreen`, `maximized`, `tiled` | Request these client states. `tiled` asks for square, shadowless edges. |
+| `focusable`, `interactive` | Enable keyboard focus and pointer input, both on by default |
 
-Laid out and rasterized via Pango + Cairo on the compositor's media worker thread. Unmeasured text triggers a single batched measurement round-trip before commit so multi-line layouts never jump between frames. Nested `<Text>` children style inline spans (`color`, `font`, `size`, `weight`, `italic`).
+### Window events
 
-| Prop | Type | Default | Semantics |
-| --- | --- | --- | --- |
-| `text` | `string` | — | String content (alternative to JSX text children) |
-| `markup` | `boolean` | `false` | Enables Pango XML markup (`<b>`, `<i>`, `<span foreground="#c9512b">`) |
-| `color` | `Color` | — | Text foreground color (avoid frame-by-frame animation; rasterizes glyphs) |
-| `font` | `string` | — | Font family or comma-separated fallback list |
-| `size` | `number` | `14` | Point/pixel size (prefer `transform: scale(...)` for animations) |
-| `weight` | `number \| "normal" \| "bold"` | `400` | Font weight |
-| `italic` | `boolean` | `false` | Italic style |
-| `width` | `Dimension` | — | Wrap width (`Box` supplies computed width when flex-sized) |
-| `align` | `"start" \| "center" \| "end"` | `"start"` | Alignment within wrap box |
-| `lineHeight` | `number` | — | Multiplier over natural font metrics |
-| `maxLines` | `number` | — | Truncates with ellipsis when exceeding `N` lines |
-| `onMeasure` | `(event: StageMeasureEvent) => void` | — | Reports natural/wrapped `{ width, height }` |
+- **Move** — `onDragStart`, `onDrag`, `onDragEnd`. Save the final position on release.
+- **Resize** — `onResizeStart`, `onResize`, `onResizeEnd`. See [move and resize](../guide/input.md) for both modes.
+- **Client requests** — `onMoveRequest`, `onResizeRequest`, `onFullscreenRequest`, `onMaximizeRequest`, `onMinimizeRequest` and `onActivateRequest`. Unhandled activation focuses the window.
 
-### `<Image>` and `<Preload>`
+### Mirror
 
-Decodes PNG, JPEG, WebP, GIF, and SVG off the main thread. Raster images exceeding output size decode downsampled in half-octave steps and re-decode sharper when zoomed in; SVG assets rasterize at target box size.
+`<Mirror window={id} width={180} height={120} />` draws a live thumbnail. It accepts decorations and `dim`. The original window keeps its size and input.
 
-- **`src: string`**: Path relative to stage entry file or Vite/esbuild asset import.
-- **`fit?: "fill" | "contain" | "cover"`**: Defaults to `"fill"`.
-- **`preload?: boolean`**: Keeps GPU texture resident while mounted even when hidden or culled (up to 256 MB total budget; requires `"image-preload"`).
-- **`onLoad` / `onError`**: Lifecycle callbacks (`StageLoadEvent` carries natural pixel dimensions).
-- **`<Preload sources={string[]} size={number} />`**: Warms texture cache before visible nodes mount.
+## Box
 
-### `<Instances>`
+| Component | Use |
+| --- | --- |
+| `Group` | Position children explicitly. Set dimensions for a transform pivot, clipping or pointer target. |
+| `Rect` | Add a fill and decorations to a group |
+| `Box` | Lay out a rectangle’s children with Yoga flexbox. Defaults to a row. |
+| `Spacer` | Take up free space along the main axis |
 
-Batch-renders thousands of uniform-shader rounded rectangles via `glDrawElementsInstanced` with 16×16 spatial chunk culling and `O(1)` spatial hit-testing (`StagePointerEvent.instance`). Each instance packs 12 `float32` values (48 bytes): `[x, y, width, height, r, g, b, a, radius, borderWidth, phase, meta]`.
+```tsx
+import { Box, Spacer, Text } from "proscenium";
 
-- Pass declarative `instances?: InstanceItem[]`, or pre-pack off-render with `packInstances(items)` / `encodeInstances(items)` passed to `data`.
-- `borderColor?: Color` styles stroked borders across instances with `borderWidth > 0`.
-- `pulse?: number` drives continuous GPU breathing modulated by per-instance `phase` (`0` draws zero idle frames).
+export function Counter({ count }: { count: number }) {
+  return (
+    <Box width={240} height={32} paddingX={10}
+      alignItems="center" radius={6} fill="#202328">
+      <Text color="white">Windows</Text>
+      <Spacer />
+      <Text color="#ffc399">{count}</Text>
+    </Box>
+  );
+}
+```
 
-### `<Web>`
+Use `clip` to hide children outside the box. A `Box` also accepts `flexDirection`, `flexWrap`, `justifyContent`, `alignItems`, `alignContent`, `gap`, `rowGap`, `columnGap` and padding. See [layout](../guide/layout.md).
 
-Embeds an offscreen Chromium (CEF) browser surface composited with full transforms, corner radius clipping, backdrop blur, and input routing.
+## Text
 
-| Prop | Type | Semantics |
+Pass a string in `text` or use children. A nested `Text` styles a span with `color`, `font`, `size`, `weight` and `italic`. Text defaults to black.
+
+| Prop | Value |
+| --- | --- |
+| `font` | Family name or comma-separated fallback list |
+| `size`, `weight` | 14 px and 400 by default. Weight also accepts `"normal"` and `"bold"`. |
+| `markup` | Interpret the string as Pango markup |
+| `width`, `align` | Wrap width and alignment within it, `"start"` (default), `"center"` or `"end"` |
+| `lineHeight`, `maxLines` | Multiplier of natural line height and line limit. Set a width for ellipsis. |
+| `onMeasure` | Receives `{ width, height }` after measurement |
+
+## Image
+
+`src` accepts an imported image, absolute path or path relative to the stage entry file. PNG, JPEG, WebP, GIF and SVG support depends on installed loaders.
+
+- Set one dimension to preserve aspect ratio. With both, `fit` accepts `"fill"` (stretch, default), `"contain"` or `"cover"`.
+- `onLoad` reports natural dimensions. `onError` reports a message.
+- `preload` keeps the texture ready while mounted, within a shared 256 MiB budget. `<Preload sources={paths} size={48} />` warms several files. `size` defaults to 64 for vector assets.
+
+## Web
+
+`src` accepts a URL, HTML file, built directory or React module. Requires the Chromium helper. See [embed a page](../guide/web-and-remote.md#embed-a-web-page).
+
+| Prop | Behavior |
+| --- | --- |
+| `props`, `onMessage(name, value)` | Send JSON to a React page and receive [page events](./packages.md#page) |
+| `frameTag` | Match page drawing to placement with `tagFrames`, 1–4,095 |
+| `focusable`, `interactive` | Enable keyboard focus and pointer input by default |
+| `autoFocus` | Take focus on reveal, return it when hidden |
+| `onLoad`, `onError`, `onPointerDown` | Observe loading, errors and clicks |
+
+## Instances
+
+Draw many rounded rectangles in one node. Each entry in `instances` needs `x`, `y`, `width`, `height` and `fill`. Optional fields are `radius`, `borderWidth`, `phase` (radians) and `meta` (0–1).
+
+Use `borderColor` for a shared stroke and `pulse` for animation. Pointer events report the original `instance` index or `-1` in a gap. For repeated draws, pass `data={packInstances(items)}` (a `Float32Array`) or `data={encodeInstances(items)}` (base64) instead of `instances`.
+
+## Camera and screen
+
+| Component | Props |
+| --- | --- |
+| `Camera` | `x`, `y` center the view on a world point. Set `zoom`, `rotation` in degrees, `minZoom`, `maxZoom` and `transition`. Omit `output` to target displays without a camera of their own. |
+| `Background` | Infinite `fill` with optional `grid` (`kind` of `"dots"`, `"lines"` or `"none"`, `color`, `spacing` and `size`). Enable `pan` for dragging and scrolling. |
+| `Screen` | Pin children to an `output` in logical pixels, independent of the camera |
+| `Reserve` | Subtract `top`, `right`, `bottom` and `left` from an output’s `workArea` |
+
+`Screen` and `Reserve` apply to all outputs when `output` is omitted.
+
+## Input bindings
+
+| Component | Trigger | Action or callback |
 | --- | --- | --- |
-| `src` | `string` | React DOM `.tsx` module, `.html` file, built directory, or HTTP(S) URL |
-| `props` | `unknown` | JSON props synced dynamically to `proscenium/page` without reloading |
-| `focusable`, `interactive` | `boolean` | Keyboard focus and pointer participation (defaults `true`) |
-| `autoFocus` | `boolean` | Acquires keyboard focus on reveal when visible and non-transparent |
-| `frameTag` | `number` | Tags frames (`1..4095`) paired with `tagFrames()` so geometry moves lock to page repaints |
-| `scrollAxis` | `ScrollAxis` | Touch scroll capture mode (`"none"` releases drags for canvas drawing tools) |
-| `onMessage` | `(name, value) => void` | Receives messages dispatched from `send(name, value)` inside the page |
+| `Shortcut` | `keys="Super+Return"` or `keys="code:20"` (XKB position) | `onPress`, `onRelease`. Optional `repeat` and `whileLocked`. |
+| `PointerBinding` | `button` of `"left"`, `"right"`, `"middle"` or evdev code | `action` of `"move"`, `"resize"` or `"pan"`, or `onDown`, `onMove`, `onUp` |
+| `WheelBinding` | Scroll wheel | `"pan"`, `"zoom"` or `onWheel` |
+| `GestureBinding` | `gesture` of `"swipe"`, `"pinch"` or `"hold"` and `fingers` (default 3) | `"pan"`, `"zoom"` or `onBegin`, `onUpdate`, `onEnd` |
 
----
+Pointer, wheel and gesture bindings accept `modifiers` as a name or array. Use `"super"`, `"logo"`, `"ctrl"`, `"control"`, `"alt"` or `"shift"`.
 
-## Camera, Plane & Chrome Components
+## Shared props
 
-- **`<Camera>`**: `{ output?: string; x?: number; y?: number; zoom?: number; rotation?: number; minZoom?: number; maxZoom?: number; transition?: Motion }`. Moves an output's viewport over world space (`rotation` in degrees). Omit `output` to drive every output without its own `<Camera>`.
-- **`<Background>`**: Infinite background plane with `fill`, `grid` (`{ kind: "dots" | "lines" | "none", color?, spacing?, size? }`), and `pan?: boolean` (enables native pointer/scroll camera panning with decay momentum).
-- **`<Screen>`**: `{ output?: string; ... }`. Pins UI in output logical pixels independent of camera pan or zoom.
-- **`<Reserve>`**: `{ output?: string; top?; right?; bottom?; left? }`. Subtracts chrome thickness from `output.workArea` for tiling stages.
+<details>
+<summary>Placement and visibility</summary>
 
----
+| Prop | Default and units |
+| --- | --- |
+| `x`, `y` | 0 in the parent’s space. Inside a `Box` use `position="absolute"` for explicit placement. |
+| `width`, `height` | Logical pixels or a percentage inside a `Box` |
+| `transform` | One [transform](./motion-shaders-layouts.md#transforms) or a list, last applied first |
+| `originX`, `originY` | Fractional pivot, both 0.5 |
+| `opacity`, `visible` | 1 and `true`. `visible={false}` hides the subtree and skips input. |
+| `backface` | `"visible"` or `"hidden"` when turned away |
+| `minZoom`, `maxZoom`, `lodFade` | Visibility range and relative fade margin (0.25) |
+| `cull` | Skip a sized subtree when entirely offscreen |
 
-## Global Input Bindings
+</details>
 
-- **`<Shortcut>`**: Consumes matching keyboard chords (`"Super+Shift+Return"`, `"Super+minus"`, or layout-independent `"code:20"`) before focused clients. `repeat` enables auto-repeat while held; `whileLocked` allows media/OSD keys while session-locked.
-- **`<PointerBinding>`**: Binds modifier + button combinations (`"left" | "right" | "middle" | evdev`). Built-in `action` (`"move" | "resize" | "pan"`) runs synchronously in C; custom handlers receive `onDown`, `onMove`, and `onUp` with `event.window`.
-- **`<WheelBinding>`**: Binds modifier + scroll wheel (`action: "pan" | "zoom"` or `onWheel`).
-- **`<GestureBinding>`**: Binds touchpad `swipe`, `pinch`, or `hold` with exact finger count (`fingers`, `modifiers`, `action: "pan" | "zoom"`, or `onBegin` / `onUpdate` / `onEnd`).
+<details>
+<summary>Paint, motion and shaders</summary>
+
+- `Color` accepts hex, `rgb()`, `rgba()`, `"black"`, `"white"`, `"transparent"` or `[r, g, b, a?]` in 0–1. `Paint` also accepts `{ from, to, angle? }` gradients in degrees, 0 left to right.
+- `Rect`, `Box`, `Image`, `Window`, `Mirror` and `Web` accept `radius`, `border` (`width`, `color`), `shadow` (`color`, `blur`, `x`, `y`, `spread`) and backdrop `blur`.
+- [Motion props](./motion-shaders-layouts.md) include `transition`, `initial`, `exit`, `layoutId` and `animate`.
+- `shaders` attaches paint, filter and effect uses. `onError` receives compiler diagnostics.
+
+</details>
+
+<details>
+<summary>Layout and input</summary>
+
+Layout items accept `flexGrow`, `flexShrink`, `flexBasis`, `alignSelf`, `position`, margins, size limits, `aspectRatio` and `display`. `onLayout` reports the new box. A `ref` exposes the node’s `id`, `type` and `layout`. Later entries in `style` arrays win, then explicit props override styles.
+
+Use `interactive={false}` for pointer pass-through. Children remain eligible. `cursor` inherits. On groups, rectangles, boxes, text and images, `draggable` moves the node in the compositor. Save `onDragEnd` coordinates to keep the new position.
+
+`scrollAxis` on containers, windows and pages accepts `"vertical"`, `"horizontal"`, `"both"` or `"none"` for touch scrolling. See [event fields](./hooks-and-actions.md#events).
+
+</details>
+
+[Component types](https://github.com/SeungheonOh/proscenium/blob/master/sdk/src/props.ts) · [Web props](https://github.com/SeungheonOh/proscenium/blob/master/sdk/src/web.ts)

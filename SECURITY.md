@@ -1,14 +1,23 @@
-# Security Policy
+# Security
 
-## Reporting a Vulnerability
+[Report a vulnerability privately](https://github.com/SeungheonOh/proscenium/security/advisories/new). Include the affected version, reproduction steps and impact. Remove tokens and personal data from logs and screenshots.
 
-If you discover a security vulnerability in Proscenium, please **do not** open a public GitHub issue. Instead, report it privately via [GitHub Security Advisories](https://github.com/SeungheonOh/proscenium/security/advisories/new) with reproduction details, affected files/versions, and potential impact.
+## Remote control
 
-## Security Boundaries & Operational Guidance
+A viewer can see the desktop and send keyboard and pointer input. **No token is required by default.**
 
-- **Seat & DRM access**: Running on a TTY or via a display manager operates under the logged-in user's Wayland session and portal boundaries.
-- **Remote Browser Access (`--remote`)**: Anyone who can connect to the `--remote` port and authenticate can view the desktop and inject keyboard/pointer input.
-  - Session launchers (`scripts/run-session`, `scripts/install-session`) default to loopback (`127.0.0.1:8080`), intended for local use or encrypted tunnels (SSH, Tailscale).
-  - Always set `--remote-token` / `PROSCENIUM_REMOTE_TOKEN` when binding to a reachable network interface, or set `PROSCENIUM_REMOTE=off` to disable the server.
-- **Chromium `<Web>` Helper Sandbox**: When building with `-Dweb=enabled`, install the Chromium sandbox helper (`sudo scripts/install-web-sandbox`) so web renderers remain isolated rather than running un-sandboxed.
-- **Local Credentials**: API keys stored via the Omarchy Voice Assistant (`~/.config/proscenium/gemini-key`) and preferences (`voice.json`) are written with `0600` file permissions.
+| Launcher | Default listener |
+| --- | --- |
+| `proscenium` | Off |
+| Login session (`proscenium-session`) | `127.0.0.1:8080` |
+| `scripts/run-session` | Port 8080 on all interfaces |
+
+Set `PROSCENIUM_REMOTE=off` when invoking `scripts/run-session` to disable the viewer. The login launcher reads the same setting from `~/.config/proscenium/env`.
+
+For remote access, [bind to loopback and forward over SSH](docs/omarchy/displays-and-remote.md#browser-access). Set `PROSCENIUM_REMOTE_TOKEN` for a shared host or a network listener.
+
+## Local access
+
+- Stages run Node.js code as your desktop user. Review scripts before running them.
+- For embedded web pages, [configure the Chromium sandbox](docs/getting-started/troubleshooting.md#chromium-sandbox).
+- [Omarchy Voice](docs/omarchy/voice.md) stores its API key in `~/.config/proscenium/gemini-key`. Keep it out of bug reports.

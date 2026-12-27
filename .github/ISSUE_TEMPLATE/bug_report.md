@@ -1,25 +1,26 @@
 ---
 name: Bug report
-about: Report a crash, rendering glitch, or unexpected compositor/SDK behavior
-title: "[Bug]: "
+about: Report a crash, a rendering problem or unexpected behavior
+title: "[Bug] "
 labels: bug
 ---
 
-## Summary
-A concise description of what happened and what you expected instead.
+## What happened?
 
-## Reproduction Steps
-1. Build / launch command (e.g. `build/meson/proscenium --script examples/omarchy.tsx`)
-2. Actions taken
-3. Observed result
+Describe what you saw and what you expected. For a visual issue, attach a screenshot if you can.
 
-## Environment
-- **Distro & Kernel**:
-- **CPU / GPU & Mesa driver**:
-- **wlroots version** (`pkg-config --modversion wlroots-0.20`):
-- **Node.js version** (`node -v`):
-- **Session mode**: (nested / TTY / display manager / headless)
-- **Stage file**: (e.g. `examples/deck.tsx`, `examples/omarchy.tsx`, custom)
+## How can we reproduce it?
 
-## Logs / Screenshots
-Attach relevant lines from `PROSCENIUM_DEBUG=1` or `~/.local/state/proscenium/run.log`.
+1. Give the launch command and stage file.
+2. List the actions that trigger the problem.
+
+## Setup
+
+- Proscenium version or commit
+- Session (nested, TTY, login screen or headless)
+- Distribution, kernel, GPU and driver
+- Output of `pkg-config --modversion wlroots-0.20` and `node -v`
+
+## Logs
+
+Paste the relevant lines from the launch terminal or the session log. Remove tokens and private data first.

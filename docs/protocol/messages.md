@@ -1,228 +1,177 @@
-# Protocol v3: Client & Server Messages
+# Messages
 
-Every line sent across `PROSCENIUM_SOCKET` is a UTF-8 JSON object with a `"type"` field matching [`sdk/src/protocol.ts`](../sdk/src/protocol.ts) and [`src/stage/link.c`](../src/stage/link.c).
+Each message has a `type`. The tables list its remaining fields. Serialize each example as a single JSON line. [TypeScript definitions](https://github.com/SeungheonOh/proscenium/blob/master/sdk/src/protocol.ts) give the exact shapes.
 
-## Director → Compositor (`ClientMessage`)
+## Snapshot
 
-### `hello` & `commit`
-
-- **`hello`**: First frame on a fresh connection. Fails fatally if `protocol !== 3`.
-- **`commit`**: Executes an ordered `ops[]` batch (see [Scene Ops, Props & Events](/protocol/scene-ops)) against a shared commit timestamp. Ignored when another director (or none) holds the session lock.
-
-```json
-{
-  "type": "commit",
-  "ops": [
-    { "op": "reset" },
-    { "op": "create", "id": 1, "type": "background", "props": { "pan": true } },
-    { "op": "insert", "parent": 0, "id": 1, "before": null }
-  ]
-}
-```
-
-### `camera`
-
-Animates one or all output cameras. `output: null` targets every connected output.
-
-| Field | Type | Notes |
-| --- | --- | --- |
-| `output` | `string \| null` | Target output name, or `null` for all outputs |
-| `x`, `y` | `number?` | Stage center coordinates |
-| `zoom`, `rotation` | `number?` | Scale factor and angle in **radians** |
-| `transition` | `Motion?` | Animation descriptor (`spring`, `tween`, `curve`, `decay`, `instant`) |
-
-```json
-{
-  "type": "camera",
-  "output": "eDP-1",
-  "x": 0,
-  "y": 0,
-  "zoom": 1,
-  "rotation": 0,
-  "transition": {
-    "type": "spring",
-    "stiffness": 170,
-    "damping": 26,
-    "mass": 1
-  }
-}
-```
-
-### Window Control (`focus`, `close`, `crossfade`, `inject`)
-
-| Message | Payload Fields & Constraints |
-| --- | --- |
-| `focus` | `{ "type": "focus", "window": number \| null }` — focuses window on seat0 or clears focus |
-| `close` | `{ "type": "close", "window": number }` — requests polite client close |
-| `crossfade` | `{ "type": "crossfade", "window": number, "seconds": number }` — `0 < seconds <= 10` |
-| `inject` | `{ "type": "inject", "window": number, "events": InjectedPointer[] }` — `{ motion: [x, y] }`, `{ button, pressed }`, or `{ wheel }` |
-
-```json
-{
-  "type": "inject",
-  "window": 12,
-  "events": [
-    { "motion": [40, 24] },
-    { "button": 272, "pressed": true },
-    { "button": 272, "pressed": false }
-  ]
-}
-```
-
-### Pointer, Input, Keys & Clipboard
-
-- **`warp-pointer`**: Either `{ "type": "warp-pointer", "output": "eDP-1", "x": 640, "y": 360 }` or `{ "type": "warp-pointer", "window": 12 }` (requires `"warp-window"`).
-- **`set-input`**: Any omitted field retains its existing value (`"set-input"` feature; nested `touchpad`/`mouse` `WireScroll` requires `"scroll-settings"`).
-
-```json
-{
-  "type": "set-input",
-  "repeat-rate": 40,
-  "repeat-delay": 250,
-  "hide-cursor-on-key": true,
-  "tap-to-click": true,
-  "clickfinger": true,
-  "numlock": true,
-  "touchpad": { "natural-scroll": true, "scroll-factor": 0.4 },
-  "mouse": { "natural-scroll": false, "scroll-factor": 1 }
-}
-```
-
-- **`grab-keyboard`**: `{ "type": "grab-keyboard", "grab": boolean }` routes non-shortcut keys as `key` messages.
-- **`watch-input`**: `{ "type": "watch-input", "watch": boolean }` enables passive `input` telemetry notifications.
-- **`send-keys`**: Synthesizes a modifier chord to `window` (or currently focused window), replied via `keys-sent` (`"send-keys"` feature).
-- **`set-clipboard`**: Either `{ "type": "set-clipboard", "text": "..." }` or `{ "type": "set-clipboard", "mime": "image/png", "path": "..." }` (file in runtime dir handed to compositor).
-
-```json
-{
-  "type": "send-keys",
-  "id": 1,
-  "key": "Insert",
-  "modifiers": ["shift"],
-  "window": 12
-}
-```
-
-### Outputs, Lock, Idle & Remote Identity
-
-- **`output-power`** (`"output-power"`): `{ "type": "output-power", "output": string | null, "on": boolean, "wake-on-input": boolean }`.
-- **`configure-output`** (`"output-config"`): Atomically sets enabled state, layout coordinates, video mode, scale, and transform across outputs:
-
-```json
-{
-  "type": "configure-output",
-  "outputs": [
-    {
-      "output": "HDMI-A-1",
-      "enabled": true,
-      "x": 1920,
-      "y": 0,
-      "mode": { "width": 2560, "height": 1440, "refresh": 60000 },
-      "scale": 1,
-      "transform": "normal"
-    }
-  ]
-}
-```
-
-- **`session-lock`** (`"session-lock"`): `{ "type": "session-lock", "locked": boolean }`. Unlocking fails unless sent by the director holding the lock.
-- **`idle-watch`** (`"idle"`): `{ "type": "idle-watch", "seconds": number[] }` replaces registered idle threshold watches.
-- **`idle-inhibit`** (`"idle-inhibit"`): `{ "type": "idle-inhibit", "inhibit": boolean }`.
-- **`remote-identity`**: Customizes the `--remote` web page title and PNG icons (`"name": null` resets defaults):
-
-```json
-{
-  "type": "remote-identity",
-  "name": "Omarchy Remote",
-  "short-name": "Omarchy",
-  "icons": ["/path/to/192.png", "/path/to/512.png"]
-}
-```
-
-### Sharing, Capture & Pango Queries
-
-| Message | Payload & Reply |
-| --- | --- |
-| `share-accept` | `{ "type": "share-accept", "id", "window"? \| "output"?, "region"? }` — approves ScreenCast stream |
-| `share-cancel` | `{ "type": "share-cancel", "id" }` — denies or terminates ScreenCast `id` |
-| `capture` | `{ "type": "capture", "id", "window"? \| "output"?, "region"? }` → replies `captured` with temporary RGBA file path |
-| `measure` | `{ "type": "measure", "requests": [{ "key", "props" }] }` → replies `measured` with `{ key, width, height }[]` |
-| `text-query` | `{ "type": "text-query", "id", "props", "point"?, "caret"?, "selection"?, "lines"? }` → replies `text-queried` |
-
-```json
-{
-  "type": "text-query",
-  "id": 9,
-  "props": { "text": "Hello", "fontSize": 14 },
-  "point": [12, 6],
-  "caret": 2,
-  "selection": [0, 5],
-  "lines": true
-}
-```
-
----
-
-## Compositor → Director (`ServerMessage`)
-
-### Handshake Snapshot & State Deltas
-
-- **`welcome`**: Initial state dump sent after a valid `hello`:
+The compositor answers [`hello`](./overview.md#handshake) with `welcome`. Use `instance` to identify the compositor process and `display` to start Wayland clients.
 
 ```json
 {
   "type": "welcome",
   "protocol": 3,
-  "instance": "c2f8-...",
+  "instance": "T3KXQ1-8Z2M0C1",
   "display": "wayland-1",
-  "outputs": [],
-  "windows": [],
-  "cameras": [],
+  "outputs": [], "windows": [], "cameras": [],
   "focus": [{ "seat": "seat0", "window": null }],
   "modifiers": [{ "seat": "seat0", "modifiers": [] }],
-  "shares": [],
-  "peers": [],
-  "idle-inhibited": false,
-  "locked": false,
-  "features": ["resize-border", "output-config", "frame-fit"]
+  "shares": [], "peers": [],
+  "idle-inhibited": false, "locked": false,
+  "features": ["session-lock", "output-config"]
 }
 ```
 
-| Delta Type | Key Fields |
+### State updates
+
+Replace individual windows and outputs by ID or name. Replace `shares` and `peers` as complete lists.
+
+| Compositor sends | Fields |
 | --- | --- |
-| `window` | `{ "type": "window", "window": WireWindow }` |
-| `window-removed` | `{ "type": "window-removed", "id": number }` |
-| `output` | `{ "type": "output", "output": WireOutput }` |
-| `output-removed` | `{ "type": "output-removed", "name": string }` |
-| `focus` | `{ "type": "focus", "seat": string, "window": number \| null }` |
-| `modifiers` | `{ "type": "modifiers", "seat": string, "modifiers": Modifier[] }` |
-| `camera` | `{ "type": "camera", "output": string, "x": number, "y": number, "zoom": number, "rotation": number }` |
-| `clipboard` | `{ "type": "clipboard", "text": string }` |
-| `shares` | `{ "type": "shares", "shares": WireShare[] }` |
-| `peers` | `{ "type": "peers", "peers": WirePeer[] }` |
-| `idle` | `{ "type": "idle", "seconds": number, "idle": boolean }` |
-| `idle-inhibited` | `{ "type": "idle-inhibited", "inhibited": boolean }` |
+| `window` / `window-removed` | `window` record / `id` |
+| `output` / `output-removed` | `output` record / `name` |
+| `focus` | `seat`, `window` ID or `null` |
+| `modifiers` | `seat`, `modifiers` array |
+| `camera` | `output`, `x`, `y`, `zoom`, `rotation` at the target |
+| `clipboard` | `text` copied by a client |
+| `shares` / `peers` | `shares` array / `peers` array |
+| `idle` | `seconds`, `idle` (true at threshold, false on activity) |
+| `idle-inhibited` | `inhibited` from visible client surfaces |
+| `event` | `node`, `name` and [event fields](./scene-ops.md#events) |
+| `error` | `message`, optional [`fatal`](./overview.md#limits-and-errors) |
 
-### Replies, Grabbed Input & Events
+<details>
+<summary>Window, output, share and peer records</summary>
 
-| Message | Payload Fields |
+- **Window** — `id`, `title`, `app`, `mapped`, `width`, `height`, `parent` (ID or `null`), `min-width`, `min-height`, `max-width` and `max-height`. Zero means unconstrained. With `window-pid`, expect `pid` (0 if unknown) and `xwayland`.
+- **Output** — `name`, `x`, `width`, `height`, `scale`, `work-area` (output-local rectangle) and optional `power`. With `output-config`, expect `y`, `enabled`, `refresh`, `transform`, `make`, `model`, `serial`, `description`, `physical-width`, `physical-height`, `current-mode` and `modes`. Each mode has `width`, `height`, `refresh` in mHz and optional `preferred`.
+- **Share** — `id`, `app`, `types` (allowed sources), `source` (`screen`, `window` or `null` while pending), `window` and `output`.
+- **Peer** — `id`, `name`, `color`, `x`, `y`, `normX`, `normY`, `hasCursor`, `pressing` and `isController`. Optional viewer state includes `posture`, `touchMode`, `compact`, `keyboardOpen`, `keyboardHeight` and `foldSplitY`.
+
+</details>
+
+## Scene and windows
+
+| Director sends | Fields |
 | --- | --- |
-| `captured` | `id`, `path?`, `width?`, `height?`, `error?` |
-| `measured` | `results: [{ key, width, height }]` |
-| `keys-sent` | `id`, `error?` |
-| `text-queried` | `id`, `width`, `height`, `hit?`, `caret?`, `rects?`, `lines?` |
-| `key` | `key`, `text`, `code`, `pressed`, `repeat`, `modifiers` (while `grab-keyboard` active) |
-| `input` | `kind` (`"key" \| "button" \| "wheel" \| "gesture"`), `key?`, `button?` (while `watch-input` active) |
-| `event` | `node`, `name`, plus kebab-case event fields (see [Scene Ops, Props & Events](/protocol/scene-ops)) |
-| `error` | `message`, `fatal?` |
+| `commit` | Ordered [`ops` array](./scene-ops.md) |
+| `focus` | `window` ID or `null` to clear keyboard focus |
+| `close` | `window` ID to ask the client to close |
+| `crossfade` | `window` ID, `seconds` greater than 0 and at most 10 |
+| `camera` | `output` name or `null` for all, optional `x`, `y`, positive `zoom`, `rotation` in radians and a single [`transition`](./scene-ops.md#motions) |
 
----
+```json
+{
+  "type": "camera", "output": null, "x": 400, "y": 300,
+  "zoom": 2, "transition": { "type": "spring" }
+}
+```
 
-## Core Wire Entities
+## Input and clipboard
 
-| Entity | Key Wire Fields |
+| Director sends | Effect |
 | --- | --- |
-| `WireWindow` | `id`, `title`, `app`, `mapped`, `width`, `height`, `parent`, `"min-width"`, `"min-height"`, `"max-width"`, `"max-height"`, `pid?`, `xwayland?` |
-| `WireOutput` | `name`, `x`, `y?`, `width`, `height`, `scale`, `"work-area"`, `power?`, `enabled?`, `refresh?`, `transform?`, `make?`, `model?`, `serial?`, `description?`, `"physical-width"?`, `"physical-height"?`, `"current-mode"?`, `modes?` |
-| `WireShare` | `id`, `app`, `types` (`"screen" \| "window"`), `source`, `window`, `output` |
-| `WirePeer` | `id`, `name`, `color`, `x`, `y`, `normX`, `normY`, `hasCursor`, `pressing`, `isController`, `posture?`, `touchMode?`, `compact?`, `keyboardOpen?`, `keyboardHeight?`, `foldSplitY?` |
+| `grab-keyboard` | `grab: true` routes keys left after shortcuts to the director. Send `false` to release. |
+| `watch-input` | `watch: true` reports key and button presses, wheel motion and gesture starts. Normal delivery continues. |
+| `send-keys` | `id`, `key` (keysym), `modifiers`, optional `window`. Defaults to the focused window. |
+| `warp-pointer` | `output`, `x`, `y` in output-local logical pixels, or `window` to center on its target box |
+| `inject` | `window` and up to 512 `events`. Use `{ motion: [x, y] }` in window-local logical pixels, `{ button, pressed }` or `{ wheel }` in notches. |
+| `set-clipboard` | `text`, or `mime` and `path`. The compositor reads and deletes the file in `$XDG_RUNTIME_DIR` (up to 64 MiB). |
+
+| Compositor sends | Fields |
+| --- | --- |
+| `key` | `key`, `text`, `code` (evdev), `pressed`, `repeat` and `modifiers` during a grab |
+| `input` | `kind` (`key`, `button`, `wheel` or `gesture`) and applicable `key` or `button` |
+| `keys-sent` | Request `id`, plus `error` on failure |
+
+### Device settings
+
+`set-input` changes only the fields supplied. The compositor also accepts top-level `natural-scroll` and `scroll-factor` as touchpad settings. A window’s `scrollTouchpad` or `scrollMouse` overrides the corresponding factor.
+
+```json
+{
+  "type": "set-input",
+  "repeat-rate": 33, "repeat-delay": 500,
+  "hide-cursor-on-key": false, "tap-to-click": true,
+  "clickfinger": false, "numlock": false,
+  "touchpad": { "natural-scroll": true, "scroll-factor": 1 },
+  "mouse": { "natural-scroll": false, "scroll-factor": 1 }
+}
+```
+
+Use 0–1,000 repeats per second, a delay of 0–10,000 ms and scroll factors of 0.01–100.
+
+## Outputs
+
+`configure-output` takes 1–32 distinct outputs. Keep at least one enabled. Each entry needs an `output` name. All other fields are optional.
+
+```json
+{
+  "type": "configure-output",
+  "outputs": [{
+    "output": "HDMI-A-1", "enabled": true, "x": 1920, "y": 0,
+    "mode": { "width": 2560, "height": 1440, "refresh": 60000 },
+    "scale": 1, "transform": "normal"
+  }]
+}
+```
+
+- `mode` uses integer pixel dimensions and optional `refresh` in mHz. `scale` ranges from 0.5 to 4.
+- `transform` accepts `normal`, `90`, `180`, `270`, `flipped`, `flipped-90`, `flipped-180` or `flipped-270`.
+- To turn a panel off and keep its layout, send `output-power` with `on: false`, `output` (name or `null` for all) and optional `wake-on-input` (default `true`).
+
+## Session lock
+
+Send `{"type":"session-lock","locked":true}` to hold the lock, including after a reconnect. Only the holder can send `locked: false`. While locked, clients lose focus and input. Only shortcuts marked `whileLocked` remain active.
+
+A director that connects to a locked session must acquire the lock and replay its scene. Until then the compositor discards commits, window commands, camera moves, warps and injected input. Capture fails and accepting a share cancels it.
+
+### Idle
+
+- `idle-watch` replaces the watch list with `seconds`, an array of up to eight positive thresholds.
+- `idle-inhibit` takes `inhibit`, a boolean. The idle timer restarts when the last inhibitor releases. The director’s own inhibitor ends on disconnect and does not appear in `idle-inhibited`.
+
+## Capture and sharing
+
+Choose a `window` ID or an `output` name (defaults to the first output). Only outputs accept a `region`, in logical pixels within the output. Minimum size is 1×1 for screenshots and 8×8 for shares.
+
+```json
+{
+  "type": "capture", "id": 3, "output": "eDP-1",
+  "region": { "x": 0, "y": 0, "width": 640, "height": 400 }
+}
+```
+
+| Director sends | Result |
+| --- | --- |
+| `capture` with nonnegative integer `id` and source | `captured` with matching `id` and either `path`, `width`, `height` or `error` |
+| `share-accept` with pending `id` and allowed source | Starts a stream. Watch `shares` for changes. |
+| `share-cancel` with `id` | Declines or stops the share |
+
+Read and delete the file at `path`. It contains `width × height × 4` RGBA bytes, top row first, scaled to fit 8,192 pixels per side.
+
+### Remote viewer
+
+`remote-identity` sets the viewer’s `name` and optional `short-name` (1–63 bytes, one line). `icons` takes up to two paths to square PNG files, 32–1,024 pixels per side and at most 1 MiB each. Set `name` to `null` to restore defaults.
+
+## Text measurement
+
+`measure` accepts up to 1,000 `requests` of `{ key, props }` using [text node properties](./scene-ops.md#node-types). `measured` returns `results` of `{ key, width, height }`.
+
+Use `text-query` for Pango hit testing and editing. Text offsets count UTF-16 code units.
+
+```json
+{
+  "type": "text-query", "id": 9,
+  "props": { "text": "Hello", "fontSize": 14 },
+  "point": [12, 6], "caret": 2, "selection": [0, 5], "lines": true
+}
+```
+
+`text-queried` always includes `id`, `width` and `height`. Ask for any combination of the following.
+
+| Request field | Reply field |
+| --- | --- |
+| `point: [x, y]` | `hit` index |
+| `caret` index | `caret` with `x`, `y`, `height` and `line` |
+| `selection: [start, end]` | `rects` array of highlight rectangles |
+| `lines: true` | `lines` array with `start`, `end`, `y` and `height` for each visual line |

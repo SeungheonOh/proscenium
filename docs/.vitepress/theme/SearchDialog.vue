@@ -1,14 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from "vue";
 import { useRouter, withBase } from "vitepress";
-
-interface SearchEntry {
-  page: string;
-  heading: string;
-  url: string;
-  markdown: string;
-  text: string;
-}
+import type { SearchEntry } from "../pages";
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ close: [] }>();
@@ -19,15 +12,20 @@ const inputRef = ref<HTMLInputElement | null>(null);
 const query = ref("");
 const entries = ref<SearchEntry[] | null>(null);
 const loading = ref(false);
+const failed = ref(false);
 const results = ref<{ item: SearchEntry; snippet: string }[]>([]);
 const selectedIndex = ref(0);
 
 async function ensureIndex() {
   if (entries.value || loading.value) return;
   loading.value = true;
+  failed.value = false;
   try {
     const res = await fetch(withBase("/search.json"));
-    if (res.ok) entries.value = (await res.json()) as SearchEntry[];
+    if (!res.ok) throw new Error("Index unavailable");
+    entries.value = await res.json();
+  } catch {
+    failed.value = true;
   } finally {
     loading.value = false;
   }
@@ -91,21 +89,30 @@ watch(
       void ensureIndex();
       await nextTick();
       inputRef.value?.focus();
-    } else if (el.open) {
-      el.close();
+    } else {
+      if (el.open) el.close();
       query.value = "";
     }
   },
 );
 
 function go(item: SearchEntry) {
-  const rel = item.url.replace(/^https:\/\/seungheonoh\.github\.io\/proscenium/, "");
+  const { pathname, hash } = new URL(item.url);
   emit("close");
-  void router.go(withBase(rel || "/"));
+  void router.go(pathname + hash);
 }
 
+watch(selectedIndex, async () => {
+  await nextTick();
+  dialogRef.value?.querySelector(".active")?.scrollIntoView({ block: "nearest" });
+});
+
 function onKeyDown(e: KeyboardEvent) {
-  if (e.key === "ArrowDown" && results.value.length > 0) {
+  if (e.target !== inputRef.value || e.isComposing) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    emit("close");
+  } else if (e.key === "ArrowDown" && results.value.length > 0) {
     e.preventDefault();
     selectedIndex.value = (selectedIndex.value + 1) % results.value.length;
   } else if (e.key === "ArrowUp" && results.value.length > 0) {
@@ -140,16 +147,17 @@ function onDialogClick(e: MouseEvent) {
         ref="inputRef"
         v-model="query"
         type="search"
-        placeholder="Search docs"
+        placeholder="Search docs" aria-label="Search terms"
         autocomplete="off"
         spellcheck="false"
         class="search-input"
       />
-      <button type="button" class="search-esc" @click="emit('close')">esc</button>
+      <button type="button" class="search-esc" aria-label="Close search" @click="emit('close')">esc</button>
     </div>
 
     <div v-if="query.trim()" class="search-body">
       <p v-if="loading && !entries" class="search-empty">Loading index…</p>
+      <p v-else-if="failed" class="search-empty">Couldn’t load search. Close and reopen to retry.</p>
       <p v-else-if="results.length === 0" class="search-empty">No matching sections.</p>
       <ul v-else class="search-list">
         <li v-for="({ item, snippet }, idx) in results" :key="item.url">
@@ -165,7 +173,7 @@ function onDialogClick(e: MouseEvent) {
               <span v-if="item.heading !== item.page" class="search-hit-sep"> / </span>
               <span v-if="item.heading !== item.page" class="search-hit-heading">{{ item.heading }}</span>
             </div>
-            <div class="search-hit-snippet">{{ snippet }}</div>
+            <div v-if="snippet" class="search-hit-snippet">{{ snippet }}</div>
           </button>
         </li>
       </ul>

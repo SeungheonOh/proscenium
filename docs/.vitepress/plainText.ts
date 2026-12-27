@@ -1,9 +1,9 @@
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseHTML } from "linkedom";
 import { createMarkdownRenderer, type SiteConfig } from "vitepress";
 import type { Plugin } from "vite";
-import { moved, origin, sections, type SearchEntry } from "./pages";
+import { artwork, moved, origin, sections, type SearchEntry } from "./pages";
 
 function collectDocs(srcDir: string, render: (name: string, source: string) => string) {
   const files = new Map<string, string>();
@@ -14,13 +14,16 @@ function collectDocs(srcDir: string, render: (name: string, source: string) => s
   const full: string[] = [];
   const search: SearchEntry[] = [];
 
-  function emitPage(path: string) {
+  function emitPage(path: string, chapter: string) {
     const name = path === "/" ? "index" : path.slice(1);
     const file = name + ".md";
     const source = readFileSync(join(srcDir, file), "utf8");
     const url = origin + path;
+    if (!existsSync(join(srcDir, "public", artwork(path)))) {
+      throw new Error(`Missing page illustration: ${artwork(path)}`);
+    }
     const body = source.replace(/^---\n[\s\S]*?\n---\n/, "")
-      .replace(/^<\/?WindowExample>\n\n|^<(?:StageGallery offsets|LayoutExample|SpringExample) \/>\n\n/gm, "")
+      .replace(/^<\/?(?:WindowExample|AskExample)>\n\n|^<(?:StageGallery offsets|LayoutExample|ShaderExample|SpringExample) \/>\n\n/gm, "")
       .replace(/<StageGallery v-slot=.*?>[\s\S]*?<\/StageGallery>/g, gallery =>
         gallery.replace(/^(?:<\/?StageGallery.*>|<div v-show=.*>|<\/div>)\n?/gm, "").replace(/\n{3,}/g, "\n\n").trim())
       .replace(/^<details>\n<summary>(.+)<\/summary>$/gm, "**$1**")
@@ -54,18 +57,24 @@ function collectDocs(srcDir: string, render: (name: string, source: string) => s
     headings.forEach((el, i) => {
       const heading = el.textContent!.trim();
       const parts: string[] = [];
+      let lead: string | undefined;
       for (let node = el.nextElementSibling; node && !/^H[123]$/.test(node.tagName); node = node.nextElementSibling) {
+        if (!lead && node.tagName === "P") lead = node.textContent?.replace(/\s+/g, " ").trim();
         parts.push(node.textContent ?? "");
       }
       const text = parts.join(" ").replace(/\s+/g, " ").trim();
-      search.push({ page, heading, url: i ? url + "#" + el.id : url, markdown: blocks[i].trim(), text });
+      search.push({
+        chapter, page, heading, summary: i ? lead : summary,
+        url: i ? url + "#" + el.id : url,
+        markdown: blocks[i].trim(), text,
+      });
     });
   }
 
-  emitPage("/");
+  emitPage("/", "Proscenium");
   for (const section of sections) {
     index.push("", "## " + section.text, "");
-    for (const item of section.items) emitPage(item.link);
+    for (const item of section.items) emitPage(item.link, section.text);
   }
   for (const [href, file] of links) {
     if (!anchors.has(decodeURI(href))) throw new Error(`Broken section link in ${file}: ${href}`);

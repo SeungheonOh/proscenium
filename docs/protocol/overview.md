@@ -2,7 +2,7 @@
 
 The director sends scene updates to the compositor over a local Unix stream socket. The React SDK handles this exchange automatically.
 
-**Connecting replaces the running director immediately**, even before the new director sends its first message. Test against a separate [nested compositor](../getting-started/running.md).
+> **Connecting replaces the running director immediately**, even before the new director sends its first message. Test against a separate [nested compositor](../getting-started/running.md).
 
 ## Handshake
 

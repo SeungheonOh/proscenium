@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { Content, useData, useRoute } from "vitepress";
-import { sections, repo } from "../pages";
+import { artwork, pages, sections, repo } from "../pages";
 import SearchDialog from "./SearchDialog.vue";
 import Frames from "./Frames.vue";
 import PageLinks from "./PageLinks.vue";
@@ -14,9 +14,10 @@ const menu = ref<HTMLDialogElement>();
 const searchKey = ref("Ctrl K");
 const activeHeading = ref("");
 const examples = computed(() => activeHeading.value === "example-stages");
-const pages = sections.flatMap(group => group.items);
 const chapter = computed(() => sections.find(group => route.path.startsWith("/" + group.id + "/")));
 const current = computed(() => pages.findIndex(item => item.link === route.path));
+const previous = computed(() => pages[current.value - 1]);
+const next = computed(() => pages[current.value + 1]);
 
 function onNavClick(event: MouseEvent) {
   if ((event.target as Element).closest("a")) menu.value?.close();
@@ -123,16 +124,18 @@ onUnmounted(() => {
         </article>
         <template v-else>
           <div v-if="chapter" class="chapter">
-            <img :src="'/images/' + chapter.id + '.webp'" width="672" height="448" alt="" />
+            <img :key="route.path" :src="artwork(route.path)" width="672" height="448" alt="" />
             <div class="label">{{ chapter.text }}</div>
           </div>
           <Content class="doc-content" />
           <nav class="pager" aria-label="Previous and next">
-            <a v-if="pages[current - 1]" :href="pages[current - 1].link">
-              <span>← Previous</span>{{ pages[current - 1].text }}
+            <a v-if="previous" :href="previous.link" rel="prev">
+              <img :src="artwork(previous.link)" alt="" width="84" height="56" loading="lazy" />
+              <div><span>← Previous</span>{{ previous.text }}</div>
             </a>
-            <a v-if="pages[current + 1]" class="next" :href="pages[current + 1].link">
-              <span>Next →</span>{{ pages[current + 1].text }}
+            <a v-if="next" class="next" :href="next.link" rel="next">
+              <div><span>Next →</span>{{ next.text }}</div>
+              <img :src="artwork(next.link)" alt="" width="84" height="56" loading="lazy" />
             </a>
           </nav>
           <footer class="sources">

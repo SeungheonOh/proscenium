@@ -1,18 +1,22 @@
 # Cards and apps
 
-A script can ask a question, show a progress bar or open a panel in a running stage. It sends JSON to the stage, which draws the controls and sends actions back.
+Ask a question on the desktop and read the answer in your shell. The stage draws a card with your choices.
 
-## Ask from the shell
-
-Start [Hypr](https://github.com/SeungheonOh/proscenium/blob/master/examples/hypr.tsx) or another stage that mounts [GenerativeUI](https://github.com/SeungheonOh/proscenium/blob/master/examples/genui/GenerativeUI.tsx). In a second terminal at the repo root, ask which tests to run.
+<AskExample>
 
 ```sh
 scripts/proscenium-ui ask "Which tests?" --choices "Unit,All"
 ```
 
-Choosing **Unit** prints `Unit`. Dismissing the dialog exits with status 1. If the command reports no listener, check that both processes use the same [UI socket](./ui-protocol.md).
+</AskExample>
 
-| To | Run `scripts/proscenium-ui` with |
+## Ask from the shell
+
+Start [Hypr](https://github.com/SeungheonOh/proscenium/blob/master/examples/hypr.tsx) or another stage that mounts [GenerativeUI](https://github.com/SeungheonOh/proscenium/blob/master/examples/genui/GenerativeUI.tsx). Run the command above from a second terminal in the repository root.
+
+Choosing **Unit** prints `Unit`. Closing the dialog exits with status 1. If there’s no listener, check that both processes use the same [UI socket](./ui-protocol.md).
+
+| Action | Arguments for `scripts/proscenium-ui` |
 | --- | --- |
 | Show a five-second note | `notify "Build finished" --seconds 5` |
 | Prompt for text | `ask "Branch name" --input` |

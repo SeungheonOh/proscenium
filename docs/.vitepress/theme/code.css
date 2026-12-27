@@ -45,6 +45,7 @@
   padding-left: 3ch;
   text-indent: -3ch;
 }
+.language-sh .line { text-wrap: balance; }
 .manual .line.highlighted {
   background: color-mix(in srgb, var(--link) 9%, transparent);
   padding-left: calc(20px + 3ch);

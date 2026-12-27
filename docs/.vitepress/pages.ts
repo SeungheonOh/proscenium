@@ -65,6 +65,12 @@ export const sections = [
   },
 ];
 
+export const pages = sections.flatMap(group => group.items);
+
+export function artwork(path: string) {
+  return path === "/" ? "/images/frames.webp" : `/images${path}.webp`;
+}
+
 export const moved = {
   DESIGN: "guide/architecture",
   GUIDE: "guide/scene",
@@ -76,6 +82,8 @@ export const moved = {
 };
 
 export interface SearchEntry {
+  chapter: string;
+  summary?: string;
   page: string;
   heading: string;
   url: string;

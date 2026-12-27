@@ -1,10 +1,12 @@
 # Write a shader
 
-For a border, blur, shadow, gradient or dimmed window, use [component props](../sdk/components.md). The SDK already supplies the shaders for those.
+A paint shader chooses a color for each pixel. This one draws a glow around the pointer. Move it across the rectangle and try a different tint.
+
+<ShaderExample />
 
 ## Add a pointer highlight
 
-Save this stage as `examples/light.tsx`. The compositor updates `pointer` directly, so the stage needs no move handler.
+Save this stage as `examples/light.tsx`. The compositor updates `pointer` directly. The glow fades to transparent over 80 pixels, the second argument to `smoothstep`.
 
 ```tsx
 import { Rect, paintShader } from "proscenium";
@@ -37,6 +39,8 @@ Run `build/meson/proscenium --script examples/light.tsx`. Move the pointer acros
 The `4` declares a `vec4`. The SDK sends colors as straight RGBA. Return premultiplied RGBA, multiplying RGB by the final alpha exactly once. The example uses `layer: "over"` because an opaque fill would cover a paint underneath.
 
 ## Choose a stage
+
+For borders, blur, shadows, gradients or dimming, use [component props](../sdk/components.md). The SDK supplies those shaders.
 
 [![Where paint, filter and effect shaders run relative to content and children](../public/diagrams/shader-pipeline.svg)](../public/diagrams/shader-pipeline.svg)
 
